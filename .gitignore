@@ -1,0 +1,60 @@
+# Generated build directories
+/build/
+/build*/
+__cmake_systeminformation/
+/benchmark_artifacts/
+
+# Build tooling artifacts
+/compile_commands.json
+/.clangd
+.qmllint.ini
+
+# Local logs and transient output
+$f
+$log
+/$out
+/$report
+/$xml
+/$base.d/
+/out/
+/scan-one-test.xml
+/scheduler-op.txt
+/scheduler-window.txt
+log.txt
+app_err.txt
+app_out.txt
+test-output.txt
+core_*.txt
+startup_*.txt
+
+# Local machine / editor / AI agent files
+/.codex/
+/.agents/
+/.claude/
+/.hermes/
+/.remember/
+/.superpowers/
+/AGENTS.md
+/docs/superpowers/
+*.lnk
+Run FS Dedup Cleaner *.cmd
+__pycache__/
+*.py[cod]
+*.user
+*.suo
+*.vcxproj.user
+.vs/
+
+# Local development tools not included in the source distribution
+/build-msvc.cmd
+/build-nmake.cmd
+/build-release.cmd
+/tools/analysis/
+/tools/benchmark/
+/tools/release/
+/tools/New-ScanBenchmarkFixture.ps1
+/tools/scan-repository-security.ps1
+/tools/scan-source-hygiene.ps1
+/packaging/dependency-license-catalog.json
+/packaging/release-manifest.schema.json
+/fuzz/README.md
