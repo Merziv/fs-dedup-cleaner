@@ -1,0 +1,135 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+Dialog {
+    id: root
+
+    required property var controller
+
+    signal requestDatabaseFolderPicker()
+    signal requestReturnDatabaseToDefault()
+
+    objectName: "databaseLocationRecoveryDialog"
+    parent: Overlay.overlay
+    visible: !root.controller.databaseLocationAvailable
+             && !root.controller.databaseStorageOperationInProgress
+             && root.controller.databaseStorageError.length > 0
+    modal: true
+    padding: FluentTheme.space16
+    standardButtons: Dialog.NoButton
+    closePolicy: Popup.NoAutoClose
+    implicitWidth: 680
+    width: Math.min(implicitWidth,
+                    parent ? Math.max(0, parent.width - 32) : implicitWidth)
+    height: Math.min(implicitHeight,
+                     parent ? Math.max(0, parent.height - 32) : implicitHeight)
+    x: parent ? Math.max(0, Math.round((parent.width - width) / 2)) : 0
+    y: parent ? Math.max(0, Math.round((parent.height - height) / 2)) : 0
+    title: qsTr("Can't find saved scan data")
+
+    background: Rectangle {
+        color: FluentTheme.surface
+        radius: FluentTheme.surfaceRadius
+        border.width: 1
+        border.color: FluentTheme.withAlpha(FluentTheme.warning, 0.7)
+    }
+
+    contentItem: ColumnLayout {
+        width: Math.max(0, root.availableWidth)
+        spacing: FluentTheme.space12
+        Accessible.role: Accessible.Dialog
+        Accessible.name: root.title
+        Accessible.description: qsTr("Choose what to do about the missing saved scan data folder")
+
+        Text {
+            Layout.fillWidth: true
+            text: qsTr("The folder for saved scan data can't be reached. Your files are not affected.")
+            color: FluentTheme.textPrimary
+            font.family: FluentTheme.strongFontFamily
+            wrapMode: Text.Wrap
+        }
+
+        Text {
+            objectName: "databaseRecoveryPathText"
+            Layout.fillWidth: true
+            text: root.controller.databasePath.length > 0
+                  ? root.controller.databasePath
+                  : qsTr("The folder path couldn't be found.")
+            color: FluentTheme.textSecondary
+            wrapMode: Text.WrapAnywhere
+            Accessible.name: qsTr("Missing folder")
+            Accessible.description: text
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: recoveryErrorText.implicitHeight + FluentTheme.space16
+            color: FluentTheme.withAlpha(FluentTheme.warning, 0.12)
+            radius: FluentTheme.controlRadius
+            border.width: 1
+            border.color: FluentTheme.withAlpha(FluentTheme.warning, 0.55)
+
+            Text {
+                id: recoveryErrorText
+                objectName: "databaseRecoveryErrorText"
+                anchors.fill: parent
+                anchors.margins: FluentTheme.space8
+                text: root.controller.databaseStorageError
+                color: FluentTheme.textPrimary
+                wrapMode: Text.Wrap
+            }
+        }
+    }
+
+    footer: Rectangle {
+        implicitHeight: recoveryButtons.implicitHeight + FluentTheme.space16 * 2
+        color: FluentTheme.surfaceSecondary
+        radius: FluentTheme.surfaceRadius
+
+        RowLayout {
+            id: recoveryButtons
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: FluentTheme.space16
+            anchors.rightMargin: FluentTheme.space16
+            spacing: FluentTheme.space8
+
+            FluentButton {
+                objectName: "exitDatabaseRecoveryButton"
+                text: qsTr("Exit")
+                accessibleDescription: qsTr("Close the app without changing anything")
+                onClicked: root.controller.requestApplicationExit()
+            }
+
+            Item { Layout.fillWidth: true }
+
+            FluentButton {
+                objectName: "chooseAnotherDatabaseRecoveryButton"
+                text: qsTr("Choose another folder")
+                enabled: root.controller.canChangeDatabaseLocation
+                accessibleDescription: qsTr("Pick another folder for saved scan data")
+                onClicked: root.requestDatabaseFolderPicker()
+            }
+
+            FluentButton {
+                objectName: "returnDatabaseRecoveryToDefaultButton"
+                text: qsTr("Return to default")
+                enabled: root.controller.canChangeDatabaseLocation
+                accessibleDescription: qsTr("Use the standard folder for saved scan data")
+                onClicked: root.requestReturnDatabaseToDefault()
+            }
+
+            FluentButton {
+                objectName: "retryDatabaseRecoveryButton"
+                text: qsTr("Retry")
+                kind: "primary"
+                accessibleDescription: qsTr("Try the same folder again")
+                onClicked: root.controller.retryDatabaseLocation()
+            }
+        }
+    }
+}

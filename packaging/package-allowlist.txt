@@ -1,0 +1,16 @@
+# CMake regular expressions matched against forward-slash package-relative paths.
+# Keep this list narrow: anything not matched is deleted from CPack staging.
+^(bin/)?fs_dedup_cleaner\.exe$
+^(bin/)?fs_dedup_media_worker\.exe$
+^(bin/)?fs_dedup_database_relocation_helper\.exe$
+^(bin/)?fs_dedup_database_query_helper\.exe$
+^(bin/)?fs_dedup_source_volume_health_helper\.exe$
+^(bin/)?Qt6[A-Za-z0-9_]+\.dll$
+^(bin/)?(api-ms-win-(core|crt)-[A-Za-z0-9-]+|concrt140|msvcp140(_[A-Za-z0-9_]+)?|vcruntime140(_[0-9]+)?|ucrtbase)\.dll$
+^(bin/)?([Dd]3[Dd]compiler_47|dxcompiler|dxil|opengl32sw|icuuc|avcodec-[0-9]+|avformat-[0-9]+|avutil-[0-9]+|swresample-[0-9]+|swscale-[0-9]+)\.dll$
+^(bin/)?qt\.conf$
+^(bin/)?plugins/(generic/qtuiotouchplugin|iconengines/qsvgicon|imageformats/q(gif|ico|jpeg|svg)|multimedia/(ffmpegmedia|windowsmedia)plugin|networkinformation/qnetworklistmanager|platforms/qwindows|sqldrivers/qsqlite|styles/qmodernwindowsstyle|tls/q(certonly|schannel)backend)\.dll$
+^(bin/)?qml/[A-Za-z0-9_./+-]+\.(dll|qml|qmltypes|js|mjs|json|png|svg)$
+^(bin/)?qml/[A-Za-z0-9_./+-]+/qmldir$
+^(bin/)?translations/[A-Za-z0-9_.@+-]+\.qm$
+^(LICENSE|LICENSE\.txt|LICENSE\.md|NOTICE|NOTICE\.txt|README\.md)$

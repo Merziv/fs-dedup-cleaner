@@ -1,0 +1,39 @@
+if(NOT DEFINED config OR NOT DEFINED deployment_root)
+  message(FATAL_ERROR "config and deployment_root are required")
+endif()
+
+if(NOT "@FS_DEDUP_RUNTIME_DEPLOY_ENABLED@" STREQUAL "ON")
+  return()
+endif()
+
+if(NOT config MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
+  return()
+endif()
+
+set(_runtime_files "@FS_DEDUP_RELEASE_RUNTIME_FILES@")
+if(NOT _runtime_files)
+  message(FATAL_ERROR "The configured Release runtime closure is empty")
+endif()
+
+file(MAKE_DIRECTORY "${deployment_root}")
+foreach(_runtime_file IN LISTS _runtime_files)
+  if(NOT EXISTS "${_runtime_file}")
+    message(FATAL_ERROR "Configured runtime DLL is unavailable: ${_runtime_file}")
+  endif()
+  get_filename_component(_runtime_name "${_runtime_file}" NAME)
+  file(COPY_FILE
+       "${_runtime_file}"
+       "${deployment_root}/${_runtime_name}"
+       ONLY_IF_DIFFERENT)
+endforeach()
+
+foreach(_required_name IN ITEMS
+        msvcp140_atomic_wait.dll
+        ucrtbase.dll
+        dxcompiler.dll
+        dxil.dll)
+  if(NOT EXISTS "${deployment_root}/${_required_name}")
+    message(FATAL_ERROR
+      "Release runtime deployment is incomplete: ${deployment_root}/${_required_name}")
+  endif()
+endforeach()

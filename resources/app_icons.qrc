@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/">
+    <file alias="icons/fs_dedup_cleaner.ico">../assets/icons/fs_dedup_cleaner.ico</file>
+  </qresource>
+</RCC>
