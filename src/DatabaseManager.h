@@ -22,6 +22,8 @@ class DatabaseManager
 public:
   // Larger change sets fall back to rebuilding the duplicate-group summary.
   static constexpr int kMaxSummaryPatchGroups = 1024;
+  // Schema version for persisted group_summary.summary_meta (v2 adds Overview aggregates).
+  static constexpr int kGroupsSummaryMetaSchemaVersion = 2;
 
   enum class InitializeMode : std::uint8_t
   {
@@ -779,7 +781,8 @@ public:
     qint64* totalGroupCount = nullptr,
     bool includeTotalGroupCount = true,
     int minimumCopies = 2,
-    qint64* matchingGroupCount = nullptr);
+    qint64* matchingGroupCount = nullptr,
+    const QString& searchQuery = {});
   // One results_revision_log row: a logged writer moved the token from base to
   // end and changed only the groups in keys (nullopt = unfinished or unknown).
   struct ResultsRevisionLink
@@ -834,7 +837,9 @@ public:
   [[nodiscard]] static QVector<dedup::DuplicateGroup> loadDuplicateGroupsSummaryFromDatabase(
     const QSqlDatabase& db, int maxGroups, int offsetGroups, int groupSort,
     QString* errorMessage, const std::atomic_bool* cancelToken,
-    int minimumCopies = 2, qint64* matchingGroupCount = nullptr);
+    int minimumCopies = 2, qint64* matchingGroupCount = nullptr,
+    dedup::MediaMode mode = dedup::MediaMode::Both,
+    const QString& searchQuery = {});
   [[nodiscard]] static QVector<dedup::DuplicateFile> loadFilesForGroupFromDatabase(
     const QSqlDatabase& db,
     const dedup::DuplicateGroup& group,

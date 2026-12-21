@@ -142,6 +142,7 @@ struct DatabaseQueryHelperRequest final
   int offsetGroups = 0;
   int groupSort = 0;
   int minimumCopies = 2;
+  QString searchQuery;
   bool includeTotalGroupCount = true;
   QString groupsSummaryPath;
   quint64 groupsSummaryRevision = 0;
@@ -214,6 +215,7 @@ struct DatabaseQueryHelperEvent final
   qint64 totalGroupCount = 0;
   qint64 matchingGroupCount = 0;
   bool totalGroupCountKnown = true;
+  DuplicateQueryService::OverviewMetrics overviewMetrics;
   QString stage;
   QString errorMessage;
   QString cachePath;

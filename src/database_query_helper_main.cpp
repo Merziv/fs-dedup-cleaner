@@ -1073,6 +1073,7 @@ int runRequest(const dedup::DatabaseQueryHelperRequest& request)
     serviceRequest.offsetGroups = request.offsetGroups;
     serviceRequest.groupSort = request.groupSort;
     serviceRequest.minimumCopies = request.minimumCopies;
+    serviceRequest.searchQuery = request.searchQuery;
     serviceRequest.includeTotalGroupCount = request.includeTotalGroupCount;
     serviceRequest.groupsSummaryPath = request.groupsSummaryPath;
     serviceRequest.groupsSummaryRevision = request.groupsSummaryRevision;
@@ -1101,6 +1102,7 @@ int runRequest(const dedup::DatabaseQueryHelperRequest& request)
       final.totalGroupCount = loaded.totalGroupCount;
       final.matchingGroupCount = loaded.matchingGroupCount;
       final.totalGroupCountKnown = loaded.totalGroupCountKnown;
+      final.overviewMetrics = loaded.overviewMetrics;
       final.manifestPath = loaded.groupsSummaryPath;
       final.groupsSummaryCacheHit = loaded.groupsSummaryCacheHit;
     }

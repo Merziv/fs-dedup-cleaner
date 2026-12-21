@@ -1402,6 +1402,68 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> decodeCacheCleanup(
   return result;
 }
 
+QJsonObject encodeOverviewMetrics(const DuplicateQueryService::OverviewMetrics& metrics)
+{
+  return {
+    {QStringLiteral("totalGroupCount"), integer(metrics.totalGroupCount)},
+    {QStringLiteral("totalReclaimableBytes"), integer(metrics.totalReclaimableBytes)},
+    {QStringLiteral("photoGroupCount"), integer(metrics.photoGroupCount)},
+    {QStringLiteral("photoReclaimableBytes"), integer(metrics.photoReclaimableBytes)},
+    {QStringLiteral("videoGroupCount"), integer(metrics.videoGroupCount)},
+    {QStringLiteral("videoReclaimableBytes"), integer(metrics.videoReclaimableBytes)},
+    {QStringLiteral("highCopyGroupCount"), integer(metrics.highCopyGroupCount)},
+    {QStringLiteral("highCopyReclaimableBytes"), integer(metrics.highCopyReclaimableBytes)},
+    {QStringLiteral("valid"), metrics.valid},
+  };
+}
+
+std::expected<DuplicateQueryService::OverviewMetrics, QString> decodeOverviewMetrics(
+  const QJsonValue& value)
+{
+  if (!value.isObject())
+    return std::unexpected(QStringLiteral("The overview metrics payload is not an object."));
+  const QJsonObject object = value.toObject();
+  if (auto fields = rejectUnknown(
+        object,
+        {QStringLiteral("totalGroupCount"), QStringLiteral("totalReclaimableBytes"),
+         QStringLiteral("photoGroupCount"), QStringLiteral("photoReclaimableBytes"),
+         QStringLiteral("videoGroupCount"), QStringLiteral("videoReclaimableBytes"),
+         QStringLiteral("highCopyGroupCount"), QStringLiteral("highCopyReclaimableBytes"),
+         QStringLiteral("valid")});
+      !fields)
+    return std::unexpected(fields.error());
+  const auto totalGroupCount = parseInteger(object, QStringLiteral("totalGroupCount"), true);
+  const auto totalReclaimableBytes = parseInteger(object, QStringLiteral("totalReclaimableBytes"), true);
+  const auto photoGroupCount = parseInteger(object, QStringLiteral("photoGroupCount"), true);
+  const auto photoReclaimableBytes = parseInteger(object, QStringLiteral("photoReclaimableBytes"), true);
+  const auto videoGroupCount = parseInteger(object, QStringLiteral("videoGroupCount"), true);
+  const auto videoReclaimableBytes = parseInteger(object, QStringLiteral("videoReclaimableBytes"), true);
+  const auto highCopyGroupCount = parseInteger(object, QStringLiteral("highCopyGroupCount"), true);
+  const auto highCopyReclaimableBytes = parseInteger(object, QStringLiteral("highCopyReclaimableBytes"), true);
+  const auto valid = object.constFind(QStringLiteral("valid"));
+  if (!totalGroupCount || !totalReclaimableBytes || !photoGroupCount || !photoReclaimableBytes
+      || !videoGroupCount || !videoReclaimableBytes || !highCopyGroupCount || !highCopyReclaimableBytes
+      || valid == object.constEnd() || !valid->isBool()
+      || *totalGroupCount < 0 || *totalReclaimableBytes < 0
+      || *photoGroupCount < 0 || *photoReclaimableBytes < 0
+      || *videoGroupCount < 0 || *videoReclaimableBytes < 0
+      || *highCopyGroupCount < 0 || *highCopyReclaimableBytes < 0
+      || *photoGroupCount > *totalGroupCount || *videoGroupCount > *totalGroupCount
+      || *highCopyGroupCount > *totalGroupCount)
+    return std::unexpected(QStringLiteral("The overview metrics payload has invalid fields."));
+  DuplicateQueryService::OverviewMetrics metrics;
+  metrics.totalGroupCount = *totalGroupCount;
+  metrics.totalReclaimableBytes = *totalReclaimableBytes;
+  metrics.photoGroupCount = *photoGroupCount;
+  metrics.photoReclaimableBytes = *photoReclaimableBytes;
+  metrics.videoGroupCount = *videoGroupCount;
+  metrics.videoReclaimableBytes = *videoReclaimableBytes;
+  metrics.highCopyGroupCount = *highCopyGroupCount;
+  metrics.highCopyReclaimableBytes = *highCopyReclaimableBytes;
+  metrics.valid = valid->toBool();
+  return metrics;
+}
+
 std::expected<QByteArray, QString> documentBytes(const QJsonObject& object, const qsizetype max)
 {
   const QByteArray bytes = QJsonDocument(object).toJson(QJsonDocument::Compact);
@@ -1434,8 +1496,10 @@ std::expected<QByteArray, QString> encodeDatabaseQueryHelperRequest(
   if (request.maxGroups < -1 || request.maxGroups > kDatabaseQueryHelperMaxGroups
       || request.maxFiles < -1 || request.maxFiles > maxFilesForOperation(request.operation)
       || request.offsetGroups < 0 || request.groupSort < 0 || request.groupSort > 7
-      || request.minimumCopies < 2)
+      || request.minimumCopies < 2 || request.searchQuery.size() > 32768)
     return std::unexpected(QStringLiteral("The query helper request contains an invalid limit."));
+  if (!request.searchQuery.isEmpty() && request.operation != Operation::LoadGroups)
+    return std::unexpected(QStringLiteral("Group search is only valid for load-groups requests."));
   if ((request.operation == Operation::LoadFiles || request.operation == Operation::LoadBulkFiles
        || request.operation == Operation::BuildLocationIndex
        || request.operation == Operation::VerifyDuplicateGroupPage)
@@ -1540,6 +1604,8 @@ std::expected<QByteArray, QString> encodeDatabaseQueryHelperRequest(
                     {QStringLiteral("dataEpoch"), integer(static_cast<qint64>(request.dataEpoch))},
                     {QStringLiteral("sourceDatabaseIdentity"), encodeIdentity(*request.sourceDatabaseIdentity)},
                     {QStringLiteral("sourceParentIdentity"), encodeIdentity(*request.sourceParentIdentity)}};
+  if (!request.searchQuery.isEmpty())
+    object.insert(QStringLiteral("searchQuery"), request.searchQuery);
   if (request.lexicalExcludedScopeChunks > 0)
   {
     object.insert(QStringLiteral("lexicalExcludedScopeChunks"),
@@ -1642,7 +1708,7 @@ std::expected<DatabaseQueryHelperRequest, QString> decodeDatabaseQueryHelperRequ
          QStringLiteral("lexicalExcludedScopes"), QStringLiteral("lexicalExcludedScopeChunks"),
          QStringLiteral("mediaMode"),
          QStringLiteral("maxGroups"), QStringLiteral("offsetGroups"), QStringLiteral("groupSort"),
-         QStringLiteral("minimumCopies"),
+         QStringLiteral("minimumCopies"), QStringLiteral("searchQuery"),
          QStringLiteral("includeTotalGroupCount"), QStringLiteral("groupsSummaryPath"),
          QStringLiteral("groupsSummaryRevision"), QStringLiteral("committedResultsGeneration"),
          QStringLiteral("groupsSummaryPatchBaseRevision"), QStringLiteral("groupsSummaryPatchGroupKeys"),
@@ -1739,6 +1805,14 @@ std::expected<DatabaseQueryHelperRequest, QString> decodeDatabaseQueryHelperRequ
   result.offsetGroups = static_cast<int>(*offset);
   result.groupSort = static_cast<int>(*sort);
   result.minimumCopies = static_cast<int>(*minimumCopies);
+  if (parsed->contains(QStringLiteral("searchQuery")))
+  {
+    const auto searchQuery = parseString(*parsed, QStringLiteral("searchQuery"), true);
+    if (!searchQuery || searchQuery->size() > 32768
+        || (!searchQuery->isEmpty() && result.operation != Operation::LoadGroups))
+      return std::unexpected(QStringLiteral("The group search query is invalid."));
+    result.searchQuery = *searchQuery;
+  }
   result.includeTotalGroupCount = include->toBool();
   result.maxFiles = static_cast<int>(*maxFiles);
   result.dataEpoch = static_cast<quint64>(*epoch);
@@ -2099,6 +2173,22 @@ std::expected<QByteArray, QString> encodeDatabaseQueryHelperEvent(
   if (event.totalGroupCount < 0 || event.matchingGroupCount < 0
       || event.matchingGroupCount > event.totalGroupCount)
     return std::unexpected(QStringLiteral("The query helper group counts are invalid."));
+  if (event.overviewMetrics.valid)
+  {
+    if (event.operation != Operation::LoadGroups || event.type != EventType::Result
+        || event.overviewMetrics.totalGroupCount < 0
+        || event.overviewMetrics.totalReclaimableBytes < 0
+        || event.overviewMetrics.photoGroupCount < 0
+        || event.overviewMetrics.photoReclaimableBytes < 0
+        || event.overviewMetrics.videoGroupCount < 0
+        || event.overviewMetrics.videoReclaimableBytes < 0
+        || event.overviewMetrics.highCopyGroupCount < 0
+        || event.overviewMetrics.highCopyReclaimableBytes < 0
+        || event.overviewMetrics.photoGroupCount > event.overviewMetrics.totalGroupCount
+        || event.overviewMetrics.videoGroupCount > event.overviewMetrics.totalGroupCount
+        || event.overviewMetrics.highCopyGroupCount > event.overviewMetrics.totalGroupCount)
+      return std::unexpected(QStringLiteral("The query helper overview metrics are invalid."));
+  }
   if (event.operation == Operation::InspectStorage && event.type == EventType::Result
       && event.storageDiagnostics.largestObjects.size()
            > kDatabaseQueryHelperMaxStorageObjectLimit)
@@ -2133,6 +2223,8 @@ std::expected<QByteArray, QString> encodeDatabaseQueryHelperEvent(
     object.insert(QStringLiteral("locations"), encodeLocations(event.locations));
   if (!event.groupKey.isEmpty())
     object.insert(QStringLiteral("groupKey"), event.groupKey);
+  if (event.overviewMetrics.valid)
+    object.insert(QStringLiteral("overviewMetrics"), encodeOverviewMetrics(event.overviewMetrics));
   if (event.groupsSummaryCacheHit)
     object.insert(QStringLiteral("groupsSummaryCacheHit"), true);
   if (!event.groupsLoadPhaseTimings.isEmpty())
@@ -2193,7 +2285,7 @@ std::expected<DatabaseQueryHelperEvent, QString> decodeDatabaseQueryHelperEvent(
          QStringLiteral("success"), QStringLiteral("cancelled"), QStringLiteral("finalChunk"),
          QStringLiteral("sequence"), QStringLiteral("totalGroupCount"),
          QStringLiteral("matchingGroupCount"),
-         QStringLiteral("totalGroupCountKnown"), QStringLiteral("stage"),
+         QStringLiteral("totalGroupCountKnown"), QStringLiteral("overviewMetrics"), QStringLiteral("stage"),
          QStringLiteral("errorMessage"), QStringLiteral("groups"), QStringLiteral("files"),
          QStringLiteral("locations"), QStringLiteral("groupKey"), QStringLiteral("manifestPath"), QStringLiteral("groupsSummaryCacheHit"),
          QStringLiteral("groupsLoadPhaseTimings"), QStringLiteral("totalFileCount"), QStringLiteral("recommendedKeepPath"),
@@ -2283,6 +2375,15 @@ std::expected<DatabaseQueryHelperEvent, QString> decodeDatabaseQueryHelperEvent(
   result.cacheScope = parsed->value(QStringLiteral("cacheScope")).toString();
   result.groupKey = parsed->value(QStringLiteral("groupKey")).toString();
   result.manifestPath = parsed->value(QStringLiteral("manifestPath")).toString();
+  if (parsed->contains(QStringLiteral("overviewMetrics")))
+  {
+    if (result.operation != Operation::LoadGroups || result.type != EventType::Result)
+      return std::unexpected(QStringLiteral("Overview metrics are only valid on load-groups results."));
+    auto metrics = decodeOverviewMetrics(parsed->value(QStringLiteral("overviewMetrics")));
+    if (!metrics)
+      return std::unexpected(metrics.error());
+    result.overviewMetrics = *metrics;
+  }
   if (parsed->contains(QStringLiteral("groupsSummaryCacheHit")))
   {
     if (!parsed->value(QStringLiteral("groupsSummaryCacheHit")).isBool())

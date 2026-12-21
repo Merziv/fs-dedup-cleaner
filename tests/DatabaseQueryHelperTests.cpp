@@ -2274,38 +2274,75 @@ private slots:
       QStringLiteral("(total_size - size_bytes) ASC, copies DESC, hash ASC, size_bytes ASC, "
                      "media_type ASC, width ASC, height ASC")};
     const QString connection = QStringLiteral("summary_plan_") + QUuid::createUuid().toString(QUuid::Id128);
-    {
+    const auto assertIndexPlan = [&](const int sort, const int minimumCopies) {
+      const auto removeConn = qScopeGuard([&]() { QSqlDatabase::removeDatabase(connection); });
       QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+      const auto closeDb = qScopeGuard([&]() {
+        db.close();
+        db = QSqlDatabase();
+      });
       db.setDatabaseName(request.groupsSummaryPath);
       db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
       QVERIFY2(db.open(), qPrintable(db.lastError().text()));
-      // Two copies is the unfiltered page; a higher threshold adds the filter, which only
-      // sort 0 (copies first) can still serve from its index.
-      for (const auto& [sort, minimumCopies] : {std::pair{0, 2}, std::pair{6, 2}, std::pair{0, 3}})
       {
+        QSqlQuery plan(db);
+        QVERIFY(plan.prepare(
+          QStringLiteral("EXPLAIN QUERY PLAN SELECT hash,size_bytes,media_type,width,height,copies,"
+                         "total_size,oldest_touch,newest_touch,sample_path,contains_partial FROM groups ")
+          + (minimumCopies > 2 ? QStringLiteral("WHERE copies >= ? ") : QString())
+          + QStringLiteral("ORDER BY ") + orderBy.at(sort) + QStringLiteral(" LIMIT ? OFFSET ?")));
+        if (minimumCopies > 2)
+          plan.addBindValue(minimumCopies);
+        plan.addBindValue(2);
+        plan.addBindValue(0);
+        QVERIFY2(plan.exec(), qPrintable(plan.lastError().text()));
+        QStringList details;
+        while (plan.next())
+          details << plan.value(3).toString();
+        const QString text = details.join(QLatin1Char('\n'));
+        QVERIFY2(!text.contains(QStringLiteral("TEMP B-TREE")),
+                 qPrintable(QStringLiteral("sort %1, minimum %2:\n%3").arg(sort).arg(minimumCopies).arg(text)));
+      }
+    };
+    const auto hasIndex = [&](const QString& indexName) {
+      bool found = false;
+      {
+        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+        db.setDatabaseName(request.groupsSummaryPath);
+        db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
+        if (db.open())
         {
-          QSqlQuery plan(db);
-          QVERIFY(plan.prepare(
-            QStringLiteral("EXPLAIN QUERY PLAN SELECT hash,size_bytes,media_type,width,height,copies,"
-                           "total_size,oldest_touch,newest_touch,sample_path,contains_partial FROM groups ")
-            + (minimumCopies > 2 ? QStringLiteral("WHERE copies >= ? ") : QString())
-            + QStringLiteral("ORDER BY ") + orderBy.at(sort) + QStringLiteral(" LIMIT ? OFFSET ?")));
-          if (minimumCopies > 2)
-            plan.addBindValue(minimumCopies);
-          plan.addBindValue(2);
-          plan.addBindValue(0);
-          QVERIFY2(plan.exec(), qPrintable(plan.lastError().text()));
-          QStringList details;
-          while (plan.next())
-            details << plan.value(3).toString();
-          const QString text = details.join(QLatin1Char('\n'));
-          QVERIFY2(!text.contains(QStringLiteral("TEMP B-TREE")),
-                   qPrintable(QStringLiteral("sort %1, minimum %2:\n%3").arg(sort).arg(minimumCopies).arg(text)));
+          QSqlQuery q(db);
+          if (q.prepare(QStringLiteral("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?")))
+          {
+            q.addBindValue(indexName);
+            found = q.exec() && q.next();
+          }
+          db.close();
         }
       }
-      db.close();
-    }
-    QSqlDatabase::removeDatabase(connection);
+      QSqlDatabase::removeDatabase(connection);
+      return found;
+    };
+
+    // Build indexes sort 0 and the requesting sort (6) upfront, leaving unused sorts unindexed.
+    QVERIFY(hasIndex(QStringLiteral("groups_sort_0")));
+    QVERIFY(hasIndex(QStringLiteral("groups_sort_6")));
+    QVERIFY(!hasIndex(QStringLiteral("groups_sort_2")));
+    // Two copies is the unfiltered page; a higher threshold adds the filter, which only
+    // sort 0 (copies first) can still serve from its index.
+    for (const auto& [sort, minimumCopies] : {std::pair{0, 2}, std::pair{6, 2}, std::pair{0, 3}})
+      assertIndexPlan(sort, minimumCopies);
+
+    // Requesting a previously unindexed sort hits the existing summary and creates
+    // its sort index lazily on first use without leaving a rollback journal behind.
+    request.groupSort = 2;
+    const auto lazyHit = client.run(request);
+    QVERIFY2(lazyHit.success, qPrintable(lazyHit.errorMessage));
+    QVERIFY(lazyHit.groupsSummaryCacheHit);
+    QVERIFY(!QFileInfo::exists(request.groupsSummaryPath + QStringLiteral("-journal")));
+    QVERIFY(hasIndex(QStringLiteral("groups_sort_2")));
+    assertIndexPlan(2, 2);
   }
 
   void groupSummaryPatchKeepsTotalCountExact()
@@ -2501,7 +2538,7 @@ private slots:
   {
     QTest::addColumn<QString>("change");
     for (const char* change : {"raw files delete", "findings insert", "scan_runs finalize", "coverage flip",
-                               "sweeps availability", "exclusion added", "scopes changed", "media changed",
+                               "sweeps availability", "exclusion added", "scopes changed",
                                "dropped trigger", "rotated lineage", "null stamp after patch", "copied cache"})
       QTest::newRow(change) << QString::fromLatin1(change);
   }
@@ -2560,8 +2597,6 @@ private slots:
       request.excludedScopes << QStringLiteral("C:/fixture");
     else if (change == QLatin1String("scopes changed"))
       request.scopes << QStringLiteral("D:/elsewhere");
-    else if (change == QLatin1String("media changed"))
-      request.mediaMode = dedup::MediaMode::Photos;
     else if (change == QLatin1String("null stamp after patch"))
     {
       // An unlogged write patched in session clears the durable stamp.
@@ -4435,6 +4470,553 @@ private slots:
     QCOMPARE(batchRow.checkedCount, qint64{70});
   }
 
+  void unifiedSummaryReusesSingleCacheAcrossMediaModesAndReportsExactOverviewMetrics()
+  {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = QDir(directory.path()).filePath(QStringLiteral("unified-overview.sqlite"));
+    QString error;
+    QVERIFY2(createBulkFilesFixture(path, 2, &error), qPrintable(error));
+    QVERIFY2(addResultsRevisionObjects(path, &error), qPrintable(error));
+    // Replace bulk fixture rows with controlled photos (12-copy group + 2-copy group) and video (3-copy group).
+    {
+      const QString connName =
+        QStringLiteral("unified_seed_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+      const auto rmConn = qScopeGuard([&]() { QSqlDatabase::removeDatabase(connName); });
+      QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connName);
+      db.setDatabaseName(path);
+      QVERIFY(db.open());
+      const auto closeDb = qScopeGuard([&]() { db.close(); });
+      QSqlQuery clear(db);
+      QVERIFY2(clear.exec(QStringLiteral("DELETE FROM files")), qPrintable(clear.lastError().text()));
+
+      QSqlQuery ins(db);
+      QVERIFY(ins.prepare(QStringLiteral(
+        "INSERT INTO files(file_id,dir_id,leaf_name,hash,size_bytes,media_type,width,height,"
+        "created_ms,modified_ms,accessed_ms,discovery_session_id,last_seen_run) "
+        "VALUES(?,?,?,?,?,?,?,?,1000,2000,0,0,1)")));
+      qint64 nextFileId = 1;
+      const auto insertGroup = [&](const char hexChar, const qint64 sizeBytes,
+                                   const dedup::MediaType mediaType, const int copies,
+                                   const QString& prefix) {
+        const QByteArray digest = QByteArray::fromHex(QByteArray(64, hexChar));
+        for (int i = 0; i < copies; ++i)
+        {
+          qint64 dirId = 0;
+          QString leaf;
+          const QString fullPath =
+            QStringLiteral("C:/fixture/%1_%2.%3")
+              .arg(prefix)
+              .arg(i, 2, 10, QLatin1Char('0'))
+              .arg(mediaType == dedup::MediaType::Photo ? QStringLiteral("jpg") : QStringLiteral("mp4"));
+          QVERIFY2(dedup::ensureFileDirectoryForPath(db, fullPath, &dirId, &leaf, &error),
+                   qPrintable(error));
+          ins.bindValue(0, nextFileId++);
+          ins.bindValue(1, dirId);
+          ins.bindValue(2, leaf);
+          ins.bindValue(3, digest);
+          ins.bindValue(4, sizeBytes);
+          ins.bindValue(5, static_cast<int>(mediaType));
+          ins.bindValue(6, 1920);
+          ins.bindValue(7, 1080);
+          QVERIFY2(ins.exec(), qPrintable(ins.lastError().text()));
+        }
+      };
+      // 12-copy photo group: size=1000 -> reclaimable = 11 * 1000 = 11000 (high copy >= 10)
+      insertGroup('a', 1000, dedup::MediaType::Photo, 12, QStringLiteral("burst"));
+      // 2-copy photo group: size=2500 -> reclaimable = 1 * 2500 = 2500
+      insertGroup('b', 2500, dedup::MediaType::Photo, 2, QStringLiteral("portrait"));
+      // 3-copy video group: size=4000 -> reclaimable = 2 * 4000 = 8000
+      insertGroup('c', 4000, dedup::MediaType::Video, 3, QStringLiteral("clip"));
+    }
+
+    // View tag must ignore MediaMode.
+    const QStringList scopes{QStringLiteral("C:/fixture")};
+    const QString tagBoth = DuplicateQueryService::groupsSummaryViewTag(dedup::MediaMode::Both, scopes, {});
+    const QString tagPhotos = DuplicateQueryService::groupsSummaryViewTag(dedup::MediaMode::Photos, scopes, {});
+    const QString tagVideos = DuplicateQueryService::groupsSummaryViewTag(dedup::MediaMode::Videos, scopes, {});
+    QCOMPARE(tagPhotos, tagBoth);
+    QCOMPARE(tagVideos, tagBoth);
+
+    auto request = makeSummaryRequest(path);
+    request.groupSort = 6;  // Reclaimable descending
+    const auto removeSummary = qScopeGuard([&]() {
+      DuplicateQueryService::removeGroupsSummary(request.groupsSummaryPath);
+    });
+    dedup::DatabaseQueryHelperClient client;
+
+    // 1. Initial load in Both builds unified v2 summary and returns exact overviewMetrics.
+    const auto bothBuilt = client.run(request);
+    QVERIFY2(bothBuilt.success, qPrintable(bothBuilt.errorMessage));
+    QVERIFY(!bothBuilt.groupsSummaryCacheHit);
+    QCOMPARE(bothBuilt.totalGroupCount, qint64{3});
+    QCOMPARE(bothBuilt.matchingGroupCount, qint64{3});
+    QCOMPARE(bothBuilt.groups.size(), 3);
+    QVERIFY(bothBuilt.overviewMetrics.valid);
+    QCOMPARE(bothBuilt.overviewMetrics.totalGroupCount, qint64{3});
+    QCOMPARE(bothBuilt.overviewMetrics.totalReclaimableBytes, qint64{21500});
+    QCOMPARE(bothBuilt.overviewMetrics.photoGroupCount, qint64{2});
+    QCOMPARE(bothBuilt.overviewMetrics.photoReclaimableBytes, qint64{13500});
+    QCOMPARE(bothBuilt.overviewMetrics.videoGroupCount, qint64{1});
+    QCOMPARE(bothBuilt.overviewMetrics.videoReclaimableBytes, qint64{8000});
+    QCOMPARE(bothBuilt.overviewMetrics.highCopyGroupCount, qint64{1});
+    QCOMPARE(bothBuilt.overviewMetrics.highCopyReclaimableBytes, qint64{11000});
+    QCOMPARE(
+      fixtureValue(request.groupsSummaryPath, QStringLiteral("SELECT schema_version FROM summary_meta")).toInt(),
+      2);
+
+    // 2. Switch Both -> Photos -> Videos -> Both: every switch is a cache hit on the SAME summary file.
+    for (const auto mode : {dedup::MediaMode::Photos, dedup::MediaMode::Videos, dedup::MediaMode::Both})
+    {
+      request.mediaMode = mode;
+      const auto switched = client.run(request);
+      QVERIFY2(switched.success, qPrintable(switched.errorMessage));
+      QVERIFY2(switched.groupsSummaryCacheHit, qPrintable(switched.groupsLoadPhaseTimings));
+      QVERIFY2(!switched.groupsLoadPhaseTimings.contains(QStringLiteral("step1=")),
+               qPrintable(switched.groupsLoadPhaseTimings));
+      QCOMPARE(switched.manifestPath, request.groupsSummaryPath);
+      QVERIFY(switched.overviewMetrics.valid);
+      QCOMPARE(switched.overviewMetrics, bothBuilt.overviewMetrics);
+      auto direct = request;
+      direct.groupsSummaryPath.clear();
+      const QString mismatch = pageMismatch(switched, client.run(direct));
+      QVERIFY2(mismatch.isEmpty(), qPrintable(mismatch));
+    }
+
+    // 3. Lazy (media_type, <sort>) index was created on Photos/Videos query without TEMP B-TREE.
+    QCOMPARE(
+      fixtureValue(request.groupsSummaryPath,
+                   QStringLiteral("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='groups_media_sort_6'"))
+        .toInt(),
+      1);
+    {
+      const QString planConn =
+        QStringLiteral("unified_plan_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+      const auto rmPlan = qScopeGuard([&]() { QSqlDatabase::removeDatabase(planConn); });
+      QSqlDatabase planDb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), planConn);
+      planDb.setDatabaseName(request.groupsSummaryPath);
+      planDb.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
+      QVERIFY(planDb.open());
+      const auto closePlan = qScopeGuard([&]() { planDb.close(); });
+      QSqlQuery plan(planDb);
+      QVERIFY(plan.prepare(QStringLiteral(
+        "EXPLAIN QUERY PLAN SELECT hash,size_bytes,media_type,width,height,copies,"
+        "total_size,oldest_touch,newest_touch,sample_path,contains_partial FROM groups "
+        "WHERE media_type = ? ORDER BY (total_size - size_bytes) DESC, copies DESC, hash ASC, "
+        "size_bytes ASC, media_type ASC, width ASC, height ASC LIMIT ? OFFSET ?")));
+      plan.addBindValue(1);
+      plan.addBindValue(20);
+      plan.addBindValue(0);
+      QVERIFY2(plan.exec(), qPrintable(plan.lastError().text()));
+      QStringList lines;
+      while (plan.next())
+        lines << plan.value(3).toString();
+      const QString planText = lines.join(QLatin1Char('\n'));
+      QVERIFY2(planText.contains(QStringLiteral("groups_media_sort_6"))
+                 && !planText.contains(QStringLiteral("TEMP B-TREE")),
+               qPrintable(planText));
+    }
+  }
+
+  void incrementalSummaryPatchRefreshesOverviewMetrics()
+  {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = QDir(directory.path()).filePath(QStringLiteral("patch-overview.sqlite"));
+    QString error;
+    QVERIFY2(createBulkFilesFixture(path, 2, &error), qPrintable(error));
+    QVERIFY2(addResultsRevisionObjects(path, &error), qPrintable(error));
+    QString photo10Key;
+    QString photo2Key;
+    QString video3Key;
+    {
+      const QString connName =
+        QStringLiteral("patch_ov_seed_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+      const auto rmConn = qScopeGuard([&]() { QSqlDatabase::removeDatabase(connName); });
+      QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connName);
+      db.setDatabaseName(path);
+      QVERIFY(db.open());
+      const auto closeDb = qScopeGuard([&]() { db.close(); });
+      QSqlQuery clear(db);
+      QVERIFY2(clear.exec(QStringLiteral("DELETE FROM files")), qPrintable(clear.lastError().text()));
+      QSqlQuery ins(db);
+      QVERIFY(ins.prepare(QStringLiteral(
+        "INSERT INTO files(file_id,dir_id,leaf_name,hash,size_bytes,media_type,width,height,"
+        "created_ms,modified_ms,accessed_ms,discovery_session_id,last_seen_run) "
+        "VALUES(?,?,?,?,?,?,?,?,1000,2000,0,0,1)")));
+      qint64 nextFileId = 1;
+      const auto insertGroup = [&](const char hexChar, const qint64 sizeBytes,
+                                   const dedup::MediaType mediaType, const int copies,
+                                   const QString& prefix, QString* outKey) {
+        const QString hex = QString(64, QLatin1Char(hexChar));
+        const QByteArray digest = QByteArray::fromHex(hex.toLatin1());
+        for (int i = 0; i < copies; ++i)
+        {
+          qint64 dirId = 0;
+          QString leaf;
+          const QString fullPath =
+            QStringLiteral("C:/fixture/%1_%2.%3")
+              .arg(prefix)
+              .arg(i, 2, 10, QLatin1Char('0'))
+              .arg(mediaType == dedup::MediaType::Photo ? QStringLiteral("jpg") : QStringLiteral("mp4"));
+          QVERIFY2(dedup::ensureFileDirectoryForPath(db, fullPath, &dirId, &leaf, &error),
+                   qPrintable(error));
+          ins.bindValue(0, nextFileId++);
+          ins.bindValue(1, dirId);
+          ins.bindValue(2, leaf);
+          ins.bindValue(3, digest);
+          ins.bindValue(4, sizeBytes);
+          ins.bindValue(5, static_cast<int>(mediaType));
+          ins.bindValue(6, 1280);
+          ins.bindValue(7, 720);
+          QVERIFY2(ins.exec(), qPrintable(ins.lastError().text()));
+        }
+        *outKey = dedup::buildGroupKey(hex, sizeBytes, mediaType, 1280, 720);
+      };
+      // file_id 1..10: 10-copy photo (size 500 -> reclaim 4500, high-copy)
+      insertGroup('a', 500, dedup::MediaType::Photo, 10, QStringLiteral("p10"), &photo10Key);
+      // file_id 11..12: 2-copy photo (size 700 -> reclaim 700)
+      insertGroup('b', 700, dedup::MediaType::Photo, 2, QStringLiteral("p2"), &photo2Key);
+      // file_id 13..15: 3-copy video (size 1200 -> reclaim 2400)
+      insertGroup('c', 1200, dedup::MediaType::Video, 3, QStringLiteral("v3"), &video3Key);
+    }
+
+    auto request = makeSummaryRequest(path);
+    const auto removeSummary = qScopeGuard([&]() {
+      DuplicateQueryService::removeGroupsSummary(request.groupsSummaryPath);
+    });
+    dedup::DatabaseQueryHelperClient client;
+    const auto built = client.run(request);
+    QVERIFY2(built.success, qPrintable(built.errorMessage));
+    QVERIFY(built.overviewMetrics.valid);
+    QCOMPARE(built.overviewMetrics.totalGroupCount, qint64{3});
+    QCOMPARE(built.overviewMetrics.totalReclaimableBytes, qint64{7600});
+    QCOMPARE(built.overviewMetrics.photoGroupCount, qint64{2});
+    QCOMPARE(built.overviewMetrics.photoReclaimableBytes, qint64{5200});
+    QCOMPARE(built.overviewMetrics.videoGroupCount, qint64{1});
+    QCOMPARE(built.overviewMetrics.videoReclaimableBytes, qint64{2400});
+    QCOMPARE(built.overviewMetrics.highCopyGroupCount, qint64{1});
+    QCOMPARE(built.overviewMetrics.highCopyReclaimableBytes, qint64{4500});
+
+    // Delete 1 copy from p10 (drops to 9 -> no longer high-copy, reclaimable drops 4500->4000),
+    // 1 copy from p2 (drops to 1 -> removed as duplicate group, reclaimable drops 700->0),
+    // 1 copy from v3 (drops to 2 -> reclaimable drops 2400->1200).
+    error = execFixtureSql(
+      path,
+      loggedPruneSql(QStringLiteral("DELETE FROM files WHERE file_id IN (10, 12, 15)"),
+                     {photo10Key, photo2Key, video3Key}));
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+
+    request.groupsSummaryPatchBaseRevision = 1;
+    request.groupsSummaryRevision = 2;
+    request.groupsSummaryPatchGroupKeys = {photo10Key, photo2Key, video3Key};
+    const auto patched = client.run(request);
+    QVERIFY2(patched.success, qPrintable(patched.errorMessage));
+    QVERIFY(patched.groupsSummaryCacheHit);
+    QVERIFY2(patched.groupsLoadPhaseTimings.contains(QStringLiteral("patch="))
+               && !patched.groupsLoadPhaseTimings.contains(QStringLiteral("step1=")),
+             qPrintable(patched.groupsLoadPhaseTimings));
+    QVERIFY(patched.overviewMetrics.valid);
+    QCOMPARE(patched.overviewMetrics.totalGroupCount, qint64{2});
+    QCOMPARE(patched.overviewMetrics.totalReclaimableBytes, qint64{5200});
+    QCOMPARE(patched.overviewMetrics.photoGroupCount, qint64{1});
+    QCOMPARE(patched.overviewMetrics.photoReclaimableBytes, qint64{4000});
+    QCOMPARE(patched.overviewMetrics.videoGroupCount, qint64{1});
+    QCOMPARE(patched.overviewMetrics.videoReclaimableBytes, qint64{1200});
+    QCOMPARE(patched.overviewMetrics.highCopyGroupCount, qint64{0});
+    QCOMPARE(patched.overviewMetrics.highCopyReclaimableBytes, qint64{0});
+  }
+
+  void samplePathSearchEscapesSqlLikeWildcardsLiterally()
+  {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = QDir(directory.path()).filePath(QStringLiteral("search-escape.sqlite"));
+    QString error;
+    QVERIFY2(createBulkFilesFixture(path, 2, &error), qPrintable(error));
+    {
+      const QString connName =
+        QStringLiteral("search_seed_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+      const auto rmConn = qScopeGuard([&]() { QSqlDatabase::removeDatabase(connName); });
+      QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connName);
+      db.setDatabaseName(path);
+      QVERIFY(db.open());
+      const auto closeDb = qScopeGuard([&]() { db.close(); });
+      QSqlQuery clear(db);
+      QVERIFY2(clear.exec(QStringLiteral("DELETE FROM files")), qPrintable(clear.lastError().text()));
+      QSqlQuery ins(db);
+      QVERIFY(ins.prepare(QStringLiteral(
+        "INSERT INTO files(file_id,dir_id,leaf_name,hash,size_bytes,media_type,width,height,"
+        "created_ms,modified_ms,accessed_ms,discovery_session_id,last_seen_run) "
+        "VALUES(?,?,?,?,500,1,800,600,1000,2000,0,0,1)")));
+      qint64 nextFileId = 1;
+      const auto insertPair = [&](const char hexChar, const QString& pathA, const QString& pathB) {
+        const QByteArray digest = QByteArray::fromHex(QByteArray(64, hexChar));
+        for (const QString& fullPath : {pathA, pathB})
+        {
+          qint64 dirId = 0;
+          QString leaf;
+          QVERIFY2(dedup::ensureFileDirectoryForPath(db, fullPath, &dirId, &leaf, &error),
+                   qPrintable(error));
+          ins.bindValue(0, nextFileId++);
+          ins.bindValue(1, dirId);
+          ins.bindValue(2, leaf);
+          ins.bindValue(3, digest);
+          QVERIFY2(ins.exec(), qPrintable(ins.lastError().text()));
+        }
+      };
+      insertPair('a', QStringLiteral("C:/fixture/IMG_100%_final.jpg"),
+                 QStringLiteral("C:/fixture/z_copy_a.jpg"));
+      insertPair('b', QStringLiteral("C:/fixture/IMG_1000_final.jpg"),
+                 QStringLiteral("C:/fixture/z_copy_b.jpg"));
+      // Distractor containing "Xfinal" (no underscore) to prove '_' is not a LIKE wildcard.
+      insertPair('c', QStringLiteral("C:/fixture/IMG_Xfinal.jpg"),
+                 QStringLiteral("C:/fixture/z_copy_c.jpg"));
+      insertPair('d', QStringLiteral("C:/fixture/sub/folder_a.jpg"),
+                 QStringLiteral("C:/fixture/sub/z_copy_d.jpg"));
+    }
+
+    auto request = makeSummaryRequest(path);
+    const auto removeSummary = qScopeGuard([&]() {
+      DuplicateQueryService::removeGroupsSummary(request.groupsSummaryPath);
+    });
+    dedup::DatabaseQueryHelperClient client;
+
+    // Build unfiltered summary first.
+    const auto unfiltered = client.run(request);
+    QVERIFY2(unfiltered.success, qPrintable(unfiltered.errorMessage));
+    QCOMPARE(unfiltered.groups.size(), 4);
+    QCOMPARE(unfiltered.matchingGroupCount, qint64{4});
+
+    // Search "100%" must match ONLY IMG_100%_final.jpg, not IMG_1000_final.jpg.
+    request.searchQuery = QStringLiteral("100%");
+    const auto percentMatch = client.run(request);
+    QVERIFY2(percentMatch.success, qPrintable(percentMatch.errorMessage));
+    QVERIFY(percentMatch.groupsSummaryCacheHit);
+    QCOMPARE(percentMatch.matchingGroupCount, qint64{1});
+    QCOMPARE(percentMatch.groups.size(), 1);
+    QVERIFY2(percentMatch.groups.constFirst().samplePath.contains(QStringLiteral("IMG_100%_final.jpg")),
+             qPrintable(percentMatch.groups.constFirst().samplePath));
+    auto directPercent = request;
+    directPercent.groupsSummaryPath.clear();
+    QVERIFY2(pageMismatch(percentMatch, client.run(directPercent)).isEmpty(),
+             qPrintable(pageMismatch(percentMatch, client.run(directPercent))));
+
+    // Case-insensitive match with '%' literal: "img_100%" matches ONLY IMG_100%_final.jpg.
+    request.searchQuery = QStringLiteral("img_100%");
+    const auto lowerPercentMatch = client.run(request);
+    QVERIFY2(lowerPercentMatch.success, qPrintable(lowerPercentMatch.errorMessage));
+    QVERIFY(lowerPercentMatch.groupsSummaryCacheHit);
+    QCOMPARE(lowerPercentMatch.matchingGroupCount, qint64{1});
+    QCOMPARE(lowerPercentMatch.groups.size(), 1);
+    QVERIFY2(lowerPercentMatch.groups.constFirst().samplePath.contains(QStringLiteral("IMG_100%_final.jpg")),
+             qPrintable(lowerPercentMatch.groups.constFirst().samplePath));
+    auto directLowerPercent = request;
+    directLowerPercent.groupsSummaryPath.clear();
+    QVERIFY2(pageMismatch(lowerPercentMatch, client.run(directLowerPercent)).isEmpty(),
+             qPrintable(pageMismatch(lowerPercentMatch, client.run(directLowerPercent))));
+
+    // Search "_final" must match ONLY the two "_final" files and NOT IMG_Xfinal.jpg or sub/folder_a.jpg.
+    request.searchQuery = QStringLiteral("_final");
+    const auto underscoreMatch = client.run(request);
+    QVERIFY2(underscoreMatch.success, qPrintable(underscoreMatch.errorMessage));
+    QVERIFY(underscoreMatch.groupsSummaryCacheHit);
+    QCOMPARE(underscoreMatch.matchingGroupCount, qint64{2});
+    QCOMPARE(underscoreMatch.groups.size(), 2);
+    for (const auto& group : underscoreMatch.groups)
+      QVERIFY2(group.samplePath.contains(QStringLiteral("_final")), qPrintable(group.samplePath));
+    auto directUnderscore = request;
+    directUnderscore.groupsSummaryPath.clear();
+    QVERIFY2(pageMismatch(underscoreMatch, client.run(directUnderscore)).isEmpty(),
+             qPrintable(pageMismatch(underscoreMatch, client.run(directUnderscore))));
+
+    // Case-insensitive match "FINAL" matches all 3 *final* groups (including IMG_Xfinal.jpg).
+    request.searchQuery = QStringLiteral("FINAL");
+    const auto upperFinalMatch = client.run(request);
+    QVERIFY2(upperFinalMatch.success, qPrintable(upperFinalMatch.errorMessage));
+    QVERIFY(upperFinalMatch.groupsSummaryCacheHit);
+    QCOMPARE(upperFinalMatch.matchingGroupCount, qint64{3});
+    QCOMPARE(upperFinalMatch.groups.size(), 3);
+    auto directUpperFinal = request;
+    directUpperFinal.groupsSummaryPath.clear();
+    QVERIFY2(pageMismatch(upperFinalMatch, client.run(directUpperFinal)).isEmpty(),
+             qPrintable(pageMismatch(upperFinalMatch, client.run(directUpperFinal))));
+
+    // Backslash queries ("\" and "100\%") must succeed with no SQLite ESCAPE syntax error
+    // and match literally (0 matches against canonical '/' paths; '\' never acts as a wild escape).
+    for (const QString& backslashQuery : {QStringLiteral("\\"), QStringLiteral("100\\%")})
+    {
+      request.searchQuery = backslashQuery;
+      const auto backslashResult = client.run(request);
+      QVERIFY2(backslashResult.success, qPrintable(backslashResult.errorMessage));
+      QVERIFY(backslashResult.groupsSummaryCacheHit);
+      QCOMPARE(backslashResult.matchingGroupCount, qint64{0});
+      QCOMPARE(backslashResult.groups.size(), 0);
+      auto directBackslash = request;
+      directBackslash.groupsSummaryPath.clear();
+      QVERIFY2(pageMismatch(backslashResult, client.run(directBackslash)).isEmpty(),
+               qPrintable(pageMismatch(backslashResult, client.run(directBackslash))));
+    }
+
+    // Also verify literal backslash matching directly on a summary row containing '\' in sample_path.
+    {
+      const QString bsConn =
+        QStringLiteral("bs_direct_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+      const auto rmBs = qScopeGuard([&]() { QSqlDatabase::removeDatabase(bsConn); });
+      QSqlDatabase bsDb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), bsConn);
+      bsDb.setDatabaseName(QStringLiteral(":memory:"));
+      QVERIFY(bsDb.open());
+      const auto closeBs = qScopeGuard([&]() { bsDb.close(); });
+      QSqlQuery q(bsDb);
+      QVERIFY(q.exec(QStringLiteral(
+        "CREATE TABLE groups("
+        "hash BLOB,size_bytes INTEGER,media_type INTEGER,width INTEGER,height INTEGER,"
+        "copies INTEGER,total_size INTEGER,oldest_touch INTEGER,newest_touch INTEGER,"
+        "sample_path TEXT,contains_partial INTEGER,"
+        "PRIMARY KEY(hash,size_bytes,media_type,width,height)) WITHOUT ROWID")));
+      QVERIFY(q.exec(QStringLiteral(
+        "CREATE TABLE summary_meta(cache_key TEXT,total_count INTEGER,view_key TEXT,db_revision INTEGER,"
+        "schema_version INTEGER,total_group_count INTEGER,total_reclaimable_bytes INTEGER,"
+        "photo_group_count INTEGER,photo_reclaimable_bytes INTEGER,"
+        "video_group_count INTEGER,video_reclaimable_bytes INTEGER,"
+        "high_copy_group_count INTEGER,high_copy_reclaimable_bytes INTEGER)")));
+      QVERIFY(q.exec(QStringLiteral(
+        "INSERT INTO summary_meta VALUES('k',2,'v',1,2,2,1000,2,1000,0,0,0,0)")));
+      QVERIFY(q.prepare(QStringLiteral(
+        "INSERT INTO groups VALUES(?,500,1,100,100,2,1000,1,2,?,0)")));
+      q.bindValue(0, QByteArray::fromHex(QByteArray(64, '1')));
+      q.bindValue(1, QStringLiteral("C:\\fixture\\sub\\100\\%_win.jpg"));
+      QVERIFY(q.exec());
+      q.bindValue(0, QByteArray::fromHex(QByteArray(64, '2')));
+      q.bindValue(1, QStringLiteral("C:/fixture/sub/100%_posix.jpg"));
+      QVERIFY(q.exec());
+
+      qint64 matching = 0;
+      QString queryError;
+      const auto bsMatches = DatabaseManager::loadDuplicateGroupsSummaryFromDatabase(
+        bsDb, 50, 0, 0, &queryError, nullptr, 2, &matching,
+        dedup::MediaMode::Both, QStringLiteral("100\\%"));
+      QVERIFY2(queryError.isEmpty(), qPrintable(queryError));
+      QCOMPARE(matching, qint64{1});
+      QCOMPARE(bsMatches.size(), 1);
+      QCOMPARE(bsMatches.constFirst().samplePath, QStringLiteral("C:\\fixture\\sub\\100\\%_win.jpg"));
+    }
+
+    // Empty query restores full unfiltered page.
+    request.searchQuery.clear();
+    const auto restored = client.run(request);
+    QVERIFY2(restored.success, qPrintable(restored.errorMessage));
+    QVERIFY(restored.groupsSummaryCacheHit);
+    QCOMPARE(restored.matchingGroupCount, qint64{4});
+    QCOMPARE(restored.groups.size(), 4);
+  }
+
+  void legacySummaryMetaWithoutOverviewColumnsRebuildsCleanly()
+  {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = QDir(directory.path()).filePath(QStringLiteral("legacy-v1-meta.sqlite"));
+    QString error;
+    QVERIFY2(createBulkFilesFixture(path, 4, &error), qPrintable(error));
+    QVERIFY2(addResultsRevisionObjects(path, &error), qPrintable(error));
+
+    auto request = makeSummaryRequest(path);
+    const auto removeSummary = qScopeGuard([&]() {
+      DuplicateQueryService::removeGroupsSummary(request.groupsSummaryPath);
+    });
+
+    // Manually create a legacy v1 group_summary SQLite file lacking schema_version and Overview columns.
+    {
+      const QString connName =
+        QStringLiteral("legacy_v1_create_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+      const auto rmConn = qScopeGuard([&]() { QSqlDatabase::removeDatabase(connName); });
+      QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connName);
+      db.setDatabaseName(request.groupsSummaryPath);
+      QVERIFY(db.open());
+      const auto closeDb = qScopeGuard([&]() { db.close(); });
+      QSqlQuery q(db);
+      QVERIFY2(q.exec(QStringLiteral(
+                 "CREATE TABLE groups("
+                 "hash BLOB,size_bytes INTEGER,media_type INTEGER,width INTEGER,height INTEGER,"
+                 "copies INTEGER,total_size INTEGER,oldest_touch INTEGER,newest_touch INTEGER,"
+                 "sample_path TEXT,contains_partial INTEGER,"
+                 "PRIMARY KEY(hash,size_bytes,media_type,width,height)) WITHOUT ROWID")),
+               qPrintable(q.lastError().text()));
+      QVERIFY2(q.exec(QStringLiteral(
+                 "CREATE TABLE summary_meta(cache_key TEXT NOT NULL,total_count INTEGER NOT NULL,"
+                 "view_key TEXT NOT NULL,db_revision INTEGER)")),
+               qPrintable(q.lastError().text()));
+      QVERIFY2(q.exec(QStringLiteral(
+                 "INSERT INTO summary_meta(cache_key,total_count,view_key,db_revision) "
+                 "VALUES('stale-v1-key',1,'legacy-view',1)")),
+               qPrintable(q.lastError().text()));
+    }
+
+    dedup::DatabaseQueryHelperClient client;
+    const auto rebuilt = client.run(request);
+    QVERIFY2(rebuilt.success, qPrintable(rebuilt.errorMessage));
+    QVERIFY(rebuilt.errorMessage.isEmpty());
+    QVERIFY(!rebuilt.groupsSummaryCacheHit);
+    QVERIFY2(rebuilt.groupsLoadPhaseTimings.contains(QStringLiteral("step1=")),
+             qPrintable(rebuilt.groupsLoadPhaseTimings));
+    QVERIFY(rebuilt.overviewMetrics.valid);
+    QCOMPARE(rebuilt.overviewMetrics.totalGroupCount, qint64{1});
+    QCOMPARE(rebuilt.overviewMetrics.photoGroupCount, qint64{1});
+    // createBulkFilesFixture(path, 4) seeds 4 copies of size_bytes = 42 -> reclaimable = 3 * 42 = 126.
+    QCOMPARE(rebuilt.overviewMetrics.totalReclaimableBytes, qint64{126});
+    QCOMPARE(
+      fixtureValue(request.groupsSummaryPath, QStringLiteral("SELECT schema_version FROM summary_meta")).toInt(),
+      2);
+  }
+
+  void corruptedOverviewMetricsExceedingTotalRebuildsCleanly()
+  {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = QDir(directory.path()).filePath(QStringLiteral("corrupt-overview-bounds.sqlite"));
+    QString error;
+    QVERIFY2(createBulkFilesFixture(path, 4, &error), qPrintable(error));
+    QVERIFY2(addResultsRevisionObjects(path, &error), qPrintable(error));
+
+    auto request = makeSummaryRequest(path);
+    const auto removeSummary = qScopeGuard([&]() {
+      DuplicateQueryService::removeGroupsSummary(request.groupsSummaryPath);
+    });
+
+    dedup::DatabaseQueryHelperClient client;
+    const auto built = client.run(request);
+    QVERIFY2(built.success, qPrintable(built.errorMessage));
+    QVERIFY(built.overviewMetrics.valid);
+    QCOMPARE(built.overviewMetrics.totalGroupCount, qint64{1});
+    QCOMPARE(built.overviewMetrics.photoGroupCount, qint64{1});
+
+    // Corrupt v2 summary_meta so photo_group_count exceeds total_group_count.
+    {
+      const QString connName =
+        QStringLiteral("corrupt_bounds_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+      const auto rmConn = qScopeGuard([&]() { QSqlDatabase::removeDatabase(connName); });
+      QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connName);
+      db.setDatabaseName(request.groupsSummaryPath);
+      QVERIFY(db.open());
+      const auto closeDb = qScopeGuard([&]() { db.close(); });
+      QSqlQuery q(db);
+      QVERIFY2(
+        q.exec(QStringLiteral("UPDATE summary_meta SET photo_group_count = total_group_count + 5")),
+        qPrintable(q.lastError().text()));
+    }
+
+    const auto rebuilt = client.run(request);
+    QVERIFY2(rebuilt.success, qPrintable(rebuilt.errorMessage));
+    QVERIFY(rebuilt.errorMessage.isEmpty());
+    QVERIFY(!rebuilt.groupsSummaryCacheHit);
+    QVERIFY(rebuilt.overviewMetrics.valid);
+    QCOMPARE(rebuilt.overviewMetrics.totalGroupCount, qint64{1});
+    QCOMPARE(rebuilt.overviewMetrics.photoGroupCount, qint64{1});
+    QCOMPARE(
+      fixtureValue(request.groupsSummaryPath, QStringLiteral("SELECT photo_group_count FROM summary_meta"))
+        .toLongLong(),
+      qint64{1});
+  }
 };
 
 int main(int argc, char* argv[])

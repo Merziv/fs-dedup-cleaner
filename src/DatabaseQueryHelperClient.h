@@ -55,6 +55,7 @@ public:
     qint64 totalGroupCount = 0;
     qint64 matchingGroupCount = 0;
     bool totalGroupCountKnown = true;
+    DuplicateQueryService::OverviewMetrics overviewMetrics;
     QString groupKey;
     QString manifestPath;
     bool groupsSummaryCacheHit = false;

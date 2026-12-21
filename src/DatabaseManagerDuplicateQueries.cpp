@@ -5,12 +5,16 @@
 #include "PathUtils.h"
 
 #include <QtCore/QElapsedTimer>
+#include <QtCore/QFileInfo>
 #include <QtCore/QHash>
 #include <QtCore/QMetaType>
 #include <QtCore/QScopeGuard>
 #include <QtCore/QSet>
+#include <QtCore/QUrl>
+#include <QtCore/QUuid>
 #include <QtCore/QtGlobal>
 #include <QtCore/QVariant>
+#include <QtSql/QSqlDatabase>
 #include <QtSql/QSqlError>
 #include <QtSql/QSqlQuery>
 #include <algorithm>
@@ -42,6 +46,142 @@ std::optional<dedup::DuplicateGroup> duplicateGroupFromQuery(const QSqlQuery& qu
   return group;
 }
 
+QString escapeLikeLiteralPattern(const QString& raw)
+{
+  QString escaped;
+  escaped.reserve(raw.size() + 8);
+  escaped.append(QLatin1Char('%'));
+  for (const QChar ch : raw)
+  {
+    if (ch == QLatin1Char('\\') || ch == QLatin1Char('%') || ch == QLatin1Char('_'))
+      escaped.append(QLatin1Char('\\'));
+    escaped.append(ch);
+  }
+  escaped.append(QLatin1Char('%'));
+  return escaped;
+}
+
+struct SummaryOverviewAggregates final
+{
+  qint64 totalGroupCount = 0;
+  qint64 totalReclaimableBytes = 0;
+  qint64 photoGroupCount = 0;
+  qint64 photoReclaimableBytes = 0;
+  qint64 videoGroupCount = 0;
+  qint64 videoReclaimableBytes = 0;
+  qint64 highCopyGroupCount = 0;
+  qint64 highCopyReclaimableBytes = 0;
+};
+
+QString summaryOverviewSelectColumnsSql()
+{
+  return QStringLiteral(
+    "COUNT(*),"
+    "COALESCE(SUM(CASE WHEN total_size > size_bytes THEN total_size - size_bytes ELSE 0 END),0),"
+    "COALESCE(SUM(CASE WHEN media_type = 1 THEN 1 ELSE 0 END),0),"
+    "COALESCE(SUM(CASE WHEN media_type = 1 AND total_size > size_bytes THEN total_size - size_bytes ELSE 0 END),0),"
+    "COALESCE(SUM(CASE WHEN media_type = 2 THEN 1 ELSE 0 END),0),"
+    "COALESCE(SUM(CASE WHEN media_type = 2 AND total_size > size_bytes THEN total_size - size_bytes ELSE 0 END),0),"
+    "COALESCE(SUM(CASE WHEN copies >= 10 THEN 1 ELSE 0 END),0),"
+    "COALESCE(SUM(CASE WHEN copies >= 10 AND total_size > size_bytes THEN total_size - size_bytes ELSE 0 END),0)");
+}
+
+bool readSummaryOverviewAggregates(
+  QSqlQuery& query, SummaryOverviewAggregates* out)
+{
+  if (!query.next())
+    return false;
+  out->totalGroupCount = query.value(0).toLongLong();
+  out->totalReclaimableBytes = query.value(1).toLongLong();
+  out->photoGroupCount = query.value(2).toLongLong();
+  out->photoReclaimableBytes = query.value(3).toLongLong();
+  out->videoGroupCount = query.value(4).toLongLong();
+  out->videoReclaimableBytes = query.value(5).toLongLong();
+  out->highCopyGroupCount = query.value(6).toLongLong();
+  out->highCopyReclaimableBytes = query.value(7).toLongLong();
+  return true;
+}
+
+void ensureDuplicateGroupsSummarySortIndex(
+  const QSqlDatabase& db, const int groupSort, const dedup::MediaMode mode,
+  const std::atomic_bool* cancelToken)
+{
+  if (groupSort < 0 || groupSort > 7)
+    return;
+  const auto cancelled = [&]() { return cancelToken != nullptr && cancelToken->load(); };
+  if (cancelled())
+    return;
+  const bool filterMedia = mode == dedup::MediaMode::Photos || mode == dedup::MediaMode::Videos;
+  const QString indexName = filterMedia
+                              ? QStringLiteral("groups_media_sort_%1").arg(groupSort)
+                              : QStringLiteral("groups_sort_%1").arg(groupSort);
+  {
+    QSqlQuery check(db);
+    if (!check.prepare(QStringLiteral(
+          "SELECT 1 FROM sqlite_schema WHERE type='index' AND name=? LIMIT 1")))
+      return;
+    check.addBindValue(indexName);
+    if (!check.exec() || check.next())
+      return;
+  }
+  if (cancelled())
+    return;
+  QString orderColumns = duplicateGroupOrderByClause(groupSort);
+  if (filterMedia)
+  {
+    // With WHERE media_type = ?, SQLite treats media_type as constant in ORDER BY.
+    // Removing the redundant tie-break column lets the planner satisfy every term
+    // (including trailing width/height) from the index without a TEMP B-TREE.
+    orderColumns.replace(QStringLiteral(", media_type ASC"), QString());
+  }
+  const QString createSql =
+    QStringLiteral("CREATE INDEX IF NOT EXISTS ") + indexName + QStringLiteral(" ON groups(")
+    + (filterMedia ? QStringLiteral("media_type, ") : QString())
+    + orderColumns + QLatin1Char(')');
+  QString filePath = db.databaseName();
+  if (filePath.startsWith(QStringLiteral("file:"), Qt::CaseInsensitive))
+    filePath = QUrl(filePath).toLocalFile();
+  if (filePath.isEmpty() || filePath == QStringLiteral(":memory:")
+      || !QFileInfo(filePath).isFile())
+  {
+    QSqlQuery queryOnly(db);
+    if (queryOnly.exec(QStringLiteral("PRAGMA query_only")) && queryOnly.next()
+        && queryOnly.value(0).toInt() == 0)
+    {
+      queryOnly.finish();
+      QSqlQuery create(db);
+      static_cast<void>(create.exec(createSql));
+    }
+    return;
+  }
+  // A read-only summary handle (DuplicateQueryService::readSummary) cannot run
+  // DDL directly. Open a brief read-write connection with rollback journal +
+  // FULL so an interrupted build rolls back cleanly on the next read-write
+  // attach; any lock or read-only failure simply falls back to scanning groups.
+  const QString writerName =
+    QStringLiteral("summary_lazy_index_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+  {
+    QSqlDatabase writer = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), writerName);
+    writer.setDatabaseName(filePath);
+    if (writer.open())
+    {
+      QSqlQuery pragma(writer);
+      if (pragma.exec(QStringLiteral("PRAGMA busy_timeout = 250"))
+          && pragma.exec(QStringLiteral("PRAGMA journal_mode = DELETE"))
+          && pragma.exec(QStringLiteral("PRAGMA synchronous = FULL"))
+          && pragma.exec(QStringLiteral("PRAGMA temp_store = FILE"))
+          && pragma.exec(QStringLiteral("PRAGMA cache_size = -65536"))
+          && !cancelled())
+      {
+        static_cast<void>(pragma.exec(createSql));
+      }
+      pragma.finish();
+      writer.close();
+    }
+  }
+  QSqlDatabase::removeDatabase(writerName);
+}
+
 }  // namespace
 
 QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsFromDatabase(
@@ -57,7 +197,8 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsFromDatabase(
   qint64* totalGroupCount,
   const bool includeTotalGroupCount,
   const int minimumCopies,
-  qint64* matchingGroupCount)
+  qint64* matchingGroupCount,
+  const QString& searchQuery)
 {
   QVector<dedup::DuplicateGroup> groups;
   if (totalGroupCount != nullptr)
@@ -86,6 +227,13 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsFromDatabase(
     return groups;
   }
 
+  const QString trimmedSearch = searchQuery.trimmed();
+  const bool filterSearch = !trimmedSearch.isEmpty();
+  const QString searchPattern = filterSearch ? escapeLikeLiteralPattern(trimmedSearch) : QString();
+  const QString searchClause = filterSearch
+                                 ? QStringLiteral(" AND sample_path LIKE ? ESCAPE '\\'")
+                                 : QString();
+
   const dedup::ScopeLikeFilter scopeFilter = dedup::buildScopeLikeFilter(scopes);
   const dedup::ScopeLikeFilter excludedScopeFilter = dedup::buildScopeLikeFilter(excludedScopes);
   QSqlQuery query(db);
@@ -99,13 +247,18 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsFromDatabase(
     // this join also supplies exact counts when the requested page is empty.
     sql = QStringLiteral("WITH duplicate_groups AS MATERIALIZED (") + aggregate
       + QStringLiteral("), totals AS (SELECT COUNT(*) AS total_groups,"
-                       "COALESCE(SUM(copies >= ?),0) AS matching_groups FROM duplicate_groups),"
-                       "page AS (SELECT * FROM duplicate_groups WHERE copies >= ? ORDER BY ")
+                       "COALESCE(SUM(copies >= ?")
+      + searchClause
+      + QStringLiteral("),0) AS matching_groups FROM duplicate_groups),"
+                       "page AS (SELECT * FROM duplicate_groups WHERE copies >= ?")
+      + searchClause
+      + QStringLiteral(" ORDER BY ")
       + duplicateGroupOrderByClause(groupSort);
   }
   else
     sql = QStringLiteral("SELECT * FROM (") + aggregate
-      + QStringLiteral(") WHERE copies >= ? ORDER BY ") + duplicateGroupOrderByClause(groupSort);
+      + QStringLiteral(") WHERE copies >= ?") + searchClause
+      + QStringLiteral(" ORDER BY ") + duplicateGroupOrderByClause(groupSort);
   if (maxGroups >= 0)
   {
     sql += QStringLiteral(" LIMIT ? OFFSET ?");
@@ -139,8 +292,14 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsFromDatabase(
     bindIndex += 1;
   }
   if (includeTotalGroupCount)
+  {
     query.bindValue(bindIndex++, minimumCopies);
+    if (filterSearch)
+      query.bindValue(bindIndex++, searchPattern);
+  }
   query.bindValue(bindIndex++, minimumCopies);
+  if (filterSearch)
+    query.bindValue(bindIndex++, searchPattern);
   if (maxGroups >= 0)
   {
     query.bindValue(bindIndex++, maxGroups);
@@ -193,10 +352,12 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsFromDatabase(
 
 bool DatabaseManager::buildDuplicateGroupsSummaryFromDatabase(
   const QSqlDatabase& db, const QString& manifestPath, const std::function<QString()>& snapshotCacheKey,
-  const dedup::MediaMode mode, const QStringList& scopes, const QStringList& excludedScopes,
+  const dedup::MediaMode /*mode*/, const QStringList& scopes, const QStringList& excludedScopes,
   QString* errorMessage, const std::atomic_bool* cancelToken, QStringList* phaseTimings,
   const int indexedSort, const std::function<GroupsSummaryStamp()>& durableStamp)
 {
+  // Persisted summaries always materialize MediaMode::Both; media_type filters apply at query time.
+  constexpr dedup::MediaMode summaryMode = dedup::MediaMode::Both;
   const auto cancelled = [&]() { return cancelToken != nullptr && cancelToken->load(); };
   bool attached = false;
   bool transaction = false;
@@ -331,11 +492,11 @@ bool DatabaseManager::buildDuplicateGroupsSummaryFromDatabase(
         "candidate_hash BLOB,candidate_size INTEGER,candidate_media INTEGER,"
         "candidate_width INTEGER,candidate_height INTEGER,candidate_copies INTEGER,"
         "PRIMARY KEY(candidate_hash,candidate_size,candidate_media,candidate_width,candidate_height)) WITHOUT ROWID"))
-      || !exec(duplicateGroupsSummaryCandidatesSql(mode)))
+      || !exec(duplicateGroupsSummaryCandidatesSql(summaryMode)))
     return false;
   finishPhase(QStringLiteral("step1"));
   const QString sql = QStringLiteral("INSERT INTO group_summary.groups ")
-                      + duplicateGroupsAggregateSql(db, mode, scopes, excludedScopes,
+                      + duplicateGroupsAggregateSql(db, summaryMode, scopes, excludedScopes,
                                                     DuplicateGroupsAggregateSource::SummaryCandidates,
                                                     !hasActiveFindings);
   if (!query.prepare(sql))
@@ -352,8 +513,8 @@ bool DatabaseManager::buildDuplicateGroupsSummaryFromDatabase(
   }
   finishPhase(QStringLiteral("step2"));
   // Each index repeats its sort's ORDER BY text, so a page walks it in order.
-  // shortcut: only sort 0 and the requesting sort are indexed (each index is ~165 MB at 2.7M
-  // groups); other sorts scan and top-K sort the summary, create theirs lazily if that hurts
+  // Build indexes sort 0 and the requesting sort upfront; loadDuplicateGroupsSummaryFromDatabase
+  // creates any other requested sort index (1..7) and filtered (media_type, <sort>) indexes lazily.
   QList<int> indexedSorts{0};
   if (indexedSort > 0 && indexedSort <= 7)
     indexedSorts.append(indexedSort);
@@ -364,9 +525,18 @@ bool DatabaseManager::buildDuplicateGroupsSummaryFromDatabase(
       return false;
   }
   finishPhase(QStringLiteral("index"));
+  // Compute exact Overview aggregates in one pass over group_summary.groups.
   // A null QString binds as NULL; an unavailable stamp stores '' and NULL.
-  if (!query.prepare(QStringLiteral(
-        "INSERT INTO group_summary.summary_meta SELECT ?,COUNT(*),ifnull(?,''),? FROM group_summary.groups")))
+  if (!query.prepare(
+        QStringLiteral(
+          "INSERT INTO group_summary.summary_meta("
+          "cache_key,total_count,view_key,db_revision,schema_version,"
+          "total_group_count,total_reclaimable_bytes,"
+          "photo_group_count,photo_reclaimable_bytes,"
+          "video_group_count,video_reclaimable_bytes,"
+          "high_copy_group_count,high_copy_reclaimable_bytes) "
+          "SELECT ?,COUNT(*),ifnull(?,''),?,?,")
+        + summaryOverviewSelectColumnsSql() + QStringLiteral(" FROM group_summary.groups")))
   {
     if (errorMessage != nullptr)
       *errorMessage = query.lastError().text();
@@ -375,6 +545,7 @@ bool DatabaseManager::buildDuplicateGroupsSummaryFromDatabase(
   query.addBindValue(cacheKey);
   query.addBindValue(stamp.viewKey);
   query.addBindValue(stamp.revision ? QVariant(*stamp.revision) : QVariant());
+  query.addBindValue(kGroupsSummaryMetaSchemaVersion);
   if (!query.exec() || cancelled())
   {
     if (!cancelled() && errorMessage != nullptr)
@@ -468,10 +639,11 @@ bool DatabaseManager::patchDuplicateGroupsSummaryInDatabase(
   const QSqlDatabase& db, const QString& manifestPath,
   const std::function<QString()>& baseCacheKey,
   const std::function<QString()>& snapshotCacheKey, const QStringList& groupKeys,
-  const dedup::MediaMode mode, const QStringList& scopes, const QStringList& excludedScopes,
+  const dedup::MediaMode /*mode*/, const QStringList& scopes, const QStringList& excludedScopes,
   QString* errorMessage, const std::atomic_bool* cancelToken, QStringList* phaseTimings,
   const std::function<GroupsSummaryStamp()>& durableStamp)
 {
+  constexpr dedup::MediaMode summaryMode = dedup::MediaMode::Both;
   QElapsedTimer elapsed;
   elapsed.start();
   const auto served = [&](const QString& phase) {
@@ -539,14 +711,22 @@ bool DatabaseManager::patchDuplicateGroupsSummaryInDatabase(
   const GroupsSummaryStamp stamp = durableStamp ? durableStamp() : GroupsSummaryStamp{};
   if (nextKey.isEmpty())
     return fail(QStringLiteral("The duplicate-group summary snapshot key is unavailable."));
-  if (!exec(QStringLiteral("SELECT cache_key,view_key,db_revision FROM group_summary.summary_meta")))
+  if (!exec(QStringLiteral(
+        "SELECT schema_version,cache_key,view_key,db_revision,"
+        "total_group_count,total_reclaimable_bytes,"
+        "photo_group_count,photo_reclaimable_bytes,"
+        "video_group_count,video_reclaimable_bytes,"
+        "high_copy_group_count,high_copy_reclaimable_bytes "
+        "FROM group_summary.summary_meta")))
     return false;
   if (!query.next())
     return fail(QStringLiteral("The duplicate-group summary has no metadata."));
-  const QString storedKey = query.value(0).toString();
-  const QString storedViewKey = query.value(1).toString();
+  if (query.value(0).toInt() != kGroupsSummaryMetaSchemaVersion)
+    return fail(QStringLiteral("The duplicate-group summary schema version is incompatible."));
+  const QString storedKey = query.value(1).toString();
+  const QString storedViewKey = query.value(2).toString();
   const std::optional<qint64> storedRevision =
-    query.isNull(2) ? std::nullopt : std::optional<qint64>(query.value(2).toLongLong());
+    query.isNull(3) ? std::nullopt : std::optional<qint64>(query.value(3).toLongLong());
   if (query.next())
     return fail(QStringLiteral("The duplicate-group summary metadata is ambiguous."));
   query.finish();
@@ -571,8 +751,8 @@ bool DatabaseManager::patchDuplicateGroupsSummaryInDatabase(
       signatures.push_back(std::move(*signature));
     }
   }
-  int deleted = 0;
-  int inserted = 0;
+  SummaryOverviewAggregates removedAgg;
+  SummaryOverviewAggregates addedAgg;
   if (!signatures.isEmpty())
   {
     if (!exec(QStringLiteral(
@@ -594,17 +774,25 @@ bool DatabaseManager::patchDuplicateGroupsSummaryInDatabase(
       if (!query.exec() || cancelled())
         return fail(query.lastError().text());
     }
+    const QString patchSubsetAggSql =
+      QStringLiteral("SELECT ") + summaryOverviewSelectColumnsSql()
+      + QStringLiteral(
+        " FROM group_summary.groups WHERE (hash,size_bytes,media_type,width,height) IN "
+        "(SELECT candidate_hash,candidate_size,candidate_media,candidate_width,candidate_height "
+        "FROM temp.group_summary_patch)");
+    if (!exec(patchSubsetAggSql) || !readSummaryOverviewAggregates(query, &removedAgg))
+      return fail(QStringLiteral("The duplicate-group summary pre-patch aggregates could not be read."));
+    query.finish();
     if (!exec(QStringLiteral(
           "DELETE FROM group_summary.groups WHERE (hash,size_bytes,media_type,width,height) IN "
           "(SELECT candidate_hash,candidate_size,candidate_media,candidate_width,candidate_height "
           "FROM temp.group_summary_patch)")))
       return false;
-    deleted = query.numRowsAffected();
     const auto scopeFilter = dedup::buildScopeLikeFilter(scopes);
     const auto excludedFilter = dedup::buildScopeLikeFilter(excludedScopes);
     if (!query.prepare(QStringLiteral("INSERT INTO group_summary.groups ")
                        + duplicateGroupsAggregateSql(
-                         db, mode, scopes, excludedScopes,
+                         db, summaryMode, scopes, excludedScopes,
                          DuplicateGroupsAggregateSource::SummaryPatchSignatures)))
       return fail(query.lastError().text());
     for (const QString& value : scopeFilter.values)
@@ -613,21 +801,52 @@ bool DatabaseManager::patchDuplicateGroupsSummaryInDatabase(
       query.addBindValue(value);
     if (!query.exec() || cancelled())
       return fail(query.lastError().text());
-    inserted = query.numRowsAffected();
+    query.finish();
+    if (!exec(patchSubsetAggSql) || !readSummaryOverviewAggregates(query, &addedAgg))
+      return fail(QStringLiteral("The duplicate-group summary post-patch aggregates could not be read."));
+    query.finish();
     if (!exec(QStringLiteral("DROP TABLE temp.group_summary_patch")))
       return false;
   }
   // Signatures are the primary key, so these two statements are the only
-  // changes to the row count. The durable stamp advances only along a logged
-  // chain; a change proven only against this session's base clears it, so the
-  // file can no longer be adopted.
+  // changes to the row count and Overview aggregates. The durable stamp
+  // advances only along a logged chain; a change proven only against this
+  // session's base clears it, so the file can no longer be adopted.
   if (!query.prepare(QStringLiteral(
-        "UPDATE group_summary.summary_meta SET cache_key=?,total_count=total_count-?+?,db_revision=?")))
+        "UPDATE group_summary.summary_meta SET "
+        "cache_key=?,"
+        "total_count=MAX(0,total_count-?+?),"
+        "db_revision=?,"
+        "total_group_count=MAX(0,total_group_count-?+?),"
+        "total_reclaimable_bytes=MAX(0,total_reclaimable_bytes-?+?),"
+        "photo_group_count=MAX(0,photo_group_count-?+?),"
+        "photo_reclaimable_bytes=MAX(0,photo_reclaimable_bytes-?+?),"
+        "video_group_count=MAX(0,video_group_count-?+?),"
+        "video_reclaimable_bytes=MAX(0,video_reclaimable_bytes-?+?),"
+        "high_copy_group_count=MAX(0,high_copy_group_count-?+?),"
+        "high_copy_reclaimable_bytes=MAX(0,high_copy_reclaimable_bytes-?+?)")))
     return fail(query.lastError().text());
-  query.addBindValue(nextKey);
-  query.addBindValue(deleted);
-  query.addBindValue(inserted);
-  query.addBindValue(chain ? QVariant(*stamp.revision) : QVariant(QMetaType::fromType<qlonglong>()));
+  int bind = 0;
+  query.bindValue(bind++, nextKey);
+  query.bindValue(bind++, removedAgg.totalGroupCount);
+  query.bindValue(bind++, addedAgg.totalGroupCount);
+  query.bindValue(bind++, chain ? QVariant(*stamp.revision) : QVariant(QMetaType::fromType<qlonglong>()));
+  query.bindValue(bind++, removedAgg.totalGroupCount);
+  query.bindValue(bind++, addedAgg.totalGroupCount);
+  query.bindValue(bind++, removedAgg.totalReclaimableBytes);
+  query.bindValue(bind++, addedAgg.totalReclaimableBytes);
+  query.bindValue(bind++, removedAgg.photoGroupCount);
+  query.bindValue(bind++, addedAgg.photoGroupCount);
+  query.bindValue(bind++, removedAgg.photoReclaimableBytes);
+  query.bindValue(bind++, addedAgg.photoReclaimableBytes);
+  query.bindValue(bind++, removedAgg.videoGroupCount);
+  query.bindValue(bind++, addedAgg.videoGroupCount);
+  query.bindValue(bind++, removedAgg.videoReclaimableBytes);
+  query.bindValue(bind++, addedAgg.videoReclaimableBytes);
+  query.bindValue(bind++, removedAgg.highCopyGroupCount);
+  query.bindValue(bind++, addedAgg.highCopyGroupCount);
+  query.bindValue(bind++, removedAgg.highCopyReclaimableBytes);
+  query.bindValue(bind++, addedAgg.highCopyReclaimableBytes);
   if (!query.exec() || cancelled())
     return fail(query.lastError().text());
   // No cancellation check after COMMIT: once committed, the summary carries the
@@ -641,7 +860,8 @@ bool DatabaseManager::patchDuplicateGroupsSummaryInDatabase(
 QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsSummaryFromDatabase(
   const QSqlDatabase& db, const int maxGroups, const int offsetGroups, const int groupSort,
   QString* errorMessage, const std::atomic_bool* cancelToken,
-  const int minimumCopies, qint64* matchingGroupCount)
+  const int minimumCopies, qint64* matchingGroupCount,
+  const dedup::MediaMode mode, const QString& searchQuery)
 {
   QVector<dedup::DuplicateGroup> groups;
   if (matchingGroupCount != nullptr)
@@ -655,21 +875,67 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsSummaryFromDa
   const auto cancelled = [&]() { return cancelToken != nullptr && cancelToken->load(); };
   if (cancelled())
     return groups;
-  // Every summary row has copies >= 2 (HAVING COUNT(*) > 1): at that threshold
-  // the stored total is the count and the page walks its sort index unfiltered.
-  const bool filtered = minimumCopies > 2;
+
+  const QString trimmedSearch = searchQuery.trimmed();
+  const bool filterMedia = mode == dedup::MediaMode::Photos || mode == dedup::MediaMode::Videos;
+  const bool filterCopies = minimumCopies > 2;
+  const bool filterSearch = !trimmedSearch.isEmpty();
+  const bool anyFilter = filterMedia || filterCopies || filterSearch;
+  const int mediaTypeValue =
+    mode == dedup::MediaMode::Photos ? static_cast<int>(dedup::MediaType::Photo)
+                                     : static_cast<int>(dedup::MediaType::Video);
+  const QString searchPattern = filterSearch ? escapeLikeLiteralPattern(trimmedSearch) : QString();
+
+  QStringList whereClauses;
+  if (filterMedia)
+    whereClauses.push_back(QStringLiteral("media_type = ?"));
+  if (filterCopies)
+    whereClauses.push_back(QStringLiteral("copies >= ?"));
+  if (filterSearch)
+    whereClauses.push_back(QStringLiteral("sample_path LIKE ? ESCAPE '\\'"));
+  const QString whereSql =
+    whereClauses.isEmpty() ? QString() : QStringLiteral("WHERE ") + whereClauses.join(QStringLiteral(" AND ")) + QLatin1Char(' ');
+
+  const auto bindFilters = [&](QSqlQuery& q) {
+    if (filterMedia)
+      q.addBindValue(mediaTypeValue);
+    if (filterCopies)
+      q.addBindValue(minimumCopies);
+    if (filterSearch)
+      q.addBindValue(searchPattern);
+  };
+
+  // Every summary row has copies >= 2 (HAVING COUNT(*) > 1): without a copies
+  // threshold or search query, summary_meta already holds the exact count for
+  // Both, Photos, and Videos in O(1).
   if (matchingGroupCount != nullptr)
   {
     QSqlQuery count(db);
-    if (!count.prepare(filtered ? QStringLiteral("SELECT COUNT(*) FROM groups WHERE copies >= ?")
-                                : QStringLiteral("SELECT total_count FROM summary_meta")))
+    if (!filterCopies && !filterSearch)
     {
-      if (errorMessage != nullptr)
-        *errorMessage = count.lastError().text();
-      return groups;
+      const QString metaCountSql =
+        mode == dedup::MediaMode::Photos
+          ? QStringLiteral("SELECT photo_group_count FROM summary_meta")
+          : mode == dedup::MediaMode::Videos
+              ? QStringLiteral("SELECT video_group_count FROM summary_meta")
+              : QStringLiteral("SELECT total_count FROM summary_meta");
+      if (!count.prepare(metaCountSql))
+      {
+        if (errorMessage != nullptr)
+          *errorMessage = count.lastError().text();
+        return groups;
+      }
     }
-    if (filtered)
-      count.addBindValue(minimumCopies);
+    else
+    {
+      if (!count.prepare(QStringLiteral("SELECT COUNT(*) FROM groups ") + whereSql))
+      {
+        if (errorMessage != nullptr)
+          *errorMessage = count.lastError().text();
+        return groups;
+      }
+      bindFilters(count);
+    }
     if (!count.exec() || !count.next())
     {
       if (errorMessage != nullptr)
@@ -678,25 +944,28 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsSummaryFromDa
     }
     *matchingGroupCount = count.value(0).toLongLong();
   }
+  if (maxGroups == 0 || cancelled())
+    return groups;
+  ensureDuplicateGroupsSummarySortIndex(db, groupSort, mode, cancelToken);
+  if (cancelled())
+    return groups;
   QSqlQuery query(db);
   query.setForwardOnly(true);
   QString sql = QStringLiteral(
     "SELECT hash,size_bytes,media_type,width,height,copies,total_size,oldest_touch,newest_touch,"
     "sample_path,contains_partial FROM groups ")
-    + (filtered ? QStringLiteral("WHERE copies >= ? ") : QString()) + QStringLiteral("ORDER BY ")
+    + (anyFilter ? whereSql : QString()) + QStringLiteral("ORDER BY ")
     + duplicateGroupOrderByClause(groupSort);
   if (maxGroups > 0)
     sql += QStringLiteral(" LIMIT ? OFFSET ?");
-  if (maxGroups == 0 || cancelled())
-    return groups;
   if (!query.prepare(sql))
   {
     if (errorMessage != nullptr)
       *errorMessage = query.lastError().text();
     return groups;
   }
-  if (filtered)
-    query.addBindValue(minimumCopies);
+  if (anyFilter)
+    bindFilters(query);
   if (maxGroups > 0)
   {
     query.addBindValue(maxGroups);

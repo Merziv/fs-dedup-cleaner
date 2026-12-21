@@ -1860,6 +1860,7 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
   connect(this, &AppController::enabledScopesChanged, this, &AppController::refreshCacheHealthPresentation);
   connect(this, &AppController::scopesChanged, this, &AppController::requestCacheHealthSummary);
   connect(this, &AppController::enabledScopesChanged, this, &AppController::requestCacheHealthSummary);
+  connect(this, &AppController::scopesChanged, this, &AppController::refreshScopeStorageInfo);
   connect(
     this,
     &AppController::scanningChanged,
@@ -2349,6 +2350,7 @@ bool AppController::recoverPendingDatabaseRelocationAtStartup()
 AppController::~AppController()
 {
   m_shuttingDown = true;
+  ++m_scopeStorageProbeGeneration;
   m_resourceGovernor->close();
   m_scanProgressMailbox->close();
   m_asyncCallbackGate->closed.store(true, std::memory_order_release);
@@ -3870,7 +3872,7 @@ QString AppController::formatCountForUi(const qint64 value) const
   return QLocale::system().toString(value);
 }
 
-bool AppController::advanceDataEpoch()
+bool AppController::advanceDataEpoch(const bool preserveGroupsSummary)
 {
   const quint64 nextEpoch = m_dataEpoch + 1;
   if (m_scanControl)
@@ -3904,12 +3906,15 @@ bool AppController::advanceDataEpoch()
   {
     m_dataEpoch = nextEpoch;
   }
-  invalidateGroupsSummary();
+  if (!preserveGroupsSummary)
+  {
+    invalidateGroupsSummary();
+  }
   if (m_selectedFilesLoadCancelToken)
   {
     m_selectedFilesLoadCancelToken->store(true);
   }
-  if (m_duplicateGroupsLoadCancelToken)
+  if (!preserveGroupsSummary && m_duplicateGroupsLoadCancelToken)
   {
     m_duplicateGroupsLoadCancelToken->store(true);
   }

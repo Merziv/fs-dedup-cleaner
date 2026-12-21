@@ -41,6 +41,21 @@ public:
     bool cancelled = false;
   };
 
+  struct OverviewMetrics final
+  {
+    qint64 totalGroupCount = 0;
+    qint64 totalReclaimableBytes = 0;
+    qint64 photoGroupCount = 0;
+    qint64 photoReclaimableBytes = 0;
+    qint64 videoGroupCount = 0;
+    qint64 videoReclaimableBytes = 0;
+    qint64 highCopyGroupCount = 0;
+    qint64 highCopyReclaimableBytes = 0;
+    bool valid = false;
+
+    bool operator==(const OverviewMetrics&) const = default;
+  };
+
   struct GroupsRequest final
   {
     QString databasePath;
@@ -63,6 +78,7 @@ public:
     quint64 groupsSummaryPatchBaseRevision = 0;
     QStringList groupsSummaryPatchGroupKeys;
     int minimumCopies = 2;
+    QString searchQuery;
   };
 
   struct GroupsResult final
@@ -71,6 +87,7 @@ public:
     qint64 totalGroupCount = 0;
     qint64 matchingGroupCount = 0;
     bool totalGroupCountKnown = true;
+    OverviewMetrics overviewMetrics;
     QString groupsSummaryPath;
     bool groupsSummaryCacheHit = false;
     // ASCII "name=ms" pairs separated by spaces, at most 512 characters.

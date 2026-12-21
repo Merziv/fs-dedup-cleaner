@@ -1830,6 +1830,7 @@ void AppController::requestScanStart(const bool requestedRestart)
     clearContainer(m_duplicateGroupData, true);
     m_duplicateGroupModel->clear(true);
     m_duplicateGroupProvenance = DuplicateGroupProvenance::None;
+    setOverviewMetrics({});
   }
   clearGroupFileCaches(true);
   clearGroupMarkStateCache(true);
@@ -3115,6 +3116,7 @@ void AppController::onSourceVolumeHealthProbeFinished()
     }
     m_sourceVolumeStatusByRoot.insert(it.key(), std::move(status));
   }
+  mergeSourceVolumeHealthIntoScopeStorageInfo();
   applyScanProgressBreakdown(m_lastScanScopeProgress, m_lastScanVolumeProgress);
 }
 
@@ -4252,6 +4254,7 @@ void AppController::onScanFinished()
     m_sessionResultsAvailable = queueOrdinaryRestoreAfterScanFailure;
     clearContainer(m_duplicateGroupData, true);
     m_duplicateGroupProvenance = DuplicateGroupProvenance::None;
+    setOverviewMetrics({});
     m_duplicateGroupModel->clear(true);
     m_selectedFileModel->clear(true);
     m_selectedGroupKey.clear();

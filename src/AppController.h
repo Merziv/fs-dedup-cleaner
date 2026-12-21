@@ -59,6 +59,7 @@ class AppController : public QObject
       enabledExcludedScopesChanged)
   Q_PROPERTY(
     QStringList quarantinedScopes READ quarantinedScopes NOTIFY quarantinedScopesChanged)
+  Q_PROPERTY(QVariantMap scopeStorageInfo READ scopeStorageInfo NOTIFY scopeStorageInfoChanged)
   Q_PROPERTY(bool scanning READ scanning NOTIFY scanningChanged)
   Q_PROPERTY(bool databaseInitializing READ databaseInitializing NOTIFY databaseInitializingChanged)
   Q_PROPERTY(bool closeGuardRequired READ closeGuardRequired NOTIFY shutdownStateChanged)
@@ -256,6 +257,9 @@ class AppController : public QObject
     qint64 duplicateGroupTotalCount READ duplicateGroupTotalCount NOTIFY duplicateGroupsChanged)
   Q_PROPERTY(int minimumDuplicateCopies READ minimumDuplicateCopies WRITE setMinimumDuplicateCopies
                NOTIFY minimumDuplicateCopiesChanged)
+  Q_PROPERTY(QVariantMap overviewMetrics READ overviewMetrics NOTIFY overviewMetricsChanged)
+  Q_PROPERTY(QString groupSearchQuery READ groupSearchQuery WRITE setGroupSearchQuery
+               NOTIFY groupSearchQueryChanged)
   Q_PROPERTY(qint64 matchingDuplicateGroupTotalCount READ matchingDuplicateGroupTotalCount
                NOTIFY duplicateGroupsChanged)
   Q_PROPERTY(bool matchingDuplicateGroupTotalCountKnown READ matchingDuplicateGroupTotalCountKnown
@@ -866,6 +870,7 @@ public:
   QStringList enabledScopes() const;
   QStringList enabledExcludedScopes() const;
   QStringList quarantinedScopes() const;
+  QVariantMap scopeStorageInfo() const;
   bool scanning() const;
   bool databaseInitializing() const;
   bool closeGuardRequired() const;
@@ -985,6 +990,9 @@ public:
   qint64 duplicateGroupTotalCount() const;
   int minimumDuplicateCopies() const;
   void setMinimumDuplicateCopies(int minimumCopies);
+  QVariantMap overviewMetrics() const;
+  QString groupSearchQuery() const;
+  void setGroupSearchQuery(const QString& query);
   qint64 matchingDuplicateGroupTotalCount() const;
   bool matchingDuplicateGroupTotalCountKnown() const;
   int duplicateGroupPageStart() const;
@@ -1184,6 +1192,7 @@ public:
   Q_INVOKABLE void removeExcludedScope(const QString& path);
   Q_INVOKABLE void setScopeEnabled(const QString& path, bool enabled);
   Q_INVOKABLE void setExcludedScopeEnabled(const QString& path, bool enabled);
+  Q_INVOKABLE void refreshScopeStorageInfo();
   Q_INVOKABLE void startScan();
   Q_INVOKABLE void restartScan();
   Q_INVOKABLE void confirmScanIndexReset();
@@ -1292,6 +1301,7 @@ signals:
   void enabledScopesChanged();
   void enabledExcludedScopesChanged();
   void quarantinedScopesChanged();
+  void scopeStorageInfoChanged();
   void scanningChanged();
   void databaseInitializingChanged();
   void scanStateChanged();
@@ -1309,6 +1319,8 @@ signals:
   void duplicateGroupPaginationChanged();
   void duplicateGroupsLoadStateChanged();
   void minimumDuplicateCopiesChanged();
+  void overviewMetricsChanged();
+  void groupSearchQueryChanged();
   void selectedFilesChanged();
   void selectedGroupDetailsStateChanged();
   void selectedGroupLoadStateChanged();
@@ -1624,6 +1636,7 @@ private:
     int maxGroups = -1;
     int offsetGroups = 0;
     int minimumCopies = 2;
+    QString searchQuery;
     int groupSort = 0;
     QString groupsSummaryPath;
     quint64 groupsSummaryRevision = 0;
@@ -1649,6 +1662,7 @@ private:
     qint64 totalGroupCount = 0;
     qint64 matchingGroupCount = 0;
     bool totalGroupCountKnown = true;
+    DuplicateQueryService::OverviewMetrics overviewMetrics;
     QString errorMessage;
     quint64 generation = 0;
     quint64 dataEpoch = 0;
@@ -1875,7 +1889,7 @@ private:
   [[nodiscard]] dedup::ScanSchedulingMode nextScanSchedulingMode() const noexcept;
   void refreshGroupsAfterEffectiveScopeMutation();
   void clearDuplicateResultsForNoConfiguredScopes();
-  [[nodiscard]] bool advanceDataEpoch();
+  [[nodiscard]] bool advanceDataEpoch(bool preserveGroupsSummary = false);
   void invalidateTrashConflictingLoads();
   void scheduleSelectedFilesReloadAfterTrashTerminal();
   void setStatus(const QString& message);
@@ -1938,6 +1952,8 @@ private:
   static PhysicalContainment authorizedPhysicalContainment(
     const dedup::ScopeAuthorizationResult& parent, const dedup::ScopeAuthorizationResult& child);
   void refreshScopeAuthorizationHealth();
+  void applyScopeStorageProbeResult(QVariantMap probed);
+  void mergeSourceVolumeHealthIntoScopeStorageInfo();
   void refreshIdleScanContract();
   void applyDurableConfigurationStatus(
     const dedup::DiscoveryConfigurationStatus& status);
@@ -2147,6 +2163,7 @@ private:
   void settleScanResultsReloadWithoutDispatch(const QString& reason);
   void refreshGroupsAfterUserCancellation();
   void setDuplicateGroupsLoadState(DuplicateGroupsLoadPhase phase, const QString& status = {});
+  void setOverviewMetrics(const DuplicateQueryService::OverviewMetrics& metrics);
   void verifyDuplicateGroupsLoadInvariant();
   void dispatchPendingSelectedFilesAfterGroupsLoad();
   void clearSelectedGroupAfterAuthoritativeRemoval(const QString& groupKey, bool silent = false,
@@ -2320,6 +2337,8 @@ private:
   QString m_deferredScanSummary;
   QVector<QByteArray> m_retryDeferredVolumeKeys;
   QHash<QString, QVariantMap> m_sourceVolumeStatusByRoot;
+  QVariantMap m_scopeStorageInfo;
+  quint64 m_scopeStorageProbeGeneration = 0;
   QStringList m_pendingSourceVolumeHealthLocators;
   quint64 m_sourceVolumeHealthGeneration = 0;
   bool m_sourceVolumeHealthCompletionPending = false;
@@ -2478,6 +2497,8 @@ private:
   // A selected group outside the query page remains available to file/mark actions only.
   QString m_duplicateGroupCompanionKey;
   int m_minimumDuplicateCopies = 0;
+  DuplicateQueryService::OverviewMetrics m_overviewMetrics;
+  QString m_groupSearchQuery;
   qint64 m_matchingDuplicateGroupTotalCount = 0;
   bool m_matchingDuplicateGroupTotalCountKnown = false;
   qint64 m_duplicateGroupTotalCount = 0;

@@ -3462,7 +3462,7 @@ void AppController::applyCacheValidationGroupChanges(
       0, m_duplicateGroupTotalCount + cleanupResult.duplicateGroupCountDelta);
     visibleGroupsChanged = true;
   }
-  if (m_minimumDuplicateCopies <= 2 && m_duplicateGroupTotalCountKnown)
+  if (m_minimumDuplicateCopies <= 2 && m_groupSearchQuery.isEmpty() && m_duplicateGroupTotalCountKnown)
   {
     const bool matchingCountChanged = !m_matchingDuplicateGroupTotalCountKnown
                                       || m_matchingDuplicateGroupTotalCount != m_duplicateGroupTotalCount;

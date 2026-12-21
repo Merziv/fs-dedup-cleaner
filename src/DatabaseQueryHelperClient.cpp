@@ -668,6 +668,7 @@ Client::Result Client::run(
         result.totalGroupCount = event->totalGroupCount;
         result.matchingGroupCount = event->matchingGroupCount;
         result.totalGroupCountKnown = event->totalGroupCountKnown;
+        result.overviewMetrics = event->overviewMetrics;
         result.groupKey = event->groupKey;
         result.manifestPath = event->manifestPath;
         result.groupsSummaryCacheHit = event->groupsSummaryCacheHit;

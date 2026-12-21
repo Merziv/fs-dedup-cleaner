@@ -11,12 +11,15 @@
 #include "ScopeRepository.h"
 
 #include <QtConcurrent/QtConcurrent>
+#include <QtCore/QCoreApplication>
 #include <QtCore/QDir>
 #include <QtCore/QFileInfo>
 #include <QtCore/QJsonObject>
 #include <QtCore/QMetaObject>
 #include <QtCore/QPointer>
+#include <QtCore/QSet>
 #include <QtCore/QSettings>
+#include <QtCore/QStorageInfo>
 #include <QtSql/QSqlDatabase>
 #include <algorithm>
 #include <utility>
@@ -32,6 +35,28 @@ using app_controller_internal::countPhraseForStatus;
 namespace {
 
 constexpr qint64 kScanStartDirectoryIssueRecoveryBudgetMs = 3'000;
+
+void applyHealthFromSourceVolumeStatus(QVariantMap& entry, const QVariantMap& volumeStatus)
+{
+  int healthState = static_cast<int>(dedup::SourceVolumeHealthState::Unknown);
+  const QString stateStr = volumeStatus.value(QStringLiteral("sourceHealth")).toString();
+  if (stateStr == QStringLiteral("healthy"))
+  {
+    healthState = static_cast<int>(dedup::SourceVolumeHealthState::Healthy);
+  }
+  else if (stateStr == QStringLiteral("warning"))
+  {
+    healthState = static_cast<int>(dedup::SourceVolumeHealthState::Warning);
+  }
+  else if (stateStr == QStringLiteral("unhealthy"))
+  {
+    healthState = static_cast<int>(dedup::SourceVolumeHealthState::Unhealthy);
+  }
+  entry.insert(QStringLiteral("healthState"), healthState);
+  entry.insert(
+    QStringLiteral("healthWarning"),
+    volumeStatus.value(QStringLiteral("sourceWarning")).toString());
+}
 
 }  // namespace
 
@@ -126,6 +151,131 @@ QStringList AppController::enabledExcludedScopes() const
 QStringList AppController::quarantinedScopes() const
 {
   return m_quarantinedScopes;
+}
+
+QVariantMap AppController::scopeStorageInfo() const
+{
+  return m_scopeStorageInfo;
+}
+
+void AppController::refreshScopeStorageInfo()
+{
+  const quint64 generation = ++m_scopeStorageProbeGeneration;
+  if (m_shuttingDown || m_controlledShutdownRequested)
+  {
+    return;
+  }
+
+  const QStringList scopes = m_scopes;
+  if (scopes.isEmpty())
+  {
+    if (!m_scopeStorageInfo.isEmpty())
+    {
+      m_scopeStorageInfo.clear();
+      emit scopeStorageInfoChanged();
+    }
+    return;
+  }
+
+  QPointer<AppController> controller(this);
+  (void)QtConcurrent::run([controller, generation, scopes]() {
+    QVariantMap probed;
+    QSet<QString> seenRoots;
+    for (const QString& scope : scopes)
+    {
+      const QString rootKey = dedup::SourceVolumeHealthProbe::normalizedRoot(scope);
+      if (rootKey.isEmpty() || seenRoots.contains(rootKey))
+      {
+        continue;
+      }
+      seenRoots.insert(rootKey);
+
+      const QStorageInfo storage(rootKey);
+      const bool valid = storage.isValid() && storage.isReady();
+      const qint64 totalBytes = valid ? qMax<qint64>(0, storage.bytesTotal()) : qint64{0};
+      const qint64 freeBytes = valid ? qMax<qint64>(0, storage.bytesAvailable()) : qint64{0};
+      const QString label = valid ? storage.name().trimmed() : QString();
+
+      QVariantMap entry;
+      entry.insert(QStringLiteral("label"), label);
+      entry.insert(QStringLiteral("freeBytes"), freeBytes);
+      entry.insert(QStringLiteral("totalBytes"), totalBytes);
+      entry.insert(QStringLiteral("valid"), valid);
+      entry.insert(
+        QStringLiteral("healthState"),
+        static_cast<int>(dedup::SourceVolumeHealthState::Unknown));
+      entry.insert(QStringLiteral("healthWarning"), QString());
+      probed.insert(rootKey, std::move(entry));
+    }
+
+    if (QCoreApplication* const app = QCoreApplication::instance())
+    {
+      QMetaObject::invokeMethod(
+        app,
+        [controller, generation, probed = std::move(probed)]() mutable {
+          if (
+            controller.isNull() || controller->m_shuttingDown
+            || controller->m_controlledShutdownRequested
+            || controller->m_scopeStorageProbeGeneration != generation)
+          {
+            return;
+          }
+          controller->applyScopeStorageProbeResult(std::move(probed));
+        },
+        Qt::QueuedConnection);
+    }
+  });
+}
+
+void AppController::applyScopeStorageProbeResult(QVariantMap probed)
+{
+  for (auto it = probed.begin(); it != probed.end(); ++it)
+  {
+    const auto statusIt = m_sourceVolumeStatusByRoot.constFind(it.key());
+    if (statusIt != m_sourceVolumeStatusByRoot.cend())
+    {
+      QVariantMap entry = it.value().toMap();
+      applyHealthFromSourceVolumeStatus(entry, statusIt.value());
+      it.value() = std::move(entry);
+    }
+  }
+  if (m_scopeStorageInfo != probed)
+  {
+    m_scopeStorageInfo = std::move(probed);
+    emit scopeStorageInfoChanged();
+  }
+}
+
+void AppController::mergeSourceVolumeHealthIntoScopeStorageInfo()
+{
+  if (m_scopeStorageInfo.isEmpty())
+  {
+    return;
+  }
+  bool changed = false;
+  for (auto it = m_scopeStorageInfo.begin(); it != m_scopeStorageInfo.end(); ++it)
+  {
+    const auto statusIt = m_sourceVolumeStatusByRoot.constFind(it.key());
+    if (statusIt == m_sourceVolumeStatusByRoot.cend())
+    {
+      continue;
+    }
+    QVariantMap entry = it.value().toMap();
+    const QVariant oldState = entry.value(QStringLiteral("healthState"));
+    const QVariant oldWarning = entry.value(QStringLiteral("healthWarning"));
+    applyHealthFromSourceVolumeStatus(entry, statusIt.value());
+    if (
+      entry.value(QStringLiteral("healthState")) != oldState
+      || entry.value(QStringLiteral("healthWarning")) != oldWarning)
+    {
+      it.value() = std::move(entry);
+      changed = true;
+    }
+  }
+  if (changed)
+  {
+    emit scopeStorageInfoChanged();
+  }
 }
 
 void AppController::beginExcludedWorkRepairForScan()
@@ -1394,6 +1544,7 @@ void AppController::clearDuplicateResultsForNoConfiguredScopes()
   m_duplicateGroupCompanionKey.clear();
   m_matchingDuplicateGroupTotalCount = 0;
   m_matchingDuplicateGroupTotalCountKnown = true;
+  setOverviewMetrics({});
   m_duplicateGroupModel->clear(true);
   m_duplicateGroupProvenance = DuplicateGroupProvenance::None;
   m_selectedFileModel->clear(true);

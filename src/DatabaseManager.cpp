@@ -2021,8 +2021,18 @@ QString duplicateGroupsSummaryGroupsDdl()
 QString duplicateGroupsSummaryMetaDdl()
 {
   return QStringLiteral(
-    "CREATE TABLE group_summary.summary_meta(cache_key TEXT NOT NULL,total_count INTEGER NOT NULL,"
-    "view_key TEXT NOT NULL,db_revision INTEGER)");
+    "CREATE TABLE group_summary.summary_meta("
+    "cache_key TEXT NOT NULL,total_count INTEGER NOT NULL,"
+    "view_key TEXT NOT NULL,db_revision INTEGER,"
+    "schema_version INTEGER NOT NULL,"
+    "total_group_count INTEGER NOT NULL,"
+    "total_reclaimable_bytes INTEGER NOT NULL,"
+    "photo_group_count INTEGER NOT NULL,"
+    "photo_reclaimable_bytes INTEGER NOT NULL,"
+    "video_group_count INTEGER NOT NULL,"
+    "video_reclaimable_bytes INTEGER NOT NULL,"
+    "high_copy_group_count INTEGER NOT NULL,"
+    "high_copy_reclaimable_bytes INTEGER NOT NULL)");
 }
 
 QString duplicateGroupsSummaryCandidatesSql(const dedup::MediaMode mode)
@@ -2150,17 +2160,19 @@ QString DatabaseManager::duplicateGroupsAggregateSqlForTesting(
 }
 
 QByteArray DatabaseManager::duplicateGroupsSummaryFingerprint(
-  const QSqlDatabase& db, const dedup::MediaMode mode, const QStringList& scopes,
+  const QSqlDatabase& db, const dedup::MediaMode /*mode*/, const QStringList& scopes,
   const QStringList& excludedScopes)
 {
+  // Persisted summaries always materialize MediaMode::Both; media_type is filtered at query time.
+  constexpr dedup::MediaMode summaryMode = dedup::MediaMode::Both;
   QByteArray bytes;
   QDataStream stream(&bytes, QIODevice::WriteOnly);
-  stream << duplicateGroupsSummaryCandidatesSql(mode)
+  stream << duplicateGroupsSummaryCandidatesSql(summaryMode)
          << duplicateGroupsSummaryEligibleDirsDdl()
          << duplicateGroupsSummaryEligibleDirsSql(db, scopes, excludedScopes)
-         << duplicateGroupsAggregateSql(db, mode, scopes, excludedScopes,
+         << duplicateGroupsAggregateSql(db, summaryMode, scopes, excludedScopes,
                                         DuplicateGroupsAggregateSource::SummaryCandidates, false)
-         << duplicateGroupsAggregateSql(db, mode, scopes, excludedScopes,
+         << duplicateGroupsAggregateSql(db, summaryMode, scopes, excludedScopes,
                                         DuplicateGroupsAggregateSource::SummaryPatchSignatures, false)
          << duplicateGroupsSummaryGroupsDdl() << duplicateGroupsSummaryMetaDdl();
   for (int sort = 0; sort <= 7; ++sort)

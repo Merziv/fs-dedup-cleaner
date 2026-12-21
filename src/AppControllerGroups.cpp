@@ -38,6 +38,8 @@ namespace {
 // controller for one page.
 constexpr int kMaxVisibleDuplicateGroups = 200;
 
+constexpr qsizetype kMaxGroupSearchQueryLength = 1024;
+
 constexpr int kDuplicateGroupQueryLookahead = 1;
 
 // Idle patch keys trigger a page-preserving reload at half the helper's patch limit, before
@@ -59,6 +61,7 @@ DuplicateQueryService::GroupsResult loadGroupsWithDatabaseQueryHelper(
   helperRequest.offsetGroups = request.offsetGroups;
   helperRequest.groupSort = request.groupSort;
   helperRequest.minimumCopies = request.minimumCopies;
+  helperRequest.searchQuery = request.searchQuery;
   helperRequest.includeTotalGroupCount = request.includeTotalGroupCount;
   helperRequest.groupsSummaryPath = request.groupsSummaryPath;
   helperRequest.groupsSummaryRevision = request.groupsSummaryRevision;
@@ -78,6 +81,7 @@ DuplicateQueryService::GroupsResult loadGroupsWithDatabaseQueryHelper(
   result.totalGroupCount = helper.totalGroupCount;
   result.matchingGroupCount = helper.matchingGroupCount;
   result.totalGroupCountKnown = helper.totalGroupCountKnown;
+  result.overviewMetrics = helper.overviewMetrics;
   result.groupsSummaryPath = helper.manifestPath;
   result.groupsSummaryCacheHit = helper.groupsSummaryCacheHit;
   result.groupsLoadPhaseTimings = helper.groupsLoadPhaseTimings;
@@ -155,6 +159,21 @@ std::optional<bool> queryPartialResultsFlagOffThread(
   return hasPartial;
 }
 
+QVariantMap overviewMetricsToVariantMap(const DuplicateQueryService::OverviewMetrics& metrics)
+{
+  QVariantMap map;
+  map.insert(QStringLiteral("totalGroupCount"), metrics.totalGroupCount);
+  map.insert(QStringLiteral("totalReclaimableBytes"), metrics.totalReclaimableBytes);
+  map.insert(QStringLiteral("photoGroupCount"), metrics.photoGroupCount);
+  map.insert(QStringLiteral("photoReclaimableBytes"), metrics.photoReclaimableBytes);
+  map.insert(QStringLiteral("videoGroupCount"), metrics.videoGroupCount);
+  map.insert(QStringLiteral("videoReclaimableBytes"), metrics.videoReclaimableBytes);
+  map.insert(QStringLiteral("highCopyGroupCount"), metrics.highCopyGroupCount);
+  map.insert(QStringLiteral("highCopyReclaimableBytes"), metrics.highCopyReclaimableBytes);
+  map.insert(QStringLiteral("valid"), metrics.valid);
+  return map;
+}
+
 }  // namespace
 
 bool AppController::showingPreviousResults() const
@@ -224,6 +243,50 @@ void AppController::setMinimumDuplicateCopies(const int minimumCopies)
   // refreshGroupsFromDatabase() below cancels the active load unless it reads the same summary.
   // QML resets its saved scroll offset before the following model publication.
   emit minimumDuplicateCopiesChanged();
+  emit duplicateGroupPaginationChanged();
+  rebuildGroupVariantsFromData();
+  emit duplicateGroupsChanged();
+  if (m_databaseReady)
+    refreshGroupsFromDatabase(true);
+}
+
+QVariantMap AppController::overviewMetrics() const
+{
+  return overviewMetricsToVariantMap(m_overviewMetrics);
+}
+
+void AppController::setOverviewMetrics(const DuplicateQueryService::OverviewMetrics& metrics)
+{
+  if (m_overviewMetrics == metrics)
+    return;
+  m_overviewMetrics = metrics;
+  emit overviewMetricsChanged();
+}
+
+QString AppController::groupSearchQuery() const
+{
+  return m_groupSearchQuery;
+}
+
+void AppController::setGroupSearchQuery(const QString& query)
+{
+  QString normalized = query.trimmed();
+  if (normalized.size() > kMaxGroupSearchQueryLength)
+  {
+    normalized.truncate(kMaxGroupSearchQueryLength);
+    normalized = normalized.trimmed();
+  }
+  if (normalized == m_groupSearchQuery)
+    return;
+  m_groupSearchQuery = normalized;
+  m_matchingDuplicateGroupTotalCountKnown = false;
+  m_duplicateGroupPageOffset = 0;
+  m_duplicateGroupsCanLoadMore = false;
+  m_duplicateGroupsCanLoadPrevious = false;
+  m_duplicateGroupsLoadingMore = false;
+  ++m_duplicateGroupsLoadGeneration;
+  m_pendingDuplicateGroupsLoad = DuplicateGroupsLoadRequest();
+  emit groupSearchQueryChanged();
   emit duplicateGroupPaginationChanged();
   rebuildGroupVariantsFromData();
   emit duplicateGroupsChanged();
@@ -359,7 +422,9 @@ void AppController::setMediaMode(int mode)
     return;
   }
 
-  if (!advanceDataEpoch())
+  // Preserve the unified Both group_summary cache across media-mode switches;
+  // media_type filters at query time instead of discarding or rebuilding it.
+  if (!advanceDataEpoch(/*preserveGroupsSummary=*/true))
   {
     return;
   }
@@ -371,12 +436,17 @@ void AppController::setMediaMode(int mode)
   emit mediaModeChanged();
   if (m_sessionResultsAvailable)
   {
-    refreshGroupsFromDatabase(false, false, true);
+    refreshGroupsFromDatabase(false, false, true, /*groupsSummaryAlreadyInvalidated=*/true);
   }
   else
   {
+    if (m_duplicateGroupsLoadCancelToken)
+    {
+      m_duplicateGroupsLoadCancelToken->store(true);
+    }
     clearContainer(m_duplicateGroupData, true);
     m_duplicateGroupProvenance = DuplicateGroupProvenance::None;
+    setOverviewMetrics({});
     rebuildGroupVariantsFromData();
   }
   rebuildSelectedFiles();
@@ -617,6 +687,7 @@ void AppController::startDuplicateGroupsLoad(DuplicateGroupsLoadRequest request)
         request.groupsSummaryRevision,
         request.committedResultsGeneration};
       groupsRequest.minimumCopies = request.minimumCopies;
+      groupsRequest.searchQuery = request.searchQuery;
       groupsRequest.groupsSummaryPatchBaseRevision = request.groupsSummaryPatchBaseRevision;
       groupsRequest.groupsSummaryPatchGroupKeys = request.groupsSummaryPatchGroupKeys;
       DuplicateQueryService::GroupsResult loaded =
@@ -631,6 +702,7 @@ void AppController::startDuplicateGroupsLoad(DuplicateGroupsLoadRequest request)
       result.totalGroupCount = loaded.totalGroupCount;
       result.matchingGroupCount = loaded.matchingGroupCount;
       result.totalGroupCountKnown = loaded.totalGroupCountKnown;
+      result.overviewMetrics = loaded.overviewMetrics;
       result.groupsSummaryCacheHit = loaded.groupsSummaryCacheHit;
       result.groupsLoadPhaseTimings = loaded.groupsLoadPhaseTimings;
       result.groupsSummaryValid = !request.groupsSummaryPath.isEmpty()
@@ -824,7 +896,8 @@ void AppController::onDuplicateGroupsLoadFinished()
   m_activeDuplicateGroupsLoadRequest = DuplicateGroupsLoadRequest();
   const bool currentEpochResult =
     result.generation == m_duplicateGroupsLoadGeneration && result.dataEpoch == m_dataEpoch
-    && completedRequest.minimumCopies == qMax(2, m_minimumDuplicateCopies);
+    && completedRequest.minimumCopies == qMax(2, m_minimumDuplicateCopies)
+    && completedRequest.searchQuery == m_groupSearchQuery;
   const bool scanPreemptionMarkerMatches =
     completedRequest.generation != 0 && completedRequest.generation == result.generation
     && m_duplicateGroupsLoadCancellationMarker.generation == result.generation
@@ -875,12 +948,14 @@ void AppController::onDuplicateGroupsLoadFinished()
   {
     if (result.errorMessage.isEmpty())
     {
+      const bool hasSubFilter =
+        completedRequest.minimumCopies > 2 || !completedRequest.searchQuery.isEmpty();
       if (
         result.totalGroupCountKnown && result.groups.isEmpty()
         && completedRequest.offsetGroups > 0)
       {
-        const qint64 matchingCount = completedRequest.minimumCopies <= 2
-                                       ? result.totalGroupCount : result.matchingGroupCount;
+        const qint64 matchingCount =
+          hasSubFilter ? result.matchingGroupCount : result.totalGroupCount;
         m_duplicateGroupPageOffset = static_cast<int>(qMin<qint64>(
           std::numeric_limits<int>::max() - kMaxVisibleDuplicateGroups,
           (qMax<qint64>(0, matchingCount - 1) / kMaxVisibleDuplicateGroups)
@@ -948,9 +1023,17 @@ void AppController::onDuplicateGroupsLoadFinished()
       {
         m_duplicateGroupTotalCount = qMax<qint64>(0, result.totalGroupCount);
         m_duplicateGroupTotalCountKnown = true;
-        m_matchingDuplicateGroupTotalCount = qMax<qint64>(0,
-          completedRequest.minimumCopies <= 2 ? result.totalGroupCount : result.matchingGroupCount);
+        m_matchingDuplicateGroupTotalCount = qMax<qint64>(
+          0, hasSubFilter ? result.matchingGroupCount : result.totalGroupCount);
         m_matchingDuplicateGroupTotalCountKnown = true;
+      }
+      if (result.overviewMetrics.valid)
+      {
+        setOverviewMetrics(result.overviewMetrics);
+      }
+      else if (!completedRequest.progressiveResultsRefresh)
+      {
+        setOverviewMetrics({});
       }
       m_duplicateGroupProvenance = m_partialResultsAvailable ? DuplicateGroupProvenance::Partial
                                                               : DuplicateGroupProvenance::Committed;
@@ -1020,7 +1103,8 @@ void AppController::onDuplicateGroupsLoadFinished()
     if (
       !dropProgressiveReader && pending.generation == m_duplicateGroupsLoadGeneration
       && pending.dataEpoch == m_dataEpoch
-      && pending.minimumCopies == qMax(2, m_minimumDuplicateCopies))
+      && pending.minimumCopies == qMax(2, m_minimumDuplicateCopies)
+      && pending.searchQuery == m_groupSearchQuery)
     {
       startDuplicateGroupsLoad(std::move(pending));
       startedPendingLoad = true;
@@ -1282,6 +1366,7 @@ bool AppController::duplicateGroupsLoadRequestsEquivalent(
          && lhs.maxGroups == rhs.maxGroups && lhs.offsetGroups == rhs.offsetGroups
          && lhs.groupSort == rhs.groupSort
          && lhs.minimumCopies == rhs.minimumCopies
+         && lhs.searchQuery == rhs.searchQuery
          && lhs.groupsSummaryRevision == rhs.groupsSummaryRevision
          && lhs.committedResultsGeneration == rhs.committedResultsGeneration
          && lhs.dataEpoch == rhs.dataEpoch
@@ -1441,6 +1526,7 @@ void AppController::refreshGroupsFromDatabase(
   request.offsetGroups = m_duplicateGroupPageOffset;
   request.groupSort = m_groupSort;
   request.minimumCopies = qMax(2, m_minimumDuplicateCopies);
+  request.searchQuery = m_groupSearchQuery;
   request.generation = m_duplicateGroupsLoadGeneration + 1;
   request.dataEpoch = m_dataEpoch;
   request.preservePageState = preservePageState;
@@ -1647,7 +1733,9 @@ void AppController::rebuildGroupVariantsFromData()
   for (const dedup::DuplicateGroup& group : m_duplicateGroupData)
   {
     if (group.key == m_duplicateGroupCompanionKey
-        || group.occurrences < qMax(2, m_minimumDuplicateCopies))
+        || group.occurrences < qMax(2, m_minimumDuplicateCopies)
+        || (!m_groupSearchQuery.isEmpty()
+            && !group.samplePath.contains(m_groupSearchQuery, Qt::CaseInsensitive)))
       continue;
     if (nextDuplicateGroupVariants.size() >= kMaxVisibleDuplicateGroups)
       break;
@@ -1685,7 +1773,9 @@ void AppController::refreshGroupVariantForKey(const QString& groupKey)
 
   const int groupRow = m_duplicateGroupModel->rowForStringRole(QByteArrayLiteral("key"), groupKey);
   if (group->key == m_duplicateGroupCompanionKey
-      || group->occurrences < qMax(2, m_minimumDuplicateCopies))
+      || group->occurrences < qMax(2, m_minimumDuplicateCopies)
+      || (!m_groupSearchQuery.isEmpty()
+          && !group->samplePath.contains(m_groupSearchQuery, Qt::CaseInsensitive)))
   {
     if (groupRow >= 0) rebuildGroupVariantsFromData();
     return;

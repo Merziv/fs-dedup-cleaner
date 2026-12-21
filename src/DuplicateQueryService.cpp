@@ -66,14 +66,15 @@ qint64 sortableTimestamp(const qint64 value)
   return value > 0 ? value : kMissingTimestampSortValue;
 }
 
-// What the aggregate filters on; every summary key and file name hashes it.
+// What the unified Both summary filters on; every summary key and file name
+// hashes scopes and exclusions (ignoring MediaMode, which filters at query time).
 QByteArray summaryViewBytes(
-  const dedup::MediaMode mode, const QStringList& scopes, const QStringList& excludedScopes)
+  const QStringList& scopes, const QStringList& excludedScopes)
 {
   QByteArray bytes;
   QDataStream stream(&bytes, QIODevice::WriteOnly);
   const std::string_view policyVersion = dedup::intrinsicPathPolicyVersionTag();
-  stream << static_cast<int>(mode) << scopes << excludedScopes
+  stream << static_cast<int>(dedup::MediaMode::Both) << scopes << excludedScopes
          << dedup::intrinsicPathPolicyCompatibilityIdentity()
          << QByteArray(policyVersion.data(), static_cast<qsizetype>(policyVersion.size()));
   return bytes;
@@ -140,8 +141,8 @@ QString groupsSummaryKey(
   // revision bump, so the revision alone versions the source data.
   QByteArray bytes;
   QDataStream stream(&bytes, QIODevice::WriteOnly);
-  stream << QStringLiteral("duplicate-groups-summary-v2") << request.groupsSummaryRevision
-         << summaryViewBytes(request.mediaMode, request.scopes, request.excludedScopes);
+  stream << QStringLiteral("duplicate-groups-summary-v3") << request.groupsSummaryRevision
+         << summaryViewBytes(request.scopes, request.excludedScopes);
   const QByteArray viewIdentity = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
   const QString key = QString::fromLatin1(
     QCryptographicHash::hash(bytes + state, QCryptographicHash::Sha256).toHex());
@@ -151,10 +152,11 @@ QString groupsSummaryKey(
 }
 
 // Another session may adopt a file only when the view key matches exactly (the
-// view, not its sort; the source identity and sweeps read in snapshotState; the
-// results lineage; the summary SQL with its bound patterns) and its stored
-// revision is this one or chains to it through the logged Recycle Bin prunes;
-// every other covered write is unlogged, breaks the chain and forces a rebuild.
+// unified Both scope view, not its media filter or sort; the source identity
+// and sweeps read in snapshotState; the results lineage; the summary SQL with
+// its bound patterns) and its stored revision is this one or chains to it
+// through the logged Recycle Bin prunes; every other covered write is unlogged,
+// breaks the chain and forces a rebuild.
 DatabaseManager::GroupsSummaryStamp groupsSummaryStamp(
   const DuplicateQueryService::GroupsRequest& request, const QSqlDatabase& database,
   const QByteArray& snapshotState)
@@ -164,11 +166,11 @@ DatabaseManager::GroupsSummaryStamp groupsSummaryStamp(
     return {};
   QByteArray bytes;
   QDataStream stream(&bytes, QIODevice::WriteOnly);
-  stream << QStringLiteral("duplicate-groups-durable-v1")
-         << summaryViewBytes(request.mediaMode, request.scopes, request.excludedScopes) << snapshotState
+  stream << QStringLiteral("duplicate-groups-durable-v2")
+         << summaryViewBytes(request.scopes, request.excludedScopes) << snapshotState
          << revision->lineage
          << DatabaseManager::duplicateGroupsSummaryFingerprint(
-              database, request.mediaMode, request.scopes, request.excludedScopes);
+              database, dedup::MediaMode::Both, request.scopes, request.excludedScopes);
   DatabaseManager::GroupsSummaryStamp stamp;
   stamp.viewKey = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
   stamp.revision = revision->revision;
@@ -368,11 +370,49 @@ struct GroupsLoad final
     bool valid = false;
     {
       QSqlQuery meta(summary);
-      if (meta.exec(QStringLiteral("SELECT cache_key,total_count FROM summary_meta")) && meta.next()
-          && meta.value(0).toString() == cacheKey && meta.value(1).toLongLong() >= 0)
+      if (meta.exec(QStringLiteral(
+            "SELECT schema_version,cache_key,total_count,"
+            "total_group_count,total_reclaimable_bytes,"
+            "photo_group_count,photo_reclaimable_bytes,"
+            "video_group_count,video_reclaimable_bytes,"
+            "high_copy_group_count,high_copy_reclaimable_bytes "
+            "FROM summary_meta"))
+          && meta.next()
+          && meta.value(0).toInt() == DatabaseManager::kGroupsSummaryMetaSchemaVersion
+          && meta.value(1).toString() == cacheKey && meta.value(2).toLongLong() >= 0)
       {
-        result.totalGroupCount = meta.value(1).toLongLong();
-        valid = !meta.next();
+        DuplicateQueryService::OverviewMetrics metrics;
+        const qint64 legacyTotal = meta.value(2).toLongLong();
+        metrics.totalGroupCount = meta.value(3).toLongLong();
+        metrics.totalReclaimableBytes = meta.value(4).toLongLong();
+        metrics.photoGroupCount = meta.value(5).toLongLong();
+        metrics.photoReclaimableBytes = meta.value(6).toLongLong();
+        metrics.videoGroupCount = meta.value(7).toLongLong();
+        metrics.videoReclaimableBytes = meta.value(8).toLongLong();
+        metrics.highCopyGroupCount = meta.value(9).toLongLong();
+        metrics.highCopyReclaimableBytes = meta.value(10).toLongLong();
+        const bool countsValid =
+          metrics.totalGroupCount == legacyTotal && metrics.totalReclaimableBytes >= 0
+          && metrics.photoGroupCount >= 0 && metrics.photoGroupCount <= metrics.totalGroupCount
+          && metrics.photoReclaimableBytes >= 0
+          && metrics.videoGroupCount >= 0 && metrics.videoGroupCount <= metrics.totalGroupCount
+          && metrics.videoReclaimableBytes >= 0
+          && metrics.highCopyGroupCount >= 0
+          && metrics.highCopyGroupCount <= metrics.totalGroupCount
+          && metrics.highCopyReclaimableBytes >= 0
+          && !meta.next();
+        if (countsValid)
+        {
+          metrics.valid = true;
+          result.overviewMetrics = metrics;
+          result.totalGroupCount =
+            request.mediaMode == dedup::MediaMode::Photos
+              ? metrics.photoGroupCount
+              : request.mediaMode == dedup::MediaMode::Videos
+                  ? metrics.videoGroupCount
+                  : metrics.totalGroupCount;
+          valid = true;
+        }
       }
       if (valid)
       {
@@ -380,7 +420,7 @@ struct GroupsLoad final
         result.groups = DatabaseManager::loadDuplicateGroupsSummaryFromDatabase(
           summary, request.maxGroups, request.offsetGroups, request.groupSort,
           &failure, request.context.cancellationToken.get(), request.minimumCopies,
-          &result.matchingGroupCount);
+          &result.matchingGroupCount, request.mediaMode, request.searchQuery);
         valid = failure.isEmpty();
         result.cancelled = request.context.cancellationRequested();
       }
@@ -396,6 +436,7 @@ struct GroupsLoad final
       result.groups.clear();
       result.totalGroupCount = 0;
       result.matchingGroupCount = 0;
+      result.overviewMetrics = {};
     }
     return valid;
   }
@@ -442,7 +483,7 @@ struct GroupsLoad final
           cacheKey = key;
         return key;
       },
-      patchRequested ? request.groupsSummaryPatchGroupKeys : QStringList(), request.mediaMode,
+      patchRequested ? request.groupsSummaryPatchGroupKeys : QStringList(), dedup::MediaMode::Both,
       request.scopes, request.excludedScopes, &reuseMessage, request.context.cancellationToken.get(),
       &phases, [&]() { return groupsSummaryStamp(request, database, reuseSnapshot); });
     if (reused && readSummary())
@@ -482,7 +523,7 @@ struct GroupsLoad final
           cacheKey = summaryKey(request, false, &buildSnapshot);
           return cacheKey;
         },
-        request.mediaMode,
+        dedup::MediaMode::Both,
         request.scopes, request.excludedScopes, &queryMessage,
         request.context.cancellationToken.get(), &phases, request.groupSort,
         [&]() { return groupsSummaryStamp(request, database, buildSnapshot); });
@@ -529,7 +570,8 @@ struct GroupsLoad final
       &result.totalGroupCount,
       request.includeTotalGroupCount,
       request.minimumCopies,
-      &result.matchingGroupCount);
+      &result.matchingGroupCount,
+      request.searchQuery);
     directMs = directTimer.elapsed();
     result.groupsLoadPhaseTimings = phaseTimings();
     result.totalGroupCountKnown = request.includeTotalGroupCount;
@@ -1192,11 +1234,11 @@ QString DuplicateQueryService::groupsSummaryCacheTag(const QString& databasePath
 }
 
 QString DuplicateQueryService::groupsSummaryViewTag(
-  const dedup::MediaMode mode, const QStringList& scopes, const QStringList& excludedScopes)
+  const dedup::MediaMode /*mode*/, const QStringList& scopes, const QStringList& excludedScopes)
 {
   QByteArray bytes;
   QDataStream stream(&bytes, QIODevice::WriteOnly);
-  stream << QStringLiteral("group-summaries-view-v1") << summaryViewBytes(mode, scopes, excludedScopes);
+  stream << QStringLiteral("group-summaries-view-v2") << summaryViewBytes(scopes, excludedScopes);
   return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).left(8).toHex());
 }
 

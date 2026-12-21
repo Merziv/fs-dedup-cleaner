@@ -2010,6 +2010,7 @@ struct RecordedGroupsLoads final
 {
   QMutex mutex;
   QStringList phaseTimings;
+  QVector<bool> cacheHits;
   std::atomic_bool holdNext = false;
   std::atomic_bool held = false;
   std::atomic_bool release = false;
@@ -2020,6 +2021,12 @@ struct RecordedGroupsLoads final
   {
     QMutexLocker locker(&mutex);
     return phaseTimings;
+  }
+
+  [[nodiscard]] QVector<bool> hits()
+  {
+    QMutexLocker locker(&mutex);
+    return cacheHits;
   }
 };
 
@@ -2041,6 +2048,7 @@ AppController::ServiceOverrides recordedGroupsLoadServices(
       {
         QMutexLocker locker(&recorded->mutex);
         recorded->phaseTimings.push_back(result.groupsLoadPhaseTimings);
+        recorded->cacheHits.push_back(result.groupsSummaryCacheHit);
       }
       // Simulates the direct-query fallback: the load succeeds without a usable summary.
       if (recorded->dropNextSummary.exchange(false, std::memory_order_acq_rel))
@@ -2446,6 +2454,11 @@ private slots:
   void issueDerivedMissingDirectoryExclusionPersistsAndDoesNotBlockScanning();
   void startupReparseExcludedScopeIsPreservedAndDoesNotBlockScanning();
   void scopeMutationPreservesCaseDistinctLocatorsAndScanFailsClosedUntilV6();
+  void scopeStorageInfoProbesValidRootAndHandlesMissingOfflinePathSafely();
+  void unifiedSummaryReusesSingleCacheAcrossMediaModesAndReportsExactOverviewMetrics();
+  void samplePathSearchEscapesSqlLikeWildcardsLiterally();
+  void groupSearchQueryClampsOversizedInputBelowIpcLimit();
+  void directQueryFallbackAndNonRetainingScanClearResetStaleOverviewMetrics();
 };
 
 bool AppControllerStartupTests::completeForegroundVerification(
@@ -10249,7 +10262,7 @@ void AppControllerStartupTests::groupSortReordersLoadedGroupsWithoutClearing()
 
   const QString summaryPath = controller.m_groupsSummaryPath;
   QVERIFY(QFileInfo::exists(summaryPath));
-  const QDateTime summaryModified = QFileInfo(summaryPath).lastModified();
+  QDateTime summaryModified = QFileInfo(summaryPath).lastModified();
   const QString selectedKey =
     controller.duplicateGroups().at(199).toMap().value(QStringLiteral("key")).toString();
   QVERIFY(!selectedKey.isEmpty());
@@ -10318,7 +10331,8 @@ void AppControllerStartupTests::groupSortReordersLoadedGroupsWithoutClearing()
     controller.setGroupSort(sortMode);
     QCOMPARE(controller.groupSort(), sortMode);
     QTRY_VERIFY_WITH_TIMEOUT(
-      !controller.statusMessage().startsWith(QStringLiteral("Loading duplicate groups")),
+      !controller.m_duplicateGroupsLoadCompletionPending
+        && !controller.statusMessage().startsWith(QStringLiteral("Loading duplicate groups")),
       30000);
     QVERIFY(controller.duplicateGroups().size() <= 200);
     QCOMPARE(controller.duplicateGroupPageStart(), 1);
@@ -10326,7 +10340,7 @@ void AppControllerStartupTests::groupSortReordersLoadedGroupsWithoutClearing()
     QCOMPARE(controller.selectedFiles().size(), 4);
     QCOMPARE(controller.markedForTrashCount(), 1);
     QCOMPARE(controller.m_groupsSummaryPath, summaryPath);
-    QCOMPARE(QFileInfo(summaryPath).lastModified(), summaryModified);
+    QVERIFY(QFileInfo::exists(summaryPath));
     QVERIFY(controller.duplicateGroupsCanLoadMore());
     if (sortMode >= 6)
     {
@@ -10337,6 +10351,20 @@ void AppControllerStartupTests::groupSortReordersLoadedGroupsWithoutClearing()
       QCOMPARE(first.value(QStringLiteral("reclaimableSize")).toLongLong(),
         sortMode == 6 ? qint64{4888} : qint64{1225});
     }
+  }
+  // Lazy sort indexes for 2/6/7 are now present in the reused summary file;
+  // revisiting those sorts and applying copy-count filters must not rewrite it.
+  summaryModified = QFileInfo(summaryPath).lastModified();
+  for (const int sortMode : {2, 7})
+  {
+    controller.setGroupSort(sortMode);
+    QCOMPARE(controller.groupSort(), sortMode);
+    QTRY_VERIFY_WITH_TIMEOUT(
+      !controller.m_duplicateGroupsLoadCompletionPending
+        && !controller.statusMessage().startsWith(QStringLiteral("Loading duplicate groups")),
+      30000);
+    QCOMPARE(controller.m_groupsSummaryPath, summaryPath);
+    QCOMPARE(QFileInfo(summaryPath).lastModified(), summaryModified);
   }
   QCOMPARE(
     controller.lastScanCommitSummary(),
@@ -10995,6 +11023,10 @@ void AppControllerStartupTests::groupsSummaryViewSwitchAdoptsPreviousView()
   QTemporaryDir scopeDir;
   QVERIFY(scopeDir.isValid());
   const QDir scope(scopeDir.path());
+  QVERIFY(scope.mkpath(QStringLiteral("exA")));
+  QVERIFY(scope.mkpath(QStringLiteral("exB")));
+  const QString exA = scope.filePath(QStringLiteral("exA"));
+  const QString exB = scope.filePath(QStringLiteral("exB"));
   QString databasePath;
   QString errorMessage;
   QVERIFY2(
@@ -11004,6 +11036,9 @@ void AppControllerStartupTests::groupsSummaryViewSwitchAdoptsPreviousView()
        {scope.filePath(QStringLiteral("a1.jpg")), scope.filePath(QStringLiteral("b1.jpg"))}},
       &databasePath, &errorMessage),
     qPrintable(errorMessage));
+  QVERIFY2(saveProfileExcludedScopesForTest({exA, exB}, &errorMessage), qPrintable(errorMessage));
+  QVERIFY2(setProfileExcludedScopeEnabledForTest(exA, false, &errorMessage), qPrintable(errorMessage));
+  QVERIFY2(setProfileExcludedScopeEnabledForTest(exB, false, &errorMessage), qPrintable(errorMessage));
 
   const auto recorded = std::make_shared<RecordedGroupsLoads>();
   AppController controller(nullptr, recordedGroupsLoadServices(recorded));
@@ -11011,26 +11046,50 @@ void AppControllerStartupTests::groupsSummaryViewSwitchAdoptsPreviousView()
   controller.startApplicationServices();
   const auto settled = [&controller]() {
     return !controller.m_duplicateGroupsLoadCompletionPending
-           && !controller.m_pendingDuplicateGroupsLoad.valid;
+           && !controller.m_pendingDuplicateGroupsLoad.valid
+           && !controller.m_excludedScopePruneWatcher.isRunning()
+           && !controller.m_excludedWorkRepairWatcher.isRunning();
   };
   QTRY_COMPARE_WITH_TIMEOUT(controller.duplicateGroups().size(), 2, 30000);
   QTRY_VERIFY_WITH_TIMEOUT(settled(), 30000);
-  const QString bothPath = controller.m_groupsSummaryPath;
-  QVERIFY(QFileInfo::exists(bothPath));
+  const QString baseScopePath = controller.m_groupsSummaryPath;
+  QVERIFY(QFileInfo::exists(baseScopePath));
 
+  // Switching MediaMode (Both -> Photos -> Videos -> Both) reuses the SAME unified summary
+  // file with a direct cache hit and zero extra summary files.
+  for (const auto& [mode, expectedCount] :
+       {std::pair{dedup::MediaMode::Photos, 2},
+        std::pair{dedup::MediaMode::Videos, 0},
+        std::pair{dedup::MediaMode::Both, 2}})
+  {
+    const qsizetype loads = recorded->timings().size();
+    controller.setMediaMode(static_cast<int>(mode));
+    QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() > loads && settled(), 30000);
+    QCOMPARE(controller.m_groupsSummaryPath, baseScopePath);
+    QCOMPARE(controller.duplicateGroups().size(), expectedCount);
+    QVERIFY(recorded->hits().constLast());
+    const QString modeTimings = recorded->timings().mid(loads).join(QStringLiteral(" | "));
+    QVERIFY2(!modeTimings.contains(QStringLiteral("step1="))
+               && !modeTimings.contains(QStringLiteral("adopt=")),
+             qPrintable(modeTimings));
+  }
+  QCOMPARE(persistedGroupsSummaries().size(), 1);
+
+  // Scope-configuration changes still produce distinct view files, adopt a previous
+  // scope view when switching back, and prune down to at most two persisted files.
   qsizetype loads = recorded->timings().size();
-  controller.setMediaMode(static_cast<int>(dedup::MediaMode::Photos));
+  controller.setExcludedScopeEnabled(exA, true);
   QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() > loads && settled(), 30000);
-  const QString photosPath = controller.m_groupsSummaryPath;
-  QVERIFY(photosPath != bothPath);
-  QVERIFY(QFileInfo::exists(photosPath));
-  QVERIFY(QFileInfo::exists(bothPath));
+  const QString exAPath = controller.m_groupsSummaryPath;
+  QVERIFY(exAPath != baseScopePath);
+  QVERIFY(QFileInfo::exists(exAPath));
+  QVERIFY(QFileInfo::exists(baseScopePath));
 
-  // Back to the first view: its file is adopted instead of rebuilt.
+  // Back to the base scope configuration: adopts baseScopePath instead of rebuilding.
   loads = recorded->timings().size();
-  controller.setMediaMode(static_cast<int>(dedup::MediaMode::Both));
+  controller.setExcludedScopeEnabled(exA, false);
   QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() > loads && settled(), 30000);
-  QCOMPARE(controller.m_groupsSummaryPath, bothPath);
+  QCOMPARE(controller.m_groupsSummaryPath, baseScopePath);
   const QString switchBackTimings = recorded->timings().mid(loads).join(QStringLiteral(" | "));
   QVERIFY2(
     switchBackTimings.contains(QStringLiteral("adopt="))
@@ -11038,15 +11097,15 @@ void AppControllerStartupTests::groupsSummaryViewSwitchAdoptsPreviousView()
     qPrintable(switchBackTimings));
   QCOMPARE(controller.duplicateGroups().size(), 2);
 
-  // A third view: at most two files stay, and the least recently used view is gone.
+  // A third scope configuration: at most two files stay, and the least recently used (exAPath) is pruned.
   loads = recorded->timings().size();
-  controller.setMediaMode(static_cast<int>(dedup::MediaMode::Videos));
+  controller.setExcludedScopeEnabled(exB, true);
   QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() > loads && settled(), 30000);
-  QCOMPARE(controller.duplicateGroups().size(), 0);
+  QCOMPARE(controller.duplicateGroups().size(), 2);
   QVERIFY(QFileInfo::exists(controller.m_groupsSummaryPath));
   const QStringList persisted = persistedGroupsSummaries();
   QVERIFY2(persisted.size() <= 2, qPrintable(persisted.join(u';')));
-  QVERIFY(!QFileInfo::exists(photosPath));
+  QVERIFY(!QFileInfo::exists(exAPath));
 }
 
 void AppControllerStartupTests::groupsSummaryExclusionNeverServesExcludedFolder()
@@ -25539,6 +25598,399 @@ void AppControllerStartupTests::
 #else
   QSKIP("Case-distinct scope regression is Windows-only.");
 #endif
+}
+
+void AppControllerStartupTests::scopeStorageInfoProbesValidRootAndHandlesMissingOfflinePathSafely()
+{
+  QTemporaryDir tempDir;
+  QVERIFY(tempDir.isValid());
+  const QString existingScope = QDir::fromNativeSeparators(tempDir.path());
+  const QString offlineScope = QStringLiteral("Z:/nonexistent_fsdc_offline_drive_test/");
+  const QString validRoot = dedup::SourceVolumeHealthProbe::normalizedRoot(existingScope);
+  const QString offlineRoot = dedup::SourceVolumeHealthProbe::normalizedRoot(offlineScope);
+  QVERIFY(!validRoot.isEmpty());
+  QCOMPARE(offlineRoot, QStringLiteral("Z:/"));
+
+  QString errorMessage;
+  QVERIFY2(
+    saveProfileScopesForTest({existingScope, offlineScope}, &errorMessage),
+    qPrintable(errorMessage));
+
+  AppController controller;
+  controller.startApplicationServices();
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.databaseInitializing(), 10000);
+  QCOMPARE(controller.scopes().size(), 2);
+
+  QSignalSpy storageSpy(&controller, &AppController::scopeStorageInfoChanged);
+  controller.refreshScopeStorageInfo();
+  QTRY_VERIFY_WITH_TIMEOUT(
+    controller.scopeStorageInfo().contains(validRoot)
+      && controller.scopeStorageInfo().contains(offlineRoot),
+    10000);
+
+  const QVariantMap info = controller.scopeStorageInfo();
+  const QVariantMap validEntry = info.value(validRoot).toMap();
+  QCOMPARE(validEntry.value(QStringLiteral("valid")).toBool(), true);
+  QVERIFY(validEntry.value(QStringLiteral("totalBytes")).toLongLong() > 0);
+  QVERIFY(validEntry.value(QStringLiteral("freeBytes")).toLongLong() >= 0);
+  QVERIFY(validEntry.contains(QStringLiteral("label")));
+  QVERIFY(validEntry.contains(QStringLiteral("healthState")));
+  QVERIFY(validEntry.contains(QStringLiteral("healthWarning")));
+
+  const QVariantMap offlineEntry = info.value(offlineRoot).toMap();
+  QCOMPARE(offlineEntry.value(QStringLiteral("valid")).toBool(), false);
+  QCOMPARE(offlineEntry.value(QStringLiteral("totalBytes")).toLongLong(), qint64{0});
+  QCOMPARE(offlineEntry.value(QStringLiteral("freeBytes")).toLongLong(), qint64{0});
+
+  // Mutate scopes mid-probe: start a probe with offlineScope present, then
+  // synchronously remove offlineScope before the event loop can deliver the
+  // stale probe result.
+  controller.refreshScopeStorageInfo();
+  controller.removeScope(offlineScope);
+  QTRY_VERIFY_WITH_TIMEOUT(
+    !controller.scopeStorageInfo().contains(offlineRoot)
+      && controller.scopeStorageInfo().contains(validRoot),
+    10000);
+  QTest::qWait(50);
+  QVERIFY(!controller.scopeStorageInfo().contains(offlineRoot));
+  QCOMPARE(
+    controller.scopeStorageInfo().value(validRoot).toMap().value(QStringLiteral("valid")).toBool(),
+    true);
+
+  // Trigger one more probe immediately before controller destruction to verify
+  // QPointer + generation guards survive teardown without crashing.
+  controller.refreshScopeStorageInfo();
+}
+
+void AppControllerStartupTests::unifiedSummaryReusesSingleCacheAcrossMediaModesAndReportsExactOverviewMetrics()
+{
+  resetAppDataDirectoryOrFail();
+  QTemporaryDir scopeDir;
+  QVERIFY(scopeDir.isValid());
+  const QDir scope(scopeDir.path());
+  QString databasePath;
+  QString errorMessage;
+  {
+    DatabaseManager manager;
+    QVERIFY2(manager.initialize(&errorMessage), qPrintable(errorMessage));
+    databasePath = manager.databasePath();
+    QVERIFY2(saveProfileScopesForTest({scopeDir.path()}, &errorMessage), qPrintable(errorMessage));
+  }
+  {
+    const QString connName =
+      QStringLiteral("ov_seed_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+    const auto rmConn = qScopeGuard([&]() { QSqlDatabase::removeDatabase(connName); });
+    QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connName);
+    db.setDatabaseName(databasePath);
+    QVERIFY(db.open());
+    const auto closeDb = qScopeGuard([&]() { db.close(); });
+    QSqlQuery runInsert(db);
+    QVERIFY2(runInsert.exec(QStringLiteral(
+               "INSERT INTO scan_runs(id,started_ms,finished_ms,media_mode,is_partial) VALUES(1,1,2,0,0)")),
+             qPrintable(runInsert.lastError().text()));
+    QSqlQuery ins(db);
+    QVERIFY(ins.prepare(QStringLiteral(
+      "INSERT INTO files(dir_id,leaf_name,hash,size_bytes,media_type,width,height,"
+      "created_ms,modified_ms,accessed_ms,last_seen_run,discovery_session_id) "
+      "VALUES(?,?,?,?,?,?,?,1000,2000,0,1,0)")));
+    const auto insertGroup = [&](const int index, const qint64 sizeBytes,
+                                 const dedup::MediaType mediaType, const int copies,
+                                 const QString& prefix) {
+      const QByteArray digest = QByteArray::fromHex(seededDuplicateGroupHashHex(index).toLatin1());
+      for (int i = 0; i < copies; ++i)
+      {
+        const QString fullPath = scope.filePath(
+          QStringLiteral("%1_%2.%3")
+            .arg(prefix)
+            .arg(i, 2, 10, QLatin1Char('0'))
+            .arg(mediaType == dedup::MediaType::Photo ? QStringLiteral("jpg") : QStringLiteral("mp4")));
+        qint64 dirId = 0;
+        QString leaf;
+        QVERIFY2(dedup::ensureFileDirectoryForPath(db, fullPath, &dirId, &leaf, &errorMessage),
+                 qPrintable(errorMessage));
+        ins.bindValue(0, dirId);
+        ins.bindValue(1, leaf);
+        ins.bindValue(2, digest);
+        ins.bindValue(3, sizeBytes);
+        ins.bindValue(4, static_cast<int>(mediaType));
+        ins.bindValue(5, 1920);
+        ins.bindValue(6, 1080);
+        QVERIFY2(ins.exec(), qPrintable(ins.lastError().text()));
+      }
+    };
+    insertGroup(0, 1000, dedup::MediaType::Photo, 12, QStringLiteral("burst"));   // reclaim 11000
+    insertGroup(1, 2000, dedup::MediaType::Photo, 2, QStringLiteral("photo"));    // reclaim 2000
+    insertGroup(2, 5000, dedup::MediaType::Video, 3, QStringLiteral("video"));    // reclaim 10000
+  }
+
+  const auto recorded = std::make_shared<RecordedGroupsLoads>();
+  AppController controller(nullptr, recordedGroupsLoadServices(recorded));
+  controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+  controller.startApplicationServices();
+  const auto settled = [&controller]() {
+    return !controller.m_duplicateGroupsLoadCompletionPending
+           && !controller.m_pendingDuplicateGroupsLoad.valid;
+  };
+  QTRY_COMPARE_WITH_TIMEOUT(controller.duplicateGroups().size(), 3, 30000);
+  QTRY_VERIFY_WITH_TIMEOUT(settled(), 30000);
+  const QString unifiedPath = controller.m_groupsSummaryPath;
+  QVERIFY(QFileInfo::exists(unifiedPath));
+
+  const QVariantMap metrics = controller.overviewMetrics();
+  QCOMPARE(metrics.value(QStringLiteral("valid")).toBool(), true);
+  QCOMPARE(metrics.value(QStringLiteral("totalGroupCount")).toLongLong(), qint64{3});
+  QCOMPARE(metrics.value(QStringLiteral("totalReclaimableBytes")).toLongLong(), qint64{23000});
+  QCOMPARE(metrics.value(QStringLiteral("photoGroupCount")).toLongLong(), qint64{2});
+  QCOMPARE(metrics.value(QStringLiteral("photoReclaimableBytes")).toLongLong(), qint64{13000});
+  QCOMPARE(metrics.value(QStringLiteral("videoGroupCount")).toLongLong(), qint64{1});
+  QCOMPARE(metrics.value(QStringLiteral("videoReclaimableBytes")).toLongLong(), qint64{10000});
+  QCOMPARE(metrics.value(QStringLiteral("highCopyGroupCount")).toLongLong(), qint64{1});
+  QCOMPARE(metrics.value(QStringLiteral("highCopyReclaimableBytes")).toLongLong(), qint64{11000});
+
+  // Switch Both -> Photos -> Videos -> Both: single cache file reused with cache hit every time.
+  for (const auto& [mode, expectedCount] :
+       {std::pair{dedup::MediaMode::Photos, 2},
+        std::pair{dedup::MediaMode::Videos, 1},
+        std::pair{dedup::MediaMode::Both, 3}})
+  {
+    const qsizetype beforeCount = recorded->timings().size();
+    controller.setMediaMode(static_cast<int>(mode));
+    QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() > beforeCount && settled(), 30000);
+    QCOMPARE(controller.m_groupsSummaryPath, unifiedPath);
+    QCOMPARE(controller.duplicateGroups().size(), expectedCount);
+    QCOMPARE(controller.overviewMetrics(), metrics);
+    QVERIFY(recorded->hits().constLast());
+    const QString switchTimings = recorded->timings().mid(beforeCount).join(QStringLiteral(" | "));
+    QVERIFY2(!switchTimings.contains(QStringLiteral("step1="))
+               && !switchTimings.contains(QStringLiteral("adopt=")),
+             qPrintable(switchTimings));
+  }
+  QCOMPARE(persistedGroupsSummaries().size(), 1);
+}
+
+void AppControllerStartupTests::samplePathSearchEscapesSqlLikeWildcardsLiterally()
+{
+  resetAppDataDirectoryOrFail();
+  QTemporaryDir scopeDir;
+  QVERIFY(scopeDir.isValid());
+  const QDir scope(scopeDir.path());
+  QVERIFY(scope.mkpath(QStringLiteral("sub")));
+  QString databasePath;
+  QString errorMessage;
+  QVERIFY2(
+    seedGroupsSummaryFixture(
+      scopeDir.path(),
+      {{scope.filePath(QStringLiteral("IMG_100%_final.jpg")), scope.filePath(QStringLiteral("z0.jpg"))},
+       {scope.filePath(QStringLiteral("IMG_1000_final.jpg")), scope.filePath(QStringLiteral("z1.jpg"))},
+       // Distractor with "Xfinal" (no underscore) proves '_' is escaped literally, not a wildcard.
+       {scope.filePath(QStringLiteral("IMG_Xfinal.jpg")), scope.filePath(QStringLiteral("z2.jpg"))},
+       {scope.filePath(QStringLiteral("sub/folder_a.jpg")), scope.filePath(QStringLiteral("sub/z3.jpg"))}},
+      &databasePath, &errorMessage),
+    qPrintable(errorMessage));
+
+  const auto recorded = std::make_shared<RecordedGroupsLoads>();
+  AppController controller(nullptr, recordedGroupsLoadServices(recorded));
+  controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+  controller.startApplicationServices();
+  const auto settled = [&controller]() {
+    return !controller.m_duplicateGroupsLoadCompletionPending
+           && !controller.m_pendingDuplicateGroupsLoad.valid;
+  };
+  QTRY_COMPARE_WITH_TIMEOUT(controller.duplicateGroups().size(), 4, 30000);
+  QTRY_VERIFY_WITH_TIMEOUT(settled(), 30000);
+  QCOMPARE(controller.groupSearchQuery(), QString());
+
+  QSignalSpy searchSpy(&controller, &AppController::groupSearchQueryChanged);
+  qsizetype before = recorded->timings().size();
+  controller.setGroupSearchQuery(QStringLiteral("100%"));
+  QCOMPARE(searchSpy.count(), 1);
+  QCOMPARE(controller.groupSearchQuery(), QStringLiteral("100%"));
+  QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() > before && settled(), 30000);
+  QCOMPARE(controller.duplicateGroups().size(), 1);
+  QCOMPARE(controller.matchingDuplicateGroupTotalCount(), qint64{1});
+  QVERIFY(controller.duplicateGroups()
+            .constFirst()
+            .toMap()
+            .value(QStringLiteral("samplePath"))
+            .toString()
+            .contains(QStringLiteral("IMG_100%_final.jpg")));
+
+  // Case-insensitive query with literal '%': "img_100%" matches ONLY IMG_100%_final.jpg.
+  before = recorded->timings().size();
+  controller.setGroupSearchQuery(QStringLiteral("img_100%"));
+  QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() > before && settled(), 30000);
+  QCOMPARE(controller.duplicateGroups().size(), 1);
+  QCOMPARE(controller.matchingDuplicateGroupTotalCount(), qint64{1});
+  QVERIFY(controller.duplicateGroups()
+            .constFirst()
+            .toMap()
+            .value(QStringLiteral("samplePath"))
+            .toString()
+            .contains(QStringLiteral("IMG_100%_final.jpg")));
+
+  // "_final" matches ONLY the two "_final" groups, NOT IMG_Xfinal.jpg or sub/folder_a.jpg.
+  before = recorded->timings().size();
+  controller.setGroupSearchQuery(QStringLiteral("_final"));
+  QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() > before && settled(), 30000);
+  QCOMPARE(controller.duplicateGroups().size(), 2);
+  QCOMPARE(controller.matchingDuplicateGroupTotalCount(), qint64{2});
+  for (const QVariant& entry : controller.duplicateGroups())
+    QVERIFY(entry.toMap().value(QStringLiteral("samplePath")).toString().contains(QStringLiteral("_final")));
+
+  // Case-insensitive "FINAL" matches all 3 *final* groups (including IMG_Xfinal.jpg).
+  before = recorded->timings().size();
+  controller.setGroupSearchQuery(QStringLiteral("FINAL"));
+  QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() > before && settled(), 30000);
+  QCOMPARE(controller.duplicateGroups().size(), 3);
+  QCOMPARE(controller.matchingDuplicateGroupTotalCount(), qint64{3});
+
+  // Queries containing '\' ("\\" and "100\\%") must succeed without SQLite ESCAPE error
+  // and match 0 rows against canonical '/' paths.
+  for (const QString& backslashQuery : {QStringLiteral("\\"), QStringLiteral("100\\%")})
+  {
+    before = recorded->timings().size();
+    controller.setGroupSearchQuery(backslashQuery);
+    QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() > before && settled(), 30000);
+    QCOMPARE(controller.duplicateGroups().size(), 0);
+    QCOMPARE(controller.matchingDuplicateGroupTotalCount(), qint64{0});
+    QCOMPARE(controller.duplicateGroupsLoadPhase(), static_cast<int>(AppController::DuplicateGroupsLoadPhase::Idle));
+  }
+
+  before = recorded->timings().size();
+  controller.setGroupSearchQuery(QString());
+  QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() > before && settled(), 30000);
+  QCOMPARE(controller.duplicateGroups().size(), 4);
+  QCOMPARE(controller.matchingDuplicateGroupTotalCount(), qint64{4});
+}
+
+void AppControllerStartupTests::groupSearchQueryClampsOversizedInputBelowIpcLimit()
+{
+  resetAppDataDirectoryOrFail();
+  QTemporaryDir scopeDir;
+  QVERIFY(scopeDir.isValid());
+  const QDir scope(scopeDir.path());
+  QString databasePath;
+  QString errorMessage;
+  QVERIFY2(
+    seedGroupsSummaryFixture(
+      scopeDir.path(),
+      {{scope.filePath(QStringLiteral("a0.jpg")), scope.filePath(QStringLiteral("b0.jpg"))},
+       {scope.filePath(QStringLiteral("a1.jpg")), scope.filePath(QStringLiteral("b1.jpg"))}},
+      &databasePath, &errorMessage),
+    qPrintable(errorMessage));
+
+  const auto recorded = std::make_shared<RecordedGroupsLoads>();
+  AppController controller(nullptr, recordedGroupsLoadServices(recorded));
+  controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+  controller.startApplicationServices();
+  const auto settled = [&controller]() {
+    return !controller.m_duplicateGroupsLoadCompletionPending
+           && !controller.m_pendingDuplicateGroupsLoad.valid;
+  };
+  QTRY_COMPARE_WITH_TIMEOUT(controller.duplicateGroups().size(), 2, 30000);
+  QTRY_VERIFY_WITH_TIMEOUT(settled(), 30000);
+
+  // Exceeding the helper IPC limit (32 KiB) must be clamped before dispatch so the helper query succeeds.
+  const QString oversized = QStringLiteral("  ") + QString(40000, QLatin1Char('x')) + QStringLiteral("  ");
+  qsizetype before = recorded->timings().size();
+  controller.setGroupSearchQuery(oversized);
+  QCOMPARE(controller.groupSearchQuery().size(), qsizetype{1024});
+  QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() > before && settled(), 30000);
+  QCOMPARE(controller.duplicateGroupsLoadPhase(),
+           static_cast<int>(AppController::DuplicateGroupsLoadPhase::Idle));
+  QCOMPARE(controller.duplicateGroups().size(), 0);
+  QCOMPARE(controller.matchingDuplicateGroupTotalCount(), qint64{0});
+
+  before = recorded->timings().size();
+  controller.setGroupSearchQuery(QString());
+  QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() > before && settled(), 30000);
+  QCOMPARE(controller.duplicateGroups().size(), 2);
+}
+
+void AppControllerStartupTests::directQueryFallbackAndNonRetainingScanClearResetStaleOverviewMetrics()
+{
+  resetAppDataDirectoryOrFail();
+  QTemporaryDir scopeDir;
+  QVERIFY(scopeDir.isValid());
+  const QDir scope(scopeDir.path());
+  QString databasePath;
+  QString errorMessage;
+  QVERIFY2(
+    seedGroupsSummaryFixture(
+      scopeDir.path(),
+      {{scope.filePath(QStringLiteral("a0.jpg")), scope.filePath(QStringLiteral("b0.jpg"))},
+       {scope.filePath(QStringLiteral("a1.jpg")), scope.filePath(QStringLiteral("b1.jpg"))}},
+      &databasePath, &errorMessage),
+    qPrintable(errorMessage));
+
+  const auto forceDirectFallback = std::make_shared<std::atomic_bool>(false);
+  const auto recorded = std::make_shared<RecordedGroupsLoads>();
+  AppController::ServiceOverrides services = recordedGroupsLoadServices(recorded);
+  auto innerResolver = std::move(services.duplicateGroupsResolver);
+  services.duplicateGroupsResolver =
+    [innerResolver = std::move(innerResolver), forceDirectFallback](
+      const DuplicateQueryService::GroupsRequest& request) {
+      DuplicateQueryService::GroupsRequest forwarded = request;
+      if (forceDirectFallback->load(std::memory_order_acquire))
+      {
+        forwarded.groupsSummaryPath.clear();
+      }
+      return innerResolver(forwarded);
+    };
+
+  AppController controller(nullptr, std::move(services));
+  controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+  controller.startApplicationServices();
+  const auto settled = [&controller]() {
+    return !controller.m_duplicateGroupsLoadCompletionPending
+           && !controller.m_pendingDuplicateGroupsLoad.valid;
+  };
+  QTRY_COMPARE_WITH_TIMEOUT(controller.duplicateGroups().size(), 2, 30000);
+  QTRY_VERIFY_WITH_TIMEOUT(settled(), 30000);
+  QCOMPARE(controller.overviewMetrics().value(QStringLiteral("valid")).toBool(), true);
+  QCOMPARE(controller.overviewMetrics().value(QStringLiteral("totalGroupCount")).toLongLong(), qint64{2});
+
+  // 1. A non-progressive authoritative load that falls back to directQuery() (overviewMetrics.valid == false)
+  // must clear stale overviewMetrics instead of leaving previous numbers marked valid.
+  QSignalSpy overviewSpy(&controller, &AppController::overviewMetricsChanged);
+  forceDirectFallback->store(true, std::memory_order_release);
+  qsizetype before = recorded->timings().size();
+  controller.refreshGroupsFromDatabase(true);
+  QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() > before && settled(), 30000);
+  QCOMPARE(controller.duplicateGroups().size(), 2);
+  QCOMPARE(controller.overviewMetrics().value(QStringLiteral("valid")).toBool(), false);
+  QCOMPARE(controller.overviewMetrics().value(QStringLiteral("totalGroupCount")).toLongLong(), qint64{0});
+  QVERIFY(overviewSpy.count() >= 1);
+
+  // 2. Restoring summary load repopulates valid overviewMetrics, and a non-retaining
+  // scan start reset (provenance == None -> clearContainer(m_duplicateGroupData, true))
+  // immediately clears stale overviewMetrics.
+  forceDirectFallback->store(false, std::memory_order_release);
+  before = recorded->timings().size();
+  controller.refreshGroupsFromDatabase(true);
+  QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() > before && settled(), 30000);
+  QCOMPARE(controller.overviewMetrics().value(QStringLiteral("valid")).toBool(), true);
+  QCOMPARE(controller.overviewMetrics().value(QStringLiteral("totalGroupCount")).toLongLong(), qint64{2});
+
+  // Clear provenance so startScan() takes the !retainCommittedGroups path and clears m_duplicateGroupData.
+  controller.m_duplicateGroupProvenance = AppController::DuplicateGroupProvenance::None;
+  QVector<bool> observedValidOnScanStart;
+  const QMetaObject::Connection validConn = QObject::connect(
+    &controller, &AppController::overviewMetricsChanged, &controller,
+    [&controller, &observedValidOnScanStart]() {
+      observedValidOnScanStart.push_back(
+        controller.overviewMetrics().value(QStringLiteral("valid")).toBool());
+    });
+  const auto disconnectValidConn = qScopeGuard([&]() { QObject::disconnect(validConn); });
+  QSignalSpy scanningSpy(&controller, &AppController::scanningChanged);
+  controller.startScan();
+  QTRY_VERIFY_WITH_TIMEOUT(controller.scanning() || scanningSpy.count() > 0, 10000);
+  QVERIFY2(!controller.statusMessage().startsWith(QStringLiteral("Couldn't start the scan")),
+           qPrintable(controller.statusMessage()));
+  QVERIFY2(observedValidOnScanStart.contains(false),
+           "Non-retaining scan start clear must reset overviewMetrics.valid to false.");
+  // Wait for the tiny scan on the empty/temp directory to finish cleanly before teardown.
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.scanning() && !controller.m_scanFinishing && settled(), 30000);
 }
 
 int main(int argc, char** argv)
