@@ -1880,7 +1880,9 @@ bool StagedRunCleanupPump::startPartial(
 void StagedRunCleanupPump::resumeExistingStagedRuns(
   const std::shared_ptr<DbWriteCoordinator>& coordinator,
   const qint64 maximumRunId,
-  const int batchSize){
+  const int batchSize,
+  std::function<void()> beforeBatchForTesting,
+  std::function<void(std::function<void()>)> scheduleGateForTesting){
   if (!coordinator || maximumRunId <= 0)
   {
     return;
@@ -1897,7 +1899,10 @@ void StagedRunCleanupPump::resumeExistingStagedRuns(
     0,
     {},
     {},
-    {}));
+    std::move(beforeBatchForTesting),
+    {},
+    false,
+    std::move(scheduleGateForTesting)));
   static_cast<void>(pump->schedule());
 }
 
@@ -1916,7 +1921,8 @@ StagedRunCleanupPump::StagedRunCleanupPump(
   std::function<void()> beforeBatchForTesting,
   std::function<ScanUniqueCheckedSnapshot(
     const dedup::CandidateMembershipCheckDelta&)> afterMembershipCommitted,
-  const bool deferSessionLeaseReturn): m_continuationPort(std::move(continuationPort))
+  const bool deferSessionLeaseReturn,
+  std::function<void(std::function<void()>)> scheduleGateForTesting): m_continuationPort(std::move(continuationPort))
   , m_runId(runId)
   , m_maximumRunId(maximumRunId)
   , m_batchSize(qMax(1, batchSize))
@@ -1928,6 +1934,7 @@ StagedRunCleanupPump::StagedRunCleanupPump(
   , m_acceptedIds(std::move(acceptedIds))
   , m_rejectedIds(std::move(rejectedIds))
   , m_beforeBatchForTesting(std::move(beforeBatchForTesting))
+  , m_scheduleGateForTesting(std::move(scheduleGateForTesting))
   , m_afterMembershipCommitted(std::move(afterMembershipCommitted))
   , m_deferSessionLeaseReturn(deferSessionLeaseReturn)
 {}
@@ -1965,26 +1972,47 @@ bool StagedRunCleanupPump::schedule(){
     return false;
   }
   const std::shared_ptr<StagedRunCleanupPump> self = shared_from_this();
-  if (!m_continuationPort.submit([self](QSqlDatabase& database) { self->runBatch(database); }))
+  auto submitBatch = [self]() {
+    if (self->m_stopToken.stop_requested())
+    {
+      if (self->m_mode == Mode::PersistPartial)
+      {
+        self->completePartial(
+          PartialScanPersistenceResult{
+            self->m_persistedRows,
+            QStringLiteral("Database shutdown interrupted partial scan persistence.")});
+      }
+      return false;
+    }
+    if (!self->m_continuationPort.submit([self](QSqlDatabase& database) { self->runBatch(database); }))
+    {
+      if (self->m_mode == Mode::PersistPartial)
+      {
+        self->completePartial(
+          PartialScanPersistenceResult{
+            self->m_persistedRows,
+            QStringLiteral("Database writer could not continue partial scan persistence.")});
+      }
+      else
+      {
+        qCWarning(dedup::diagnostics::scan).noquote()
+          << QStringLiteral(
+               "Database writer refused a staged-run cleanup batch (run %1); the remaining "
+               "staged rows are handled at the next scan start.")
+               .arg(self->m_runId);
+      }
+      return false;
+    }
+    return true;
+  };
+  if (m_scheduleGateForTesting)
   {
-    if (m_mode == Mode::PersistPartial)
-    {
-      completePartial(
-        PartialScanPersistenceResult{
-          m_persistedRows,
-          QStringLiteral("Database writer could not continue partial scan persistence.")});
-    }
-    else
-    {
-      qCWarning(dedup::diagnostics::scan).noquote()
-        << QStringLiteral(
-             "Database writer refused a staged-run cleanup batch (run %1); the remaining "
-             "staged rows are handled at the next scan start.")
-             .arg(m_runId);
-    }
-    return false;
+    m_scheduleGateForTesting([submitBatch = std::move(submitBatch)]() mutable {
+      static_cast<void>(submitBatch());
+    });
+    return true;
   }
-  return true;
+  return submitBatch();
 }
 
 void StagedRunCleanupPump::runBootstrap(QSqlDatabase& database){

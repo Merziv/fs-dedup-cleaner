@@ -56,6 +56,8 @@ class AppController : public QObject
   Q_PROPERTY(
     QStringList enabledExcludedScopes READ enabledExcludedScopes NOTIFY
       enabledExcludedScopesChanged)
+  Q_PROPERTY(
+    QStringList quarantinedScopes READ quarantinedScopes NOTIFY quarantinedScopesChanged)
   Q_PROPERTY(bool scanning READ scanning NOTIFY scanningChanged)
   Q_PROPERTY(bool databaseInitializing READ databaseInitializing NOTIFY databaseInitializingChanged)
   Q_PROPERTY(bool closeGuardRequired READ closeGuardRequired NOTIFY shutdownStateChanged)
@@ -862,6 +864,7 @@ public:
   QStringList excludedScopes() const;
   QStringList enabledScopes() const;
   QStringList enabledExcludedScopes() const;
+  QStringList quarantinedScopes() const;
   bool scanning() const;
   bool databaseInitializing() const;
   bool closeGuardRequired() const;
@@ -1287,6 +1290,7 @@ signals:
   void excludedScopesChanged();
   void enabledScopesChanged();
   void enabledExcludedScopesChanged();
+  void quarantinedScopesChanged();
   void scanningChanged();
   void databaseInitializingChanged();
   void scanStateChanged();
@@ -1389,6 +1393,7 @@ private:
     QStringList enabledExcludedScopes;
     QVector<DatabaseManager::ScopeLocatorExclusion> scopeLocatorExclusions;
     QStringList quarantinedScopeMessages;
+    QStringList quarantinedScopes;
     QString trashRecoveryWarning;
     qint64 unresolvedTrashHistoryCount = 0;
     QString partialScanRecoveryWarning;
@@ -2235,6 +2240,8 @@ private:
   std::function<void()> m_forceProcessTerminationForTesting;
   // Replaces the shell open call of openFile/openContainingFolder; runs on their worker thread.
   std::function<void(const QString& absolutePath)> m_shellOpenForTesting;
+  // Overrides startup excluded-work repair batch size for deterministic multi-batch tests.
+  int m_startupExcludedWorkRepairBatchSizeForTesting = 0;
   DatabaseManager m_database;
   std::shared_ptr<DbWriteCoordinator> m_dbWriteCoordinator;
   std::shared_ptr<dedup::ResourceGovernor> m_resourceGovernor;
@@ -2610,6 +2617,7 @@ private:
   qint64 m_unresolvedTrashHistoryCount = 0;
   bool m_durableScanRecoveryHealthy = true;
   bool m_scopeAuthorizationHealthy = true;
+  QStringList m_quarantinedScopes;
   bool m_trashRecoveryInProgress = false;
   bool m_trashHistoryAcknowledgementInProgress = false;
   bool m_trashMoveCancellationRequested = false;

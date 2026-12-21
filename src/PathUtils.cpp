@@ -453,20 +453,38 @@ ScopeLikeFilter buildScopeLikeFilter(const QStringList& scopes, QStringView colu
 
   for (const QString& scopePath : scopes)
   {
-    const QString normalized = normalizeScopePrefixForCompare(scopePath);
-    if (normalized.isEmpty())
+#ifdef Q_OS_WIN
+    const auto locator = parseWindowsAbsoluteLocator(scopePath);
+    if (!locator)
     {
       continue;
     }
 
-#ifdef Q_OS_WIN
-    // Bare path LIKE equals LOWER(path) LIKE only because LIKE folds ASCII case
-    // itself: never enable PRAGMA case_sensitive_like on these connections.
-    const QString slashPattern = escapeSqlLikePattern(normalized) + QLatin1Char('%');
+    // Lowercase ASCII only for the LIKE prefixes: bare path LIKE equals
+    // LOWER(path) LIKE because SQLite LIKE folds ASCII case itself (never
+    // enable PRAGMA case_sensitive_like on these connections). Avoiding
+    // QString::toLower() here keeps U+212A (Kelvin sign) and U+0130 (dotted
+    // capital I) intact instead of folding them to ASCII "k" / "i\u0307",
+    // which would miss the real NTFS folder and cross-match ASCII siblings.
+    QString asciiLowerPrefix = locator->lexical();
+    for (QChar& character : asciiLowerPrefix)
+    {
+      const ushort unit = character.unicode();
+      if (unit >= u'A' && unit <= u'Z')
+      {
+        character = QChar(static_cast<ushort>(unit + (u'a' - u'A')));
+      }
+    }
+    if (!asciiLowerPrefix.endsWith(QLatin1Char('/')))
+    {
+      asciiLowerPrefix += QLatin1Char('/');
+    }
+
+    const QString slashPattern = escapeSqlLikePattern(asciiLowerPrefix) + QLatin1Char('%');
     terms.push_back(QStringLiteral("%1 LIKE ? ESCAPE '\\'").arg(column));
     filter.values.push_back(slashPattern);
 
-    QString backslashPrefix = normalized;
+    QString backslashPrefix = asciiLowerPrefix;
     backslashPrefix.replace(QLatin1Char('/'), QLatin1Char('\\'));
     const QString backslashPattern = escapeSqlLikePattern(backslashPrefix) + QLatin1Char('%');
     if (backslashPattern != slashPattern)
@@ -476,90 +494,95 @@ ScopeLikeFilter buildScopeLikeFilter(const QStringList& scopes, QStringView colu
     }
 
     // SQLite LOWER(), LIKE and GLOB fold ASCII only (Qt's SQLite has no ICU), so
-    // the Qt-lowered prefix never matches a stored non-ASCII capital. A scope
-    // with a cased non-ASCII letter also gets one GLOB term on the ASCII-lowered
-    // path where each such letter is a class of its case forms. Included and
-    // excluded scopes are built here alike, so both sides are case-blind on the
-    // same letters and a wider included term always meets an equally wide
-    // exclusion. An ASCII scope gets no extra term.
-    // shortcut: a class holds the non-ASCII simple case forms and every code
-    // point up to U+1FFFF with the same simple folding; a letter whose only
-    // partner is ASCII (Kelvin sign, long s, dotted I) gets no class, and
-    // multi-letter foldings (sharp s and ss) still do not match; upgrade when
-    // every connection folds non-ASCII case or rows carry a case-folded key.
-    if (const auto locator = parseWindowsAbsoluteLocator(scopePath))
+    // the ASCII-lowered LIKE prefix matches only the configured case of any
+    // non-ASCII letter. A scope with a cased non-ASCII letter also gets one GLOB
+    // term on the ASCII-lowered path where each such letter is a class of its
+    // non-ASCII simple case forms (Unicode defines no cased letters above
+    // U+1FFFF). Letters whose only Unicode partner is ASCII (U+212A Kelvin sign,
+    // U+017F long s, U+0130 dotted I) keep their literal code point in LIKE and
+    // get no ASCII partner in GLOB because NTFS ($UpCase) treats them as
+    // distinct names from k/s/i; multi-letter foldings (U+00DF sharp s vs "ss")
+    // are likewise distinct on NTFS and cannot be expressed in a single-character
+    // GLOB class (U+00DF and U+1E9E already share a class). Included and excluded
+    // scopes are built here alike, so both sides are case-blind on the same
+    // letters and a wider included term always meets an equally wide exclusion.
+    // An ASCII scope gets no extra term.
+    const QString separatorClass = QStringLiteral("[/\\]");
+    QString globPattern;
+    bool hasNonAsciiCase = false;
+    for (const uint unit : locator->lexical().toUcs4())
     {
-      const QString separatorClass = QStringLiteral("[/\\]");
-      QString globPattern;
-      bool hasNonAsciiCase = false;
-      for (const uint unit : locator->lexical().toUcs4())
+      const char32_t codePoint = static_cast<char32_t>(unit);
+      if (codePoint == U'/' || codePoint == U'\\')
       {
-        const char32_t codePoint = static_cast<char32_t>(unit);
-        if (codePoint == U'/' || codePoint == U'\\')
+        globPattern += separatorClass;
+      }
+      else if (codePoint == U'*' || codePoint == U'?' || codePoint == U'[')
+      {
+        // GLOB has no ESCAPE clause; a one-letter class is a literal.
+        globPattern += QLatin1Char('[');
+        globPattern += QChar(static_cast<char16_t>(codePoint));
+        globPattern += QLatin1Char(']');
+      }
+      else if (codePoint < char32_t{0x80})
+      {
+        globPattern += QChar(static_cast<char16_t>(codePoint)).toLower();
+      }
+      else
+      {
+        const char32_t folded = QChar::toCaseFolded(codePoint);
+        QList<char32_t> forms{codePoint};
+        for (const char32_t form :
+             {QChar::toLower(codePoint), QChar::toUpper(codePoint),
+              QChar::toTitleCase(codePoint), folded})
         {
-          globPattern += separatorClass;
+          // NTFS never pairs a non-ASCII letter with an ASCII one (dotted I and i,
+          // Kelvin sign and k, long s and s are different names), so no ASCII form
+          // joins a class.
+          if (form >= char32_t{0x80} && !forms.contains(form))
+          {
+            forms.push_back(form);
+          }
         }
-        else if (codePoint == U'*' || codePoint == U'?' || codePoint == U'[')
+        for (const char32_t member : caseFoldMembers().values(folded))
         {
-          // GLOB has no ESCAPE clause; a one-letter class is a literal.
+          if (!forms.contains(member))
+          {
+            forms.push_back(member);
+          }
+        }
+        const bool cased = forms.size() > 1;
+        hasNonAsciiCase = hasNonAsciiCase || cased;
+        if (cased)
+        {
           globPattern += QLatin1Char('[');
-          globPattern += QChar(static_cast<char16_t>(codePoint));
+        }
+        for (const char32_t form : std::as_const(forms))
+        {
+          globPattern += QString::fromUcs4(&form, 1);
+        }
+        if (cased)
+        {
           globPattern += QLatin1Char(']');
         }
-        else if (codePoint < char32_t{0x80})
-        {
-          globPattern += QChar(static_cast<char16_t>(codePoint)).toLower();
-        }
-        else
-        {
-          const char32_t folded = QChar::toCaseFolded(codePoint);
-          QList<char32_t> forms{codePoint};
-          for (const char32_t form :
-               {QChar::toLower(codePoint), QChar::toUpper(codePoint),
-                QChar::toTitleCase(codePoint), folded})
-          {
-            // NTFS never pairs a non-ASCII letter with an ASCII one (dotted I and i,
-            // Kelvin sign and k are different names), so no ASCII form joins a class.
-            if (form >= char32_t{0x80} && !forms.contains(form))
-            {
-              forms.push_back(form);
-            }
-          }
-          for (const char32_t member : caseFoldMembers().values(folded))
-          {
-            if (!forms.contains(member))
-            {
-              forms.push_back(member);
-            }
-          }
-          const bool cased = forms.size() > 1;
-          hasNonAsciiCase = hasNonAsciiCase || cased;
-          if (cased)
-          {
-            globPattern += QLatin1Char('[');
-          }
-          for (const char32_t form : std::as_const(forms))
-          {
-            globPattern += QString::fromUcs4(&form, 1);
-          }
-          if (cased)
-          {
-            globPattern += QLatin1Char(']');
-          }
-        }
-      }
-      if (hasNonAsciiCase)
-      {
-        if (!globPattern.endsWith(separatorClass))
-        {
-          globPattern += separatorClass;
-        }
-        globPattern += QLatin1Char('*');
-        terms.push_back(QStringLiteral("LOWER(%1) GLOB ?").arg(column));
-        filter.values.push_back(globPattern);
       }
     }
+    if (hasNonAsciiCase)
+    {
+      if (!globPattern.endsWith(separatorClass))
+      {
+        globPattern += separatorClass;
+      }
+      globPattern += QLatin1Char('*');
+      terms.push_back(QStringLiteral("LOWER(%1) GLOB ?").arg(column));
+      filter.values.push_back(globPattern);
+    }
 #else
+    const QString normalized = normalizeScopePrefixForCompare(scopePath);
+    if (normalized.isEmpty())
+    {
+      continue;
+    }
     const QString upperBound = prefixRangeUpperBound(normalized);
     if (upperBound.isEmpty())
     {

@@ -10,6 +10,8 @@
 #include "NativeDirectoryWalker.h"
 #include "PathUtils.h"
 #include "QtPluginPolicy.h"
+#include "ScanSlotRunner.h"
+#include "ScanStagedMerge.h"
 #include "ScanTypes.h"
 #include "ScanWorker.h"
 #include "TrashJournal.h"
@@ -70,6 +72,7 @@
 #include <cstring>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 
@@ -2426,6 +2429,7 @@ private slots:
   void binaryPathIdentityPreservesCaseWhileV5ComparisonRemainsCompatible();
   void pathContainsRequiresDirectoryBoundary();
   void scopeLikeFilterEscapesWildcardsAndSkipsEmptyScopes();
+  void scopeLikeFilterMatchesAsciiPartneredNonAsciiPathsWithoutCrossMatchingAsciiSiblings();
   void escapedLikePatternsTreatWildcardsAsLiteralPathCharacters();
   void scopeAndIntrinsicSqlMatchLowerPathReference();
   void databaseSchemaRecoversValidRowsFromIncompleteRuns();
@@ -3174,14 +3178,18 @@ void CoreLogicTests::scopeLikeFilterEscapesWildcardsAndSkipsEmptyScopes()
     dedup::buildScopeLikeFilter({QStringLiteral("C:/Scope/") + QChar(0x03A3)});
   QCOMPARE(sigmaFilter.values.size(), 3);
   QVERIFY(sigmaFilter.values.at(2).contains(QChar(0x03C2)));
-  // Pin: dotted capital I (U+0130) and the Kelvin sign (U+212A) pair only with
-  // ASCII letters, which NTFS treats as other names: no GLOB term, so a sibling
-  // folder spelled with i or k is never matched.
-  for (const char16_t letter : {char16_t{0x0130}, char16_t{0x212A}})
+  // Pin: dotted capital I (U+0130), long s (U+017F), and the Kelvin sign
+  // (U+212A) pair only with ASCII letters, which NTFS treats as other names:
+  // LIKE keeps their exact code point and emits no GLOB term, so the folder
+  // itself matches while sibling folders spelled with i/s/k do not.
+  for (const char16_t letter : {char16_t{0x0130}, char16_t{0x017F}, char16_t{0x212A}})
   {
     const dedup::ScopeLikeFilter asciiPartnerFilter =
       dedup::buildScopeLikeFilter({QStringLiteral("C:/Scope/") + QChar(letter)});
     QCOMPARE(asciiPartnerFilter.values.size(), 2);
+    QCOMPARE(
+      asciiPartnerFilter.values.at(0),
+      QStringLiteral("c:/scope/") + QChar(letter) + QStringLiteral("/%"));
   }
   QVERIFY(sigmaFilter.values.at(2).contains(QChar(0x03C3)));
 #else
@@ -3189,6 +3197,107 @@ void CoreLogicTests::scopeLikeFilterEscapesWildcardsAndSkipsEmptyScopes()
   QVERIFY(filter.values.contains(QStringLiteral("c:/photos_%2026/")));
   QVERIFY(filter.values.contains(QStringLiteral("c:/photos_%20260")));
   QCOMPARE(filter.values.size(), 2);
+#endif
+}
+
+void CoreLogicTests::
+  scopeLikeFilterMatchesAsciiPartneredNonAsciiPathsWithoutCrossMatchingAsciiSiblings()
+{
+#ifdef Q_OS_WIN
+  const QString connectionName = QStringLiteral("scope_like_ascii_partner_%1")
+                                   .arg(QUuid::createUuid().toString(QUuid::Id128));
+  QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+  db.setDatabaseName(QStringLiteral(":memory:"));
+  QVERIFY(db.open());
+
+  {
+    QSqlQuery create(db);
+    QVERIFY(create.exec(QStringLiteral("CREATE TABLE files(path TEXT NOT NULL)")));
+
+    const QString kelvin(QChar(0x212A));
+    const QString dottedI(QChar(0x0130));
+    const QString longS(QChar(0x017F));
+    const QString sharpS(QChar(0x00DF));
+    const QString capitalSharpS(QChar(0x1E9E));
+    const QStringList rows{
+      QStringLiteral("C:/Scope/") + kelvin + QStringLiteral("/a.jpg"),
+      QStringLiteral("c:\\scope\\") + kelvin + QStringLiteral("\\b.jpg"),
+      QStringLiteral("C:/Scope/k/a.jpg"),
+      QStringLiteral("C:/Scope/K/b.jpg"),
+      QStringLiteral("C:/Scope/") + dottedI + QStringLiteral("/a.jpg"),
+      QStringLiteral("C:/Scope/i/a.jpg"),
+      QStringLiteral("C:/Scope/i") + QChar(0x0307) + QStringLiteral("/a.jpg"),
+      QStringLiteral("C:/Scope/") + longS + QStringLiteral("/a.jpg"),
+      QStringLiteral("C:/Scope/s/a.jpg"),
+      QStringLiteral("C:/Scope/S/b.jpg"),
+      QStringLiteral("C:/Scope/Stra") + sharpS + QStringLiteral("e/a.jpg"),
+      QStringLiteral("C:/Scope/STRA") + capitalSharpS + QStringLiteral("E/b.jpg"),
+      QStringLiteral("C:/Scope/Strasse/c.jpg"),
+    };
+    QSqlQuery insert(db);
+    QVERIFY(insert.prepare(QStringLiteral("INSERT INTO files(path) VALUES(?)")));
+    for (const QString& row : rows)
+    {
+      insert.bindValue(0, row);
+      QVERIFY(insert.exec());
+      insert.finish();
+    }
+
+    const auto matchedPaths = [&](const QString& scopePath) {
+      const dedup::ScopeLikeFilter filter = dedup::buildScopeLikeFilter({scopePath});
+      QStringList result;
+      if (filter.clause.isEmpty())
+      {
+        return result;
+      }
+      QSqlQuery query(db);
+      if (!query.prepare(
+            QStringLiteral("SELECT path FROM files WHERE ") + filter.clause
+            + QStringLiteral(" ORDER BY rowid")))
+      {
+        return result;
+      }
+      for (qsizetype index = 0; index < filter.values.size(); ++index)
+      {
+        query.bindValue(static_cast<int>(index), filter.values.at(index));
+      }
+      if (!query.exec())
+      {
+        return result;
+      }
+      while (query.next())
+      {
+        result.push_back(query.value(0).toString());
+      }
+      return result;
+    };
+
+    const QStringList expectedKelvin{
+      QStringLiteral("C:/Scope/") + kelvin + QStringLiteral("/a.jpg"),
+      QStringLiteral("c:\\scope\\") + kelvin + QStringLiteral("\\b.jpg")};
+    QCOMPARE(matchedPaths(QStringLiteral("C:/Scope/") + kelvin), expectedKelvin);
+
+    const QStringList expectedDottedI{
+      QStringLiteral("C:/Scope/") + dottedI + QStringLiteral("/a.jpg")};
+    QCOMPARE(matchedPaths(QStringLiteral("C:/Scope/") + dottedI), expectedDottedI);
+
+    const QStringList expectedLongS{
+      QStringLiteral("C:/Scope/") + longS + QStringLiteral("/a.jpg")};
+    QCOMPARE(matchedPaths(QStringLiteral("C:/Scope/") + longS), expectedLongS);
+
+    const QStringList expectedSharpS{
+      QStringLiteral("C:/Scope/Stra") + sharpS + QStringLiteral("e/a.jpg"),
+      QStringLiteral("C:/Scope/STRA") + capitalSharpS + QStringLiteral("E/b.jpg")};
+    QCOMPARE(
+      matchedPaths(QStringLiteral("C:/Scope/Stra") + sharpS + QStringLiteral("e")),
+      expectedSharpS);
+  }
+
+  db.close();
+  db = QSqlDatabase();
+  QSqlDatabase::removeDatabase(connectionName);
+#else
+  QSKIP("Windows NTFS LIKE/GLOB non-ASCII matching is Windows-only.");
 #endif
 }
 
@@ -11091,8 +11200,13 @@ void CoreLogicTests::interruptedPartialRecoveryKeepsRowUnderNonAsciiCapitalExclu
   const QString keptA = QStringLiteral("C:/Scope/Keep/a.jpg");
   const QString keptB = QStringLiteral("C:/Scope/Keep/b.jpg");
   const QString excludedCopy = excluded + QStringLiteral("/c.jpg");
+  const QByteArray scopeKey = testBinaryPathKey(scope);
+  QVERIFY(!scopeKey.isEmpty());
+  const QByteArray excludedKey = testBinaryPathKey(excluded);
+  QVERIFY(!excludedKey.isEmpty());
   const QByteArray excludedCopyKey = testBinaryPathKey(excludedCopy);
   QVERIFY(!excludedCopyKey.isEmpty());
+  const QByteArray volumeKey(8, '\x31');
   const QByteArray hash = testSha256Digest(QStringView(QString(64, QLatin1Char('a'))));
   constexpr qint64 kVolumeSerial = 71;
 
@@ -11104,15 +11218,30 @@ void CoreLogicTests::interruptedPartialRecoveryKeepsRowUnderNonAsciiCapitalExclu
   QString schemaError;
   QVERIFY2(dedup::ensureDatabaseSchema(database, &schemaError), qPrintable(schemaError));
 
-  // The session an exclusion-only reconcile keeps: unfinished, partial coverage.
-  QSqlQuery session(database);
-  QVERIFY(session.prepare(QStringLiteral(
-    "INSERT INTO scan_discovery_sessions("
-    "configuration_digest,generation,state,coverage_state,media_mode,created_ms,updated_ms) "
-    "VALUES(?,1,4,0,0,1,2)")));
-  session.addBindValue(QByteArray(32, '\x44'));
-  QVERIFY2(session.exec(), qPrintable(session.lastError().text()));
-  const qint64 keptSessionId = session.lastInsertId().toLongLong();
+  // Unfinished non-journal baseline session with partial coverage that an
+  // exclusion-only reconcile keeps in place.
+  dedup::DiscoverySessionSeed initial;
+  initial.configurationDigest = QByteArray(32, '\x44');
+  initial.generation = 1;
+  initial.mediaMode = dedup::MediaMode::Both;
+  initial.authorizationEpoch = 1;
+  initial.scopes = {dedup::DiscoveryScopeSeed{
+    .scopeKind = 0,
+    .ordinal = 0,
+    .locator = scope,
+    .pathKey = scopeKey,
+    .rootVolumeSerial = volumeKey,
+    .rootFileId = QByteArray(16, '\x41'),
+    .volumeKey = volumeKey}};
+  initial.volumes = {dedup::DiscoveryVolumeSeed{
+    .volumeKey = volumeKey,
+    .volumeSerial = volumeKey,
+    .journalSupported = false}};
+  QString durableError;
+  const auto created =
+    dedup::DurableScanState::createBaselineSession(database, initial, &durableError);
+  QVERIFY2(created.has_value(), qPrintable(durableError));
+  const qint64 keptSessionId = created->id;
   QVERIFY(keptSessionId > 0);
 
   QSqlQuery run(database);
@@ -11162,25 +11291,156 @@ void CoreLogicTests::interruptedPartialRecoveryKeepsRowUnderNonAsciiCapitalExclu
   };
   QVERIFY(insertCopy(QStringLiteral("files"), keptA, '\x61', completedRunId));
   QVERIFY(insertCopy(QStringLiteral("files"), keptB, '\x62', completedRunId));
-  // The excluded folder has no cached row left: this is the state right after
-  // the exclusion was added and its cached rows were pruned by key.
+  // Seed both a previously cached row (which the real reconcile prunes) and an
+  // interrupted staged row (which the held staged-run pump merges back after
+  // reconcile commits).
+  QVERIFY(insertCopy(QStringLiteral("files"), excludedCopy, '\x64', completedRunId));
   QVERIFY(insertCopy(QStringLiteral("scan_stage_files"), excludedCopy, '\x63', partialRunId));
 
-  session = QSqlQuery();
   run = QSqlQuery();
   database.close();
   database = QSqlDatabase();
   QSqlDatabase::removeDatabase(connectionName);
 
-  // shortcut: the pump's schedule and the reconcile prune are simulated by the
-  // fixture order (only the merge itself is the production code), upgrade when
-  // a test hook can hold the staged-run pump until the reconcile has committed.
+  // Schedule the real staged-run pump first and hold its submission until the
+  // real exclusion-only reconcile commits on the same DbWriteCoordinator.
+  struct PumpGate final
+  {
+    std::mutex mutex;
+    bool released = false;
+    std::vector<std::function<void()>> held;
+    std::atomic_int interceptedSchedules{0};
+
+    void gate(std::function<void()> resume)
+    {
+      std::function<void()> immediate;
+      {
+        std::scoped_lock lock(mutex);
+        if (!released)
+        {
+          interceptedSchedules.fetch_add(1, std::memory_order_acq_rel);
+          held.push_back(std::move(resume));
+          return;
+        }
+        immediate = std::move(resume);
+      }
+      if (immediate)
+      {
+        immediate();
+      }
+    }
+
+    void release()
+    {
+      std::vector<std::function<void()>> pending;
+      {
+        std::scoped_lock lock(mutex);
+        released = true;
+        pending.swap(held);
+      }
+      for (auto& resume : pending)
+      {
+        if (resume)
+        {
+          resume();
+        }
+      }
+    }
+
+    void discard()
+    {
+      std::scoped_lock lock(mutex);
+      released = true;
+      held.clear();
+    }
+  };
+
   auto coordinator = std::make_shared<DbWriteCoordinator>(databasePath);
   QVERIFY2(coordinator->ready(), qPrintable(coordinator->initializationError()));
-  const PartialScanPersistenceResult recovery =
-    ScanWorker::recoverInterruptedPartialResults(coordinator, {});
-  QVERIFY2(recovery.errorMessage.isEmpty(), qPrintable(recovery.errorMessage));
-  QCOMPARE(recovery.persistedRows, qint64{1});
+  const auto pumpGate = std::make_shared<PumpGate>();
+  const auto discardGate = qScopeGuard([pumpGate]() { pumpGate->discard(); });
+  Q_UNUSED(discardGate);
+
+  scan_internal::StagedRunCleanupPump::resumeExistingStagedRuns(
+    coordinator,
+    partialRunId,
+    64,
+    {},
+    [pumpGate](std::function<void()> resume) { pumpGate->gate(std::move(resume)); });
+  QCOMPARE(pumpGate->interceptedSchedules.load(std::memory_order_acquire), 1);
+
+  dedup::DiscoverySessionSeed desired = initial;
+  desired.configurationDigest = QByteArray(32, '\x45');
+  desired.scopes.push_back(dedup::DiscoveryScopeSeed{
+    .scopeKind = 1,
+    .ordinal = 0,
+    .locator = excluded,
+    .pathKey = excludedKey,
+    .rootVolumeSerial = QByteArray(8, '\0'),
+    .rootFileId = QByteArray(16, '\0'),
+    .volumeKey = volumeKey,
+    .enabled = true,
+    .locatorOnly = true});
+  const auto reconcileOutcome = coordinator->execute([&desired](QSqlDatabase& db) {
+    bool handled = false;
+    bool changed = false;
+    QString error;
+    const auto reconciled =
+      dedup::DurableScanState::reconcileIncludedScopes(db, desired, &handled, &changed, &error);
+    return std::tuple{reconciled, handled, changed, error};
+  });
+  QVERIFY2(std::get<0>(reconcileOutcome).has_value(), qPrintable(std::get<3>(reconcileOutcome)));
+  QVERIFY(std::get<1>(reconcileOutcome));
+  QVERIFY(std::get<2>(reconcileOutcome));
+  QCOMPARE(std::get<0>(reconcileOutcome)->id, keptSessionId);
+
+  const auto excludedSplit = dedup::splitCanonicalFilePath(QStringView(excludedCopy));
+  QVERIFY(excludedSplit.has_value());
+  const auto countsAfterReconcile = coordinator->execute([&excludedSplit](QSqlDatabase& db) {
+    QSqlQuery q(db);
+    qint64 cachedExcluded = -1;
+    qint64 stagedRows = -1;
+    if (
+      q.prepare(QStringLiteral(
+        "SELECT "
+        "(SELECT COUNT(*) FROM files JOIN file_directories ON file_directories.dir_id=files.dir_id "
+        "WHERE file_directories.dir_key=? AND files.leaf_name=?), "
+        "(SELECT COUNT(*) FROM scan_stage_files)"))
+      && (q.addBindValue(excludedSplit->dirKey), q.addBindValue(excludedSplit->leafName), q.exec())
+      && q.next())
+    {
+      cachedExcluded = q.value(0).toLongLong();
+      stagedRows = q.value(1).toLongLong();
+    }
+    return std::pair{cachedExcluded, stagedRows};
+  });
+  // Reconcile pruned the previously cached row while the staged-run pump was held.
+  QCOMPARE(countsAfterReconcile.first, qint64{0});
+  QCOMPARE(countsAfterReconcile.second, qint64{1});
+
+  // Release the held staged-run pump so it merges the staged row back into files.
+  pumpGate->release();
+  const auto pumpFinished = [&coordinator, partialRunId]() {
+    return coordinator->execute([partialRunId](QSqlDatabase& db) {
+      QSqlQuery q(db);
+      if (
+        !q.prepare(QStringLiteral(
+          "SELECT (SELECT COUNT(*) FROM scan_stage_files), "
+          "(SELECT finished_ms FROM scan_runs WHERE id = ?)"))
+        || (q.addBindValue(partialRunId), !q.exec()) || !q.next())
+      {
+        return false;
+      }
+      return q.value(0).toLongLong() == 0 && q.value(1).toLongLong() > 0;
+    });
+  };
+  QElapsedTimer pumpTimer;
+  pumpTimer.start();
+  while (!pumpFinished() && pumpTimer.elapsed() < 5000)
+  {
+    QTest::qWait(10);
+  }
+  QVERIFY2(pumpFinished(), "Held staged-run pump did not finish merging the partial run.");
   QVERIFY(coordinator->stopAndJoin());
   coordinator.reset();
 
@@ -11188,8 +11448,6 @@ void CoreLogicTests::interruptedPartialRecoveryKeepsRowUnderNonAsciiCapitalExclu
   // with, so the other-session completion sweep cannot delete it, and its run
   // is finished, so the group query is allowed to count it.
   QString queryError;
-  const auto excludedSplit = dedup::splitCanonicalFilePath(QStringView(excludedCopy));
-  QVERIFY(excludedSplit.has_value());
   QCOMPARE(
     integerScalarFromDatabase(
       databasePath,

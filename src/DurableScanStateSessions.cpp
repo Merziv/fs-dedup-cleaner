@@ -161,6 +161,1877 @@ std::optional<QString> exclusionRelativeToIncludedScope(
   return excluded.sliced(prefix.size());
 }
 
+constexpr qsizetype kSqlInChunkSize = 500;
+
+QString sqlPlaceholders(const qsizetype count)
+{
+  QString out;
+  if (count <= 0)
+  {
+    return out;
+  }
+  out.reserve(count * 2 - 1);
+  for (qsizetype index = 0; index < count; ++index)
+  {
+    if (index > 0)
+    {
+      out += QLatin1Char(',');
+    }
+    out += QLatin1Char('?');
+  }
+  return out;
+}
+
+bool hasNonAsciiCharacters(const QStringView text)
+{
+  return std::ranges::any_of(text, [](const QChar ch) { return ch.unicode() >= 0x80U; });
+}
+
+bool isStrictlyContainedInLocator(const QString& parentLocator, const QString& childLocator)
+{
+  const QString parent = normalizePathForCompare(parentLocator);
+  const QString child = normalizePathForCompare(childLocator);
+  return !parent.isEmpty() && !child.isEmpty() && parent != child && pathContains(parent, child);
+}
+
+bool isSwallowedByDesiredExclusion(
+  const QString& existingLocator, const QHash<QByteArray, DiscoveryScopeSeed>& desiredExcluded)
+{
+  for (const DiscoveryScopeSeed& candidate : desiredExcluded)
+  {
+    if (isStrictlyContainedInLocator(candidate.locator, existingLocator))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<QString> casePreservingRelativeToIncludedScope(
+  const QString& includedLocator, const QString& excludedLocator)
+{
+  const auto parsedIncluded = parseWindowsAbsoluteLocator(QStringView(includedLocator));
+  const auto parsedExcluded = parseWindowsAbsoluteLocator(QStringView(excludedLocator));
+  if (!parsedIncluded || !parsedExcluded)
+  {
+    return std::nullopt;
+  }
+  const QString includedCmp = normalizePathForCompare(parsedIncluded->lexical());
+  const QString excludedCmp = normalizePathForCompare(parsedExcluded->lexical());
+  if (
+    includedCmp.isEmpty() || excludedCmp.isEmpty() || includedCmp == excludedCmp
+    || !pathContains(includedCmp, excludedCmp))
+  {
+    return std::nullopt;
+  }
+  QString lexicalPrefix = parsedIncluded->lexical();
+  if (!lexicalPrefix.endsWith(QLatin1Char('/')))
+  {
+    lexicalPrefix += QLatin1Char('/');
+  }
+  const QString& excludedLexical = parsedExcluded->lexical();
+  if (
+    excludedLexical.size() > lexicalPrefix.size()
+    && normalizePathForCompare(excludedLexical.left(lexicalPrefix.size())) == includedCmp)
+  {
+    return excludedLexical.sliced(lexicalPrefix.size());
+  }
+  const QStringList includedParts =
+    parsedIncluded->lexical().split(QLatin1Char('/'), Qt::SkipEmptyParts);
+  const QStringList excludedParts =
+    excludedLexical.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+  if (excludedParts.size() <= includedParts.size())
+  {
+    return std::nullopt;
+  }
+  return excludedParts.sliced(includedParts.size()).join(QLatin1Char('/'));
+}
+
+#ifdef Q_OS_WIN
+QString buildCaseInsensitiveExactGlobPattern(const QString& lexicalText)
+{
+  QString pattern;
+  pattern.reserve(lexicalText.size() + 16);
+  for (const uint unit : lexicalText.toUcs4())
+  {
+    const char32_t codePoint = static_cast<char32_t>(unit);
+    if (codePoint == U'/' || codePoint == U'\\')
+    {
+      pattern += QLatin1Char('/');
+    }
+    else if (codePoint == U'*' || codePoint == U'?' || codePoint == U'[')
+    {
+      pattern += QLatin1Char('[');
+      pattern += QChar(static_cast<char16_t>(codePoint));
+      pattern += QLatin1Char(']');
+    }
+    else if (codePoint < char32_t{0x80})
+    {
+      pattern += QChar(static_cast<char16_t>(codePoint)).toLower();
+    }
+    else
+    {
+      const char32_t folded = QChar::toCaseFolded(codePoint);
+      QVector<char32_t> forms{codePoint};
+      for (const char32_t form :
+           {QChar::toLower(codePoint), QChar::toUpper(codePoint),
+            QChar::toTitleCase(codePoint), folded})
+      {
+        if (form >= char32_t{0x80} && !forms.contains(form))
+        {
+          forms.push_back(form);
+        }
+      }
+      if (forms.size() > 1)
+      {
+        pattern += QLatin1Char('[');
+        for (const char32_t form : std::as_const(forms))
+        {
+          pattern += QString::fromUcs4(&form, 1);
+        }
+        pattern += QLatin1Char(']');
+      }
+      else
+      {
+        pattern += QString::fromUcs4(&codePoint, 1);
+      }
+    }
+  }
+  return pattern;
+}
+#endif
+
+QByteArray computeBinaryDescendantPrefix(const NormalizedLocator& parsed)
+{
+  QByteArray prefix = parsed.binaryKey();
+  if (!parsed.lexical().endsWith(QLatin1Char('/')))
+  {
+    prefix.append('/');
+    prefix.append('\0');
+  }
+  return prefix;
+}
+
+std::optional<QByteArray> computeBinaryRangeUpper(QByteArray prefix)
+{
+  qsizetype upperIndex = prefix.size() - 1;
+  while (
+    upperIndex >= 0 && static_cast<unsigned char>(prefix.at(upperIndex)) == 0xffU)
+  {
+    --upperIndex;
+  }
+  if (upperIndex < 0)
+  {
+    return std::nullopt;
+  }
+  prefix[upperIndex] = static_cast<char>(
+    static_cast<unsigned char>(prefix.at(upperIndex)) + 1U);
+  prefix.truncate(upperIndex + 1);
+  return prefix;
+}
+
+struct ExcludedRelativeTarget
+{
+  int scopeOrdinal = 0;
+  QString scopeLocator;
+  QString normalizedRelative;
+  QString escapedLikePrefix;
+};
+
+struct AddedExclusionWork
+{
+  QString locator;
+  QByteArray pathKey;
+  QVector<ExcludedRelativeTarget> relativeTargets;
+  QVector<qint64> membershipSubtreePrefixIds;
+  QSet<qint64> membershipSubtreePrefixIdSet;
+  QVector<MembershipGcKey> membershipExactTargets;
+  qsizetype exactTargetIndex = 0;
+  qsizetype subtreePrefixIndex = 0;
+  QSet<qint64> exactParentPrefixIdsToPrune;
+};
+
+struct CachedLocatorPruneState
+{
+  QString locator;
+  QString lexical;
+  QByteArray exactKey;
+  QByteArray descendantPrefix;
+  QByteArray descendantUpper;
+  bool initialized = false;
+  bool exactFileDone = false;
+  bool findingsDone = false;
+  bool requeueDone = false;
+  QVector<qint64> exactParentDirIds;
+  qsizetype exactParentDirIndex = 0;
+  QString exactLeafName;
+  QVector<qint64> descendantDirIds;
+  qsizetype descendantDirIndex = 0;
+};
+
+bool prepareCachedLocatorPruneState(
+  const QString& locator, CachedLocatorPruneState* state, QString* errorMessage)
+{
+  const auto parsed = parseWindowsAbsoluteLocator(QStringView(locator));
+  if (!parsed)
+  {
+    return fail(QStringLiteral("The cached locator path is invalid."), errorMessage);
+  }
+  const QByteArray exactKey = parsed->binaryKey();
+  const QByteArray descendantPrefix = computeBinaryDescendantPrefix(*parsed);
+  const std::optional<QByteArray> descendantUpper = computeBinaryRangeUpper(descendantPrefix);
+  if (!descendantUpper)
+  {
+    return fail(QStringLiteral("The cached locator range could not be computed."), errorMessage);
+  }
+  state->locator = locator;
+  state->lexical = parsed->lexical();
+  state->exactKey = exactKey;
+  state->descendantPrefix = descendantPrefix;
+  state->descendantUpper = *descendantUpper;
+  return true;
+}
+
+bool closeExcludedDirectoryIssuesInTransaction(
+  QSqlDatabase& database,
+  const qint64 sessionId,
+  const QString& excludedLocator,
+  const QByteArray& excludedPathKey,
+  QSet<QString>* observedLeafSpellings,
+  QString* errorMessage)
+{
+  const QString normalizedTarget = normalizePathForCompare(excludedLocator);
+  std::optional<DirectoryPrefixRange> keyRange =
+    excludedPathKey.isEmpty() ? std::nullopt : directoryKeyRangeForScopeKey(excludedPathKey);
+  if (!keyRange && !excludedPathKey.isEmpty())
+  {
+    keyRange = DirectoryPrefixRange{
+      excludedPathKey + QByteArray::fromHex("2F00"),
+      excludedPathKey + QByteArray::fromHex("2F01")};
+  }
+
+  QSqlQuery scanIssues(database);
+  if (!scanIssues.prepare(QStringLiteral(
+        "SELECT id, directory_path_key, directory_locator "
+        "FROM scan_directory_issues "
+        "WHERE session_id = ? AND resolution = 0")))
+  {
+    return fail(scanIssues, errorMessage);
+  }
+  scanIssues.bindValue(0, sessionId);
+  if (!scanIssues.exec())
+  {
+    return fail(scanIssues, errorMessage);
+  }
+  QVector<qint64> matchedIds;
+  while (scanIssues.next())
+  {
+    const qint64 issueId = scanIssues.value(0).toLongLong();
+    const QByteArray issuePathKey = scanIssues.value(1).toByteArray();
+    const QString issueLocator = scanIssues.value(2).toString();
+    const bool locatorMatch =
+      !excludedLocator.isEmpty() && !issueLocator.isEmpty()
+      && pathContains(excludedLocator, issueLocator);
+    const bool keyMatch =
+      !excludedPathKey.isEmpty()
+      && (issuePathKey == excludedPathKey
+          || (keyRange.has_value() && issuePathKey >= keyRange->prefix
+              && issuePathKey < keyRange->upper));
+    if (locatorMatch || keyMatch)
+    {
+      matchedIds.push_back(issueId);
+      if (
+        observedLeafSpellings != nullptr && !normalizedTarget.isEmpty()
+        && normalizePathForCompare(issueLocator) == normalizedTarget)
+      {
+        if (const auto split = splitCanonicalFilePath(QStringView(issueLocator)))
+        {
+          observedLeafSpellings->insert(split->leafName);
+        }
+      }
+    }
+  }
+  if (scanIssues.lastError().isValid())
+  {
+    return fail(scanIssues, errorMessage);
+  }
+  scanIssues.finish();
+
+  const qint64 resolvedAt = nowMs();
+  for (qsizetype offset = 0; offset < matchedIds.size(); offset += kSqlInChunkSize)
+  {
+    const qsizetype chunkSize = (std::min)(kSqlInChunkSize, matchedIds.size() - offset);
+    QSqlQuery closeIssues(database);
+    if (!closeIssues.prepare(
+          QStringLiteral(
+            "UPDATE scan_directory_issues SET resolution = 1, resolved_ms = ? "
+            "WHERE session_id = ? AND resolution = 0 AND id IN (%1)")
+            .arg(sqlPlaceholders(chunkSize))))
+    {
+      return fail(closeIssues, errorMessage);
+    }
+    closeIssues.bindValue(0, resolvedAt);
+    closeIssues.bindValue(1, sessionId);
+    for (qsizetype index = 0; index < chunkSize; ++index)
+    {
+      closeIssues.bindValue(static_cast<int>(2 + index), matchedIds.at(offset + index));
+    }
+    if (!closeIssues.exec())
+    {
+      return fail(closeIssues, errorMessage);
+    }
+  }
+  return true;
+}
+
+bool collectMatchingParentFileDirectoryIdsInTransaction(
+  QSqlDatabase& database,
+  const SplitCanonicalFilePath& split,
+  QVector<qint64>* dirIds,
+  QString* errorMessage)
+{
+  QSet<qint64> seenDirIds;
+  {
+    QSqlQuery exactParent(database);
+    if (!exactParent.prepare(QStringLiteral(
+          "SELECT dir_id FROM file_directories WHERE dir_key = ?")))
+    {
+      return fail(exactParent, errorMessage);
+    }
+    exactParent.bindValue(0, split.dirKey);
+    if (!exactParent.exec())
+    {
+      return fail(exactParent, errorMessage);
+    }
+    while (exactParent.next())
+    {
+      const qint64 dirId = exactParent.value(0).toLongLong();
+      if (!seenDirIds.contains(dirId))
+      {
+        seenDirIds.insert(dirId);
+        dirIds->push_back(dirId);
+      }
+    }
+    if (exactParent.lastError().isValid())
+    {
+      return fail(exactParent, errorMessage);
+    }
+  }
+#ifdef Q_OS_WIN
+  {
+    const QString targetParentCmp = normalizePathForCompare(split.dirPath);
+    QSqlQuery parentQuery(database);
+    if (!hasNonAsciiCharacters(split.dirPath))
+    {
+      if (!parentQuery.prepare(QStringLiteral(
+            "SELECT dir_id, dir_path FROM file_directories "
+            "WHERE replace(dir_path, '\\', '/') = ? COLLATE NOCASE")))
+      {
+        return fail(parentQuery, errorMessage);
+      }
+      parentQuery.bindValue(0, split.dirPath);
+    }
+    else
+    {
+      if (!parentQuery.prepare(QStringLiteral(
+            "SELECT dir_id, dir_path FROM file_directories "
+            "WHERE LOWER(replace(dir_path, '\\', '/')) GLOB ?")))
+      {
+        return fail(parentQuery, errorMessage);
+      }
+      parentQuery.bindValue(0, buildCaseInsensitiveExactGlobPattern(split.dirPath));
+    }
+    if (!parentQuery.exec())
+    {
+      return fail(parentQuery, errorMessage);
+    }
+    while (parentQuery.next())
+    {
+      const qint64 dirId = parentQuery.value(0).toLongLong();
+      if (
+        !seenDirIds.contains(dirId)
+        && normalizePathForCompare(parentQuery.value(1).toString()) == targetParentCmp)
+      {
+        seenDirIds.insert(dirId);
+        dirIds->push_back(dirId);
+      }
+    }
+    if (parentQuery.lastError().isValid())
+    {
+      return fail(parentQuery, errorMessage);
+    }
+  }
+#endif
+  std::ranges::sort(*dirIds);
+  return true;
+}
+
+bool collectObservedExclusionLeafSpellingsInTransaction(
+  QSqlDatabase& database,
+  const qint64 sessionId,
+  const QString& excludedLocator,
+  const QVector<ExcludedRelativeTarget>& relativeTargets,
+  QSet<QString>* observedLeafSpellings,
+  QString* errorMessage)
+{
+  if (observedLeafSpellings == nullptr)
+  {
+    return true;
+  }
+  for (const ExcludedRelativeTarget& target : relativeTargets)
+  {
+    QSqlQuery dirs(database);
+#ifdef Q_OS_WIN
+    if (hasNonAsciiCharacters(target.normalizedRelative))
+    {
+      if (!dirs.prepare(QStringLiteral(
+            "SELECT relative_path FROM scan_discovery_dirs "
+            "WHERE session_id = ? AND scope_ordinal = ? "
+            "AND (replace(relative_path, '\\', '/') = ? COLLATE NOCASE "
+            "OR LOWER(replace(relative_path, '\\', '/')) GLOB ?)")))
+      {
+        return fail(dirs, errorMessage);
+      }
+      dirs.bindValue(0, sessionId);
+      dirs.bindValue(1, target.scopeOrdinal);
+      dirs.bindValue(2, target.normalizedRelative);
+      dirs.bindValue(3, buildCaseInsensitiveExactGlobPattern(target.normalizedRelative));
+    }
+    else
+#endif
+    {
+      if (!dirs.prepare(QStringLiteral(
+            "SELECT relative_path FROM scan_discovery_dirs "
+            "WHERE session_id = ? AND scope_ordinal = ? "
+            "AND replace(relative_path, '\\', '/') = ? COLLATE NOCASE")))
+      {
+        return fail(dirs, errorMessage);
+      }
+      dirs.bindValue(0, sessionId);
+      dirs.bindValue(1, target.scopeOrdinal);
+      dirs.bindValue(2, target.normalizedRelative);
+    }
+    if (!dirs.exec())
+    {
+      return fail(dirs, errorMessage);
+    }
+    while (dirs.next())
+    {
+      const QString rel =
+        dirs.value(0).toString().replace(QLatin1Char('\\'), QLatin1Char('/'));
+      const qsizetype slash = rel.lastIndexOf(QLatin1Char('/'));
+      const QString leaf = slash >= 0 ? rel.sliced(slash + 1) : rel;
+      if (!leaf.isEmpty())
+      {
+        observedLeafSpellings->insert(leaf);
+      }
+    }
+    if (dirs.lastError().isValid())
+    {
+      return fail(dirs, errorMessage);
+    }
+  }
+
+  const auto split = splitCanonicalFilePath(QStringView(excludedLocator));
+  if (!split)
+  {
+    return true;
+  }
+  QVector<qint64> parentDirIds;
+  if (!collectMatchingParentFileDirectoryIdsInTransaction(
+        database, *split, &parentDirIds, errorMessage))
+  {
+    return false;
+  }
+  for (const qint64 parentDirId : std::as_const(parentDirIds))
+  {
+    QSqlQuery leafQuery(database);
+#ifdef Q_OS_WIN
+    if (!hasNonAsciiCharacters(split->leafName))
+    {
+      if (!leafQuery.prepare(QStringLiteral(
+            "SELECT leaf_name FROM files "
+            "WHERE dir_id = ? AND leaf_name = ? COLLATE NOCASE")))
+      {
+        return fail(leafQuery, errorMessage);
+      }
+      leafQuery.bindValue(0, parentDirId);
+      leafQuery.bindValue(1, split->leafName);
+    }
+    else
+    {
+      if (!leafQuery.prepare(QStringLiteral(
+            "SELECT leaf_name FROM files "
+            "WHERE dir_id = ? AND LOWER(leaf_name) GLOB ?")))
+      {
+        return fail(leafQuery, errorMessage);
+      }
+      leafQuery.bindValue(0, parentDirId);
+      leafQuery.bindValue(1, buildCaseInsensitiveExactGlobPattern(split->leafName));
+    }
+#else
+    if (!leafQuery.prepare(QStringLiteral(
+          "SELECT leaf_name FROM files WHERE dir_id = ? AND leaf_name = ?")))
+    {
+      return fail(leafQuery, errorMessage);
+    }
+    leafQuery.bindValue(0, parentDirId);
+    leafQuery.bindValue(1, split->leafName);
+#endif
+    if (!leafQuery.exec())
+    {
+      return fail(leafQuery, errorMessage);
+    }
+    while (leafQuery.next())
+    {
+      const QString foundLeaf = leafQuery.value(0).toString();
+      if (!foundLeaf.isEmpty())
+      {
+        observedLeafSpellings->insert(foundLeaf);
+      }
+    }
+    if (leafQuery.lastError().isValid())
+    {
+      return fail(leafQuery, errorMessage);
+    }
+  }
+  return true;
+}
+
+bool collectExcludedMembershipTargetsInTransaction(
+  QSqlDatabase& database,
+  const qint64 sessionId,
+  const QString& excludedLocator,
+  const QByteArray& excludedPathKey,
+  const QSet<QString>& observedLeafSpellings,
+  AddedExclusionWork* work,
+  QString* errorMessage)
+{
+  const auto parsed = parseWindowsAbsoluteLocator(QStringView(excludedLocator));
+  std::optional<CompactMembershipScopeRange> scopeRange =
+    DurableScanState::compactMembershipScopeRange(excludedPathKey);
+  if (!scopeRange.has_value() && parsed.has_value())
+  {
+    scopeRange = DurableScanState::compactMembershipScopeRange(parsed->binaryKey());
+  }
+
+  const auto addSubtreePrefix = [&](const qint64 prefixId) {
+    if (prefixId > 0 && !work->membershipSubtreePrefixIdSet.contains(prefixId))
+    {
+      work->membershipSubtreePrefixIdSet.insert(prefixId);
+      work->membershipSubtreePrefixIds.push_back(prefixId);
+    }
+  };
+
+#ifdef Q_OS_WIN
+  if (parsed.has_value())
+  {
+    const int kind = static_cast<int>(parsed->kind());
+    const QString kindPrefix = QStringLiteral("WL1:%1:").arg(kind);
+    const QString kindUpper = QStringLiteral("WL1:%1;").arg(kind);
+    const QString targetDirKey = kindPrefix + parsed->lexical();
+    QSqlQuery prefixes(database);
+    if (!hasNonAsciiCharacters(parsed->lexical()))
+    {
+      if (parsed->lexical().endsWith(QLatin1Char('/')))
+      {
+        if (!prefixes.prepare(QStringLiteral(
+              "SELECT id, dir_key FROM scan_discovery_membership_prefixes "
+              "WHERE session_id = ? AND dir_key >= ? AND dir_key < ? "
+              "AND dir_key LIKE ? ESCAPE '!' COLLATE NOCASE")))
+        {
+          return fail(prefixes, errorMessage);
+        }
+        prefixes.bindValue(0, sessionId);
+        prefixes.bindValue(1, kindPrefix);
+        prefixes.bindValue(2, kindUpper);
+        prefixes.bindValue(3, escapeSqlLikeWithBang(targetDirKey) + QLatin1Char('%'));
+      }
+      else
+      {
+        if (!prefixes.prepare(QStringLiteral(
+              "SELECT id, dir_key FROM scan_discovery_membership_prefixes "
+              "WHERE session_id = ? AND dir_key >= ? AND dir_key < ? "
+              "AND (dir_key = ? COLLATE NOCASE "
+              "OR dir_key LIKE ? ESCAPE '!' COLLATE NOCASE)")))
+        {
+          return fail(prefixes, errorMessage);
+        }
+        prefixes.bindValue(0, sessionId);
+        prefixes.bindValue(1, kindPrefix);
+        prefixes.bindValue(2, kindUpper);
+        prefixes.bindValue(3, targetDirKey);
+        prefixes.bindValue(4, escapeSqlLikeWithBang(targetDirKey) + QStringLiteral("/%"));
+      }
+    }
+    else
+    {
+      if (!prefixes.prepare(QStringLiteral(
+            "SELECT id, dir_key FROM scan_discovery_membership_prefixes "
+            "WHERE session_id = ? AND dir_key >= ? AND dir_key < ?")))
+      {
+        return fail(prefixes, errorMessage);
+      }
+      prefixes.bindValue(0, sessionId);
+      prefixes.bindValue(1, kindPrefix);
+      prefixes.bindValue(2, kindUpper);
+    }
+    if (!prefixes.exec())
+    {
+      return fail(prefixes, errorMessage);
+    }
+    while (prefixes.next())
+    {
+      const qint64 prefixId = prefixes.value(0).toLongLong();
+      const QString dirKey = prefixes.value(1).toString();
+      if (
+        dirKey.startsWith(kindPrefix)
+        && pathContains(parsed->lexical(), dirKey.sliced(kindPrefix.size())))
+      {
+        addSubtreePrefix(prefixId);
+      }
+    }
+    if (prefixes.lastError().isValid())
+    {
+      return fail(prefixes, errorMessage);
+    }
+  }
+  else
+#endif
+  if (scopeRange.has_value())
+  {
+    QSqlQuery prefixes(database);
+    if (!prefixes.prepare(QStringLiteral(
+          "SELECT id FROM scan_discovery_membership_prefixes "
+          "WHERE session_id = ? AND (dir_key = ? OR (dir_key >= ? AND dir_key < ?))")))
+    {
+      return fail(prefixes, errorMessage);
+    }
+    prefixes.bindValue(0, sessionId);
+    prefixes.bindValue(1, nonNullMembershipText(scopeRange->exactDirKey));
+    prefixes.bindValue(2, nonNullMembershipText(scopeRange->subRangeStart));
+    prefixes.bindValue(3, nonNullMembershipText(scopeRange->subRangeEnd));
+    if (!prefixes.exec())
+    {
+      return fail(prefixes, errorMessage);
+    }
+    while (prefixes.next())
+    {
+      addSubtreePrefix(prefixes.value(0).toLongLong());
+    }
+    if (prefixes.lastError().isValid())
+    {
+      return fail(prefixes, errorMessage);
+    }
+  }
+
+  std::ranges::sort(work->membershipSubtreePrefixIds);
+
+  const auto addExactTarget = [&](const qint64 prefixId, const QByteArray& leafHash) {
+    if (
+      prefixId <= 0 || leafHash.size() != 16
+      || work->membershipSubtreePrefixIdSet.contains(prefixId))
+    {
+      return;
+    }
+    const bool exists = std::ranges::any_of(
+      work->membershipExactTargets, [&](const MembershipGcKey& entry) {
+        return entry.prefixId == prefixId && entry.leafHash == leafHash;
+      });
+    if (!exists)
+    {
+      work->membershipExactTargets.push_back(MembershipGcKey{prefixId, leafHash});
+    }
+  };
+
+  MembershipPrefixCache prefixCache;
+  prefixCache.resetForSession(sessionId);
+  if (!excludedPathKey.isEmpty())
+  {
+    const CompactMembershipKeyParts exactFromKey =
+      DurableScanState::compactMembershipKeyParts(excludedPathKey);
+    const std::optional<qint64> exactPrefixId = lookupMembershipPrefixId(
+      database, sessionId, exactFromKey.dirKey, prefixCache, errorMessage);
+    if (!exactPrefixId.has_value())
+    {
+      return false;
+    }
+    addExactTarget(*exactPrefixId, exactFromKey.leafHash);
+  }
+
+  if (parsed.has_value())
+  {
+    if (const auto split = splitCanonicalFilePath(QStringView(parsed->lexical())))
+    {
+      const CompactMembershipKeyParts parsedExact =
+        DurableScanState::compactMembershipKeyParts(parsed->binaryKey());
+      QVector<QByteArray> leafHashes;
+      const auto addLeafHash = [&](const QByteArray& hash) {
+        if (hash.size() == 16 && !leafHashes.contains(hash))
+        {
+          leafHashes.push_back(hash);
+        }
+      };
+      const auto addLeafSpelling = [&](const QString& leaf) {
+        if (leaf.isEmpty())
+        {
+          return;
+        }
+        addLeafHash(
+          QCryptographicHash::hash(
+            QByteArrayLiteral("LEAF:") + leaf.toUtf8(), QCryptographicHash::Sha256)
+            .left(16));
+      };
+      addLeafHash(parsedExact.leafHash);
+      addLeafSpelling(split->leafName);
+      for (const QString& observed : observedLeafSpellings)
+      {
+        addLeafSpelling(observed);
+      }
+#ifdef Q_OS_WIN
+      addLeafSpelling(split->leafName.toLower());
+      addLeafSpelling(split->leafName.toUpper());
+#endif
+
+      QVector<qint64> parentPrefixIds;
+#ifdef Q_OS_WIN
+      const int kind = static_cast<int>(parsed->kind());
+      const QString kindPrefix = QStringLiteral("WL1:%1:").arg(kind);
+      const QString kindUpper = QStringLiteral("WL1:%1;").arg(kind);
+      const QString parentDirLexical = parsedExact.dirKey.startsWith(kindPrefix)
+                                         ? parsedExact.dirKey.sliced(kindPrefix.size())
+                                         : QString{};
+      if (!parentDirLexical.isEmpty())
+      {
+        const QString parentDirCmp = normalizePathForCompare(parentDirLexical);
+        QSqlQuery parentQuery(database);
+        if (!hasNonAsciiCharacters(parentDirLexical))
+        {
+          if (!parentQuery.prepare(QStringLiteral(
+                "SELECT id, dir_key FROM scan_discovery_membership_prefixes "
+                "WHERE session_id = ? AND dir_key >= ? AND dir_key < ? "
+                "AND dir_key = ? COLLATE NOCASE")))
+          {
+            return fail(parentQuery, errorMessage);
+          }
+          parentQuery.bindValue(0, sessionId);
+          parentQuery.bindValue(1, kindPrefix);
+          parentQuery.bindValue(2, kindUpper);
+          parentQuery.bindValue(3, parsedExact.dirKey);
+        }
+        else
+        {
+          if (!parentQuery.prepare(QStringLiteral(
+                "SELECT id, dir_key FROM scan_discovery_membership_prefixes "
+                "WHERE session_id = ? AND dir_key >= ? AND dir_key < ?")))
+          {
+            return fail(parentQuery, errorMessage);
+          }
+          parentQuery.bindValue(0, sessionId);
+          parentQuery.bindValue(1, kindPrefix);
+          parentQuery.bindValue(2, kindUpper);
+        }
+        if (!parentQuery.exec())
+        {
+          return fail(parentQuery, errorMessage);
+        }
+        while (parentQuery.next())
+        {
+          const qint64 prefixId = parentQuery.value(0).toLongLong();
+          const QString dirKey = parentQuery.value(1).toString();
+          if (
+            dirKey.startsWith(kindPrefix)
+            && normalizePathForCompare(dirKey.sliced(kindPrefix.size())) == parentDirCmp
+            && !parentPrefixIds.contains(prefixId))
+          {
+            parentPrefixIds.push_back(prefixId);
+          }
+        }
+        if (parentQuery.lastError().isValid())
+        {
+          return fail(parentQuery, errorMessage);
+        }
+      }
+#else
+      const std::optional<qint64> exactParentId = lookupMembershipPrefixId(
+        database, sessionId, parsedExact.dirKey, prefixCache, errorMessage);
+      if (!exactParentId.has_value())
+      {
+        return false;
+      }
+      if (*exactParentId > 0)
+      {
+        parentPrefixIds.push_back(*exactParentId);
+      }
+#endif
+      for (const qint64 parentPrefixId : std::as_const(parentPrefixIds))
+      {
+        for (const QByteArray& leafHash : std::as_const(leafHashes))
+        {
+          addExactTarget(parentPrefixId, leafHash);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool pruneCachedLocatorCaseBlindPageInTransaction(
+  QSqlDatabase& database,
+  CachedLocatorPruneState& state,
+  int& remaining,
+  bool* moreRemaining,
+  QString* errorMessage)
+{
+  if (!state.initialized)
+  {
+    if (const auto split = splitCanonicalFilePath(QStringView(state.lexical)))
+    {
+      state.exactLeafName = split->leafName;
+      if (!collectMatchingParentFileDirectoryIdsInTransaction(
+            database, *split, &state.exactParentDirIds, errorMessage))
+      {
+        return false;
+      }
+    }
+    if (state.exactParentDirIds.isEmpty())
+    {
+      state.exactFileDone = true;
+    }
+
+    QSet<qint64> seenDescIds;
+    {
+      QSqlQuery descDirs(database);
+#ifdef Q_OS_WIN
+      const ScopeLikeFilter dirFilter =
+        buildScopeLikeFilter(QStringList{state.lexical}, u"dir_path");
+      if (!dirFilter.clause.isEmpty())
+      {
+        if (!descDirs.prepare(
+              QStringLiteral(
+                "SELECT dir_id, dir_path, (dir_key >= ? AND dir_key < ?) "
+                "FROM file_directories "
+                "WHERE (dir_key >= ? AND dir_key < ?) OR %1")
+                .arg(dirFilter.clause)))
+        {
+          return fail(descDirs, errorMessage);
+        }
+        int bindIndex = 0;
+        descDirs.bindValue(bindIndex++, state.descendantPrefix);
+        descDirs.bindValue(bindIndex++, state.descendantUpper);
+        descDirs.bindValue(bindIndex++, state.descendantPrefix);
+        descDirs.bindValue(bindIndex++, state.descendantUpper);
+        for (const QString& value : dirFilter.values)
+        {
+          descDirs.bindValue(bindIndex++, value);
+        }
+      }
+      else
+      {
+        if (!descDirs.prepare(QStringLiteral(
+              "SELECT dir_id, dir_path, 1 FROM file_directories "
+              "WHERE dir_key >= ? AND dir_key < ?")))
+        {
+          return fail(descDirs, errorMessage);
+        }
+        descDirs.bindValue(0, state.descendantPrefix);
+        descDirs.bindValue(1, state.descendantUpper);
+      }
+#else
+      if (!descDirs.prepare(QStringLiteral(
+            "SELECT dir_id, dir_path, 1 FROM file_directories "
+            "WHERE dir_key >= ? AND dir_key < ?")))
+      {
+        return fail(descDirs, errorMessage);
+      }
+      descDirs.bindValue(0, state.descendantPrefix);
+      descDirs.bindValue(1, state.descendantUpper);
+#endif
+      if (!descDirs.exec())
+      {
+        return fail(descDirs, errorMessage);
+      }
+      while (descDirs.next())
+      {
+        const qint64 dirId = descDirs.value(0).toLongLong();
+        const QString dirPath = descDirs.value(1).toString();
+        const bool binaryMatch = descDirs.value(2).toBool();
+        if (
+          !seenDescIds.contains(dirId)
+          && (binaryMatch || pathContains(state.lexical, dirPath)))
+        {
+          seenDescIds.insert(dirId);
+          state.descendantDirIds.push_back(dirId);
+        }
+      }
+      if (descDirs.lastError().isValid())
+      {
+        return fail(descDirs, errorMessage);
+      }
+    }
+    std::ranges::sort(state.descendantDirIds);
+    state.initialized = true;
+  }
+
+  const auto deleteFileIds = [&](const QVector<qint64>& fileIds) {
+    for (qsizetype offset = 0; offset < fileIds.size(); offset += kSqlInChunkSize)
+    {
+      const qsizetype chunkSize = (std::min)(kSqlInChunkSize, fileIds.size() - offset);
+      QSqlQuery del(database);
+      if (!del.prepare(
+            QStringLiteral("DELETE FROM files WHERE file_id IN (%1)")
+              .arg(sqlPlaceholders(chunkSize))))
+      {
+        return fail(del, errorMessage);
+      }
+      for (qsizetype index = 0; index < chunkSize; ++index)
+      {
+        del.bindValue(static_cast<int>(index), fileIds.at(offset + index));
+      }
+      if (!del.exec())
+      {
+        return fail(del, errorMessage);
+      }
+    }
+    return true;
+  };
+
+  if (!state.exactFileDone)
+  {
+    while (state.exactParentDirIndex < state.exactParentDirIds.size() && remaining > 0)
+    {
+      const qint64 dirId = state.exactParentDirIds.at(state.exactParentDirIndex);
+      const int batchLimit = remaining;
+      QSqlQuery findFiles(database);
+#ifdef Q_OS_WIN
+      if (!hasNonAsciiCharacters(state.exactLeafName))
+      {
+        if (!findFiles.prepare(QStringLiteral(
+              "SELECT file_id FROM files "
+              "WHERE dir_id = ? AND leaf_name = ? COLLATE NOCASE "
+              "ORDER BY file_id ASC LIMIT ?")))
+        {
+          return fail(findFiles, errorMessage);
+        }
+        findFiles.bindValue(0, dirId);
+        findFiles.bindValue(1, state.exactLeafName);
+        findFiles.bindValue(2, batchLimit);
+      }
+      else
+      {
+        if (!findFiles.prepare(QStringLiteral(
+              "SELECT file_id FROM files "
+              "WHERE dir_id = ? AND (leaf_name = ? OR LOWER(leaf_name) GLOB ?) "
+              "ORDER BY file_id ASC LIMIT ?")))
+        {
+          return fail(findFiles, errorMessage);
+        }
+        findFiles.bindValue(0, dirId);
+        findFiles.bindValue(1, state.exactLeafName);
+        findFiles.bindValue(2, buildCaseInsensitiveExactGlobPattern(state.exactLeafName));
+        findFiles.bindValue(3, batchLimit);
+      }
+#else
+      if (!findFiles.prepare(QStringLiteral(
+            "SELECT file_id FROM files "
+            "WHERE dir_id = ? AND leaf_name = ? ORDER BY file_id ASC LIMIT ?")))
+      {
+        return fail(findFiles, errorMessage);
+      }
+      findFiles.bindValue(0, dirId);
+      findFiles.bindValue(1, state.exactLeafName);
+      findFiles.bindValue(2, batchLimit);
+#endif
+      if (!findFiles.exec())
+      {
+        return fail(findFiles, errorMessage);
+      }
+      QVector<qint64> fileIds;
+      while (findFiles.next())
+      {
+        fileIds.push_back(findFiles.value(0).toLongLong());
+      }
+      if (findFiles.lastError().isValid())
+      {
+        return fail(findFiles, errorMessage);
+      }
+      findFiles.finish();
+      if (!fileIds.isEmpty() && !deleteFileIds(fileIds))
+      {
+        return false;
+      }
+      remaining -= static_cast<int>(fileIds.size());
+      if (static_cast<int>(fileIds.size()) < batchLimit)
+      {
+        ++state.exactParentDirIndex;
+      }
+      else
+      {
+        *moreRemaining = true;
+        return true;
+      }
+    }
+    if (state.exactParentDirIndex >= state.exactParentDirIds.size())
+    {
+      state.exactFileDone = true;
+    }
+    else
+    {
+      *moreRemaining = true;
+      return true;
+    }
+  }
+
+  while (state.descendantDirIndex < state.descendantDirIds.size() && remaining > 0)
+  {
+    const qint64 dirId = state.descendantDirIds.at(state.descendantDirIndex);
+    const int batchLimit = remaining;
+    QSqlQuery findFiles(database);
+    if (!findFiles.prepare(QStringLiteral(
+          "SELECT file_id FROM files WHERE dir_id = ? ORDER BY file_id ASC LIMIT ?")))
+    {
+      return fail(findFiles, errorMessage);
+    }
+    findFiles.bindValue(0, dirId);
+    findFiles.bindValue(1, batchLimit);
+    if (!findFiles.exec())
+    {
+      return fail(findFiles, errorMessage);
+    }
+    QVector<qint64> fileIds;
+    while (findFiles.next())
+    {
+      fileIds.push_back(findFiles.value(0).toLongLong());
+    }
+    if (findFiles.lastError().isValid())
+    {
+      return fail(findFiles, errorMessage);
+    }
+    findFiles.finish();
+    if (!fileIds.isEmpty() && !deleteFileIds(fileIds))
+    {
+      return false;
+    }
+    remaining -= static_cast<int>(fileIds.size());
+    if (static_cast<int>(fileIds.size()) < batchLimit)
+    {
+      ++state.descendantDirIndex;
+    }
+    else
+    {
+      *moreRemaining = true;
+      return true;
+    }
+  }
+  if (state.descendantDirIndex < state.descendantDirIds.size())
+  {
+    *moreRemaining = true;
+    return true;
+  }
+
+  const auto pruneValidationTable = [&](const QString& tableName, bool& doneFlag) {
+    if (doneFlag)
+    {
+      return true;
+    }
+    if (remaining <= 0)
+    {
+      *moreRemaining = true;
+      return true;
+    }
+    const int batchLimit = remaining;
+    QSqlQuery findKeys(database);
+#ifdef Q_OS_WIN
+    const ScopeLikeFilter descFilter =
+      buildScopeLikeFilter(QStringList{state.lexical}, u"path");
+    const bool asciiOnly = !hasNonAsciiCharacters(state.lexical);
+    QString sql = QStringLiteral(
+      "SELECT path_key FROM %1 WHERE path_key = ? OR (path_key >= ? AND path_key < ?) OR %2")
+                    .arg(
+                      tableName,
+                      asciiOnly
+                        ? QStringLiteral("replace(path, '\\', '/') = ? COLLATE NOCASE")
+                        : QStringLiteral("LOWER(replace(path, '\\', '/')) GLOB ?"));
+    if (!descFilter.clause.isEmpty())
+    {
+      sql += QStringLiteral(" OR ") + descFilter.clause;
+    }
+    sql += QStringLiteral(" LIMIT ?");
+    if (!findKeys.prepare(sql))
+    {
+      return fail(findKeys, errorMessage);
+    }
+    int bindIndex = 0;
+    findKeys.bindValue(bindIndex++, state.exactKey);
+    findKeys.bindValue(bindIndex++, state.descendantPrefix);
+    findKeys.bindValue(bindIndex++, state.descendantUpper);
+    findKeys.bindValue(
+      bindIndex++,
+      asciiOnly ? state.lexical : buildCaseInsensitiveExactGlobPattern(state.lexical));
+    for (const QString& value : descFilter.values)
+    {
+      findKeys.bindValue(bindIndex++, value);
+    }
+    findKeys.bindValue(bindIndex, batchLimit);
+#else
+    if (!findKeys.prepare(
+          QStringLiteral(
+            "SELECT path_key FROM %1 "
+            "WHERE path_key = ? OR (path_key >= ? AND path_key < ?) LIMIT ?")
+            .arg(tableName)))
+    {
+      return fail(findKeys, errorMessage);
+    }
+    findKeys.bindValue(0, state.exactKey);
+    findKeys.bindValue(1, state.descendantPrefix);
+    findKeys.bindValue(2, state.descendantUpper);
+    findKeys.bindValue(3, batchLimit);
+#endif
+    if (!findKeys.exec())
+    {
+      return fail(findKeys, errorMessage);
+    }
+    QVector<QByteArray> keys;
+    while (findKeys.next())
+    {
+      keys.push_back(findKeys.value(0).toByteArray());
+    }
+    if (findKeys.lastError().isValid())
+    {
+      return fail(findKeys, errorMessage);
+    }
+    findKeys.finish();
+
+    for (qsizetype offset = 0; offset < keys.size(); offset += kSqlInChunkSize)
+    {
+      const qsizetype chunkSize = (std::min)(kSqlInChunkSize, keys.size() - offset);
+      QSqlQuery del(database);
+      if (!del.prepare(
+            QStringLiteral("DELETE FROM %1 WHERE path_key IN (%2)")
+              .arg(tableName, sqlPlaceholders(chunkSize))))
+      {
+        return fail(del, errorMessage);
+      }
+      for (qsizetype index = 0; index < chunkSize; ++index)
+      {
+        del.bindValue(static_cast<int>(index), keys.at(offset + index));
+      }
+      if (!del.exec())
+      {
+        return fail(del, errorMessage);
+      }
+    }
+    remaining -= static_cast<int>(keys.size());
+    if (static_cast<int>(keys.size()) < batchLimit)
+    {
+      doneFlag = true;
+    }
+    else
+    {
+      *moreRemaining = true;
+    }
+    return true;
+  };
+
+  if (!pruneValidationTable(QStringLiteral("cache_validation_findings"), state.findingsDone))
+  {
+    return false;
+  }
+  if (*moreRemaining)
+  {
+    return true;
+  }
+  return pruneValidationTable(QStringLiteral("cache_validation_requeue"), state.requeueDone);
+}
+
+bool retireExcludedWorkPageInTransaction(
+  QSqlDatabase& database,
+  const qint64 sessionId,
+  const int planGeneration,
+  const bool checkMembershipCoverage,
+  const int pageRowLimit,
+  QVector<AddedExclusionWork>& addedExclusions,
+  QVector<CachedLocatorPruneState>& cachePrunes,
+  qint64& totalDebitedCandidates,
+  qint64& totalDebitedChecked,
+  bool& planFailedClosed,
+  bool* moreRemaining,
+  QString* errorMessage)
+{
+  *moreRemaining = false;
+  int remaining = pageRowLimit;
+  MembershipPrefixCache prefixCache;
+  prefixCache.resetForSession(sessionId);
+
+  const auto membershipCoveredByDebit = [&](const qint64 prefixId, const QByteArray& leafHash) {
+    for (const AddedExclusionWork& work : std::as_const(addedExclusions))
+    {
+      if (work.membershipSubtreePrefixIdSet.contains(prefixId))
+      {
+        return true;
+      }
+      if (std::ranges::any_of(work.membershipExactTargets, [&](const MembershipGcKey& entry) {
+            return entry.prefixId == prefixId && entry.leafHash == leafHash;
+          }))
+      {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const auto verifyFileRowTracked = [&](const QByteArray& filePathKey) -> bool {
+    if (!checkMembershipCoverage || planFailedClosed)
+    {
+      return true;
+    }
+    if (filePathKey.isEmpty())
+    {
+      planFailedClosed = true;
+      return true;
+    }
+    const CompactMembershipKeyParts parts =
+      DurableScanState::compactMembershipKeyParts(filePathKey);
+    const std::optional<qint64> prefixId =
+      lookupMembershipPrefixId(database, sessionId, parts.dirKey, prefixCache, errorMessage);
+    if (!prefixId.has_value())
+    {
+      return false;
+    }
+    if (*prefixId <= 0 || !membershipCoveredByDebit(*prefixId, parts.leafHash))
+    {
+      planFailedClosed = true;
+      return true;
+    }
+    QSqlQuery probe(database);
+    if (!probe.prepare(QStringLiteral(
+          "SELECT 1 FROM scan_discovery_candidate_membership "
+          "WHERE session_id = ? AND prefix_id = ? AND leaf_hash = ? AND plan_generation = ? "
+          "LIMIT 1")))
+    {
+      return fail(probe, errorMessage);
+    }
+    probe.bindValue(0, sessionId);
+    probe.bindValue(1, *prefixId);
+    probe.bindValue(2, parts.leafHash);
+    probe.bindValue(3, planGeneration);
+    if (!probe.exec())
+    {
+      return fail(probe, errorMessage);
+    }
+    if (!probe.next())
+    {
+      planFailedClosed = true;
+    }
+    return true;
+  };
+
+  // Step A: Retire excluded discovery-file and spool rows before deleting
+  // directories or debiting membership, so compact rows can materialize their
+  // path against their parent directory and every retired file is proven
+  // covered by a current-generation membership entry (or fails closed).
+  for (const AddedExclusionWork& work : std::as_const(addedExclusions))
+  {
+    for (const ExcludedRelativeTarget& target : std::as_const(work.relativeTargets))
+    {
+      if (remaining <= 0)
+      {
+        *moreRemaining = true;
+        return true;
+      }
+      {
+        const int batchLimit = remaining;
+        QSqlQuery findFiles(database);
+#ifdef Q_OS_WIN
+        const bool nonAsciiTarget = hasNonAsciiCharacters(target.normalizedRelative);
+        const QString relativePredicate = nonAsciiTarget
+          ? QStringLiteral(
+              "(replace(d.relative_path, '\\', '/') = ? COLLATE NOCASE "
+              "OR replace(d.relative_path, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE "
+              "OR LOWER(replace(d.relative_path, '\\', '/')) GLOB ? "
+              "OR LOWER(replace(d.relative_path, '\\', '/')) GLOB ?)")
+          : QStringLiteral(
+              "(replace(d.relative_path, '\\', '/') = ? COLLATE NOCASE "
+              "OR replace(d.relative_path, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE)");
+#else
+        const QString relativePredicate = QStringLiteral(
+          "(replace(d.relative_path, '\\', '/') = ? COLLATE NOCASE "
+          "OR replace(d.relative_path, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE)");
+#endif
+        if (!findFiles.prepare(
+              QStringLiteral(
+                "SELECT f.id, f.path_key, f.leaf_name, f.leaf_key, d.relative_path "
+                "FROM scan_discovery_files AS f "
+                "JOIN scan_discovery_dirs AS d ON d.id = f.directory_id "
+                "WHERE d.session_id = ? AND f.session_id = ? AND d.scope_ordinal = ? "
+                "AND %1 ORDER BY f.id ASC LIMIT ?")
+                .arg(relativePredicate)))
+        {
+          return fail(findFiles, errorMessage);
+        }
+        int bindIndex = 0;
+        findFiles.bindValue(bindIndex++, sessionId);
+        findFiles.bindValue(bindIndex++, sessionId);
+        findFiles.bindValue(bindIndex++, target.scopeOrdinal);
+        findFiles.bindValue(bindIndex++, target.normalizedRelative);
+        findFiles.bindValue(bindIndex++, target.escapedLikePrefix);
+#ifdef Q_OS_WIN
+        if (nonAsciiTarget)
+        {
+          const QString exactGlob =
+            buildCaseInsensitiveExactGlobPattern(target.normalizedRelative);
+          findFiles.bindValue(bindIndex++, exactGlob);
+          findFiles.bindValue(bindIndex++, exactGlob + QStringLiteral("/*"));
+        }
+#endif
+        findFiles.bindValue(bindIndex, batchLimit);
+        if (!findFiles.exec())
+        {
+          return fail(findFiles, errorMessage);
+        }
+        QVector<qint64> fileIds;
+        QVector<QByteArray> fileKeysToVerify;
+        while (findFiles.next())
+        {
+          fileIds.push_back(findFiles.value(0).toLongLong());
+          if (checkMembershipCoverage && !planFailedClosed)
+          {
+            QByteArray filePathKey = findFiles.value(1).toByteArray();
+            if (filePathKey.isEmpty())
+            {
+              const QString leafName = findFiles.value(2).toString();
+              const QByteArray leafKey = findFiles.value(3).toByteArray();
+              const QString dirRelative = findFiles.value(4).toString();
+              if (!materializeCompactDiscoveryPath(
+                    dirRelative, target.scopeLocator, leafName, leafKey, nullptr, &filePathKey))
+              {
+                filePathKey.clear();
+              }
+            }
+            fileKeysToVerify.push_back(std::move(filePathKey));
+          }
+        }
+        if (findFiles.lastError().isValid())
+        {
+          return fail(findFiles, errorMessage);
+        }
+        findFiles.finish();
+
+        for (const QByteArray& filePathKey : std::as_const(fileKeysToVerify))
+        {
+          if (!verifyFileRowTracked(filePathKey))
+          {
+            return false;
+          }
+          if (planFailedClosed)
+          {
+            break;
+          }
+        }
+        for (qsizetype offset = 0; offset < fileIds.size(); offset += kSqlInChunkSize)
+        {
+          const qsizetype chunkSize = (std::min)(kSqlInChunkSize, fileIds.size() - offset);
+          QSqlQuery del(database);
+          if (!del.prepare(
+                QStringLiteral(
+                  "DELETE FROM scan_discovery_files WHERE session_id = ? AND id IN (%1)")
+                  .arg(sqlPlaceholders(chunkSize))))
+          {
+            return fail(del, errorMessage);
+          }
+          del.bindValue(0, sessionId);
+          for (qsizetype index = 0; index < chunkSize; ++index)
+          {
+            del.bindValue(static_cast<int>(1 + index), fileIds.at(offset + index));
+          }
+          if (!del.exec())
+          {
+            return fail(del, errorMessage);
+          }
+        }
+        remaining -= static_cast<int>(fileIds.size());
+        if (static_cast<int>(fileIds.size()) == batchLimit)
+        {
+          *moreRemaining = true;
+          return true;
+        }
+      }
+
+      if (remaining <= 0)
+      {
+        *moreRemaining = true;
+        return true;
+      }
+      {
+        const int batchLimit = remaining;
+        QSqlQuery findSpool(database);
+#ifdef Q_OS_WIN
+        const bool nonAsciiTarget = hasNonAsciiCharacters(target.normalizedRelative);
+        const QString relativePredicate = nonAsciiTarget
+          ? QStringLiteral(
+              "(replace(d.relative_path, '\\', '/') = ? COLLATE NOCASE "
+              "OR replace(d.relative_path, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE "
+              "OR LOWER(replace(d.relative_path, '\\', '/')) GLOB ? "
+              "OR LOWER(replace(d.relative_path, '\\', '/')) GLOB ?)")
+          : QStringLiteral(
+              "(replace(d.relative_path, '\\', '/') = ? COLLATE NOCASE "
+              "OR replace(d.relative_path, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE)");
+#else
+        const QString relativePredicate = QStringLiteral(
+          "(replace(d.relative_path, '\\', '/') = ? COLLATE NOCASE "
+          "OR replace(d.relative_path, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE)");
+#endif
+        if (!findSpool.prepare(
+              QStringLiteral(
+                "SELECT s.directory_id, s.entry_kind, s.entry_key, s.leaf_name, d.relative_path "
+                "FROM scan_discovery_file_spool AS s "
+                "JOIN scan_discovery_dirs AS d "
+                "ON d.session_id = s.session_id AND d.id = s.directory_id "
+                "WHERE d.session_id = ? AND d.scope_ordinal = ? AND %1 LIMIT ?")
+                .arg(relativePredicate)))
+        {
+          return fail(findSpool, errorMessage);
+        }
+        int bindIndex = 0;
+        findSpool.bindValue(bindIndex++, sessionId);
+        findSpool.bindValue(bindIndex++, target.scopeOrdinal);
+        findSpool.bindValue(bindIndex++, target.normalizedRelative);
+        findSpool.bindValue(bindIndex++, target.escapedLikePrefix);
+#ifdef Q_OS_WIN
+        if (nonAsciiTarget)
+        {
+          const QString exactGlob =
+            buildCaseInsensitiveExactGlobPattern(target.normalizedRelative);
+          findSpool.bindValue(bindIndex++, exactGlob);
+          findSpool.bindValue(bindIndex++, exactGlob + QStringLiteral("/*"));
+        }
+#endif
+        findSpool.bindValue(bindIndex, batchLimit);
+        if (!findSpool.exec())
+        {
+          return fail(findSpool, errorMessage);
+        }
+        struct SpoolKey
+        {
+          qint64 directoryId = 0;
+          int entryKind = 0;
+          QByteArray entryKey;
+        };
+        QVector<SpoolKey> spoolKeys;
+        QVector<QByteArray> spoolPathKeysToVerify;
+        while (findSpool.next())
+        {
+          SpoolKey row{
+            .directoryId = findSpool.value(0).toLongLong(),
+            .entryKind = findSpool.value(1).toInt(),
+            .entryKey = findSpool.value(2).toByteArray(),
+          };
+          if (checkMembershipCoverage && !planFailedClosed)
+          {
+            QByteArray filePathKey;
+            if (row.entryKind == 1)
+            {
+              filePathKey = row.entryKey;
+            }
+            else
+            {
+              const QString leafName = findSpool.value(3).toString();
+              const QString dirRelative = findSpool.value(4).toString();
+              if (!materializeCompactDiscoveryPath(
+                    dirRelative, target.scopeLocator, leafName, row.entryKey, nullptr,
+                    &filePathKey))
+              {
+                filePathKey.clear();
+              }
+            }
+            spoolPathKeysToVerify.push_back(std::move(filePathKey));
+          }
+          spoolKeys.push_back(std::move(row));
+        }
+        if (findSpool.lastError().isValid())
+        {
+          return fail(findSpool, errorMessage);
+        }
+        findSpool.finish();
+
+        for (const QByteArray& filePathKey : std::as_const(spoolPathKeysToVerify))
+        {
+          if (!verifyFileRowTracked(filePathKey))
+          {
+            return false;
+          }
+          if (planFailedClosed)
+          {
+            break;
+          }
+        }
+        if (!spoolKeys.isEmpty())
+        {
+          QSqlQuery del(database);
+          if (!del.prepare(QStringLiteral(
+                "DELETE FROM scan_discovery_file_spool "
+                "WHERE session_id = ? AND directory_id = ? AND entry_kind = ? "
+                "AND entry_key = ?")))
+          {
+            return fail(del, errorMessage);
+          }
+          for (const SpoolKey& row : std::as_const(spoolKeys))
+          {
+            del.bindValue(0, sessionId);
+            del.bindValue(1, row.directoryId);
+            del.bindValue(2, row.entryKind);
+            del.bindValue(3, row.entryKey);
+            if (!del.exec())
+            {
+              return fail(del, errorMessage);
+            }
+          }
+        }
+        remaining -= static_cast<int>(spoolKeys.size());
+        if (static_cast<int>(spoolKeys.size()) == batchLimit)
+        {
+          *moreRemaining = true;
+          return true;
+        }
+      }
+    }
+  }
+
+  // Step B: Retire excluded frontier directories leaf-by-leaf in bounded pages,
+  // queuing any non-excluded parent that was waiting only for the retired
+  // folder before deleting its child.
+  for (const AddedExclusionWork& work : std::as_const(addedExclusions))
+  {
+    for (const ExcludedRelativeTarget& target : std::as_const(work.relativeTargets))
+    {
+      while (remaining > 0)
+      {
+        const int batchLimit = remaining;
+        QSqlQuery findLeaves(database);
+        if (!findLeaves.prepare(QStringLiteral(
+              "SELECT d.id, d.parent_directory_id, "
+              "(CASE WHEN parent.id IS NOT NULL AND parent.state = 2 "
+              "AND parent.pending_file_jobs = 0 "
+              "AND NOT (replace(parent.relative_path, '\\', '/') = ? COLLATE NOCASE "
+              "OR replace(parent.relative_path, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE) "
+              "THEN 1 ELSE 0 END) "
+              "FROM scan_discovery_dirs AS d "
+              "LEFT JOIN scan_discovery_dirs AS parent "
+              "ON parent.id = d.parent_directory_id AND parent.session_id = d.session_id "
+              "WHERE d.session_id = ? AND d.scope_ordinal = ? "
+              "AND (replace(d.relative_path, '\\', '/') = ? COLLATE NOCASE "
+              "OR replace(d.relative_path, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE) "
+              "AND NOT EXISTS(SELECT 1 FROM scan_discovery_dirs AS child "
+              "WHERE child.parent_directory_id = d.id) "
+              "AND NOT EXISTS(SELECT 1 FROM scan_discovery_files AS file "
+              "WHERE file.directory_id = d.id) "
+              "AND NOT EXISTS(SELECT 1 FROM scan_discovery_file_spool AS spool "
+              "WHERE spool.session_id = d.session_id AND spool.directory_id = d.id) "
+              "ORDER BY d.id DESC LIMIT ?")))
+        {
+          return fail(findLeaves, errorMessage);
+        }
+        findLeaves.bindValue(0, target.normalizedRelative);
+        findLeaves.bindValue(1, target.escapedLikePrefix);
+        findLeaves.bindValue(2, sessionId);
+        findLeaves.bindValue(3, target.scopeOrdinal);
+        findLeaves.bindValue(4, target.normalizedRelative);
+        findLeaves.bindValue(5, target.escapedLikePrefix);
+        findLeaves.bindValue(6, batchLimit);
+        if (!findLeaves.exec())
+        {
+          return fail(findLeaves, errorMessage);
+        }
+        QVector<qint64> dirIds;
+        QSet<qint64> parentsToWake;
+        while (findLeaves.next())
+        {
+          dirIds.push_back(findLeaves.value(0).toLongLong());
+          if (!findLeaves.value(1).isNull() && findLeaves.value(2).toBool())
+          {
+            parentsToWake.insert(findLeaves.value(1).toLongLong());
+          }
+        }
+        if (findLeaves.lastError().isValid())
+        {
+          return fail(findLeaves, errorMessage);
+        }
+        findLeaves.finish();
+
+        if (dirIds.isEmpty())
+        {
+          break;
+        }
+        if (!parentsToWake.isEmpty())
+        {
+          const qint64 queuedAt = nowMs();
+          QSqlQuery wake(database);
+          if (!wake.prepare(QStringLiteral(
+                "INSERT OR IGNORE INTO scan_directory_completion_queue("
+                "session_id, directory_id, queued_ms) VALUES(?, ?, ?)")))
+          {
+            return fail(wake, errorMessage);
+          }
+          for (const qint64 parentId : std::as_const(parentsToWake))
+          {
+            wake.bindValue(0, sessionId);
+            wake.bindValue(1, parentId);
+            wake.bindValue(2, queuedAt);
+            if (!wake.exec())
+            {
+              return fail(wake, errorMessage);
+            }
+          }
+        }
+        for (qsizetype offset = 0; offset < dirIds.size(); offset += kSqlInChunkSize)
+        {
+          const qsizetype chunkSize = (std::min)(kSqlInChunkSize, dirIds.size() - offset);
+          QSqlQuery del(database);
+          if (!del.prepare(
+                QStringLiteral(
+                  "DELETE FROM scan_discovery_dirs WHERE session_id = ? AND id IN (%1)")
+                  .arg(sqlPlaceholders(chunkSize))))
+          {
+            return fail(del, errorMessage);
+          }
+          del.bindValue(0, sessionId);
+          for (qsizetype index = 0; index < chunkSize; ++index)
+          {
+            del.bindValue(static_cast<int>(1 + index), dirIds.at(offset + index));
+          }
+          if (!del.exec())
+          {
+            return fail(del, errorMessage);
+          }
+        }
+        remaining -= static_cast<int>(dirIds.size());
+        if (remaining <= 0)
+        {
+          *moreRemaining = true;
+          return true;
+        }
+      }
+      if (remaining <= 0)
+      {
+        *moreRemaining = true;
+        return true;
+      }
+    }
+  }
+
+  // Step C: Debit and delete excluded candidate-membership rows (case-blind
+  // across all matching prefix spellings) and prune empty prefix rows so the
+  // exact plan total stays accurate and interrupted recovery cannot resurrect
+  // excluded members.
+  const auto pruneEmptyPrefix = [&](const qint64 prefixId) {
+    QSqlQuery prune(database);
+    if (!prune.prepare(QStringLiteral(
+          "DELETE FROM scan_discovery_membership_prefixes "
+          "WHERE session_id = ? AND id = ? "
+          "AND NOT EXISTS(SELECT 1 FROM scan_discovery_candidate_membership AS member "
+          "WHERE member.session_id = scan_discovery_membership_prefixes.session_id "
+          "AND member.prefix_id = scan_discovery_membership_prefixes.id)")))
+    {
+      return fail(prune, errorMessage);
+    }
+    prune.bindValue(0, sessionId);
+    prune.bindValue(1, prefixId);
+    return prune.exec() ? true : fail(prune, errorMessage);
+  };
+
+  for (AddedExclusionWork& work : addedExclusions)
+  {
+    while (work.exactTargetIndex < work.membershipExactTargets.size() && remaining > 0)
+    {
+      const MembershipGcKey& target = work.membershipExactTargets.at(work.exactTargetIndex);
+      QSqlQuery readMember(database);
+      if (!readMember.prepare(QStringLiteral(
+            "SELECT plan_generation, checked_generation "
+            "FROM scan_discovery_candidate_membership "
+            "WHERE session_id = ? AND prefix_id = ? AND leaf_hash = ?")))
+      {
+        return fail(readMember, errorMessage);
+      }
+      readMember.bindValue(0, sessionId);
+      readMember.bindValue(1, target.prefixId);
+      readMember.bindValue(2, target.leafHash);
+      if (!readMember.exec())
+      {
+        return fail(readMember, errorMessage);
+      }
+      if (readMember.next())
+      {
+        const int rowPlanGen = readMember.value(0).toInt();
+        const int rowCheckedGen = readMember.value(1).toInt();
+        readMember.finish();
+        QSqlQuery delMember(database);
+        if (!delMember.prepare(QStringLiteral(
+              "DELETE FROM scan_discovery_candidate_membership "
+              "WHERE session_id = ? AND prefix_id = ? AND leaf_hash = ?")))
+        {
+          return fail(delMember, errorMessage);
+        }
+        delMember.bindValue(0, sessionId);
+        delMember.bindValue(1, target.prefixId);
+        delMember.bindValue(2, target.leafHash);
+        if (!delMember.exec())
+        {
+          return fail(delMember, errorMessage);
+        }
+        if (rowPlanGen == planGeneration)
+        {
+          ++totalDebitedCandidates;
+          if (rowCheckedGen == planGeneration)
+          {
+            ++totalDebitedChecked;
+          }
+        }
+        work.exactParentPrefixIdsToPrune.insert(target.prefixId);
+        --remaining;
+      }
+      else if (readMember.lastError().isValid())
+      {
+        return fail(readMember, errorMessage);
+      }
+      ++work.exactTargetIndex;
+    }
+    if (work.exactTargetIndex < work.membershipExactTargets.size())
+    {
+      *moreRemaining = true;
+      return true;
+    }
+    if (!work.exactParentPrefixIdsToPrune.isEmpty())
+    {
+      for (const qint64 prefixId : std::as_const(work.exactParentPrefixIdsToPrune))
+      {
+        if (!pruneEmptyPrefix(prefixId))
+        {
+          return false;
+        }
+      }
+      work.exactParentPrefixIdsToPrune.clear();
+    }
+
+    while (work.subtreePrefixIndex < work.membershipSubtreePrefixIds.size() && remaining > 0)
+    {
+      const qint64 prefixId = work.membershipSubtreePrefixIds.at(work.subtreePrefixIndex);
+      const int batchLimit = remaining;
+      QSqlQuery readMembers(database);
+      if (!readMembers.prepare(QStringLiteral(
+            "SELECT leaf_hash, plan_generation, checked_generation "
+            "FROM scan_discovery_candidate_membership "
+            "WHERE session_id = ? AND prefix_id = ? "
+            "ORDER BY leaf_hash ASC LIMIT ?")))
+      {
+        return fail(readMembers, errorMessage);
+      }
+      readMembers.bindValue(0, sessionId);
+      readMembers.bindValue(1, prefixId);
+      readMembers.bindValue(2, batchLimit);
+      if (!readMembers.exec())
+      {
+        return fail(readMembers, errorMessage);
+      }
+      QVector<QByteArray> leafHashes;
+      qint64 batchDebitedCandidates = 0;
+      qint64 batchDebitedChecked = 0;
+      while (readMembers.next())
+      {
+        leafHashes.push_back(readMembers.value(0).toByteArray());
+        if (readMembers.value(1).toInt() == planGeneration)
+        {
+          ++batchDebitedCandidates;
+          if (readMembers.value(2).toInt() == planGeneration)
+          {
+            ++batchDebitedChecked;
+          }
+        }
+      }
+      if (readMembers.lastError().isValid())
+      {
+        return fail(readMembers, errorMessage);
+      }
+      readMembers.finish();
+
+      for (qsizetype offset = 0; offset < leafHashes.size(); offset += kSqlInChunkSize)
+      {
+        const qsizetype chunkSize = (std::min)(kSqlInChunkSize, leafHashes.size() - offset);
+        QSqlQuery delMembers(database);
+        if (!delMembers.prepare(
+              QStringLiteral(
+                "DELETE FROM scan_discovery_candidate_membership "
+                "WHERE session_id = ? AND prefix_id = ? AND leaf_hash IN (%1)")
+                .arg(sqlPlaceholders(chunkSize))))
+        {
+          return fail(delMembers, errorMessage);
+        }
+        delMembers.bindValue(0, sessionId);
+        delMembers.bindValue(1, prefixId);
+        for (qsizetype index = 0; index < chunkSize; ++index)
+        {
+          delMembers.bindValue(static_cast<int>(2 + index), leafHashes.at(offset + index));
+        }
+        if (!delMembers.exec())
+        {
+          return fail(delMembers, errorMessage);
+        }
+      }
+      totalDebitedCandidates += batchDebitedCandidates;
+      totalDebitedChecked += batchDebitedChecked;
+      remaining -= static_cast<int>(leafHashes.size());
+      if (static_cast<int>(leafHashes.size()) < batchLimit)
+      {
+        if (!pruneEmptyPrefix(prefixId))
+        {
+          return false;
+        }
+        ++work.subtreePrefixIndex;
+      }
+      else
+      {
+        *moreRemaining = true;
+        return true;
+      }
+    }
+    if (work.subtreePrefixIndex < work.membershipSubtreePrefixIds.size())
+    {
+      *moreRemaining = true;
+      return true;
+    }
+  }
+
+  // Step D: Prune cached index rows (files, cache_validation_findings,
+  // cache_validation_requeue) case-blind in bounded pages.
+  for (CachedLocatorPruneState& state : cachePrunes)
+  {
+    if (
+      state.initialized && state.exactFileDone
+      && state.descendantDirIndex >= state.descendantDirIds.size() && state.findingsDone
+      && state.requeueDone)
+    {
+      continue;
+    }
+    if (remaining <= 0)
+    {
+      *moreRemaining = true;
+      return true;
+    }
+    bool locatorMore = false;
+    if (!pruneCachedLocatorCaseBlindPageInTransaction(
+          database, state, remaining, &locatorMore, errorMessage))
+    {
+      return false;
+    }
+    if (locatorMore)
+    {
+      *moreRemaining = true;
+      return true;
+    }
+  }
+
+  return true;
+}
+
 bool databaseTableExists(
   const QSqlDatabase& database,
   const QString& tableName,
@@ -3108,6 +4979,29 @@ std::optional<DiscoveryProgress> DurableScanState::closeCandidatePlanIfDiscovery
     return snapshot;
   }
 
+  // An invalidated session that is already normalized to Partial with an
+  // invalid zero checked count can never close in this plan generation.
+  // Return immediately without running the discovery fence probes or writing
+  // a redundant row update on every poll.
+  if (
+    !countValid && planState == DiscoveryCandidatePlanState::Partial
+    && uniqueCheckedCount == 0 && !uniqueCheckedCountValid)
+  {
+    if (!database.commit())
+    {
+      return failPlan(database.lastError().text());
+    }
+    DiscoveryProgress snapshot;
+    snapshot.discoveredCandidates = discoveredCandidates;
+    snapshot.candidatePlanState = DiscoveryCandidatePlanState::Partial;
+    snapshot.candidateCountValid = false;
+    snapshot.discoveredCandidatesExact = false;
+    snapshot.uniqueCheckedCount = 0;
+    snapshot.uniqueCheckedCountValid = false;
+    snapshot.coverage = DiscoveryCoverageState::Partial;
+    return snapshot;
+  }
+
   // This is the discovery-side closure fence. Pending active/spooled file
   // rows are deliberately omitted: they are already members of the plan and
   // can continue through validation while the exact target is displayed.
@@ -3339,28 +5233,29 @@ std::optional<DiscoveryProgress> DurableScanState::closeCandidatePlanIfDiscovery
   // shortcut: the stored lower bound is no longer raised to the finished-row
   // count on this path (completeSession still does it once), upgrade when
   // progress needs a tighter running lower bound for an invalid plan.
-  // shortcut: each poll still pays the fence probes and this one-row mark,
-  // upgrade when a profile shows that write: first skip the mark when the row
-  // is already Partial with an invalid zero checked count, then latch per
-  // plan generation in the worker.
   if (!countValid)
   {
-    QSqlQuery mark(database);
-    if (!mark.prepare(QStringLiteral(
-          "UPDATE scan_discovery_sessions SET candidate_plan_state=2, "
-          "candidate_count_valid=0, unique_checked_count=0, "
-          "unique_checked_count_valid=0, updated_ms=? WHERE id=? AND state<>6")))
+    if (
+      planState != DiscoveryCandidatePlanState::Partial || uniqueCheckedCount != 0
+      || uniqueCheckedCountValid)
     {
-      return failPlan(mark.lastError().text());
-    }
-    mark.bindValue(0, nowMs());
-    mark.bindValue(1, sessionId);
-    if (!mark.exec() || mark.numRowsAffected() != 1)
-    {
-      return failPlan(
-        mark.lastError().text().isEmpty()
-          ? QStringLiteral("The invalid candidate-plan session disappeared.")
-          : mark.lastError().text());
+      QSqlQuery mark(database);
+      if (!mark.prepare(QStringLiteral(
+            "UPDATE scan_discovery_sessions SET candidate_plan_state=2, "
+            "candidate_count_valid=0, unique_checked_count=0, "
+            "unique_checked_count_valid=0, updated_ms=? WHERE id=? AND state<>6")))
+      {
+        return failPlan(mark.lastError().text());
+      }
+      mark.bindValue(0, nowMs());
+      mark.bindValue(1, sessionId);
+      if (!mark.exec() || mark.numRowsAffected() != 1)
+      {
+        return failPlan(
+          mark.lastError().text().isEmpty()
+            ? QStringLiteral("The invalid candidate-plan session disappeared.")
+            : mark.lastError().text());
+      }
     }
     if (!database.commit())
     {
@@ -3371,8 +5266,8 @@ std::optional<DiscoveryProgress> DurableScanState::closeCandidatePlanIfDiscovery
     snapshot.candidatePlanState = DiscoveryCandidatePlanState::Partial;
     snapshot.candidateCountValid = false;
     snapshot.discoveredCandidatesExact = false;
-    snapshot.uniqueCheckedCount = uniqueCheckedCount;
-    snapshot.uniqueCheckedCountValid = uniqueCheckedCountValid;
+    snapshot.uniqueCheckedCount = 0;
+    snapshot.uniqueCheckedCountValid = false;
     snapshot.coverage = DiscoveryCoverageState::Partial;
     return snapshot;
   }
@@ -3706,7 +5601,9 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
   const DiscoverySessionSeed& seed,
   bool* handled,
   bool* changed,
-  QString* errorMessage)
+  QString* errorMessage,
+  const std::function<bool()>& cancelled,
+  const int retirePageRows)
 {
   if (handled != nullptr)
   {
@@ -3810,17 +5707,12 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
     || std::ranges::any_of(
       existingExcluded, [](const ExistingScope& scope) { return scope.locatorOnly; }))
   {
-    // No directory job is ever seeded from a locator-only sentinel.  Only a
-    // pure exclusion add on an unfinished session is reconciled in place: the
-    // add branch below is path-based and seeds nothing.  Everything else
-    // keeps whole-session replacement as the conservative fallback.
-    // shortcut: an exclusion swallowed by a new parent exclusion counts as a
-    // removal, upgrade when a trace shows that merge discarding a session.
+    // No directory job is ever seeded from a locator-only sentinel.  Only an
+    // exclusion add (optionally swallowing narrower child exclusions) on an
+    // unfinished non-journal session is reconciled in place: the add branch
+    // below is path-based and seeds nothing.  Everything else keeps
+    // whole-session replacement as the conservative fallback.
     // shortcut: journal-backed sessions keep replacement, upgrade with plan E40.
-    // shortcut: the add retires the excluded subtree and its cached rows, and
-    // rewrites the scope ordinal of every frontier directory row twice, in
-    // one uncancellable transaction; page it when a trace shows scan start
-    // stalling on a large exclusion or a large retained frontier.
     QSqlQuery journalBacked(database);
     journalBacked.prepare(QStringLiteral(
       "SELECT EXISTS(SELECT 1 FROM scan_discovery_volumes "
@@ -3832,8 +5724,8 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
       return std::nullopt;
     }
     // shortcut: an exclusion on a finished drive starts a new baseline, as
-    // before; upgrade when the stage merge and the cache prune filter
-    // exclusions case-blind.  A root without a volume row is not finished.
+    // before; upgrade when the stage merge filters exclusions case-blind.
+    // A root without a volume row is not finished.
     QSet<QByteArray> finishedRootKeys;
     QSqlQuery finishedRoots(database);
     finishedRoots.prepare(QStringLiteral(
@@ -3857,10 +5749,19 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
       fail(finishedRoots, errorMessage);
       return std::nullopt;
     }
+    bool hasAddedExclusion = false;
+    for (auto added = desiredExcluded.cbegin(); added != desiredExcluded.cend(); ++added)
+    {
+      if (!existingExcluded.contains(added.key()))
+      {
+        hasAddedExclusion = true;
+        break;
+      }
+    }
+    bool hasSwallowedExclusion = false;
     bool pureAdd = latest->state != DiscoverySessionState::Complete
                    && !journalBacked.value(0).toBool()
-                   && existingIncluded.size() == desiredIncluded.size()
-                   && existingExcluded.size() < desiredExcluded.size();
+                   && existingIncluded.size() == desiredIncluded.size();
     for (auto row = existingIncluded.cbegin(); pureAdd && row != existingIncluded.cend(); ++row)
     {
       const auto kept = desiredIncluded.constFind(row.key());
@@ -3871,10 +5772,21 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
     for (auto row = existingExcluded.cbegin(); pureAdd && row != existingExcluded.cend(); ++row)
     {
       const auto kept = desiredExcluded.constFind(row.key());
-      pureAdd = kept != desiredExcluded.cend()
-                && kept->rootVolumeSerial == row->rootVolumeSerial
-                && kept->rootFileId == row->rootFileId;
+      if (kept != desiredExcluded.cend())
+      {
+        pureAdd = kept->rootVolumeSerial == row->rootVolumeSerial
+                  && kept->rootFileId == row->rootFileId;
+      }
+      else if (isSwallowedByDesiredExclusion(row->locator, desiredExcluded))
+      {
+        hasSwallowedExclusion = true;
+      }
+      else
+      {
+        pureAdd = false;
+      }
     }
+    pureAdd = pureAdd && (hasAddedExclusion || hasSwallowedExclusion);
     for (auto added = desiredExcluded.cbegin(); pureAdd && added != desiredExcluded.cend();
          ++added)
     {
@@ -3904,6 +5816,24 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
     }
   }
 
+  // Only shift frontier directory rows for retained included scopes whose
+  // ordinal actually changed, so pure exclusion adds and unchanged roots never
+  // rewrite scan_discovery_dirs.
+  QVector<ExistingScope> removedIncluded;
+  QSet<int> shiftedIncludedOrdinals;
+  for (auto cursor = existingIncluded.cbegin(); cursor != existingIncluded.cend(); ++cursor)
+  {
+    const auto desired = desiredIncluded.constFind(cursor.key());
+    if (desired == desiredIncluded.cend())
+    {
+      removedIncluded.push_back(cursor.value());
+    }
+    else if (desired->ordinal != cursor->ordinal)
+    {
+      shiftedIncludedOrdinals.insert(cursor->ordinal);
+    }
+  }
+
   if (!database.transaction())
   {
     fail(database.lastError().text(), errorMessage);
@@ -3921,22 +5851,32 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
     rollback(database, shiftScopes, errorMessage);
     return std::nullopt;
   }
-  QSqlQuery shiftDirectories(database);
-  shiftDirectories.prepare(QStringLiteral(
-    "UPDATE scan_discovery_dirs SET scope_ordinal = scope_ordinal + ? WHERE session_id = ?"));
-  shiftDirectories.bindValue(0, kOrdinalOffset);
-  shiftDirectories.bindValue(1, latest->id);
-  if (!shiftDirectories.exec())
-  {
-    rollback(database, shiftDirectories, errorMessage);
-    return std::nullopt;
-  }
 
   bool affected = false;
-  // An exclusion add that the probes below show to remove nothing the candidate
-  // plan counts.  It changes the configuration but must not invalidate the plan.
-  bool planNeutralAdd = false;
+  bool exclusionAdded = false;
+  bool swallowedExclusionRemoved = false;
   bool coverageInvalidated = false;
+  QVector<AddedExclusionWork> addedExclusions;
+  QVector<CachedLocatorPruneState> cachePrunes;
+  QSet<QString> queuedCachePruneKeys;
+  const auto queueCachePrune = [&](const QString& locator) -> bool {
+    const QString key = normalizePathForCompare(locator);
+    if (!key.isEmpty() && queuedCachePruneKeys.contains(key))
+    {
+      return true;
+    }
+    CachedLocatorPruneState state;
+    if (!prepareCachedLocatorPruneState(locator, &state, errorMessage))
+    {
+      return false;
+    }
+    if (!key.isEmpty())
+    {
+      queuedCachePruneKeys.insert(key);
+    }
+    cachePrunes.push_back(std::move(state));
+    return true;
+  };
   const auto locatorStillCovered = [&](const QString& locator) {
     const QString normalized = QDir::fromNativeSeparators(QDir::cleanPath(locator));
     for (const QString& retained : seed.retainedCacheScopes)
@@ -3961,287 +5901,53 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
     }
     return false;
   };
-  const auto pruneCachedLocator = [&](const QString& locator) {
-    return pruneCachedLocatorInTransaction(database, locator);
-  };
 
-  for (auto cursor = existingExcluded.cbegin(); cursor != existingExcluded.cend(); ++cursor)
+  // Delete removed included scopes' directories first so their ordinals are free
+  // before any retained included scope remaps into them.
+  for (const ExistingScope& removed : std::as_const(removedIncluded))
   {
-    const auto desired = desiredExcluded.constFind(cursor.key());
-    if (
-      desired != desiredExcluded.cend()
-      && desired->rootVolumeSerial == cursor->rootVolumeSerial
-      && desired->rootFileId == cursor->rootFileId)
+    QSqlQuery removeDirectories(database);
+    removeDirectories.prepare(QStringLiteral(
+      "DELETE FROM scan_discovery_dirs WHERE session_id = ? AND scope_ordinal = ?"));
+    removeDirectories.bindValue(0, latest->id);
+    removeDirectories.bindValue(1, removed.ordinal);
+    if (!removeDirectories.exec())
     {
-      QSqlQuery remap(database);
-      remap.prepare(QStringLiteral(
-        "UPDATE scan_discovery_scopes SET ordinal = ?, locator = ?, "
-        "root_volume_serial = ?, root_file_id = ?, volume_key = ?, enabled = 1 "
-        "WHERE session_id = ? AND scope_kind = 1 AND ordinal = ?"));
-      remap.bindValue(0, desired->ordinal);
-      remap.bindValue(1, desired->locator);
-      remap.bindValue(2, desired->rootVolumeSerial);
-      remap.bindValue(3, desired->rootFileId);
-      remap.bindValue(4, desired->volumeKey);
-      remap.bindValue(5, latest->id);
-      remap.bindValue(6, cursor->ordinal + kOrdinalOffset);
-      if (!remap.exec() || remap.numRowsAffected() != 1)
-      {
-        rollback(database, remap, errorMessage);
-        return std::nullopt;
-      }
-      continue;
-    }
-    QSqlQuery remove(database);
-    remove.prepare(QStringLiteral(
-      "DELETE FROM scan_discovery_scopes "
-      "WHERE session_id = ? AND scope_kind = 1 AND path_key = ?"));
-    remove.bindValue(0, latest->id);
-    remove.bindValue(1, cursor.key());
-    if (!remove.exec())
-    {
-      rollback(database, remove, errorMessage);
+      rollback(database, removeDirectories, errorMessage);
       return std::nullopt;
     }
-    if (desired == desiredExcluded.cend())
+    QSqlQuery removeScope(database);
+    removeScope.prepare(QStringLiteral(
+      "DELETE FROM scan_discovery_scopes "
+      "WHERE session_id = ? AND scope_kind = 0 AND ordinal = ?"));
+    removeScope.bindValue(0, latest->id);
+    removeScope.bindValue(1, removed.ordinal + kOrdinalOffset);
+    if (!removeScope.exec())
     {
-      coverageInvalidated = true;
-      for (const DiscoveryScopeSeed& included : std::as_const(desiredIncluded))
-      {
-        const QString relative = QDir(included.locator).relativeFilePath(cursor->locator);
-        if (
-          relative.isEmpty() || relative == QStringLiteral(".")
-          || relative.startsWith(QStringLiteral("../"))
-          || relative.startsWith(QStringLiteral("..\\")))
-        {
-          continue;
-        }
-        QSqlQuery seedDirectory(database);
-        seedDirectory.prepare(QStringLiteral(
-          "INSERT OR IGNORE INTO scan_discovery_dirs("
-          "session_id, scope_ordinal, generation, relative_path, relative_path_key, volume_key, "
-          "directory_file_id, state) VALUES(?, ?, ?, ?, ?, ?, ?, 0)"));
-        seedDirectory.bindValue(0, latest->id);
-        seedDirectory.bindValue(1, included.ordinal);
-        seedDirectory.bindValue(2, latest->generation + 1);
-        seedDirectory.bindValue(3, relative);
-        seedDirectory.bindValue(4, cursor->pathKey);
-        seedDirectory.bindValue(5, cursor->volumeKey);
-        seedDirectory.bindValue(6, cursor->rootFileId);
-        if (!seedDirectory.exec())
-        {
-          rollback(database, seedDirectory, errorMessage);
-          return std::nullopt;
-        }
-        break;
-      }
+      rollback(database, removeScope, errorMessage);
+      return std::nullopt;
+    }
+    if (!locatorStillCovered(removed.locator) && !queueCachePrune(removed.locator))
+    {
+      database.rollback();
+      return std::nullopt;
     }
     affected = true;
   }
-  for (auto cursor = desiredExcluded.cbegin(); cursor != desiredExcluded.cend(); ++cursor)
+
+  for (const int shiftedOrdinal : std::as_const(shiftedIncludedOrdinals))
   {
-    const auto existing = existingExcluded.constFind(cursor.key());
-    if (
-      existing != existingExcluded.cend()
-      && existing->rootVolumeSerial == cursor->rootVolumeSerial
-      && existing->rootFileId == cursor->rootFileId)
+    QSqlQuery shiftDirectories(database);
+    shiftDirectories.prepare(QStringLiteral(
+      "UPDATE scan_discovery_dirs SET scope_ordinal = scope_ordinal + ? "
+      "WHERE session_id = ? AND scope_ordinal = ?"));
+    shiftDirectories.bindValue(0, kOrdinalOffset);
+    shiftDirectories.bindValue(1, latest->id);
+    shiftDirectories.bindValue(2, shiftedOrdinal);
+    if (!shiftDirectories.exec())
     {
-      continue;
-    }
-    // The plan stays exact only when this add removes nothing it counts: a
-    // directory issue proves the spelling, no current-generation member is at
-    // or under the key, and no retired row owns file or spool work or another
-    // spelling.  File rows cannot stand in for members: a returned lease and
-    // the in-run prune delete file rows and keep their members.
-    // shortcut: a typed exclusion without a matching issue, and any add that
-    // removes counted work, still invalidate the whole plan; upgrade to a
-    // membership-range debit when a trace shows those adds losing the total.
-    // shortcut: one spelling per folder name per session is assumed; a
-    // case-only rename on disk, or two folders that differ only in letter
-    // case, can leave members under the other spelling counted while the
-    // walker skips both, upgrade when membership keys are case-folded.
-    const QByteArray underExclusion = cursor.key() + QByteArray::fromHex("2F00");
-    const QByteArray pastExclusion = cursor.key() + QByteArray::fromHex("2F01");
-    const CompactMembershipKeyParts exactParts =
-      DurableScanState::compactMembershipKeyParts(cursor.key());
-    const std::optional<CompactMembershipScopeRange> scopeRange =
-      DurableScanState::compactMembershipScopeRange(cursor.key());
-    bool planStaysExact = false;
-    if (scopeRange.has_value())
-    {
-      QSqlQuery planProbe(database);
-      planProbe.prepare(QStringLiteral(
-        "SELECT EXISTS(SELECT 1 FROM scan_directory_issues AS issue "
-        "WHERE issue.session_id = session.id AND issue.directory_path_key = ?) "
-        "AND NOT EXISTS(SELECT 1 FROM scan_discovery_membership_prefixes AS prefix "
-        "JOIN scan_discovery_candidate_membership AS member "
-        "ON member.session_id = prefix.session_id AND member.prefix_id = prefix.id "
-        "WHERE prefix.session_id = session.id AND prefix.dir_key = ? "
-        "AND member.leaf_hash = ? AND member.plan_generation = session.generation) "
-        "AND NOT EXISTS(SELECT 1 FROM scan_discovery_membership_prefixes AS prefix "
-        "JOIN scan_discovery_candidate_membership AS member "
-        "ON member.session_id = prefix.session_id AND member.prefix_id = prefix.id "
-        "WHERE prefix.session_id = session.id AND prefix.dir_key = ? "
-        "AND member.plan_generation = session.generation) "
-        "AND NOT EXISTS(SELECT 1 FROM scan_discovery_membership_prefixes AS prefix "
-        "JOIN scan_discovery_candidate_membership AS member "
-        "ON member.session_id = prefix.session_id AND member.prefix_id = prefix.id "
-        "WHERE prefix.session_id = session.id AND prefix.dir_key >= ? AND prefix.dir_key < ? "
-        "AND member.plan_generation = session.generation) "
-        "FROM scan_discovery_sessions AS session WHERE session.id = ?"));
-      planProbe.bindValue(0, cursor.key());
-      planProbe.bindValue(1, nonNullMembershipText(exactParts.dirKey));
-      planProbe.bindValue(2, exactParts.leafHash);
-      planProbe.bindValue(3, nonNullMembershipText(scopeRange->exactDirKey));
-      planProbe.bindValue(4, nonNullMembershipText(scopeRange->subRangeStart));
-      planProbe.bindValue(5, nonNullMembershipText(scopeRange->subRangeEnd));
-      planProbe.bindValue(6, latest->id);
-      if (!planProbe.exec() || !planProbe.next())
-      {
-        rollback(database, planProbe, errorMessage);
-        return std::nullopt;
-      }
-      planStaysExact = planProbe.value(0).toBool();
-      planProbe.finish();
-    }
-    for (const DiscoveryScopeSeed& included : std::as_const(desiredIncluded))
-    {
-      const QString relative = QDir(included.locator).relativeFilePath(cursor->locator);
-      if (
-        relative.isEmpty() || relative == QStringLiteral(".")
-        || relative.startsWith(QStringLiteral("../"))
-        || relative.startsWith(QStringLiteral("..\\")))
-      {
-        continue;
-      }
-      const QString normalizedRelative = QString(relative).replace(u'\\', u'/');
-      QString escaped = normalizedRelative;
-      escaped.replace(u'!', QStringLiteral("!!"));
-      escaped.replace(u'%', QStringLiteral("!%"));
-      escaped.replace(u'_', QStringLiteral("!_"));
-      if (planStaysExact)
-      {
-        // Same rows and same scan as the retire below.  Cascaded children carry
-        // the parent's relative path as a prefix, so they match the same text
-        // predicate.
-        QSqlQuery countedWork(database);
-        countedWork.prepare(QStringLiteral(
-          "SELECT EXISTS(SELECT 1 FROM scan_discovery_dirs AS retired "
-          "WHERE retired.session_id = ? AND retired.scope_ordinal IN (?, ?) "
-          "AND (replace(retired.relative_path, '\\', '/') = ? COLLATE NOCASE "
-          "OR replace(retired.relative_path, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE) "
-          "AND (NOT (retired.relative_path_key = ? "
-          "OR (retired.relative_path_key >= ? AND retired.relative_path_key < ?)) "
-          "OR EXISTS(SELECT 1 FROM scan_discovery_files AS file "
-          "WHERE file.directory_id = retired.id) "
-          "OR EXISTS(SELECT 1 FROM scan_discovery_file_spool AS spool "
-          "WHERE spool.session_id = retired.session_id AND spool.directory_id = retired.id)))"));
-        countedWork.bindValue(0, latest->id);
-        countedWork.bindValue(1, included.ordinal);
-        countedWork.bindValue(2, included.ordinal + kOrdinalOffset);
-        countedWork.bindValue(3, normalizedRelative);
-        countedWork.bindValue(4, escaped + QStringLiteral("/%"));
-        countedWork.bindValue(5, cursor.key());
-        countedWork.bindValue(6, underExclusion);
-        countedWork.bindValue(7, pastExclusion);
-        if (!countedWork.exec() || !countedWork.next())
-        {
-          rollback(database, countedWork, errorMessage);
-          return std::nullopt;
-        }
-        planStaysExact = !countedWork.value(0).toBool();
-        countedWork.finish();
-      }
-      // The retire below deletes the excluded folder's row without completing
-      // it, so a parent that waited only for that folder is queued here.  The
-      // completion drain re-checks a queued parent and drops one that still
-      // has an unfinished child.
-      QSqlQuery wakeParent(database);
-      wakeParent.prepare(QStringLiteral(
-        "INSERT OR IGNORE INTO scan_directory_completion_queue(session_id,directory_id,queued_ms) "
-        "SELECT parent.session_id,parent.id,? FROM scan_discovery_dirs AS child "
-        "JOIN scan_discovery_dirs AS parent ON parent.id=child.parent_directory_id "
-        "AND parent.session_id=child.session_id "
-        "WHERE child.session_id=? AND child.scope_ordinal IN (?, ?) "
-        "AND replace(child.relative_path, '\\', '/') = ? COLLATE NOCASE "
-        "AND parent.state=2 AND parent.pending_file_jobs=0"));
-      wakeParent.bindValue(0, nowMs());
-      wakeParent.bindValue(1, latest->id);
-      wakeParent.bindValue(2, included.ordinal);
-      wakeParent.bindValue(3, included.ordinal + kOrdinalOffset);
-      wakeParent.bindValue(4, normalizedRelative);
-      if (!wakeParent.exec())
-      {
-        rollback(database, wakeParent, errorMessage);
-        return std::nullopt;
-      }
-      QSqlQuery retire(database);
-      retire.prepare(QStringLiteral(
-        "DELETE FROM scan_discovery_dirs WHERE session_id = ? AND scope_ordinal IN (?, ?) "
-        "AND (replace(relative_path, '\\', '/') = ? COLLATE NOCASE "
-        "OR replace(relative_path, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE)"));
-      retire.bindValue(0, latest->id);
-      retire.bindValue(1, included.ordinal);
-      retire.bindValue(2, included.ordinal + kOrdinalOffset);
-      retire.bindValue(3, normalizedRelative);
-      retire.bindValue(4, escaped + QStringLiteral("/%"));
-      if (!retire.exec())
-      {
-        rollback(database, retire, errorMessage);
-        return std::nullopt;
-      }
-    }
-    // The frontier under the new exclusion was just retired, so its archived
-    // issues can no longer be retried or settled by this session.  Close them
-    // instead of leaving them to block completion.
-    // shortcut: a non-ASCII letter matches only in the configured case (SQLite
-    // folds ASCII only), upgrade when the add branch matches by path key.
-    const auto parsedExclusion = dedup::parseWindowsAbsoluteLocator(QStringView(cursor->locator));
-    const QString normalizedExclusion = parsedExclusion ? parsedExclusion->lexical() : QString();
-    if (!normalizedExclusion.isEmpty())
-    {
-      QSqlQuery closeIssues(database);
-      closeIssues.prepare(QStringLiteral(
-        "UPDATE scan_directory_issues SET resolution = 1, resolved_ms = ? "
-        "WHERE session_id = ? AND resolution = 0 "
-        "AND (replace(directory_locator, '\\', '/') = ? COLLATE NOCASE "
-        "OR replace(directory_locator, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE)"));
-      closeIssues.bindValue(0, nowMs());
-      closeIssues.bindValue(1, latest->id);
-      closeIssues.bindValue(2, normalizedExclusion);
-      closeIssues.bindValue(3, escapeSqlLikeWithBang(normalizedExclusion) + QStringLiteral("/%"));
-      if (!closeIssues.exec())
-      {
-        rollback(database, closeIssues, errorMessage);
-        return std::nullopt;
-      }
-    }
-    QSqlQuery add(database);
-    add.prepare(QStringLiteral(
-      "INSERT INTO scan_discovery_scopes("
-      "session_id, scope_kind, ordinal, locator, path_key, root_volume_serial, root_file_id, "
-      "volume_key, enabled) VALUES(?, 1, ?, ?, ?, ?, ?, ?, 1)"));
-    add.bindValue(0, latest->id);
-    add.bindValue(1, cursor->ordinal);
-    add.bindValue(2, cursor->locator);
-    add.bindValue(3, cursor->pathKey);
-    add.bindValue(4, cursor->rootVolumeSerial);
-    add.bindValue(5, cursor->rootFileId);
-    add.bindValue(6, cursor->volumeKey);
-    // shortcut: cached rows are pruned by exact-case key; a path in another
-    // case keeps its rows until that location's pass completes.
-    if (!add.exec() || !pruneCachedLocator(cursor->locator))
-    {
-      rollback(database, add.lastError().text(), errorMessage);
+      rollback(database, shiftDirectories, errorMessage);
       return std::nullopt;
-    }
-    if (planStaysExact)
-    {
-      planNeutralAdd = true;
-    }
-    else
-    {
-      affected = true;
     }
   }
 
@@ -4251,36 +5957,8 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
     const auto desired = desiredIncluded.constFind(cursor.key());
     if (desired == desiredIncluded.cend())
     {
-      QSqlQuery removeDirectories(database);
-      removeDirectories.prepare(QStringLiteral(
-        "DELETE FROM scan_discovery_dirs WHERE session_id = ? AND scope_ordinal = ?"));
-      removeDirectories.bindValue(0, latest->id);
-      removeDirectories.bindValue(1, existing.ordinal + kOrdinalOffset);
-      if (!removeDirectories.exec())
-      {
-        rollback(database, removeDirectories, errorMessage);
-        return std::nullopt;
-      }
-      QSqlQuery removeScope(database);
-      removeScope.prepare(QStringLiteral(
-        "DELETE FROM scan_discovery_scopes "
-        "WHERE session_id = ? AND scope_kind = 0 AND ordinal = ?"));
-      removeScope.bindValue(0, latest->id);
-      removeScope.bindValue(1, existing.ordinal + kOrdinalOffset);
-      if (!removeScope.exec())
-      {
-        rollback(database, removeScope, errorMessage);
-        return std::nullopt;
-      }
-      if (!locatorStillCovered(existing.locator) && !pruneCachedLocator(existing.locator))
-      {
-        rollback(database, database.lastError().text(), errorMessage);
-        return std::nullopt;
-      }
-      affected = true;
       continue;
     }
-
     QSqlQuery remapScope(database);
     remapScope.prepare(QStringLiteral(
       "UPDATE scan_discovery_scopes SET ordinal = ?, locator = ?, "
@@ -4298,17 +5976,20 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
       rollback(database, remapScope, errorMessage);
       return std::nullopt;
     }
-    QSqlQuery remapDirectories(database);
-    remapDirectories.prepare(QStringLiteral(
-      "UPDATE scan_discovery_dirs SET scope_ordinal = ? "
-      "WHERE session_id = ? AND scope_ordinal = ?"));
-    remapDirectories.bindValue(0, desired->ordinal);
-    remapDirectories.bindValue(1, latest->id);
-    remapDirectories.bindValue(2, existing.ordinal + kOrdinalOffset);
-    if (!remapDirectories.exec())
+    if (shiftedIncludedOrdinals.contains(existing.ordinal))
     {
-      rollback(database, remapDirectories, errorMessage);
-      return std::nullopt;
+      QSqlQuery remapDirectories(database);
+      remapDirectories.prepare(QStringLiteral(
+        "UPDATE scan_discovery_dirs SET scope_ordinal = ? "
+        "WHERE session_id = ? AND scope_ordinal = ?"));
+      remapDirectories.bindValue(0, desired->ordinal);
+      remapDirectories.bindValue(1, latest->id);
+      remapDirectories.bindValue(2, existing.ordinal + kOrdinalOffset);
+      if (!remapDirectories.exec())
+      {
+        rollback(database, remapDirectories, errorMessage);
+        return std::nullopt;
+      }
     }
     const bool identityChanged =
       existing.rootVolumeSerial != desired->rootVolumeSerial
@@ -4320,9 +6001,14 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
         "DELETE FROM scan_discovery_dirs WHERE session_id = ? AND scope_ordinal = ?"));
       removeDirectories.bindValue(0, latest->id);
       removeDirectories.bindValue(1, desired->ordinal);
-      if (!removeDirectories.exec() || !pruneCachedLocator(existing.locator))
+      if (!removeDirectories.exec())
       {
-        rollback(database, removeDirectories.lastError().text(), errorMessage);
+        rollback(database, removeDirectories, errorMessage);
+        return std::nullopt;
+      }
+      if (!queueCachePrune(existing.locator))
+      {
+        database.rollback();
         return std::nullopt;
       }
       QSqlQuery seedRoot(database);
@@ -4388,6 +6074,156 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
     coverageInvalidated = true;
   }
 
+  for (auto cursor = existingExcluded.cbegin(); cursor != existingExcluded.cend(); ++cursor)
+  {
+    const auto desired = desiredExcluded.constFind(cursor.key());
+    if (
+      desired != desiredExcluded.cend()
+      && desired->rootVolumeSerial == cursor->rootVolumeSerial
+      && desired->rootFileId == cursor->rootFileId)
+    {
+      QSqlQuery remap(database);
+      remap.prepare(QStringLiteral(
+        "UPDATE scan_discovery_scopes SET ordinal = ?, locator = ?, "
+        "root_volume_serial = ?, root_file_id = ?, volume_key = ?, enabled = 1 "
+        "WHERE session_id = ? AND scope_kind = 1 AND ordinal = ?"));
+      remap.bindValue(0, desired->ordinal);
+      remap.bindValue(1, desired->locator);
+      remap.bindValue(2, desired->rootVolumeSerial);
+      remap.bindValue(3, desired->rootFileId);
+      remap.bindValue(4, desired->volumeKey);
+      remap.bindValue(5, latest->id);
+      remap.bindValue(6, cursor->ordinal + kOrdinalOffset);
+      if (!remap.exec() || remap.numRowsAffected() != 1)
+      {
+        rollback(database, remap, errorMessage);
+        return std::nullopt;
+      }
+      continue;
+    }
+    QSqlQuery remove(database);
+    remove.prepare(QStringLiteral(
+      "DELETE FROM scan_discovery_scopes "
+      "WHERE session_id = ? AND scope_kind = 1 AND path_key = ?"));
+    remove.bindValue(0, latest->id);
+    remove.bindValue(1, cursor.key());
+    if (!remove.exec())
+    {
+      rollback(database, remove, errorMessage);
+      return std::nullopt;
+    }
+    if (desired == desiredExcluded.cend())
+    {
+      if (isSwallowedByDesiredExclusion(cursor->locator, desiredExcluded))
+      {
+        swallowedExclusionRemoved = true;
+        continue;
+      }
+      coverageInvalidated = true;
+      for (const DiscoveryScopeSeed& included : std::as_const(desiredIncluded))
+      {
+        const QString relative = QDir(included.locator).relativeFilePath(cursor->locator);
+        if (
+          relative.isEmpty() || relative == QStringLiteral(".")
+          || relative.startsWith(QStringLiteral("../"))
+          || relative.startsWith(QStringLiteral("..\\")))
+        {
+          continue;
+        }
+        QSqlQuery seedDirectory(database);
+        seedDirectory.prepare(QStringLiteral(
+          "INSERT OR IGNORE INTO scan_discovery_dirs("
+          "session_id, scope_ordinal, generation, relative_path, relative_path_key, volume_key, "
+          "directory_file_id, state) VALUES(?, ?, ?, ?, ?, ?, ?, 0)"));
+        seedDirectory.bindValue(0, latest->id);
+        seedDirectory.bindValue(1, included.ordinal);
+        seedDirectory.bindValue(2, latest->generation + 1);
+        seedDirectory.bindValue(3, relative);
+        seedDirectory.bindValue(4, cursor->pathKey);
+        seedDirectory.bindValue(5, cursor->volumeKey);
+        seedDirectory.bindValue(6, cursor->rootFileId);
+        if (!seedDirectory.exec())
+        {
+          rollback(database, seedDirectory, errorMessage);
+          return std::nullopt;
+        }
+        break;
+      }
+    }
+    affected = true;
+  }
+
+  for (auto cursor = desiredExcluded.cbegin(); cursor != desiredExcluded.cend(); ++cursor)
+  {
+    const auto existing = existingExcluded.constFind(cursor.key());
+    if (
+      existing != existingExcluded.cend()
+      && existing->rootVolumeSerial == cursor->rootVolumeSerial
+      && existing->rootFileId == cursor->rootFileId)
+    {
+      continue;
+    }
+    AddedExclusionWork work;
+    work.locator = cursor->locator;
+    work.pathKey = cursor.key();
+    for (const DiscoveryScopeSeed& included : std::as_const(desiredIncluded))
+    {
+      const std::optional<QString> relative =
+        casePreservingRelativeToIncludedScope(included.locator, cursor->locator);
+      if (!relative || relative->isEmpty())
+      {
+        continue;
+      }
+      const QString normalizedRelative = QString(*relative).replace(QLatin1Char('\\'), QLatin1Char('/'));
+      work.relativeTargets.push_back(ExcludedRelativeTarget{
+        .scopeOrdinal = included.ordinal,
+        .scopeLocator = included.locator,
+        .normalizedRelative = normalizedRelative,
+        .escapedLikePrefix = escapeSqlLikeWithBang(normalizedRelative) + QStringLiteral("/%"),
+      });
+    }
+
+    QSet<QString> observedLeafSpellings;
+    if (
+      !closeExcludedDirectoryIssuesInTransaction(
+        database, latest->id, cursor->locator, cursor.key(), &observedLeafSpellings, errorMessage)
+      || !collectObservedExclusionLeafSpellingsInTransaction(
+        database, latest->id, cursor->locator, work.relativeTargets, &observedLeafSpellings,
+        errorMessage)
+      || !collectExcludedMembershipTargetsInTransaction(
+        database, latest->id, cursor->locator, cursor.key(), observedLeafSpellings, &work,
+        errorMessage))
+    {
+      database.rollback();
+      return std::nullopt;
+    }
+
+    QSqlQuery add(database);
+    add.prepare(QStringLiteral(
+      "INSERT INTO scan_discovery_scopes("
+      "session_id, scope_kind, ordinal, locator, path_key, root_volume_serial, root_file_id, "
+      "volume_key, enabled) VALUES(?, 1, ?, ?, ?, ?, ?, ?, 1)"));
+    add.bindValue(0, latest->id);
+    add.bindValue(1, cursor->ordinal);
+    add.bindValue(2, cursor->locator);
+    add.bindValue(3, cursor->pathKey);
+    add.bindValue(4, cursor->rootVolumeSerial);
+    add.bindValue(5, cursor->rootFileId);
+    add.bindValue(6, cursor->volumeKey);
+    if (!add.exec())
+    {
+      rollback(database, add, errorMessage);
+      return std::nullopt;
+    }
+    if (!queueCachePrune(cursor->locator))
+    {
+      database.rollback();
+      return std::nullopt;
+    }
+    addedExclusions.push_back(std::move(work));
+    exclusionAdded = true;
+  }
+
   for (const DiscoveryVolumeSeed& volume : seed.volumes)
   {
     QSqlQuery addVolume(database);
@@ -4448,23 +6284,168 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
     database.rollback();
     return std::nullopt;
   }
-  // shortcut: an exclusion add that may remove counted work invalidates the
-  // whole candidate plan instead of debiting the excluded membership range
-  // (an add the probes show to remove none keeps the plan, see planNeutralAdd),
-  // so a session that completes before a new plan generation keeps its
-  // frontier ("Retaining recovery data") and shows no final total, and a
-  // later interrupted-pass recovery re-validates the count including members
-  // under the exclusion (total too high); upgrade when that retention or
-  // that total is reported.
+
+  const int planGeneration = latest->generation;
+  bool trackExactPlan = !affected && latest->candidateCountValid;
+  const DiscoveryCandidatePlanState savedPlanState = latest->candidatePlanState;
+  const qint64 savedDiscoveredCandidates = latest->discoveredCandidates;
+  const qint64 savedUniqueCheckedCount = latest->uniqueCheckedCount;
+  const bool savedUniqueCheckedCountValid = latest->uniqueCheckedCountValid;
   if (affected && !invalidateDiscoveryCandidatePlanInTransaction(database, latest->id, errorMessage))
   {
     database.rollback();
     return std::nullopt;
   }
+
+  const int pageLimit = qBound(1, retirePageRows, 65'536);
+  qint64 totalDebitedCandidates = 0;
+  qint64 totalDebitedChecked = 0;
+  bool planFailedClosed = false;
+  bool moreRemaining = false;
+  if (!addedExclusions.isEmpty() || !cachePrunes.isEmpty())
+  {
+    if (!retireExcludedWorkPageInTransaction(
+          database, latest->id, planGeneration, trackExactPlan, pageLimit, addedExclusions,
+          cachePrunes, totalDebitedCandidates, totalDebitedChecked, planFailedClosed,
+          &moreRemaining, errorMessage))
+    {
+      database.rollback();
+      return std::nullopt;
+    }
+  }
+
+  if (trackExactPlan)
+  {
+    if (
+      totalDebitedCandidates > savedDiscoveredCandidates
+      || (savedUniqueCheckedCountValid && totalDebitedChecked > savedUniqueCheckedCount))
+    {
+      planFailedClosed = true;
+    }
+    if (planFailedClosed)
+    {
+      trackExactPlan = false;
+      if (!invalidateDiscoveryCandidatePlanInTransaction(database, latest->id, errorMessage))
+      {
+        database.rollback();
+        return std::nullopt;
+      }
+    }
+    else if (moreRemaining)
+    {
+      // Crash/cancellation safety: while multi-page retirement is still in
+      // flight, keep the stored candidate plan fail-closed until the final
+      // page commits the exact debited totals.
+      if (!invalidateDiscoveryCandidatePlanInTransaction(database, latest->id, errorMessage))
+      {
+        database.rollback();
+        return std::nullopt;
+      }
+    }
+    else if (totalDebitedCandidates > 0 || (savedUniqueCheckedCountValid && totalDebitedChecked > 0))
+    {
+      QSqlQuery debitPlan(database);
+      debitPlan.prepare(QStringLiteral(
+        "UPDATE scan_discovery_sessions SET discovered_candidates = ?, "
+        "unique_checked_count = ?, updated_ms = ? "
+        "WHERE id = ? AND generation = ? AND candidate_count_valid = 1"));
+      debitPlan.bindValue(0, savedDiscoveredCandidates - totalDebitedCandidates);
+      debitPlan.bindValue(
+        1,
+        savedUniqueCheckedCountValid ? (savedUniqueCheckedCount - totalDebitedChecked)
+                                     : savedUniqueCheckedCount);
+      debitPlan.bindValue(2, nowMs());
+      debitPlan.bindValue(3, latest->id);
+      debitPlan.bindValue(4, planGeneration);
+      if (!debitPlan.exec() || debitPlan.numRowsAffected() != 1)
+      {
+        rollback(
+          database,
+          debitPlan.lastError().isValid()
+            ? debitPlan.lastError().text()
+            : QStringLiteral("The candidate plan debit could not be committed."),
+          errorMessage);
+        return std::nullopt;
+      }
+    }
+  }
+
   if (!database.commit())
   {
     rollback(database, database.lastError().text(), errorMessage);
     return std::nullopt;
+  }
+
+  while (moreRemaining)
+  {
+    if (cancelled && cancelled())
+    {
+      if (handled != nullptr)
+      {
+        *handled = true;
+      }
+      if (changed != nullptr)
+      {
+        *changed = affected || exclusionAdded || swallowedExclusionRemoved;
+      }
+      return std::nullopt;
+    }
+    if (!database.transaction())
+    {
+      fail(database.lastError().text(), errorMessage);
+      return std::nullopt;
+    }
+    if (!retireExcludedWorkPageInTransaction(
+          database, latest->id, planGeneration, trackExactPlan, pageLimit, addedExclusions,
+          cachePrunes, totalDebitedCandidates, totalDebitedChecked, planFailedClosed,
+          &moreRemaining, errorMessage))
+    {
+      database.rollback();
+      return std::nullopt;
+    }
+    if (
+      planFailedClosed || totalDebitedCandidates > savedDiscoveredCandidates
+      || (savedUniqueCheckedCountValid && totalDebitedChecked > savedUniqueCheckedCount))
+    {
+      trackExactPlan = false;
+    }
+    if (!moreRemaining && trackExactPlan)
+    {
+      QSqlQuery restorePlan(database);
+      restorePlan.prepare(QStringLiteral(
+        "UPDATE scan_discovery_sessions SET candidate_plan_state = ?, "
+        "candidate_count_valid = 1, discovered_candidates = ?, "
+        "unique_checked_count = ?, unique_checked_count_valid = ?, updated_ms = ? "
+        "WHERE id = ? AND generation = ? AND configuration_digest = ? "
+        "AND authorization_epoch = ? AND state <> 6"));
+      restorePlan.bindValue(0, static_cast<int>(savedPlanState));
+      restorePlan.bindValue(1, savedDiscoveredCandidates - totalDebitedCandidates);
+      restorePlan.bindValue(
+        2,
+        savedUniqueCheckedCountValid ? (savedUniqueCheckedCount - totalDebitedChecked)
+                                     : savedUniqueCheckedCount);
+      restorePlan.bindValue(3, savedUniqueCheckedCountValid ? 1 : 0);
+      restorePlan.bindValue(4, nowMs());
+      restorePlan.bindValue(5, latest->id);
+      restorePlan.bindValue(6, planGeneration);
+      restorePlan.bindValue(7, seed.configurationDigest);
+      restorePlan.bindValue(8, QVariant::fromValue<qulonglong>(seed.authorizationEpoch));
+      if (!restorePlan.exec() || restorePlan.numRowsAffected() != 1)
+      {
+        rollback(
+          database,
+          restorePlan.lastError().isValid()
+            ? restorePlan.lastError().text()
+            : QStringLiteral("The debited candidate plan could not be restored."),
+          errorMessage);
+        return std::nullopt;
+      }
+    }
+    if (!database.commit())
+    {
+      rollback(database, database.lastError().text(), errorMessage);
+      return std::nullopt;
+    }
   }
 
   if (handled != nullptr)
@@ -4473,7 +6454,7 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
   }
   if (changed != nullptr)
   {
-    *changed = affected || planNeutralAdd;
+    *changed = affected || exclusionAdded || swallowedExclusionRemoved;
   }
   return latestSession(database, errorMessage);
 }
@@ -4689,10 +6670,9 @@ std::optional<ExcludedWorkRepairResult> DurableScanState::repairExcludedWork(
           RelativeExclusion{included.ordinal, normalizedRelative});
       }
       const QString normalizedIncluded = normalizePathForCompare(included.locator);
+      const bool coversWholeIncluded = pathContains(normalizedExcluded, normalizedIncluded);
       const QString effectiveAbsolute =
-        pathContains(normalizedExcluded, normalizedIncluded)
-          ? normalizedIncluded
-          : normalizedExcluded;
+        coversWholeIncluded ? normalizedIncluded : normalizedExcluded;
       if (effectiveAbsolute.isEmpty())
       {
         continue;
@@ -4702,44 +6682,39 @@ std::optional<ExcludedWorkRepairResult> DurableScanState::repairExcludedWork(
         absoluteKeys.insert(effectiveAbsolute);
         absoluteExclusions.push_back(effectiveAbsolute);
       }
-      const auto exactKey = binaryPathKeyForDatabase(QStringView(effectiveAbsolute));
-      if (exactKey)
-      {
-        QByteArray prefixKey = *exactKey;
-        if (!effectiveAbsolute.endsWith(u'/'))
+      const QString casePreservingAbsolute =
+        coversWholeIncluded ? included.locator : excludedLocator;
+      const auto appendCanonicalContainment = [&](const QString& candidateLocator) {
+        const auto parsedCandidate = parseWindowsAbsoluteLocator(QStringView(candidateLocator));
+        if (!parsedCandidate)
         {
-          // NormalizedLocator deliberately trims trailing separators, so the
-          // component boundary must be appended to the versioned UTF-16LE
-          // key after parsing.
-          prefixKey.append('/');
-          prefixKey.append('\0');
+          return;
         }
-        QByteArray upperKey = prefixKey;
-        qsizetype upperIndex = upperKey.size() - 1;
-        while (upperIndex >= 0
-               && static_cast<unsigned char>(upperKey.at(upperIndex)) == 0xffU)
+        const QByteArray exactKey = parsedCandidate->binaryKey();
+        const QByteArray prefixKey = computeBinaryDescendantPrefix(*parsedCandidate);
+        const std::optional<QByteArray> upperKey = computeBinaryRangeUpper(prefixKey);
+        if (!upperKey)
         {
-          --upperIndex;
+          return;
         }
-        if (upperIndex >= 0)
+        const QString canonicalDirectoryKey =
+          QString::number(included.ordinal) + QLatin1Char(':')
+          + QString::fromLatin1(exactKey.toHex());
+        if (!canonicalDirectoryKeys.contains(canonicalDirectoryKey))
         {
-          upperKey[upperIndex] = static_cast<char>(
-            static_cast<unsigned char>(upperKey.at(upperIndex)) + 1U);
-          upperKey.truncate(upperIndex + 1);
-          const QString canonicalDirectoryKey =
-            QString::number(included.ordinal) + QLatin1Char(':')
-            + QString::fromLatin1(exactKey->toHex());
-          if (!canonicalDirectoryKeys.contains(canonicalDirectoryKey))
-          {
-            canonicalDirectoryKeys.insert(canonicalDirectoryKey);
-            changePathKeys.push_back(CanonicalContainment{
-              included.ordinal,
-              *exactKey,
-              prefixKey,
-              upperKey});
-          }
+          canonicalDirectoryKeys.insert(canonicalDirectoryKey);
+          changePathKeys.push_back(CanonicalContainment{
+            included.ordinal,
+            exactKey,
+            prefixKey,
+            *upperKey});
         }
-      }
+      };
+      // Frontier and file_directories keys preserve component case, while older
+      // callers/fixtures may store lowercased keys; seek both indexed ranges
+      // (deduplicated when identical).
+      appendCanonicalContainment(casePreservingAbsolute);
+      appendCanonicalContainment(effectiveAbsolute);
     }
   }
 

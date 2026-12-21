@@ -479,6 +479,9 @@ void PipelineSlotRunner::serviceForwardedDiscovery()
       }
       else
       {
+        const bool invalidPlanSettled =
+          completed.plan && !completed.plan->candidateCountValid
+          && completed.plan->candidatePlanState == dedup::DiscoveryCandidatePlanState::Partial;
         if (completed.plan)
         {
           // An open fence that ran to completion is authoritative about
@@ -498,12 +501,21 @@ void PipelineSlotRunner::serviceForwardedDiscovery()
             ++forwarded->revision;
           }
         }
-        // Root-proof contention or a not-yet-committed producer fence is
-        // not a terminal rejection. Retry this immutable context without
-        // spinning on the native probe or the single writer.
-        ticket->retryNotBefore = SteadyClock::now() + ticket->retryDelay;
-        ticket->retryDelay = std::min(
-          ticket->retryDelay * 2, std::chrono::milliseconds{60'000});
+        if (invalidPlanSettled)
+        {
+          // An invalidated plan can never close in this plan generation;
+          // latch retries until a new session, epoch, or generation starts.
+          ticket->retryNotBefore = SteadyClock::time_point::max();
+        }
+        else
+        {
+          // Root-proof contention or a not-yet-committed producer fence is
+          // not a terminal rejection. Retry this immutable context without
+          // spinning on the native probe or the single writer.
+          ticket->retryNotBefore = SteadyClock::now() + ticket->retryDelay;
+          ticket->retryDelay = std::min(
+            ticket->retryDelay * 2, std::chrono::milliseconds{60'000});
+        }
       }
       return;
     }
@@ -3652,8 +3664,12 @@ else
          configuredExcludedScopeKeys = this->configuredExcludedScopeKeys,
          includedScopeTemporarilyUnavailable = this->includedScopeTemporarilyUnavailable,
          beforeDurableStartupRecovery,
-         afterDurableStartupRecovery](QSqlDatabase& writeDatabase) {
+         afterDurableStartupRecovery,
+         scanStopToken = this->scanStopToken](QSqlDatabase& writeDatabase) {
           DurableSessionStart started;
+          const auto reconcileCancelled = [scanStopToken]() {
+            return scanStopToken.stop_requested();
+          };
           const auto createBaseline = [&](const dedup::DiscoverySessionSeed& seed) {
             auto nextSeed = seed;
             const auto latest =
@@ -3798,7 +3814,8 @@ else
             }
             bool handled = false;
             const auto reconciled = dedup::DurableScanState::reconcileIncludedScopes(
-              writeDatabase, durableSeed, &handled, nullptr, &started.errorMessage);
+              writeDatabase, durableSeed, &handled, nullptr, &started.errorMessage,
+              reconcileCancelled);
             if (reconciled)
             {
               started.sessionId = reconciled->id;
@@ -3895,7 +3912,8 @@ else
                 durableSeed,
                 &configurationHandled,
                 nullptr,
-                &started.errorMessage))
+                &started.errorMessage,
+                reconcileCancelled))
           {
             started.sessionId = reconciled->id;
             started.generation = reconciled->generation;
@@ -3924,6 +3942,12 @@ else
     result.errorMessage = QString::fromUtf8(error.what());
     return result;
   }
+}
+if (durableSession.sessionId <= 0 && durableSession.errorMessage.isEmpty()
+    && scanStopToken.stop_requested())
+{
+  result.cancelled = true;
+  return result;
 }
 if (durableSession.sessionId <= 0)
 {

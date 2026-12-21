@@ -191,7 +191,9 @@ public:
   static void resumeExistingStagedRuns(
     const std::shared_ptr<DbWriteCoordinator>& coordinator,
     const qint64 maximumRunId,
-    const int batchSize);
+    const int batchSize,
+    std::function<void()> beforeBatchForTesting = {},
+    std::function<void(std::function<void()>)> scheduleGateForTesting = {});
 
 private:
   StagedRunCleanupPump(
@@ -209,7 +211,8 @@ private:
     std::function<void()> beforeBatchForTesting,
     std::function<ScanUniqueCheckedSnapshot(
       const dedup::CandidateMembershipCheckDelta&)> afterMembershipCommitted = {},
-    const bool deferSessionLeaseReturn = false);
+    const bool deferSessionLeaseReturn = false,
+    std::function<void(std::function<void()>)> scheduleGateForTesting = {});
 
   [[nodiscard]] bool scheduleBootstrap();
 
@@ -233,6 +236,7 @@ private:
   QVector<qint64> m_acceptedIds;
   QVector<qint64> m_rejectedIds;
   std::function<void()> m_beforeBatchForTesting;
+  std::function<void(std::function<void()>)> m_scheduleGateForTesting;
   std::function<ScanUniqueCheckedSnapshot(
     const dedup::CandidateMembershipCheckDelta&)> m_afterMembershipCommitted;
   bool m_deferSessionLeaseReturn = false;

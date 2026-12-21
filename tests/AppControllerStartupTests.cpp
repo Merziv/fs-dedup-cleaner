@@ -2180,6 +2180,7 @@ private slots:
   void terminalRetiredPlanDoesNotResurrectFinalSnapshot();
   void scanPlanGenerationSupersedesPriorFinalLatch();
   void replacementPlanGenerationIsReportedAsRecheckPass();
+  void startupExcludedWorkRepairCompletesAcrossBatchesWithProgressStatus();
   void staleScanPlanPacketDoesNotOverwriteCurrentEta();
   void sameGenerationMailboxChoosesEtaWithWinningPlan();
   void scanPlanProgressIsMonotonicAndEtaSettlesTruthfully();
@@ -2305,6 +2306,8 @@ private slots:
   void commitOwnedScopeMutationDoesNotPersistOrMutate();
   void addScopeAuthorizesEachExistingScopeOnce();
   void removeScopeIndeterminateContainmentChangesNothing();
+  void removeScopePrunesMissingExclusionUnderRemovedScopeAndRestoresHealth();
+  void removeScopePreservesMissingExclusionUnderRetainedScope();
   void startupMissingIncludedScopeRemainsVisibleAndScanCanStart();
   void removingMissingIncludedScopeRestoresDestructiveCapability();
   void startupMissingExcludedScopeIsPreservedAndDoesNotBlockScanning();
@@ -9347,6 +9350,166 @@ void AppControllerStartupTests::startupSeparatesExcludedRepairAndSafeReopenTimin
     QStringLiteral("excluded_work_repair:completed"),
     QStringLiteral("safe_reopen_recovery:started"),
     QStringLiteral("safe_reopen_recovery:completed")}));
+}
+
+void AppControllerStartupTests::startupExcludedWorkRepairCompletesAcrossBatchesWithProgressStatus()
+{
+  resetAppDataDirectoryOrFail();
+  QTemporaryDir scopeDirectory;
+  QVERIFY(scopeDirectory.isValid());
+  QVERIFY(writeTestFile(
+    QDir(scopeDirectory.path()).filePath(QStringLiteral("keep.jpg")),
+    QByteArrayLiteral("startup excluded repair keep")));
+  const QString excludedDirectory =
+    QDir(scopeDirectory.path()).filePath(QStringLiteral("excluded"));
+  QVERIFY(QDir().mkpath(excludedDirectory));
+
+  const auto services = []() {
+    AppController::ServiceOverrides overrides;
+    overrides.duplicateGroupsResolver = [](const DuplicateQueryService::GroupsRequest&) {
+      return DuplicateQueryService::GroupsResult{};
+    };
+    overrides.sourceVolumeHealthResolver = [](const QStringList&) {
+      return dedup::SourceVolumeHealthProbeResult{};
+    };
+    return overrides;
+  };
+
+  QString databasePath;
+  qint64 sessionId = 0;
+  {
+    bool dispatched = false;
+    AppController controller(nullptr, services());
+    controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+    controller.m_scanRequestConfiguratorForTesting = [&](ScanRequest&) { dispatched = true; };
+    controller.startApplicationServices();
+    QTRY_VERIFY_WITH_TIMEOUT(controller.m_databaseReady, 10000);
+    controller.addScope(scopeDirectory.path());
+    controller.addExcludedScope(excludedDirectory);
+    controller.startScan();
+    QTRY_VERIFY_WITH_TIMEOUT(dispatched, 15000);
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.scanning(), 30000);
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.m_scanFinishing, 10000);
+    controller.refreshIdleScanContract();
+    sessionId = controller.m_directoryIssueSessionId;
+    databasePath = controller.m_database.databasePath();
+    QVERIFY(sessionId > 0);
+    QVERIFY(!databasePath.isEmpty());
+  }
+
+  qint64 excludedDirId = 0;
+  const QString connectionName =
+    QStringLiteral("seed_excluded_repair_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+  {
+    QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+    db.setDatabaseName(databasePath);
+    QVERIFY2(db.open(), qPrintable(db.lastError().text()));
+    QSqlQuery sessionQuery(db);
+    QVERIFY2(
+      sessionQuery.exec(
+        QStringLiteral("SELECT generation FROM scan_discovery_sessions WHERE id=%1").arg(sessionId))
+        && sessionQuery.next(),
+      qPrintable(sessionQuery.lastError().text()));
+    const int generation = sessionQuery.value(0).toInt();
+
+    QSqlQuery volumeQuery(db);
+    QVERIFY2(
+      volumeQuery.exec(
+        QStringLiteral("SELECT volume_key FROM scan_discovery_volumes WHERE session_id=%1 LIMIT 1")
+          .arg(sessionId))
+        && volumeQuery.next(),
+      qPrintable(volumeQuery.lastError().text()));
+    const QByteArray volumeKey = volumeQuery.value(0).toByteArray();
+
+    QSqlQuery rootQuery(db);
+    QVERIFY2(
+      rootQuery.exec(
+        QStringLiteral(
+          "SELECT id FROM scan_discovery_dirs WHERE session_id=%1 AND relative_path='' LIMIT 1")
+          .arg(sessionId)),
+      qPrintable(rootQuery.lastError().text()));
+    const QVariant parentDirectoryId = rootQuery.next() ? rootQuery.value(0) : QVariant();
+
+    const auto excludedDirKey = dedup::binaryPathKeyForDatabase(QStringView(excludedDirectory));
+    QVERIFY(excludedDirKey && !excludedDirKey->isEmpty());
+    QSqlQuery insertDir(db);
+    QVERIFY2(
+      insertDir.prepare(QStringLiteral(
+        "INSERT INTO scan_discovery_dirs("
+        "session_id,scope_ordinal,generation,relative_path,relative_path_key,"
+        "volume_key,directory_file_id,parent_directory_id,state) "
+        "VALUES(?,0,?,'excluded',?,?,?,?,0)")),
+      qPrintable(insertDir.lastError().text()));
+    insertDir.addBindValue(sessionId);
+    insertDir.addBindValue(generation);
+    insertDir.addBindValue(*excludedDirKey);
+    insertDir.addBindValue(volumeKey);
+    insertDir.addBindValue(QByteArray(16, '\x71'));
+    insertDir.addBindValue(parentDirectoryId);
+    QVERIFY2(insertDir.exec(), qPrintable(insertDir.lastError().text()));
+    excludedDirId = insertDir.lastInsertId().toLongLong();
+    QVERIFY(excludedDirId > 0);
+
+    for (int i = 0; i < 6; ++i)
+    {
+      const QString stalePath =
+        QDir(excludedDirectory).filePath(QStringLiteral("stale-%1.jpg").arg(i));
+      const auto pathKey = dedup::binaryPathKeyForDatabase(QStringView(stalePath));
+      QVERIFY(pathKey && !pathKey->isEmpty());
+      QSqlQuery insertFile(db);
+      QVERIFY2(
+        insertFile.prepare(QStringLiteral(
+          "INSERT INTO scan_discovery_files("
+          "session_id,directory_id,relative_path,path_key,volume_serial,file_id,"
+          "media_type,state,created_ms,updated_ms) VALUES(?,?,?,?,?,?,1,0,100,100)")),
+        qPrintable(insertFile.lastError().text()));
+      insertFile.addBindValue(sessionId);
+      insertFile.addBindValue(excludedDirId);
+      insertFile.addBindValue(QStringLiteral("excluded/stale-%1.jpg").arg(i));
+      insertFile.addBindValue(*pathKey);
+      insertFile.addBindValue(QByteArray(8, '\x33'));
+      insertFile.addBindValue(QByteArray(16, static_cast<char>(0x40 + i)));
+      QVERIFY2(insertFile.exec(), qPrintable(insertFile.lastError().text()));
+    }
+    db.close();
+  }
+  QSqlDatabase::removeDatabase(connectionName);
+
+  AppController restarted(nullptr, services());
+  restarted.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+  restarted.m_startupExcludedWorkRepairBatchSizeForTesting = 2;
+  QStringList startupStatuses;
+  connect(&restarted, &AppController::statusMessageChanged, &restarted, [&]() {
+    if (restarted.databaseInitializing())
+    {
+      startupStatuses.push_back(restarted.statusMessage());
+    }
+  });
+  restarted.startApplicationServices();
+  QTRY_VERIFY_WITH_TIMEOUT(restarted.m_databaseReady, 15000);
+  QCOMPARE(restarted.m_excludedWorkRepairReadySessionId, sessionId);
+  QVERIFY2(
+    restarted.m_excludedWorkRepairError.isEmpty(), qPrintable(restarted.m_excludedWorkRepairError));
+  QVERIFY2(
+    std::ranges::any_of(
+      startupStatuses,
+      [](const QString& status) {
+        return status.startsWith(QStringLiteral("Cleaning up excluded scan data"));
+      }),
+    qPrintable(startupStatuses.join(QStringLiteral(" | "))));
+  const qint64 remainingRows =
+    restarted.m_dbWriteCoordinator
+      ->submit([sessionId, excludedDirId](QSqlDatabase& db) {
+        QSqlQuery countQuery(db);
+        countQuery.prepare(QStringLiteral(
+          "SELECT COUNT(*) FROM scan_discovery_files WHERE session_id=? AND directory_id=?"));
+        countQuery.addBindValue(sessionId);
+        countQuery.addBindValue(excludedDirId);
+        return countQuery.exec() && countQuery.next() ? countQuery.value(0).toLongLong()
+                                                      : qint64{-1};
+      })
+      .get();
+  QCOMPARE(remainingRows, qint64{0});
 }
 
 void AppControllerStartupTests::interruptedPartialResultsRecoverBeforeStartupLoad()
@@ -23358,6 +23521,148 @@ void AppControllerStartupTests::removeScopeIndeterminateContainmentChangesNothin
   controller.addScope(laterScope.path());
   QCOMPARE(nextEpoch->load(std::memory_order_acquire), rejectedMutationEpoch);
   QVERIFY(containsPathEquivalent(controller.scopes(), laterScope.path()));
+}
+
+void AppControllerStartupTests::
+  removeScopePrunesMissingExclusionUnderRemovedScopeAndRestoresHealth()
+{
+  resetAppDataDirectoryOrFail();
+
+  QTemporaryDir keptScope;
+  QTemporaryDir removedScope;
+  QVERIFY(keptScope.isValid());
+  QVERIFY(removedScope.isValid());
+  const QString keptExcluded = QDir(keptScope.path()).filePath(QStringLiteral("kept-excluded"));
+  QVERIFY(QDir().mkpath(keptExcluded));
+  const QString missingRemovedExcluded =
+    QDir(removedScope.path()).filePath(QStringLiteral("missing-excluded"));
+  QVERIFY(!QFileInfo::exists(missingRemovedExcluded));
+
+  const auto keptLocator = dedup::parseWindowsAbsoluteLocator(QStringView(keptScope.path()));
+  const auto removedLocator = dedup::parseWindowsAbsoluteLocator(QStringView(removedScope.path()));
+  const auto keptExcludedLocator = dedup::parseWindowsAbsoluteLocator(QStringView(keptExcluded));
+  const auto missingExcludedLocator =
+    dedup::parseWindowsAbsoluteLocator(QStringView(missingRemovedExcluded));
+  QVERIFY(keptLocator.has_value());
+  QVERIFY(removedLocator.has_value());
+  QVERIFY(keptExcludedLocator.has_value());
+  QVERIFY(missingExcludedLocator.has_value());
+
+  {
+    DatabaseManager manager;
+    QString errorMessage;
+    QVERIFY2(manager.initialize(&errorMessage), qPrintable(errorMessage));
+    QVERIFY2(
+      saveProfileScopesForTest({keptScope.path(), removedScope.path()}, &errorMessage),
+      qPrintable(errorMessage));
+    QVERIFY2(
+      saveProfileExcludedScopesForTest({keptExcluded, missingRemovedExcluded}, &errorMessage),
+      qPrintable(errorMessage));
+  }
+
+  AppController controller;
+  controller.startApplicationServices();
+  QTRY_VERIFY_WITH_TIMEOUT(controller.statusMessage().startsWith(QStringLiteral("Ready.")), 10000);
+
+  QCOMPARE(
+    controller.property("quarantinedScopes").toStringList(),
+    QStringList{missingExcludedLocator->lexical()});
+  QVERIFY2(
+    controller.trashActionBlockReason().contains(
+      QStringLiteral("configured location"), Qt::CaseInsensitive),
+    qPrintable(controller.trashActionBlockReason()));
+  QVERIFY2(
+    controller.trashActionBlockReason().contains(
+      missingExcludedLocator->lexical(), Qt::CaseSensitive),
+    qPrintable(controller.trashActionBlockReason()));
+
+  controller.removeScope(removedScope.path());
+
+  QCOMPARE(controller.scopes(), QStringList{keptLocator->lexical()});
+  QCOMPARE(controller.excludedScopes(), QStringList{keptExcludedLocator->lexical()});
+  QCOMPARE(controller.statusMessage(), QStringLiteral("Folder removed."));
+  QVERIFY(controller.property("quarantinedScopes").toStringList().isEmpty());
+  QVERIFY2(
+    controller.trashActionBlockReason().isEmpty(), qPrintable(controller.trashActionBlockReason()));
+}
+
+void AppControllerStartupTests::removeScopePreservesMissingExclusionUnderRetainedScope()
+{
+  resetAppDataDirectoryOrFail();
+
+  QTemporaryDir keptScope;
+  QTemporaryDir removedScope;
+  QTemporaryDir missingContainer;
+  QVERIFY(keptScope.isValid());
+  QVERIFY(removedScope.isValid());
+  QVERIFY(missingContainer.isValid());
+  const QString alsoMissingScope =
+    QDir(missingContainer.path()).filePath(QStringLiteral("unplugged-drive"));
+  const QString missingKeptExcluded =
+    QDir(keptScope.path()).filePath(QStringLiteral("missing-under-kept"));
+  QVERIFY(!QFileInfo::exists(alsoMissingScope));
+  QVERIFY(!QFileInfo::exists(missingKeptExcluded));
+
+  const auto keptLocator = dedup::parseWindowsAbsoluteLocator(QStringView(keptScope.path()));
+  const auto alsoMissingLocator = dedup::parseWindowsAbsoluteLocator(QStringView(alsoMissingScope));
+  const auto missingExcludedLocator =
+    dedup::parseWindowsAbsoluteLocator(QStringView(missingKeptExcluded));
+  QVERIFY(keptLocator.has_value());
+  QVERIFY(alsoMissingLocator.has_value());
+  QVERIFY(missingExcludedLocator.has_value());
+
+  {
+    DatabaseManager manager;
+    QString errorMessage;
+    QVERIFY2(manager.initialize(&errorMessage), qPrintable(errorMessage));
+    QVERIFY2(
+      saveProfileScopesForTest(
+        {keptScope.path(), removedScope.path(), alsoMissingScope}, &errorMessage),
+      qPrintable(errorMessage));
+    QVERIFY2(
+      saveProfileExcludedScopesForTest({missingKeptExcluded}, &errorMessage),
+      qPrintable(errorMessage));
+  }
+
+  AppController controller;
+  controller.startApplicationServices();
+  QTRY_VERIFY_WITH_TIMEOUT(controller.statusMessage().startsWith(QStringLiteral("Ready.")), 10000);
+
+  const QStringList startupQuarantined = controller.property("quarantinedScopes").toStringList();
+  QCOMPARE(startupQuarantined.size(), 2);
+  QVERIFY(startupQuarantined.contains(alsoMissingLocator->lexical(), Qt::CaseSensitive));
+  QVERIFY(startupQuarantined.contains(missingExcludedLocator->lexical(), Qt::CaseSensitive));
+
+  // Removing an unrelated included scope must succeed while another included scope and a
+  // kept-scope exclusion are missing, and must preserve that exclusion.
+  controller.removeScope(removedScope.path());
+  QCOMPARE(controller.statusMessage(), QStringLiteral("Folder removed."));
+  QCOMPARE(controller.scopes().size(), 2);
+  QVERIFY(controller.scopes().contains(keptLocator->lexical(), Qt::CaseSensitive));
+  QVERIFY(controller.scopes().contains(alsoMissingLocator->lexical(), Qt::CaseSensitive));
+  QCOMPARE(controller.excludedScopes(), QStringList{missingExcludedLocator->lexical()});
+  QVERIFY2(
+    controller.trashActionBlockReason().contains(
+      QStringLiteral("configured location"), Qt::CaseInsensitive),
+    qPrintable(controller.trashActionBlockReason()));
+
+  // Removing the missing included scope must also succeed and leave only the missing exclusion.
+  controller.removeScope(alsoMissingScope);
+  QCOMPARE(controller.statusMessage(), QStringLiteral("Folder removed."));
+  QCOMPARE(controller.scopes(), QStringList{keptLocator->lexical()});
+  QCOMPARE(controller.excludedScopes(), QStringList{missingExcludedLocator->lexical()});
+  QCOMPARE(
+    controller.property("quarantinedScopes").toStringList(),
+    QStringList{missingExcludedLocator->lexical()});
+  QVERIFY2(
+    controller.trashActionBlockReason().contains(
+      missingExcludedLocator->lexical(), Qt::CaseSensitive),
+    qPrintable(controller.trashActionBlockReason()));
+
+  controller.removeExcludedScope(missingKeptExcluded);
+  QVERIFY(controller.property("quarantinedScopes").toStringList().isEmpty());
+  QVERIFY2(
+    controller.trashActionBlockReason().isEmpty(), qPrintable(controller.trashActionBlockReason()));
 }
 
 void AppControllerStartupTests::startupMissingIncludedScopeRemainsVisibleAndScanCanStart()

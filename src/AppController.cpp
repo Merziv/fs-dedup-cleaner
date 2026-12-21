@@ -28,6 +28,7 @@
 #include <QtCore/QJsonObject>
 #include <QtCore/QLocale>
 #include <QtCore/QMetaObject>
+#include <QtCore/QPointer>
 #include <QtCore/QScopeGuard>
 #include <QtCore/QSettings>
 #include <QtCore/QStorageInfo>
@@ -453,10 +454,6 @@ bool createFutureSchemaGuard(
 // start gate may spend longer because the user is already waiting to scan.
 // Unfinished passes continue on the next dispatch.
 constexpr qint64 kStartupDirectoryIssueRecoveryBudgetMs = 1'000;
-
-// shortcut: a wall-clock cap instead of startup progress UI; add progress if
-// the excluded_work_repair stage log often ends at the cap.
-constexpr qint64 kStartupExcludedWorkRepairBudgetMs = 1'000;
 
 // GUI stall probe: tick well under the warning gap, so a reported gap overstates the real
 // block by at most one interval.
@@ -2533,6 +2530,32 @@ void AppController::startDatabaseInitialization()
   const QString immutableProfileStatePath = m_profileStatePath;
   const QString initializationOperationId =
     dedup::diagnostics::createOperationId(QStringLiteral("database-init"));
+  QPointer<AppController> controller(this);
+  const std::shared_ptr<AsyncCallbackGate> callbackGate = m_asyncCallbackGate;
+  const int startupExcludedWorkRepairBatchSize = m_startupExcludedWorkRepairBatchSizeForTesting;
+  const auto publishStartupStatus = [controller, callbackGate, cancelToken](const QString& status) {
+    if (cancelToken->load(std::memory_order_acquire)
+        || callbackGate->closed.load(std::memory_order_acquire))
+    {
+      return;
+    }
+    QCoreApplication* app = QCoreApplication::instance();
+    if (app == nullptr)
+    {
+      return;
+    }
+    QMetaObject::invokeMethod(
+      app,
+      [controller, callbackGate, cancelToken, status]() {
+        if (controller && controller->m_databaseInitializing && !controller->m_shuttingDown
+            && !cancelToken->load(std::memory_order_acquire)
+            && !callbackGate->closed.load(std::memory_order_acquire))
+        {
+          controller->setStatus(status);
+        }
+      },
+      Qt::QueuedConnection);
+  };
   QFuture<DatabaseInitResult> future = QtConcurrent::run(
     [cancelToken,
      initControl,
@@ -2540,7 +2563,9 @@ void AppController::startDatabaseInitialization()
      trashCapabilityResolver,
      immutableDatabasePath,
      immutableProfileStatePath,
-     initializationOperationId]()
+     initializationOperationId,
+     startupExcludedWorkRepairBatchSize,
+     publishStartupStatus]()
       -> DatabaseInitResult {
       DatabaseInitResult initResult;
       auto cancelResult = [&]() {
@@ -2907,10 +2932,29 @@ void AppController::startDatabaseInitialization()
       }
       for (const dedup::QuarantinedScope& quarantined : scopeAuthorization.quarantinedScopes)
       {
+        if (!quarantined.locator.isEmpty()
+            && !initResult.quarantinedScopes.contains(quarantined.locator, Qt::CaseSensitive))
+        {
+          initResult.quarantinedScopes.push_back(quarantined.locator);
+        }
         initResult.quarantinedScopeMessages.push_back(QStringLiteral("%1: %2").arg(
           dedup::scopeQuarantineReasonName(quarantined.reason), quarantined.detail));
+        qCWarning(dedup::diagnostics::startup).noquote()
+          << QStringLiteral("Persisted %1 scope quarantined (%2): %3")
+               .arg(
+                 quarantined.kind == dedup::PersistedScopeKind::Excluded
+                   ? QStringLiteral("excluded")
+                   : QStringLiteral("included"),
+                 dedup::scopeQuarantineReasonName(quarantined.reason),
+                 dedup::diagnostics::pathForLog(quarantined.locator));
         initResult.scopeAuthorizationHealthy = false;
       }
+      std::sort(
+        initResult.quarantinedScopes.begin(),
+        initResult.quarantinedScopes.end(),
+        [](const QString& lhs, const QString& rhs) {
+          return lhs.compare(rhs, Qt::CaseSensitive) < 0;
+        });
       if (scopeAuthorizationStage.isActive())
       {
         if (initResult.scopeAuthorizationHealthy)
@@ -2968,27 +3012,32 @@ void AppController::startDatabaseInitialization()
                != dedup::DiscoverySessionState::Failed)
         {
           constexpr int kExcludedWorkRepairBatchSize = 4096;
+          constexpr qint64 kStartupRepairStatusThrottleMs = 200;
+          const int repairBatchSize = startupExcludedWorkRepairBatchSize > 0
+                                        ? startupExcludedWorkRepairBatchSize
+                                        : kExcludedWorkRepairBatchSize;
           initResult.excludedWorkRepairSessionId =
             initResult.durableConfigurationStatus->session->id;
           DatabaseInitializationStageTimer excludedRepairStage(
             initializationOperationId,
             QStringLiteral("excluded_work_repair"),
             cancellationRequested);
+          bool publishedRepairProgress = false;
           try
           {
             bool moreRemaining = false;
-            QElapsedTimer repairBudget;
-            repairBudget.start();
+            QElapsedTimer statusThrottle;
             do
             {
               const auto repair =
                 initResult.writeCoordinator
                   ->submitCancellable(
-                    [sessionId = initResult.excludedWorkRepairSessionId](
+                    [sessionId = initResult.excludedWorkRepairSessionId,
+                     repairBatchSize](
                       QSqlDatabase& writeDatabase) {
                       QString error;
                       const auto repaired = dedup::DurableScanState::repairExcludedWork(
-                        writeDatabase, sessionId, kExcludedWorkRepairBatchSize, &error);
+                        writeDatabase, sessionId, repairBatchSize, &error);
                       return std::pair{repaired, error};
                     },
                     initControl->writerStartupStopToken(),
@@ -3004,8 +3053,19 @@ void AppController::startDatabaseInitialization()
               }
               initResult.excludedWorkRowsRetired += repair.first->rowsRetired;
               moreRemaining = repair.first->moreRemaining;
-            } while (moreRemaining && !cancellationRequested()
-                     && repairBudget.elapsed() < kStartupExcludedWorkRepairBudgetMs);
+              if (moreRemaining && !cancellationRequested()
+                  && (!publishedRepairProgress
+                      || statusThrottle.elapsed() >= kStartupRepairStatusThrottleMs))
+              {
+                publishedRepairProgress = true;
+                statusThrottle.restart();
+                publishStartupStatus(
+                  initResult.excludedWorkRowsRetired > 0
+                    ? QStringLiteral("Cleaning up excluded scan data (%1 removed)...")
+                        .arg(QLocale::system().toString(initResult.excludedWorkRowsRetired))
+                    : QStringLiteral("Cleaning up excluded scan data..."));
+              }
+            } while (moreRemaining && !cancellationRequested());
             initResult.excludedWorkMoreRemaining = moreRemaining;
           }
           catch (const DbWriteCoordinator::Cancelled&)
@@ -3032,6 +3092,10 @@ void AppController::startDatabaseInitialization()
           else
           {
             excludedRepairStage.complete();
+          }
+          if (publishedRepairProgress)
+          {
+            publishStartupStatus(QStringLiteral("Loading saved scan data..."));
           }
           // Re-probe archived directory issues after the authoritative session
           // is known, within a short startup budget.  Probes run on this thread
@@ -3288,14 +3352,21 @@ void AppController::onDatabaseInitializationFinished()
   m_profileStateHealth = initResult.profileStateHealth;
   m_profileStateRevision = initResult.profileStateRevision;
   m_profileConfigurationDigest = initResult.profileConfigurationDigest;
+  const bool quarantinedScopesUpdated = m_quarantinedScopes != initResult.quarantinedScopes;
   const bool destructiveCapabilityChanged =
     m_trashRecoveryHealthy != initResult.trashRecoveryHealthy
     || m_scopeAuthorizationHealthy != initResult.scopeAuthorizationHealthy
+    || quarantinedScopesUpdated
     || m_durableScanRecoveryHealthy != initResult.durableScanRecoveryHealthy;
   m_trashRecoveryHealthy = initResult.trashRecoveryHealthy;
   m_unresolvedTrashHistoryCount = initResult.unresolvedTrashHistoryCount;
   m_scopeAuthorizationHealthy = initResult.scopeAuthorizationHealthy;
+  m_quarantinedScopes = initResult.quarantinedScopes;
   m_durableScanRecoveryHealthy = initResult.durableScanRecoveryHealthy;
+  if (quarantinedScopesUpdated)
+  {
+    emit quarantinedScopesChanged();
+  }
   if (destructiveCapabilityChanged)
   {
     notifyCanMoveMarkedToTrashDependencyChanged();

@@ -123,6 +123,11 @@ QStringList AppController::enabledExcludedScopes() const
   return m_enabledExcludedScopes;
 }
 
+QStringList AppController::quarantinedScopes() const
+{
+  return m_quarantinedScopes;
+}
+
 void AppController::beginExcludedWorkRepairForScan()
 {
   if (m_scanCacheResetDrainActive || m_scanCacheResetReinitializationPending
@@ -768,8 +773,15 @@ void AppController::removeScope(const QString& path)
   bool excludedChanged = false;
   QStringList retainedExcludedScopes;
   retainedExcludedScopes.reserve(m_excludedScopes.size());
+  const auto isMissingScope = [](const dedup::ScopeAuthorizationResult& auth) {
+    return auth.completion == dedup::ScopeAuthorizationCompletion::Completed
+           && auth.authorizedScopes().empty() && auth.quarantinedScopes.size() == 1
+           && auth.quarantinedScopes.constFirst().reason
+                == dedup::ScopeQuarantineReason::MissingPath;
+  };
   std::vector<dedup::ScopeAuthorizationResult> includeAuthorizations;
   includeAuthorizations.reserve(static_cast<std::size_t>(updatedScopes.size()));
+  QStringList missingIncludedScopes;
   if (!m_excludedScopes.isEmpty())
   {
     for (const QString& includeScope : std::as_const(updatedScopes))
@@ -777,14 +789,58 @@ void AppController::removeScope(const QString& path)
       dedup::ScopeAuthorizationResult authorization = authorizeScopes(
         QVector<dedup::PersistedScope>{{dedup::PersistedScopeKind::Included, includeScope}},
         m_dataEpoch, true);
-      if (!authorization.allAuthorized() || authorization.authorizedScopes().size() != 1)
+      if (authorization.allAuthorized() && authorization.authorizedScopes().size() == 1)
+      {
+        includeAuthorizations.push_back(std::move(authorization));
+      }
+      else if (isMissingScope(authorization))
+      {
+        missingIncludedScopes.push_back(includeScope);
+      }
+      else
       {
         setStatus(QStringLiteral("Couldn't remove the folder. Try again."));
         return;
       }
-      includeAuthorizations.push_back(std::move(authorization));
     }
   }
+  std::optional<dedup::ScopeAuthorizationResult> removedScopeAuthorization;
+  const auto removedScopePhysicallyContainedInRetained = [&]() -> PhysicalContainment {
+    if (includeAuthorizations.empty())
+    {
+      return PhysicalContainment::NotContained;
+    }
+    if (!removedScopeAuthorization.has_value())
+    {
+      removedScopeAuthorization.emplace(authorizeScopes(
+        QVector<dedup::PersistedScope>{{dedup::PersistedScopeKind::Included, compareTarget}},
+        m_dataEpoch, true));
+    }
+    if (isMissingScope(*removedScopeAuthorization))
+    {
+      return PhysicalContainment::NotContained;
+    }
+    if (
+      !removedScopeAuthorization->allAuthorized()
+      || removedScopeAuthorization->authorizedScopes().size() != 1)
+    {
+      return PhysicalContainment::Indeterminate;
+    }
+    for (const dedup::ScopeAuthorizationResult& includeAuthorization : includeAuthorizations)
+    {
+      const PhysicalContainment containment =
+        authorizedPhysicalContainment(includeAuthorization, *removedScopeAuthorization);
+      if (containment == PhysicalContainment::Indeterminate)
+      {
+        return PhysicalContainment::Indeterminate;
+      }
+      if (containment == PhysicalContainment::Contained)
+      {
+        return PhysicalContainment::Contained;
+      }
+    }
+    return PhysicalContainment::NotContained;
+  };
   for (const QString& excludedPath : m_excludedScopes)
   {
     if (const auto* locatorOnly = locatorOnlyExclusionForPath(excludedPath))
@@ -809,25 +865,64 @@ void AppController::removeScope(const QString& path)
     const dedup::ScopeAuthorizationResult excludedAuthorization = authorizeScopes(
       QVector<dedup::PersistedScope>{{dedup::PersistedScopeKind::Excluded, excludedPath}},
       m_dataEpoch, true);
-    if (
+    if (isMissingScope(excludedAuthorization))
+    {
+      const bool lexicallyUnderRetained = std::ranges::any_of(
+        updatedScopes, [&excludedPath](const QString& includeScope) {
+          return dedup::pathContains(includeScope, excludedPath);
+        });
+      if (lexicallyUnderRetained)
+      {
+        stillCovered = true;
+      }
+      else if (updatedScopes.isEmpty())
+      {
+        stillCovered = false;
+      }
+      else if (!dedup::pathContains(compareTarget, excludedPath))
+      {
+        stillCovered = true;
+      }
+      else
+      {
+        const PhysicalContainment removedContainment = removedScopePhysicallyContainedInRetained();
+        if (removedContainment == PhysicalContainment::Indeterminate)
+        {
+          setStatus(QStringLiteral("Couldn't remove the folder. Try again."));
+          return;
+        }
+        stillCovered = removedContainment == PhysicalContainment::Contained;
+      }
+    }
+    else if (
       !excludedAuthorization.allAuthorized()
       || excludedAuthorization.authorizedScopes().size() != 1)
     {
       setStatus(QStringLiteral("Couldn't remove the folder. Try again."));
       return;
     }
-    for (const dedup::ScopeAuthorizationResult& includeAuthorization : includeAuthorizations)
+    else
     {
-      const PhysicalContainment containment =
-        authorizedPhysicalContainment(includeAuthorization, excludedAuthorization);
-      if (containment == PhysicalContainment::Indeterminate)
+      for (const dedup::ScopeAuthorizationResult& includeAuthorization : includeAuthorizations)
       {
-        setStatus(QStringLiteral("Couldn't remove the folder. Try again."));
-        return;
+        const PhysicalContainment containment =
+          authorizedPhysicalContainment(includeAuthorization, excludedAuthorization);
+        if (containment == PhysicalContainment::Indeterminate)
+        {
+          setStatus(QStringLiteral("Couldn't remove the folder. Try again."));
+          return;
+        }
+        if (containment == PhysicalContainment::Contained)
+        {
+          stillCovered = true;
+        }
       }
-      if (containment == PhysicalContainment::Contained)
+      if (!stillCovered)
       {
-        stillCovered = true;
+        stillCovered = std::ranges::any_of(
+          missingIncludedScopes, [&excludedPath](const QString& missingInclude) {
+            return dedup::pathContains(missingInclude, excludedPath);
+          });
       }
     }
 
@@ -1398,11 +1493,47 @@ void AppController::refreshScopeAuthorizationHealth()
   const dedup::ScopeAuthorizationResult authorization =
     authorizeScopes(persistedScopes, m_dataEpoch);
   const bool healthy = authorization.allAuthorized();
+  QStringList updatedQuarantinedScopes;
+  updatedQuarantinedScopes.reserve(authorization.quarantinedScopes.size());
+  for (const dedup::QuarantinedScope& quarantined : authorization.quarantinedScopes)
+  {
+    if (!quarantined.locator.isEmpty()
+        && !updatedQuarantinedScopes.contains(quarantined.locator, Qt::CaseSensitive))
+    {
+      updatedQuarantinedScopes.push_back(quarantined.locator);
+    }
+  }
+  std::sort(
+    updatedQuarantinedScopes.begin(),
+    updatedQuarantinedScopes.end(),
+    [](const QString& lhs, const QString& rhs) {
+      return lhs.compare(rhs, Qt::CaseSensitive) < 0;
+    });
   const bool healthChanged = m_scopeAuthorizationHealthy != healthy;
+  const bool quarantinedChanged = m_quarantinedScopes != updatedQuarantinedScopes;
   m_scopeAuthorizationHealthy = healthy;
+  m_quarantinedScopes = std::move(updatedQuarantinedScopes);
+  if (quarantinedChanged)
+  {
+    emit quarantinedScopesChanged();
+  }
+  if (healthChanged || quarantinedChanged)
+  {
+    for (const dedup::QuarantinedScope& quarantined : authorization.quarantinedScopes)
+    {
+      qCWarning(dedup::diagnostics::scan).noquote()
+        << QStringLiteral("Persisted %1 scope quarantined (%2): %3")
+             .arg(
+               quarantined.kind == dedup::PersistedScopeKind::Excluded
+                 ? QStringLiteral("excluded")
+                 : QStringLiteral("included"),
+               dedup::scopeQuarantineReasonName(quarantined.reason),
+               dedup::diagnostics::pathForLog(quarantined.locator));
+    }
+    notifyCanMoveMarkedToTrashDependencyChanged();
+  }
   if (healthChanged)
   {
-    notifyCanMoveMarkedToTrashDependencyChanged();
     setBackgroundCleanupInfo(
       healthy
         ? QStringLiteral("Scope authorization restored after deliberate correction.")
