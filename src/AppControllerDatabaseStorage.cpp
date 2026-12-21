@@ -22,12 +22,14 @@
 #include <QtCore/QPromise>
 #include <QtCore/QSaveFile>
 #include <QtCore/QScopeGuard>
+#include <QtCore/QSettings>
 #include <QtCore/QStorageInfo>
 #include <QtCore/QTimeZone>
 #include <QtCore/QUuid>
 #include <QtCore/QVariantMap>
 #include <QtGui/QDesktopServices>
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <utility>
 
@@ -286,6 +288,111 @@ qint64 AppController::databaseFreeBytes() const
 bool AppController::databaseFreeBytesValid() const
 {
   return m_databaseFreeBytes >= 0;
+}
+
+qint64 AppController::minimumFreeDiskSpaceBytes() const
+{
+  return m_minimumFreeDiskSpaceBytes;
+}
+
+double AppController::minimumFreeDiskSpaceGiB() const
+{
+  constexpr double kBytesPerGiB = 1024.0 * 1024.0 * 1024.0;
+  return static_cast<double>(m_minimumFreeDiskSpaceBytes) / kBytesPerGiB;
+}
+
+double AppController::minimumFreeDiskSpaceMinGiB() const
+{
+  constexpr double kBytesPerGiB = 1024.0 * 1024.0 * 1024.0;
+  return static_cast<double>(dedup::kMinDatabaseFreeSpaceReserveBytes) / kBytesPerGiB;
+}
+
+double AppController::minimumFreeDiskSpaceMaxGiB() const
+{
+  constexpr double kBytesPerGiB = 1024.0 * 1024.0 * 1024.0;
+  return static_cast<double>(dedup::kMaxDatabaseFreeSpaceReserveBytes) / kBytesPerGiB;
+}
+
+double AppController::minimumFreeDiskSpaceSliderMinGiB() const
+{
+  return dedup::kDatabaseFreeSpaceSliderMinGiB;
+}
+
+double AppController::minimumFreeDiskSpaceSliderMaxGiB() const
+{
+  return dedup::kDatabaseFreeSpaceSliderMaxGiB;
+}
+
+bool AppController::databaseFreeSpaceBelowMinimum() const
+{
+  return databaseFreeBytesValid() && m_databaseFreeBytes < m_minimumFreeDiskSpaceBytes;
+}
+
+QString AppController::lowFreeDiskSpaceScanBlockReason() const
+{
+  if (!databaseFreeSpaceBelowMinimum())
+  {
+    return {};
+  }
+  return QStringLiteral(
+           "Not enough free disk space on the database drive (%1 free; at least %2 required). "
+           "Free up space or lower the limit in Settings.")
+    .arg(formatBytesForUi(m_databaseFreeBytes), formatBytesForUi(m_minimumFreeDiskSpaceBytes));
+}
+
+void AppController::setMinimumFreeDiskSpaceGiB(const double gib)
+{
+  if (!std::isfinite(gib))
+  {
+    return;
+  }
+  constexpr qint64 kBytesPerMiB = 1024LL * 1024LL;
+  constexpr double kMiBPerGiB = 1024.0;
+  const double boundedGiB =
+    std::clamp(gib, minimumFreeDiskSpaceMinGiB(), minimumFreeDiskSpaceMaxGiB());
+  const qint64 mebibytes = static_cast<qint64>(std::llround(boundedGiB * kMiBPerGiB));
+  const qint64 bytes =
+    dedup::DurableScanState::clampDatabaseFreeSpaceReserveBytes(mebibytes * kBytesPerMiB);
+  if (bytes == m_minimumFreeDiskSpaceBytes)
+  {
+    return;
+  }
+
+  m_minimumFreeDiskSpaceBytes = bytes;
+  dedup::DurableScanState::setDatabaseFreeSpaceReserveBytes(bytes);
+  QSettings settings;
+  settings.setValue(QStringLiteral("Storage/MinimumFreeDiskSpaceBytes"), bytes);
+  settings.sync();
+
+  if (!databaseFreeSpaceBelowMinimum())
+  {
+    if (m_scanStartPhase == ScanStartPhase::Blocked && m_scanStartBlockedByLowDiskSpace)
+    {
+      m_scanStartBlockedByLowDiskSpace = false;
+      setScanStartState(ScanStartPhase::Idle);
+    }
+    if (m_statusMessage.startsWith(QStringLiteral("Not enough free disk space")))
+    {
+      if (!m_scanning)
+      {
+        setStatus(QStringLiteral("Ready"));
+      }
+      else if (
+        m_scanPauseState == ScanPauseState::Paused
+        || m_scanPauseState == ScanPauseState::Pausing)
+      {
+        setStatus(
+          m_scanPauseState == ScanPauseState::Pausing
+            ? QStringLiteral("Pausing...")
+            : QStringLiteral("Scan paused. Resume to continue."));
+      }
+    }
+  }
+  emit minimumFreeDiskSpaceChanged();
+  if (!m_database.databasePath().isEmpty())
+  {
+    scheduleDatabaseStorageMetricsRefresh(true);
+  }
 }
 
 QString AppController::profileStatePath() const
@@ -993,10 +1100,10 @@ QString AppController::optimizeStorageBlockReason() const
     return QStringLiteral(
       "Free-space information is unavailable; storage optimization is disabled until it can be measured.");
   }
-  if (m_databaseFreeBytes < dedup::kDatabaseFreeSpaceReserveBytes)
+  if (m_databaseFreeBytes < m_minimumFreeDiskSpaceBytes)
   {
     return QStringLiteral("At least %1 of free space is required for storage optimization.")
-      .arg(formatBytesForUi(dedup::kDatabaseFreeSpaceReserveBytes));
+      .arg(formatBytesForUi(m_minimumFreeDiskSpaceBytes));
   }
   return {};
 }
@@ -1184,6 +1291,30 @@ void AppController::onDatabaseStorageMetricsProbeFinished()
     m_databaseFreeBytes = result.snapshot.available
                             ? qMax<qint64>(0, result.snapshot.freeBytes)
                             : -1;
+    if (!databaseFreeSpaceBelowMinimum())
+    {
+      if (m_scanStartPhase == ScanStartPhase::Blocked && m_scanStartBlockedByLowDiskSpace)
+      {
+        m_scanStartBlockedByLowDiskSpace = false;
+        setScanStartState(ScanStartPhase::Idle);
+      }
+      if (m_statusMessage.startsWith(QStringLiteral("Not enough free disk space")))
+      {
+        if (!m_scanning)
+        {
+          setStatus(QStringLiteral("Ready"));
+        }
+        else if (
+          m_scanPauseState == ScanPauseState::Paused
+          || m_scanPauseState == ScanPauseState::Pausing)
+        {
+          setStatus(
+            m_scanPauseState == ScanPauseState::Pausing
+              ? QStringLiteral("Pausing...")
+              : QStringLiteral("Scan paused. Resume to continue."));
+        }
+      }
+    }
     emit databaseStorageChanged();
   }
   else if (!m_shuttingDown && !m_shutdownIrreversible)
@@ -1957,7 +2088,7 @@ void AppController::startStorageCompaction(
       result.compact = DatabaseManager::compactScanCacheAtPath(
         databasePath,
         DatabaseManager::CleanResetConfirmation::Confirmed,
-        dedup::kDatabaseFreeSpaceReserveBytes);
+        dedup::DurableScanState::databaseFreeSpaceReserveBytes());
       result.success = result.compact.compacted;
       result.errorMessage = result.compact.errorMessage;
       return result;
@@ -2415,6 +2546,8 @@ void AppController::validateDatabaseDirectoryUrl(const QUrl& folderUrl)
       }
 #ifdef FS_DEDUP_TESTING_STORAGE_RESERVE
       request.operatingReserveBytes = FS_DEDUP_TESTING_STORAGE_RESERVE;
+#else
+      request.operatingReserveBytes = dedup::DurableScanState::databaseFreeSpaceReserveBytes();
 #endif
       const auto helperResult =
         dedup::DatabaseRelocationHelperClient().run(request, cancellation.get());
@@ -2856,6 +2989,8 @@ void AppController::beginDatabaseStorageOperation(const DatabaseStorageAction ac
         request.identityAuthorization.destinationGuardIdentity = pendingAuthorization.destinationGuardIdentity;
 #ifdef FS_DEDUP_TESTING_STORAGE_RESERVE
         request.operatingReserveBytes = FS_DEDUP_TESTING_STORAGE_RESERVE;
+#else
+        request.operatingReserveBytes = dedup::DurableScanState::databaseFreeSpaceReserveBytes();
 #endif
         request.mode =
           action == DatabaseStorageAction::Fresh

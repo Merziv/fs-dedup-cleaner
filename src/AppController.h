@@ -324,6 +324,10 @@ class AppController : public QObject
   // scanPaused drives the QML pause affordances.  Logic that must distinguish
   // a pause request from its acknowledgement uses the typed scanPauseState.
   Q_PROPERTY(int scanPauseState READ scanPauseState NOTIFY scanPauseStateChanged)
+  Q_PROPERTY(bool canResumePausedScan READ canResumePausedScan NOTIFY scanPauseStateChanged)
+  Q_PROPERTY(
+    QString resumePausedScanBlockReason READ resumePausedScanBlockReason NOTIFY
+      scanPauseStateChanged)
   Q_PROPERTY(int markedForTrashCount READ markedForTrashCount NOTIFY markedForTrashCountChanged)
   Q_PROPERTY(
     qint64 markedForTrashBytes READ markedForTrashBytes NOTIFY markedForTrashCountChanged)
@@ -452,6 +456,19 @@ class AppController : public QObject
   Q_PROPERTY(QString databaseFilesystem READ databaseFilesystem NOTIFY databaseStorageChanged)
   Q_PROPERTY(qint64 databaseFreeBytes READ databaseFreeBytes NOTIFY databaseStorageChanged)
   Q_PROPERTY(bool databaseFreeBytesValid READ databaseFreeBytesValid NOTIFY databaseStorageChanged)
+  Q_PROPERTY(
+    qint64 minimumFreeDiskSpaceBytes READ minimumFreeDiskSpaceBytes NOTIFY
+      minimumFreeDiskSpaceChanged)
+  Q_PROPERTY(
+    double minimumFreeDiskSpaceGiB READ minimumFreeDiskSpaceGiB WRITE setMinimumFreeDiskSpaceGiB
+      NOTIFY minimumFreeDiskSpaceChanged)
+  Q_PROPERTY(double minimumFreeDiskSpaceMinGiB READ minimumFreeDiskSpaceMinGiB CONSTANT)
+  Q_PROPERTY(double minimumFreeDiskSpaceMaxGiB READ minimumFreeDiskSpaceMaxGiB CONSTANT)
+  Q_PROPERTY(double minimumFreeDiskSpaceSliderMinGiB READ minimumFreeDiskSpaceSliderMinGiB CONSTANT)
+  Q_PROPERTY(double minimumFreeDiskSpaceSliderMaxGiB READ minimumFreeDiskSpaceSliderMaxGiB CONSTANT)
+  Q_PROPERTY(
+    bool databaseFreeSpaceBelowMinimum READ databaseFreeSpaceBelowMinimum NOTIFY
+      databaseStorageChanged)
   Q_PROPERTY(QString profileStatePath READ profileStatePath NOTIFY databaseStorageChanged)
   Q_PROPERTY(QString profileStateDirectory READ profileStateDirectory NOTIFY databaseStorageChanged)
   Q_PROPERTY(
@@ -997,6 +1014,8 @@ public:
   QString selectedGroupLoadStatus() const;
   bool scanPaused() const;
   int scanPauseState() const;
+  bool canResumePausedScan() const;
+  QString resumePausedScanBlockReason() const;
   int markedForTrashCount() const;
   qint64 markedForTrashBytes() const;
   bool bulkMarkInProgress() const;
@@ -1077,6 +1096,13 @@ public:
   QString databaseFilesystem() const;
   qint64 databaseFreeBytes() const;
   bool databaseFreeBytesValid() const;
+  qint64 minimumFreeDiskSpaceBytes() const;
+  double minimumFreeDiskSpaceGiB() const;
+  double minimumFreeDiskSpaceMinGiB() const;
+  double minimumFreeDiskSpaceMaxGiB() const;
+  double minimumFreeDiskSpaceSliderMinGiB() const;
+  double minimumFreeDiskSpaceSliderMaxGiB() const;
+  bool databaseFreeSpaceBelowMinimum() const;
   QString profileStatePath() const;
   QString profileStateDirectory() const;
   qint64 profileStateFootprintBytes() const;
@@ -1252,6 +1278,7 @@ public:
   void setMediaMode(int mode);
   void setCleanupModeEnabled(bool enabled);
   void setHashDuringDiscoveryEnabled(bool enabled);
+  void setMinimumFreeDiskSpaceGiB(double gib);
   void setGroupSort(int sortMode);
   void setFileSort(int sortMode);
 
@@ -1313,6 +1340,7 @@ signals:
   void directoryIssueExclusionPreviewChanged();
   void directoryIssueExclusionPreviewReady();
   void databaseStorageChanged();
+  void minimumFreeDiskSpaceChanged();
   void databaseStorageNoticeChanged();
   void storageDiagnosticsChanged();
   void storageMaintenanceChanged();
@@ -2135,6 +2163,7 @@ private:
   void invalidatePendingScanStart(const QString& reason);
   void continuePendingScanStart();
   void verifyScanStartInvariant();
+  QString lowFreeDiskSpaceScanBlockReason() const;
   void refreshDatabaseStorageMetrics();
   void updateDatabaseStorageNotice();
   void scheduleDatabaseStorageMetricsRefresh(bool immediate = false);
@@ -2469,6 +2498,7 @@ private:
   quint64 m_scanStartRequestDataEpoch = 0;
   ScanStartPhase m_scanStartPhase = ScanStartPhase::Idle;
   QString m_scanStartBlockReason;
+  bool m_scanStartBlockedByLowDiskSpace = false;
   QString m_scanStartOperationId;
   bool m_scanStartInvariantCheckPending = false;
   bool m_sessionResultsAvailable = false;
@@ -2489,6 +2519,7 @@ private:
   QString m_defaultDatabasePath;
   QString m_databaseFilesystem;
   qint64 m_databaseFreeBytes = -1;
+  qint64 m_minimumFreeDiskSpaceBytes = dedup::kDatabaseFreeSpaceReserveBytes;
   dedup::MaintenanceService::StorageDiagnostics m_storageDiagnostics;
   quint64 m_storageDiagnosticsGeneration = 0;
   quint64 m_storageDiagnosticsDataEpoch = 0;

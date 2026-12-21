@@ -1467,6 +1467,7 @@ private slots:
   void configurationClassificationDistinguishesResumeAndAffectedRestart();
   void configurationDigestIncludesIntrinsicPolicyVersion();
   void storageReserveCalculationCannotOverflow();
+  void configurableStorageReserveClampsAndBoundsOverflow();
   void rollingSlotAdmissionUsesConservativeBoundedPrediction();
   void rollingSlotAdmissionSaturatesAndEnforcesMemoryBudget();
   void walSizeInspectionFailsClosedForInvalidSidecars();
@@ -18616,6 +18617,5128 @@ void DurableScanStateTests::configurationDigestIncludesIntrinsicPolicyVersion()
 void DurableScanStateTests::storageReserveCalculationCannotOverflow()
 {
   QCOMPARE(dedup::kDatabaseFreeSpaceReserveBytes, qint64{5} * 1024 * 1024 * 1024);
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+
+  qint64 requiredFreeBytes = 0;
+  QString error;
+  QVERIFY(!dedup::DurableScanState::maintainStorageBounds(
+    database,
+    database.databaseName(),
+    std::numeric_limits<qint64>::max(),
+    &requiredFreeBytes,
+    &error));
+  QCOMPARE(requiredFreeBytes, std::numeric_limits<qint64>::max());
+  QVERIFY(!error.isEmpty());
+}
+
+void DurableScanStateTests::rollingSlotAdmissionUsesConservativeBoundedPrediction()
+{
+  constexpr qint64 kMiB = 1024LL * 1024LL;
+  const auto fallback = dedup::DurableScanState::evaluateRollingSlotAdmission(0, 4'096);
+  QVERIFY(fallback.usedFallbackWalEstimate);
+  QVERIFY(fallback.usedFallbackCandidateEstimate);
+  QCOMPARE(fallback.effectiveP95WalBytesPerRow, dedup::kRollingWalFallbackBytesPerRow);
+  QCOMPARE(
+    fallback.effectiveP95PersistedCandidateBytes,
+    dedup::kRollingCandidateFallbackBytes
+      * dedup::kRollingPersistedCandidateSafetyMultiplier);
+  QCOMPARE(fallback.predictedWalGrowthBytes, qint64{96} * kMiB);
+  QCOMPARE(fallback.predictedStagingGrowthBytes, qint64{256} * kMiB);
+  QCOMPARE(fallback.predictedPublicationGrowthBytes, qint64{128} * kMiB);
+  QCOMPARE(fallback.predictedMainDatabaseGrowthBytes, qint64{384} * kMiB);
+  QCOMPARE(fallback.twoSlotStorageGrowthBytes, qint64{192} * kMiB);
+  QCOMPARE(fallback.projectedStorageGrowthBytes, qint64{576} * kMiB);
+  QCOMPARE(fallback.twoSlotMemoryBytes, qint64{64} * kMiB);
+  QVERIFY(fallback.fitsWalWithoutCheckpoint);
+  QVERIFY(fallback.fitsWalAfterCheckpoint);
+  QVERIFY(fallback.fitsMemoryBudget);
+
+  const auto minimum = dedup::DurableScanState::evaluateRollingSlotAdmission(
+    qint64{400} * kMiB, 4'096, 1'024, 2'048);
+  QVERIFY(minimum.usedFallbackWalEstimate);
+  QVERIFY(minimum.usedFallbackCandidateEstimate);
+  QCOMPARE(minimum.predictedWalGrowthBytes, qint64{96} * kMiB);
+  QCOMPARE(minimum.predictedWalBytes, qint64{496} * kMiB);
+  QVERIFY(!minimum.fitsWalWithoutCheckpoint);
+
+  const auto needsCheckpoint = dedup::DurableScanState::evaluateRollingSlotAdmission(
+    qint64{420} * kMiB, 4'096, 1'024, 2'048);
+  QCOMPARE(needsCheckpoint.predictedWalBytes, qint64{516} * kMiB);
+  QVERIFY(!needsCheckpoint.fitsWalWithoutCheckpoint);
+  QVERIFY(needsCheckpoint.fitsWalAfterCheckpoint);
+
+  const auto learned = dedup::DurableScanState::evaluateRollingSlotAdmission(
+    0, 4'096, 24LL * 1024LL, 12LL * 1024LL);
+  QVERIFY(!learned.usedFallbackWalEstimate);
+  QVERIFY(!learned.usedFallbackCandidateEstimate);
+  QCOMPARE(learned.effectiveP95WalBytesPerRow, qint64{24} * 1024);
+  QCOMPARE(learned.effectiveP95CandidateBytes, qint64{12} * 1024);
+  QCOMPARE(learned.effectiveP95PersistedCandidateBytes, qint64{48} * 1024);
+}
+
+void DurableScanStateTests::rollingSlotAdmissionSaturatesAndEnforcesMemoryBudget()
+{
+  constexpr qint64 kMiB = 1024LL * 1024LL;
+  const auto eightK = dedup::DurableScanState::evaluateRollingSlotAdmission(0, 8'192);
+  QCOMPARE(eightK.predictedWalGrowthBytes, qint64{192} * kMiB);
+  QCOMPARE(eightK.twoSlotMemoryBytes, qint64{128} * kMiB);
+  QVERIFY(eightK.fitsMemoryBudget);
+
+  const auto sixteenK = dedup::DurableScanState::evaluateRollingSlotAdmission(0, 16'384);
+  QCOMPARE(sixteenK.predictedWalGrowthBytes, qint64{384} * kMiB);
+  QCOMPARE(sixteenK.twoSlotMemoryBytes, qint64{256} * kMiB);
+  QVERIFY(!sixteenK.fitsMemoryBudget);
+
+  const auto saturated = dedup::DurableScanState::evaluateRollingSlotAdmission(
+    std::numeric_limits<qint64>::max(),
+    std::numeric_limits<qint64>::max(),
+    std::numeric_limits<qint64>::max(),
+    std::numeric_limits<qint64>::max());
+  QCOMPARE(saturated.predictedWalGrowthBytes, std::numeric_limits<qint64>::max());
+  QCOMPARE(saturated.predictedWalBytes, std::numeric_limits<qint64>::max());
+  QCOMPARE(
+    saturated.effectiveP95PersistedCandidateBytes,
+    std::numeric_limits<qint64>::max());
+  QCOMPARE(saturated.predictedStagingGrowthBytes, std::numeric_limits<qint64>::max());
+  QCOMPARE(saturated.predictedPublicationGrowthBytes, std::numeric_limits<qint64>::max());
+  QCOMPARE(saturated.predictedMainDatabaseGrowthBytes, std::numeric_limits<qint64>::max());
+  QCOMPARE(saturated.twoSlotStorageGrowthBytes, std::numeric_limits<qint64>::max());
+  QCOMPARE(saturated.projectedStorageGrowthBytes, std::numeric_limits<qint64>::max());
+  QCOMPARE(saturated.twoSlotMemoryBytes, std::numeric_limits<qint64>::max());
+  QVERIFY(!saturated.fitsWalAfterCheckpoint);
+  QVERIFY(!saturated.fitsMemoryBudget);
+}
+
+void DurableScanStateTests::walSizeInspectionFailsClosedForInvalidSidecars()
+{
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const QString databasePath =
+    QDir(directory.path()).filePath(QStringLiteral("cache.sqlite"));
+  QFile databaseFile(databasePath);
+  QVERIFY(databaseFile.open(QIODevice::WriteOnly));
+  QCOMPARE(databaseFile.write("sqlite", 6), qint64{6});
+  databaseFile.close();
+
+  const auto noSidecar = dedup::DurableScanState::inspectWalFileSize(databasePath);
+  QVERIFY2(noSidecar.known, qPrintable(noSidecar.errorMessage));
+  QCOMPARE(noSidecar.bytes, qint64{0});
+
+  const QString walPath = databasePath + QStringLiteral("-wal");
+  QVERIFY(QDir().mkpath(walPath));
+  const auto invalidSidecar = dedup::DurableScanState::inspectWalFileSize(databasePath);
+  QVERIFY(!invalidSidecar.known);
+  QVERIFY2(
+    invalidSidecar.errorMessage.contains(QStringLiteral("not a regular sidecar")),
+    qPrintable(invalidSidecar.errorMessage));
+
+  const auto missingDatabase = dedup::DurableScanState::inspectWalFileSize(
+    QDir(directory.path()).filePath(QStringLiteral("missing.sqlite")));
+  QVERIFY(!missingDatabase.known);
+  QVERIFY2(
+    missingDatabase.errorMessage.contains(QStringLiteral("database file is unavailable")),
+    qPrintable(missingDatabase.errorMessage));
+
+  const auto memory = dedup::DurableScanState::inspectWalFileSize(QStringLiteral(":memory:"));
+  QVERIFY2(memory.known, qPrintable(memory.errorMessage));
+  QCOMPARE(memory.bytes, qint64{0});
+}
+
+void DurableScanStateTests::rollingPrecommitCheckpointsBeforePredictedWarning()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  QVERIFY(exec(database, QStringLiteral("PRAGMA journal_mode=WAL")));
+
+  dedup::RollingSlotResourceAdmission admission;
+  QString error;
+  QVERIFY2(
+    dedup::DurableScanState::prepareWalForRollingCommit(
+      database,
+      database.databaseName(),
+      8'192,
+      16LL * 1024LL,
+      &admission,
+      &error),
+    qPrintable(error));
+  QCOMPARE(admission.predictedWalGrowthBytes, qint64{192} * 1024 * 1024);
+  QVERIFY(admission.fitsWalWithoutCheckpoint);
+
+  QVERIFY(exec(
+    database,
+    QStringLiteral("INSERT INTO scan_runs(started_ms,media_mode,is_partial) VALUES(3,0,1)")));
+  error.clear();
+  QVERIFY2(
+    dedup::DurableScanState::prepareWalForRollingCommit(
+      database,
+      database.databaseName(),
+      4'096,
+      76'458,
+      &admission,
+      &error),
+    qPrintable(error));
+  QVERIFY(admission.fitsWalWithoutCheckpoint);
+  QVERIFY(QFileInfo(database.databaseName() + QStringLiteral("-wal")).size()
+          < dedup::kMaximumWalBytesBeforePassiveCheckpoint);
+
+  error.clear();
+  QVERIFY(!dedup::DurableScanState::prepareWalForRollingCommit(
+    database,
+    database.databaseName(),
+    8'192,
+    40LL * 1024LL,
+    &admission,
+    &error));
+  QVERIFY(error.contains(QStringLiteral("cannot remain below")));
+}
+
+void DurableScanStateTests::rollingPrecommitRejectsPinnedWalReader()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& writer = fixture.database();
+  QVERIFY(exec(writer, QStringLiteral("PRAGMA journal_mode=WAL")));
+  QVERIFY(exec(writer, QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")));
+  QVERIFY(exec(
+    writer,
+    QStringLiteral(
+      "INSERT INTO scan_runs(started_ms,media_mode,is_partial) VALUES(1,0,1)")));
+
+  const QString readerName =
+    QStringLiteral("rolling_wal_reader_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+  {
+    QSqlDatabase reader = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), readerName);
+    reader.setDatabaseName(writer.databaseName());
+    QVERIFY2(reader.open(), qPrintable(reader.lastError().text()));
+    QVERIFY(exec(reader, QStringLiteral("BEGIN")));
+    QSqlQuery pinned(reader);
+    QVERIFY(pinned.exec(QStringLiteral("SELECT COUNT(*) FROM scan_runs")));
+    QVERIFY(pinned.next());
+
+    QVERIFY(exec(
+      writer,
+      QStringLiteral(
+        "INSERT INTO scan_runs(started_ms,media_mode,is_partial) VALUES(2,0,1)")));
+
+    // 76,458 B/row predicts just under 448 MiB from an empty WAL. The live
+    // WAL frames make the next commit cross the warning threshold, forcing the
+    // precommit checkpoint while this reader pins an older snapshot.
+    dedup::RollingSlotResourceAdmission admission;
+    QString error;
+    const dedup::RollingWalPreparationResult detailed =
+      dedup::DurableScanState::prepareWalForRollingCommitDetailed(
+        writer, writer.databaseName(), 4'096, 76'458);
+    QCOMPARE(detailed.status, dedup::RollingWalPreparationStatus::PinnedReader);
+    QVERIFY2(
+      detailed.errorMessage.contains(QStringLiteral("pinned by an active reader")),
+      qPrintable(detailed.errorMessage));
+    QVERIFY(!detailed.admission.fitsWalWithoutCheckpoint);
+    QVERIFY(detailed.admission.fitsWalAfterCheckpoint);
+
+    // The compatibility wrapper exposes the same fail-closed result to older
+    // callers while preserving the detailed pinned-reader classification for
+    // the rolling worker.
+    QVERIFY(!dedup::DurableScanState::prepareWalForRollingCommit(
+      writer, writer.databaseName(), 4'096, 76'458, &admission, &error));
+    QVERIFY2(error.contains(QStringLiteral("pinned by an active reader")), qPrintable(error));
+    QVERIFY(!admission.fitsWalWithoutCheckpoint);
+    QVERIFY(admission.fitsWalAfterCheckpoint);
+
+    QVERIFY(exec(reader, QStringLiteral("ROLLBACK")));
+    reader.close();
+  }
+  QSqlDatabase::removeDatabase(readerName);
+
+  dedup::RollingSlotResourceAdmission retryAdmission;
+  QString retryError;
+  QVERIFY2(
+    dedup::DurableScanState::prepareWalForRollingCommit(
+      writer, writer.databaseName(), 4'096, 76'458, &retryAdmission, &retryError),
+    qPrintable(retryError));
+  QVERIFY(retryAdmission.fitsWalWithoutCheckpoint);
+}
+
+void DurableScanStateTests::rollingPrecommitTreatsSharedCacheTableLockAsReaderContention()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  QVERIFY(exec(database, QStringLiteral("PRAGMA journal_mode=WAL")));
+  QVERIFY(exec(database, QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")));
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "INSERT INTO scan_runs(started_ms,media_mode,is_partial) VALUES"
+      "(1,0,1),(2,0,1)")));
+
+  // An unfinished statement on the checkpoint connection reproduces the
+  // QSQLITE shared-cache spelling observed in the real scan.  SQLite returns
+  // SQLITE_LOCKED here instead of a busy checkpoint tuple.
+  QSqlQuery activeReader(database);
+  QVERIFY(activeReader.exec(QStringLiteral("SELECT id FROM scan_runs ORDER BY id")));
+  QVERIFY(activeReader.next());
+
+  const dedup::RollingWalPreparationResult blocked =
+    dedup::DurableScanState::prepareWalForRollingCommitDetailed(
+      database, database.databaseName(), 4'096, 76'458);
+  QCOMPARE(blocked.status, dedup::RollingWalPreparationStatus::PinnedReader);
+  QVERIFY2(
+    blocked.errorMessage.contains(QStringLiteral("locked"), Qt::CaseInsensitive),
+    qPrintable(blocked.errorMessage));
+  const dedup::RollingStoragePressureReliefResult reliefBlocked =
+    dedup::DurableScanState::relieveRollingSlotStoragePressure(
+      database, database.databaseName(), 1, 1);
+  QCOMPARE(reliefBlocked.status, dedup::RollingWalPreparationStatus::PinnedReader);
+  QVERIFY2(
+    reliefBlocked.errorMessage.contains(QStringLiteral("locked"), Qt::CaseInsensitive),
+    qPrintable(reliefBlocked.errorMessage));
+
+  activeReader.finish();
+  const dedup::RollingWalPreparationResult retry =
+    dedup::DurableScanState::prepareWalForRollingCommitDetailed(
+      database, database.databaseName(), 4'096, 76'458);
+  QCOMPARE(retry.status, dedup::RollingWalPreparationStatus::Ready);
+  QVERIFY2(retry.errorMessage.isEmpty(), qPrintable(retry.errorMessage));
+}
+
+void DurableScanStateTests::completionRequiresJournalFenceCatchup()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+
+  dedup::DiscoverySessionSeed seed;
+  seed.configurationDigest = bytes(32, '\x11');
+  dedup::DiscoveryScopeSeed scope;
+  scope.locator = QStringLiteral("C:/scope");
+  scope.pathKey = bytes(8, '\x21');
+  scope.rootVolumeSerial = bytes(8, '\x31');
+  scope.rootFileId = bytes(16, '\x41');
+  scope.volumeKey = bytes(8, '\x51');
+  seed.scopes.push_back(scope);
+  dedup::DiscoveryVolumeSeed volume;
+  volume.volumeKey = scope.volumeKey;
+  volume.volumeSerial = scope.rootVolumeSerial;
+  volume.journalSupported = true;
+  volume.journalId = bytes(8, '\x61');
+  volume.baselineUsn = 100;
+  seed.volumes.push_back(volume);
+
+  QString error;
+  const auto session = dedup::DurableScanState::createBaselineSession(database, seed, &error);
+  QVERIFY2(session.has_value(), qPrintable(error));
+  QVERIFY(exec(
+    database,
+    QStringLiteral("UPDATE scan_discovery_dirs SET state=3 WHERE session_id=%1").arg(session->id)));
+  QVERIFY(exec(
+    database,
+    QStringLiteral("UPDATE scan_discovery_volumes SET fence_usn=110 WHERE session_id=%1")
+      .arg(session->id)));
+
+  QVERIFY(!dedup::DurableScanState::completeSession(database, session->id, &error));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT coverage_state FROM scan_discovery_sessions WHERE id=%1")
+        .arg(session->id)),
+    qint64{0});
+
+  QVERIFY(exec(
+    database,
+    QStringLiteral("UPDATE scan_discovery_volumes SET cursor_usn=110 WHERE session_id=%1")
+      .arg(session->id)));
+  error.clear();
+  QVERIFY2(
+    dedup::DurableScanState::completeSession(database, session->id, &error), qPrintable(error));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT coverage_state FROM scan_discovery_sessions WHERE id=%1")
+        .arg(session->id)),
+    qint64{1});
+}
+
+void DurableScanStateTests::nonJournalCompletionRequiresUninterruptedConsistencyPass()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(sessionId > 0);
+  QSqlQuery volume(database);
+  volume.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_volumes("
+    "session_id, volume_key, volume_serial, journal_supported, baseline_usn, cursor_usn, "
+    "fence_usn, state) VALUES(?, ?, ?, 0, 0, 0, 0, 0)"));
+  volume.addBindValue(sessionId);
+  volume.addBindValue(bytes(8, '\x21'));
+  volume.addBindValue(bytes(8, '\x31'));
+  QVERIFY2(volume.exec(), qPrintable(volume.lastError().text()));
+
+  QString error;
+  QVERIFY(!dedup::DurableScanState::completeSession(database, sessionId, &error));
+  QVERIFY(error.contains(QStringLiteral("volumes=1")));
+  QVERIFY(exec(
+    database,
+    QStringLiteral("UPDATE scan_discovery_volumes SET state = 3 WHERE session_id = %1")
+      .arg(sessionId)));
+  error.clear();
+  QVERIFY2(
+    dedup::DurableScanState::completeSession(database, sessionId, &error), qPrintable(error));
+}
+
+void DurableScanStateTests::interruptedNonJournalConsistencyPassRestartsAtRoot()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(sessionId > 0);
+  QSqlQuery volume(database);
+  volume.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_volumes("
+    "session_id, volume_key, volume_serial, journal_supported, baseline_usn, cursor_usn, "
+    "fence_usn, state) VALUES(?, ?, ?, 0, 0, 0, 0, 1)"));
+  volume.addBindValue(sessionId);
+  volume.addBindValue(bytes(8, '\x21'));
+  volume.addBindValue(bytes(8, '\x31'));
+  QVERIFY2(volume.exec(), qPrintable(volume.lastError().text()));
+  QSqlQuery scope(database);
+  scope.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_scopes("
+    "session_id, scope_kind, ordinal, locator, path_key, root_volume_serial, "
+    "root_file_id, volume_key, enabled) VALUES(?, 0, 0, 'E:/scope', ?, ?, ?, ?, 1)"));
+  scope.addBindValue(sessionId);
+  scope.addBindValue(bytes(4, '\x41'));
+  scope.addBindValue(bytes(8, '\x31'));
+  scope.addBindValue(bytes(16, '\x51'));
+  scope.addBindValue(bytes(8, '\x21'));
+  QVERIFY2(scope.exec(), qPrintable(scope.lastError().text()));
+  QSqlQuery staleFrontier(database);
+  staleFrontier.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_dirs("
+    "session_id, scope_ordinal, generation, relative_path, relative_path_key, volume_key, "
+    "directory_file_id, state) VALUES(?, 0, 1, 'already-visited', ?, ?, ?, 3)"));
+  staleFrontier.addBindValue(sessionId);
+  staleFrontier.addBindValue(bytes(4, '\x61'));
+  staleFrontier.addBindValue(bytes(8, '\x21'));
+  staleFrontier.addBindValue(bytes(16, '\x71'));
+  QVERIFY2(staleFrontier.exec(), qPrintable(staleFrontier.lastError().text()));
+
+  QString error;
+  QVERIFY2(
+    dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
+  QCOMPARE(
+    scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_dirs")), qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE relative_path = '' AND state = 0")),
+    qint64{1});
+  QCOMPARE(
+    scalar(database, QStringLiteral("SELECT coverage_state FROM scan_discovery_sessions")),
+    qint64{0});
+}
+
+void DurableScanStateTests::intentionalRestartRecoveryPreservesDistinctMembership()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  QString error;
+  const auto seeded = seedIncompleteTraversalRestartTarget(database, &error);
+  QVERIFY2(seeded.has_value(), qPrintable(error));
+  const IncompleteTraversalRestartSeed target = *seeded;
+
+  // The location restart is a non-journal fallback marker, while the other
+  // two enabled locations represent already committed journal and
+  // non-journal membership in the same session.
+  QVERIFY2(
+    exec(
+      database,
+      QStringLiteral(
+        "UPDATE scan_discovery_volumes SET journal_supported=0,journal_id=NULL,state=0 "
+        "WHERE session_id=%1 AND volume_key=X'2222222222222222'")
+        .arg(target.sessionId),
+      &error),
+    qPrintable(error));
+  QVERIFY2(
+    seedDistinctIncludedRestartScope(database, target.sessionId),
+    "Could not seed the unrelated journal scope.");
+  QVERIFY2(
+    seedDistinctIncludedNonJournalRestartScope(database, target.sessionId),
+    "Could not seed the unrelated non-journal scope.");
+  QVERIFY2(
+    exec(
+      database,
+      QStringLiteral(
+        "UPDATE scan_discovery_volumes SET state=3 WHERE session_id=%1 "
+        "AND volume_key IN (X'2323232323232323',X'2424242424242424')")
+        .arg(target.sessionId),
+      &error),
+    qPrintable(error));
+
+  const QByteArray journalOtherKey =
+    dedup::binaryPathKeyForDatabase(QStringView(QStringLiteral("D:/other/retained.jpg"))).value();
+  QVERIFY2(
+    seedRestartMembership(database, target, journalOtherKey, &error),
+    qPrintable(error));
+  const QByteArray nonJournalMembership =
+    dedup::binaryPathKeyForDatabase(QStringView(QStringLiteral("E:/other-nonjournal/other.jpg")))
+      .value();
+  QVERIFY(database.transaction());
+  qint64 inserted = 0;
+  QVERIFY2(
+    dedup::DurableScanState::registerDiscoveryCandidatePathKeys(
+      database, target.sessionId, {nonJournalMembership}, &inserted, &error),
+    qPrintable(error));
+  QCOMPARE(inserted, qint64{1});
+  QVERIFY2(database.commit(), qPrintable(database.lastError().text()));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
+        .arg(target.sessionId)),
+    qint64{3});
+
+  QVERIFY2(
+    dedup::DurableScanState::restartIncompleteTraversalScope(
+      database,
+      target.sessionId,
+      target.issueId,
+      0,
+      target.scopePathKey,
+      target.rootFileId,
+      target.volumeKey,
+      &error),
+    qPrintable(error));
+
+  // Restarting one scope removes only the target prefix and keeps the same
+  // open generation/count for the unrelated membership rows.
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT generation FROM scan_discovery_sessions WHERE id=%1")
+        .arg(target.sessionId)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
+        .arg(target.sessionId)),
+    qint64{2});
+
+  // Startup recovery must recognize the freshly reseeded root as intentional
+  // pending work.  It must not roll the shared generation or discard the
+  // unrelated journal/non-journal membership rows.
+  QVERIFY2(
+    dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT generation FROM scan_discovery_sessions WHERE id=%1")
+        .arg(target.sessionId)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
+        .arg(target.sessionId)),
+    qint64{2});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_candidate_membership "
+        "WHERE session_id=%1 AND plan_generation=1")
+        .arg(target.sessionId)),
+    qint64{2});
+  const QByteArray targetChildKey =
+    dedup::binaryPathKeyForDatabase(QStringView(QStringLiteral("C:/scope/old-child"))).value();
+  for (const QByteArray& pathKey : {targetChildKey, journalOtherKey, nonJournalMembership})
+  {
+    QCOMPARE(
+      membershipCountForKey(database, target.sessionId, pathKey),
+      pathKey == targetChildKey ? qint64{0} : qint64{1});
+  }
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT state FROM scan_discovery_volumes WHERE session_id=%1 "
+        "AND volume_key=X'2222222222222222'")
+        .arg(target.sessionId)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 "
+        "AND scope_ordinal=0 AND generation=1 AND relative_path='' AND state=0")
+        .arg(target.sessionId)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 "
+        "AND scope_ordinal=1 AND state=3")
+        .arg(target.sessionId)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 "
+        "AND scope_ordinal=2 AND state=3")
+        .arg(target.sessionId)),
+    qint64{1});
+
+  // The next ordinary admission can lease the repaired root without another
+  // reset or generation rollover.
+  const auto leased = dedup::DurableScanState::leaseNextDirectory(
+    database, target.sessionId, bytes(16, '\x91'), &error);
+  QVERIFY2(leased.has_value(), qPrintable(error));
+  QCOMPARE(leased->scopeOrdinal, 0);
+  QCOMPARE(leased->generation, 1);
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
+        .arg(target.sessionId)),
+    qint64{2});
+}
+
+void DurableScanStateTests::admittedNonJournalFrontierStillRebasesAfterFreshRootShape()
+{
+  for (const int shape : {0, 1, 2, 3, 4, 5})
+  {
+    TemporaryDatabase fixture;
+    QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+    QSqlDatabase& database = fixture.database();
+    QString error;
+    qint64 sessionId = 0;
+    QVERIFY2(
+      seedAdmittedNonJournalRecoveryShape(database, shape, &sessionId, &error),
+      qPrintable(error));
+
+    QVERIFY2(
+      dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
+    QCOMPARE(
+      scalar(
+        database,
+        QStringLiteral("SELECT generation FROM scan_discovery_sessions WHERE id=%1")
+          .arg(sessionId)),
+      qint64{2});
+    QCOMPARE(
+      scalar(
+        database,
+        QStringLiteral(
+          "SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
+          .arg(sessionId)),
+      qint64{0});
+    QCOMPARE(
+      scalar(
+        database,
+        QStringLiteral(
+          "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 AND generation=2 "
+          "AND scope_ordinal=0 AND relative_path='' AND relative_path_key=X'00' AND state=0")
+          .arg(sessionId)),
+      qint64{1});
+    QCOMPARE(
+      scalar(
+        database,
+        QStringLiteral(
+          "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 AND generation=1")
+          .arg(sessionId)),
+      qint64{0});
+    QCOMPARE(
+      scalar(
+        database,
+        QStringLiteral("SELECT COUNT(*) FROM scan_discovery_file_spool WHERE session_id=%1")
+          .arg(sessionId)),
+      qint64{0});
+  }
+}
+
+void DurableScanStateTests::mixedFreshRestartAndAdmittedVolumeRebasesTogether()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  QString error;
+  const auto seeded = seedIncompleteTraversalRestartTarget(database, &error);
+  QVERIFY2(seeded.has_value(), qPrintable(error));
+  const IncompleteTraversalRestartSeed target = *seeded;
+
+  QVERIFY2(
+    exec(
+      database,
+      QStringLiteral(
+        "UPDATE scan_discovery_volumes SET journal_supported=0,journal_id=NULL,state=0 "
+        "WHERE session_id=%1 AND volume_key=X'2222222222222222'")
+        .arg(target.sessionId),
+      &error),
+    qPrintable(error));
+  QVERIFY2(
+    seedDistinctIncludedNonJournalRestartScope(database, target.sessionId),
+    "Could not seed the second non-journal scope.");
+  QVERIFY2(
+    seedUnaffectedNonJournalRestartScope(database, target.sessionId),
+    "Could not seed the unaffected non-journal scope.");
+  QVERIFY2(
+    seedDistinctIncludedRestartScope(database, target.sessionId),
+    "Could not seed the unaffected journal scope.");
+  QVERIFY2(
+    exec(
+      database,
+      QStringLiteral(
+        "UPDATE scan_discovery_volumes SET state=1 WHERE session_id=%1 "
+        "AND volume_key=X'2424242424242424'")
+        .arg(target.sessionId),
+      &error),
+    qPrintable(error));
+  const qint64 admittedRootId = scalar(
+    database,
+    QStringLiteral(
+      "SELECT id FROM scan_discovery_dirs WHERE session_id=%1 AND scope_ordinal=2")
+      .arg(target.sessionId));
+  QVERIFY(admittedRootId > 0);
+  QVERIFY2(
+    exec(
+      database,
+      QStringLiteral("UPDATE scan_discovery_dirs SET state=0 WHERE id=%1")
+        .arg(admittedRootId),
+      &error),
+    qPrintable(error));
+  QVERIFY2(
+    insertSuccessorSpoolRow(
+      database,
+      target.sessionId,
+      admittedRootId,
+      QStringLiteral("mixed-admitted-spool.jpg"),
+      QByteArrayLiteral("mixed-admitted-spool-key")),
+    "Could not seed the admitted spool row.");
+
+  const QByteArray journalMembership =
+    dedup::binaryPathKeyForDatabase(QStringView(QStringLiteral("D:/other/retained.jpg"))).value();
+  QVERIFY2(
+    seedRestartMembership(database, target, journalMembership, &error),
+    qPrintable(error));
+  const QByteArray admittedMembership =
+    dedup::binaryPathKeyForDatabase(QStringView(QStringLiteral("E:/other-nonjournal/admitted.jpg")))
+      .value();
+  const QByteArray unaffectedMembership =
+    dedup::binaryPathKeyForDatabase(
+      QStringView(QStringLiteral("F:/unaffected-nonjournal/retained.jpg")))
+      .value();
+  QVERIFY(database.transaction());
+  qint64 inserted = 0;
+  QVERIFY2(
+    dedup::DurableScanState::registerDiscoveryCandidatePathKeys(
+      database, target.sessionId, {admittedMembership, unaffectedMembership}, &inserted, &error),
+    qPrintable(error));
+  QCOMPARE(inserted, qint64{2});
+  QVERIFY2(database.commit(), qPrintable(database.lastError().text()));
+
+  QVERIFY2(
+    dedup::DurableScanState::restartIncompleteTraversalScope(
+      database,
+      target.sessionId,
+      target.issueId,
+      0,
+      target.scopePathKey,
+      target.rootFileId,
+      target.volumeKey,
+      &error),
+    qPrintable(error));
+
+  // The target is now a clean intentional root, but the second volume has an
+  // actual admitted spool row.  Recovery must select the session from the latter and then
+  // rebuild every state=1 non-journal volume together while carrying the
+  // unaffected non-journal scope into the new membership generation, never
+  // leaving the target root stranded in generation 1 after the session advances.
+  QVERIFY2(
+    dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT generation FROM scan_discovery_sessions WHERE id=%1")
+        .arg(target.sessionId)),
+    qint64{2});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 AND generation=2 "
+        "AND state=0 AND relative_path='' AND relative_path_key=X'00'")
+        .arg(target.sessionId)),
+    qint64{2});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 AND generation=1 "
+        "AND scope_ordinal IN (0,2)")
+        .arg(target.sessionId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
+        .arg(target.sessionId)),
+    qint64{2});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_candidate_membership "
+        "WHERE session_id=%1 AND plan_generation=2")
+        .arg(target.sessionId)),
+    qint64{2});
+  for (const QByteArray& retainedKey : {
+         journalMembership, unaffectedMembership})
+  {
+    QCOMPARE(membershipCountForKey(database, target.sessionId, retainedKey, 2), qint64{1});
+  }
+  for (const QByteArray& discardedKey : {
+         dedup::binaryPathKeyForDatabase(QStringView(QStringLiteral("C:/scope/old-child")))
+           .value(),
+         admittedMembership})
+  {
+    QCOMPARE(membershipCountForKey(database, target.sessionId, discardedKey, 2), qint64{0});
+  }
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT generation FROM scan_discovery_dirs WHERE session_id=%1 "
+        "AND scope_ordinal=3")
+        .arg(target.sessionId)),
+    qint64{1});
+}
+
+void DurableScanStateTests::recoveryReopensCandidatePlanAfterNonJournalFrontierRebuild()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(sessionId > 0);
+  QVERIFY(seedIncludedScope(database, sessionId));
+
+  QSqlQuery volume(database);
+  volume.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_volumes("
+    "session_id, volume_key, volume_serial, journal_supported, baseline_usn, cursor_usn, "
+    "fence_usn, state) VALUES(?, ?, ?, 0, 0, 0, 0, 1)"));
+  volume.addBindValue(sessionId);
+  volume.addBindValue(bytes(8, '\x22'));
+  volume.addBindValue(bytes(8, '\x33'));
+  QVERIFY2(volume.exec(), qPrintable(volume.lastError().text()));
+
+  QString error;
+  QVERIFY(database.transaction());
+  qint64 inserted = 0;
+  QVERIFY2(
+    dedup::DurableScanState::registerDiscoveryCandidatePathKeys(
+      database, sessionId, {QByteArrayLiteral("before-recovery")}, &inserted, &error),
+    qPrintable(error));
+  QCOMPARE(inserted, qint64{1});
+  QVERIFY2(exec(
+    database,
+    QStringLiteral(
+      "UPDATE scan_discovery_sessions SET state=4, candidate_plan_state=1, "
+      "candidate_count_valid=1, discovered_candidates=1 WHERE id=%1")
+      .arg(sessionId),
+    &error), qPrintable(error));
+  QVERIFY2(database.commit(), qPrintable(database.lastError().text()));
+
+  QVERIFY2(
+    dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
+
+  // Rebuilding an abandoned non-journal frontier creates a new candidate
+  // generation.  Its count is an empty but valid open plan until enumeration
+  // repopulates the membership ledger; it must not remain permanently
+  // invalid after the first process restart.
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT generation FROM scan_discovery_sessions WHERE id=%1")
+        .arg(sessionId)),
+    qint64{2});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT candidate_plan_state FROM scan_discovery_sessions WHERE id=%1")
+        .arg(sessionId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT candidate_count_valid FROM scan_discovery_sessions WHERE id=%1")
+        .arg(sessionId)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
+        .arg(sessionId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 AND generation=2 "
+        "AND relative_path='' AND state=0")
+        .arg(sessionId)),
+    qint64{1});
+}
+
+void DurableScanStateTests::fallbackMarkerAndAdmissionHistoryDoNotBlockBaseline()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  QString error;
+
+  const dedup::DiscoverySessionSeed oldSeed = supersededGcSeed(1);
+  const auto oldSession =
+    dedup::DurableScanState::createBaselineSession(database, oldSeed, &error);
+  QVERIFY2(oldSession.has_value(), qPrintable(error));
+  const QByteArray rebuiltVolumeKey = oldSeed.volumes.constFirst().volumeKey;
+  const QByteArray unaffectedVolumeKey = bytes(8, '\x6B');
+
+  QVERIFY2(
+    exec(
+      database,
+      QStringLiteral(
+        "UPDATE scan_discovery_sessions SET state=4 WHERE id=%1")
+        .arg(oldSession->id),
+      &error),
+    qPrintable(error));
+  QVERIFY2(
+    exec(
+      database,
+      QStringLiteral(
+        "UPDATE scan_discovery_volumes SET state=1 "
+        "WHERE session_id=%1 AND volume_key=X'%2'")
+        .arg(oldSession->id)
+        .arg(QString::fromLatin1(rebuiltVolumeKey.toHex())),
+      &error),
+    qPrintable(error));
+
+  QSqlQuery unaffectedVolume(database);
+  QVERIFY2(
+    unaffectedVolume.prepare(QStringLiteral(
+      "INSERT INTO scan_discovery_volumes("
+      "session_id,volume_key,volume_serial,journal_supported,journal_id," \
+      "baseline_usn,cursor_usn,fence_usn,state) "
+      "VALUES(?,?,?,0,NULL,0,0,0,0)")),
+    qPrintable(unaffectedVolume.lastError().text()));
+  unaffectedVolume.addBindValue(oldSession->id);
+  unaffectedVolume.addBindValue(unaffectedVolumeKey);
+  unaffectedVolume.addBindValue(unaffectedVolumeKey);
+  QVERIFY2(unaffectedVolume.exec(), qPrintable(unaffectedVolume.lastError().text()));
+
+  QSqlQuery admission(database);
+  QVERIFY2(
+    admission.prepare(QStringLiteral(
+      "INSERT INTO scan_discovery_volume_admission(" \
+      "session_id,volume_key,directory_lease_count,file_lease_count,updated_ms) "
+      "VALUES(?,?,?, ?,100)")),
+    qPrintable(admission.lastError().text()));
+  admission.addBindValue(oldSession->id);
+  admission.addBindValue(rebuiltVolumeKey);
+  admission.addBindValue(17);
+  admission.addBindValue(23);
+  QVERIFY2(admission.exec(), qPrintable(admission.lastError().text()));
+  admission.finish();
+  admission.addBindValue(oldSession->id);
+  admission.addBindValue(unaffectedVolumeKey);
+  admission.addBindValue(5);
+  admission.addBindValue(7);
+  QVERIFY2(admission.exec(), qPrintable(admission.lastError().text()));
+
+  // The positive admission value forces the recovery classifier to recognize
+  // the old fallback generation. Rebase must clear only that volume's
+  // fairness history; the sibling volume's ordering history survives.
+  QVERIFY2(
+    dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT generation FROM scan_discovery_sessions WHERE id=%1")
+        .arg(oldSession->id)),
+    qint64{2});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT directory_lease_count+file_lease_count "
+        "FROM scan_discovery_volume_admission WHERE session_id=%1 AND volume_key=X'%2'")
+        .arg(oldSession->id)
+        .arg(QString::fromLatin1(rebuiltVolumeKey.toHex()))),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT directory_lease_count+file_lease_count "
+        "FROM scan_discovery_volume_admission WHERE session_id=%1 AND volume_key=X'%2'")
+        .arg(oldSession->id)
+        .arg(QString::fromLatin1(unaffectedVolumeKey.toHex()))),
+    qint64{12});
+
+  // The rebuilt fallback marker is not an active lease. A new baseline can
+  // retire this old session, while real directory/file/journal leases remain
+  // covered by the separate blocker query and its existing regressions.
+  // A second startup must recognize the freshly seeded root rather than
+  // rebase it again because of historical admission on another volume.
+  QVERIFY2(
+    dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT generation FROM scan_discovery_sessions WHERE id=%1")
+        .arg(oldSession->id)),
+    qint64{2});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT directory_lease_count+file_lease_count "
+        "FROM scan_discovery_volume_admission WHERE session_id=%1 AND volume_key=X'%2'")
+        .arg(oldSession->id)
+        .arg(QString::fromLatin1(unaffectedVolumeKey.toHex()))),
+    qint64{12});
+  const auto newSession =
+    dedup::DurableScanState::createBaselineSession(database, supersededGcSeed(2), &error);
+  QVERIFY2(newSession.has_value(), qPrintable(error));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT state FROM scan_discovery_sessions WHERE id=%1")
+        .arg(oldSession->id)),
+    qint64{6});
+}
+
+void DurableScanStateTests::mixedJournalRecoveryPreservesJournalPlanAndRestartsOnlyFallbackVolume()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database, bytes(32, '\x6A'), 4);
+  QVERIFY(sessionId > 0);
+
+  const auto journalScopeKey =
+    dedup::binaryPathKeyForDatabase(QStringView(u"C:/journal-scope"));
+  const auto fallbackScopeKey =
+    dedup::binaryPathKeyForDatabase(QStringView(u"D:/fallback-scope"));
+  const auto journalFirstKey =
+    dedup::binaryPathKeyForDatabase(QStringView(u"C:/journal-scope/first.jpg"));
+  const auto journalSecondKey =
+    dedup::binaryPathKeyForDatabase(QStringView(u"C:/journal-scope/deep/second.mov"));
+  const auto fallbackOldKey =
+    dedup::binaryPathKeyForDatabase(QStringView(u"D:/fallback-scope/old.jpg"));
+  const auto fallbackNewKey =
+    dedup::binaryPathKeyForDatabase(QStringView(u"D:/fallback-scope/new.jpg"));
+  QVERIFY(journalScopeKey.has_value());
+  QVERIFY(fallbackScopeKey.has_value());
+  QVERIFY(journalFirstKey.has_value());
+  QVERIFY(journalSecondKey.has_value());
+  QVERIFY(fallbackOldKey.has_value());
+  QVERIFY(fallbackNewKey.has_value());
+
+  const QByteArray journalVolumeKey = bytes(8, '\x31');
+  const QByteArray fallbackVolumeKey = bytes(8, '\x32');
+  QSqlQuery volume(database);
+  QVERIFY(volume.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_volumes("
+    "session_id,volume_key,volume_serial,journal_supported,journal_id,"
+    "baseline_usn,cursor_usn,fence_usn,state) VALUES(?,?,?,?,?,?,?,?,?)")));
+  volume.bindValue(0, sessionId);
+  volume.bindValue(1, journalVolumeKey);
+  volume.bindValue(2, bytes(8, '\x41'));
+  volume.bindValue(3, 1);
+  volume.bindValue(4, bytes(8, '\x51'));
+  volume.bindValue(5, 100);
+  volume.bindValue(6, 120);
+  volume.bindValue(7, 120);
+  volume.bindValue(8, 3);
+  QVERIFY2(volume.exec(), qPrintable(volume.lastError().text()));
+  volume.finish();
+  volume.bindValue(0, sessionId);
+  volume.bindValue(1, fallbackVolumeKey);
+  volume.bindValue(2, bytes(8, '\x42'));
+  volume.bindValue(3, 0);
+  volume.bindValue(4, QVariant());
+  volume.bindValue(5, 0);
+  volume.bindValue(6, 0);
+  volume.bindValue(7, 0);
+  volume.bindValue(8, 1);
+  QVERIFY2(volume.exec(), qPrintable(volume.lastError().text()));
+
+  QSqlQuery scope(database);
+  QVERIFY(scope.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_scopes("
+    "session_id,scope_kind,ordinal,locator,path_key,root_volume_serial,root_file_id,"
+    "volume_key,enabled) VALUES(?,0,?,?,?,?,?,?,1)")));
+  scope.bindValue(0, sessionId);
+  scope.bindValue(1, 0);
+  scope.bindValue(2, QStringLiteral("C:/journal-scope"));
+  scope.bindValue(3, *journalScopeKey);
+  scope.bindValue(4, bytes(8, '\x41'));
+  scope.bindValue(5, bytes(16, '\x61'));
+  scope.bindValue(6, journalVolumeKey);
+  QVERIFY2(scope.exec(), qPrintable(scope.lastError().text()));
+  scope.finish();
+  scope.bindValue(0, sessionId);
+  scope.bindValue(1, 1);
+  scope.bindValue(2, QStringLiteral("D:/fallback-scope"));
+  scope.bindValue(3, *fallbackScopeKey);
+  scope.bindValue(4, bytes(8, '\x42'));
+  scope.bindValue(5, bytes(16, '\x62'));
+  scope.bindValue(6, fallbackVolumeKey);
+  QVERIFY2(scope.exec(), qPrintable(scope.lastError().text()));
+
+  QSqlQuery directory(database);
+  QVERIFY(directory.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_dirs("
+    "session_id,scope_ordinal,generation,relative_path,relative_path_key,volume_key,"
+    "directory_file_id,state,lease_token,pending_file_jobs) "
+    "VALUES(?,?,?,?,?,?,?,?,?,?)")));
+  directory.bindValue(0, sessionId);
+  directory.bindValue(1, 0);
+  directory.bindValue(2, 1);
+  directory.bindValue(3, QStringLiteral(""));
+  directory.bindValue(4, QByteArray(1, '\0'));
+  directory.bindValue(5, journalVolumeKey);
+  directory.bindValue(6, bytes(16, '\x61'));
+  directory.bindValue(7, 2);
+  directory.bindValue(8, QVariant());
+  directory.bindValue(9, 1);
+  QVERIFY2(directory.exec(), qPrintable(directory.lastError().text()));
+  const qint64 journalDirectoryId = directory.lastInsertId().toLongLong();
+  QVERIFY(journalDirectoryId > 0);
+  directory.finish();
+  directory.bindValue(0, sessionId);
+  directory.bindValue(1, 1);
+  directory.bindValue(2, 1);
+  directory.bindValue(3, QStringLiteral("interrupted"));
+  directory.bindValue(4, QByteArrayLiteral("interrupted-directory"));
+  directory.bindValue(5, fallbackVolumeKey);
+  directory.bindValue(6, bytes(16, '\x62'));
+  directory.bindValue(7, 1);
+  directory.bindValue(8, bytes(16, '\x71'));
+  directory.bindValue(9, 0);
+  QVERIFY2(directory.exec(), qPrintable(directory.lastError().text()));
+
+  QSqlQuery activeFile(database);
+  QVERIFY(activeFile.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_files("
+    "session_id,directory_id,relative_path,path_key,volume_serial,file_id,"
+    "media_type,size_bytes,created_ms,updated_ms) VALUES(?,?,?,?,?,?,1,1,100,100)")));
+  activeFile.bindValue(0, sessionId);
+  activeFile.bindValue(1, journalDirectoryId);
+  activeFile.bindValue(2, QStringLiteral("first.jpg"));
+  activeFile.bindValue(3, *journalFirstKey);
+  activeFile.bindValue(4, bytes(8, '\x41'));
+  activeFile.bindValue(5, bytes(16, '\x72'));
+  QVERIFY2(activeFile.exec(), qPrintable(activeFile.lastError().text()));
+
+  QString membershipError;
+  QVERIFY2(
+    dedup::DurableScanState::upsertCandidateMembershipKeys(
+      database,
+      sessionId,
+      1,
+      {*journalFirstKey, *journalSecondKey, *fallbackOldKey},
+      nullptr,
+      &membershipError,
+      std::nullopt,
+      false),
+    qPrintable(membershipError));
+  QVERIFY2(exec(
+    database,
+    QStringLiteral(
+      "UPDATE scan_discovery_sessions SET candidate_plan_state=1,"
+      "candidate_count_valid=1,discovered_candidates=3 WHERE id=%1")
+      .arg(sessionId)), qPrintable(database.lastError().text()));
+
+  QSqlQuery change(database);
+  QVERIFY(change.prepare(QStringLiteral(
+    "INSERT INTO scan_change_queue("
+    "session_id,volume_key,usn,reason_mask,file_id,parent_file_id,change_kind,state,error) "
+    "VALUES(?,?,121,1,?,?,1,0,'')")));
+  change.bindValue(0, sessionId);
+  change.bindValue(1, journalVolumeKey);
+  change.bindValue(2, bytes(16, '\x73'));
+  change.bindValue(3, bytes(16, '\x74'));
+  QVERIFY2(change.exec(), qPrintable(change.lastError().text()));
+
+  QString error;
+  QVERIFY2(
+    dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
+
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT generation FROM scan_discovery_sessions WHERE id=%1")
+        .arg(sessionId)),
+    qint64{2});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
+        .arg(sessionId)),
+    qint64{2});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT candidate_count_valid FROM scan_discovery_sessions WHERE id=%1")
+        .arg(sessionId)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_candidate_membership "
+        "WHERE session_id=%1 AND plan_generation=2")
+        .arg(sessionId)),
+    qint64{2});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_candidate_membership "
+        "WHERE session_id=%1 AND plan_generation=1")
+        .arg(sessionId)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT COUNT(*) FROM scan_discovery_files WHERE directory_id=%1")
+        .arg(journalDirectoryId)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_change_queue WHERE session_id=%1 "
+        "AND volume_key=X'%2' AND state=0")
+        .arg(sessionId)
+        .arg(QString::fromLatin1(journalVolumeKey.toHex()))),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 "
+        "AND volume_key=X'%2' AND generation=2 AND relative_path='' AND state=0")
+        .arg(sessionId)
+        .arg(QString::fromLatin1(fallbackVolumeKey.toHex()))),
+    qint64{1});
+
+  QVERIFY(database.transaction());
+  qint64 inserted = 0;
+  QVERIFY2(
+    dedup::DurableScanState::registerDiscoveryCandidatePathKeys(
+      database, sessionId, {*fallbackOldKey, *fallbackNewKey}, &inserted, &error),
+    qPrintable(error));
+  QCOMPARE(inserted, qint64{2});
+  QVERIFY2(database.commit(), qPrintable(database.lastError().text()));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
+        .arg(sessionId)),
+    qint64{4});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_candidate_membership "
+        "WHERE session_id=%1 AND plan_generation=2")
+        .arg(sessionId)),
+    qint64{4});
+}
+
+void DurableScanStateTests::recoveryPreservesCandidateCountAndSeedsLegacyLowerBound()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  QString error;
+
+  // An ordinary directory lease is replayable and does not remove its
+  // current-generation membership rows. Startup recovery must preserve the
+  // live plan counter instead of returning the UI to zero/counting.
+  const qint64 validSessionId = seedSession(database, bytes(32, '\x71'), 4);
+  QVERIFY(validSessionId > 0);
+  QVERIFY(seedIncludedScope(database, validSessionId));
+  QVERIFY(seedVolumeAndDirectory(database, validSessionId));
+  QVERIFY(database.transaction());
+  qint64 inserted = 0;
+  QVERIFY2(
+    dedup::DurableScanState::registerDiscoveryCandidatePathKeys(
+      database,
+      validSessionId,
+      {QByteArrayLiteral("valid-a"), QByteArrayLiteral("valid-b")},
+      &inserted,
+      &error),
+    qPrintable(error));
+  QCOMPARE(inserted, qint64{2});
+  QVERIFY2(exec(
+    database,
+    QStringLiteral(
+      "UPDATE scan_discovery_dirs SET state=1,lease_token=zeroblob(16) "
+      "WHERE session_id=%1")
+      .arg(validSessionId),
+    &error), qPrintable(error));
+  QVERIFY2(database.commit(), qPrintable(database.lastError().text()));
+
+  QVERIFY2(
+    dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
+        .arg(validSessionId)),
+    qint64{2});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT candidate_count_valid FROM scan_discovery_sessions WHERE id=%1")
+        .arg(validSessionId)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT state FROM scan_discovery_dirs WHERE session_id=%1")
+        .arg(validSessionId)),
+    qint64{0});
+
+  // Older v8 builds could preserve a current-generation membership ledger
+  // while losing the incremental counter. Recovery reconstructs only a lower
+  // bound and deliberately leaves the validity bit clear until the discovery
+  // fence proves an exact total.
+  const qint64 legacySessionId = seedSession(database, bytes(32, '\x72'), 4);
+  QVERIFY(legacySessionId > 0);
+  QVERIFY(seedIncludedScope(database, legacySessionId, QStringLiteral("D:/scope")));
+  QString legacyMembershipError;
+  QVERIFY2(
+    dedup::DurableScanState::upsertCandidateMembershipKeys(
+      database,
+      legacySessionId,
+      1,
+      {QByteArrayLiteral("legacy-a"), QByteArrayLiteral("legacy-b"),
+       QByteArrayLiteral("legacy-c")},
+      nullptr,
+      &legacyMembershipError,
+      std::nullopt,
+      false),
+    qPrintable(legacyMembershipError));
+  QVERIFY2(exec(
+    database,
+    QStringLiteral(
+      "UPDATE scan_discovery_sessions SET candidate_plan_state=2,"
+      "candidate_count_valid=0,discovered_candidates=0 WHERE id=%1")
+      .arg(legacySessionId),
+    &error), qPrintable(error));
+
+  QVERIFY2(
+    dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
+        .arg(legacySessionId)),
+    qint64{3});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT candidate_count_valid FROM scan_discovery_sessions WHERE id=%1")
+        .arg(legacySessionId)),
+    qint64{0});
+
+  QVERIFY(database.transaction());
+  inserted = 0;
+  QVERIFY2(
+    dedup::DurableScanState::registerDiscoveryCandidatePathKeys(
+      database, legacySessionId, {QByteArrayLiteral("legacy-d")}, &inserted, &error),
+    qPrintable(error));
+  QCOMPARE(inserted, qint64{1});
+  qint64 removed = 0;
+  QVERIFY2(
+    dedup::DurableScanState::removeDiscoveryCandidatePathKeys(
+      database, legacySessionId, {QByteArrayLiteral("legacy-a")}, &removed, &error),
+    qPrintable(error));
+  QCOMPARE(removed, qint64{1});
+  QVERIFY2(database.commit(), qPrintable(database.lastError().text()));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
+        .arg(legacySessionId)),
+    qint64{3});
+}
+
+void DurableScanStateTests::baselineRequiresVolumeStateForEveryEnabledRoot()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+
+  dedup::DiscoverySessionSeed seed;
+  seed.configurationDigest = bytes(32, '\x12');
+  dedup::DiscoveryScopeSeed scope;
+  scope.locator = QStringLiteral("C:/unfenced");
+  scope.pathKey = bytes(8, '\x22');
+  scope.rootVolumeSerial = bytes(8, '\x32');
+  scope.rootFileId = bytes(16, '\x42');
+  scope.volumeKey = bytes(8, '\x52');
+  seed.scopes.push_back(scope);
+
+  QString error;
+  const auto session = dedup::DurableScanState::createBaselineSession(database, seed, &error);
+  QVERIFY(!session.has_value());
+  QVERIFY(!error.isEmpty());
+  QCOMPARE(
+    scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_sessions")), qint64{0});
+  QCOMPARE(scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_dirs")), qint64{0});
+}
+
+void DurableScanStateTests::mediaModeTransitionPreservesNarrowingAndReseedsWidening()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+
+  dedup::DiscoverySessionSeed seed;
+  seed.configurationDigest = bytes(32, '\x13');
+  dedup::DiscoveryScopeSeed scope;
+  scope.locator = QStringLiteral("C:/media");
+  scope.pathKey = bytes(8, '\x23');
+  scope.rootVolumeSerial = bytes(8, '\x33');
+  scope.rootFileId = bytes(16, '\x43');
+  scope.volumeKey = bytes(8, '\x53');
+  seed.scopes.push_back(scope);
+  dedup::DiscoveryVolumeSeed volume;
+  volume.volumeKey = scope.volumeKey;
+  volume.volumeSerial = scope.rootVolumeSerial;
+  seed.volumes.push_back(volume);
+
+  QString error;
+  const auto session = dedup::DurableScanState::createBaselineSession(database, seed, &error);
+  QVERIFY2(session.has_value(), qPrintable(error));
+  const qint64 directoryId = scalar(
+    database,
+    QStringLiteral("SELECT id FROM scan_discovery_dirs WHERE session_id=%1").arg(session->id));
+  QVERIFY(directoryId > 0);
+
+  QSqlQuery jobs(database);
+  QVERIFY(jobs.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_files("
+    "session_id,directory_id,relative_path,path_key,volume_serial,file_id,"
+    "media_type,state,created_ms,updated_ms) VALUES(?,?,?,?,?,?,?,2,100,100)")));
+  for (int mediaType = 1; mediaType <= 2; ++mediaType)
+  {
+    jobs.bindValue(0, session->id);
+    jobs.bindValue(1, directoryId);
+    jobs.bindValue(2, QStringLiteral("file-%1").arg(mediaType));
+    jobs.bindValue(3, bytes(8, static_cast<char>('\x60' + mediaType)));
+    jobs.bindValue(4, scope.rootVolumeSerial);
+    jobs.bindValue(5, bytes(16, static_cast<char>('\x70' + mediaType)));
+    jobs.bindValue(6, mediaType);
+    QVERIFY2(jobs.exec(), qPrintable(jobs.lastError().text()));
+  }
+  QVERIFY(exec(
+    database,
+    QStringLiteral("UPDATE scan_discovery_dirs SET state=3 WHERE id=%1").arg(directoryId)));
+
+  QVERIFY2(
+    dedup::DurableScanState::transitionMediaMode(
+      database, session->id, dedup::MediaMode::Photos, bytes(32, '\x14'), &error),
+    qPrintable(error));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT COUNT(*) FROM scan_discovery_files WHERE session_id=%1")
+        .arg(session->id)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT media_type FROM scan_discovery_files WHERE session_id=%1")
+        .arg(session->id)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT state FROM scan_discovery_dirs WHERE id=%1").arg(directoryId)),
+    qint64{3});
+
+  QVERIFY2(
+    dedup::DurableScanState::transitionMediaMode(
+      database, session->id, dedup::MediaMode::Both, bytes(32, '\x15'), &error),
+    qPrintable(error));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT COUNT(*) FROM scan_discovery_files WHERE session_id=%1")
+        .arg(session->id)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT COUNT(*) FROM scan_discovery_dirs WHERE id=%1").arg(directoryId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 AND generation=2")
+        .arg(session->id)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT coverage_state FROM scan_discovery_sessions WHERE id=%1")
+        .arg(session->id)),
+    qint64{0});
+}
+
+void DurableScanStateTests::mediaModeWideningRetiresOldFrontierAndDeduplicatesCurrentGeneration()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+
+  dedup::DiscoverySessionSeed seed;
+  seed.configurationDigest = bytes(32, '\x16');
+  seed.mediaMode = dedup::MediaMode::Photos;
+  for (int ordinal = 0; ordinal < 2; ++ordinal)
+  {
+    dedup::DiscoveryScopeSeed scope;
+    scope.ordinal = ordinal;
+    scope.locator = QStringLiteral("C:/media-%1").arg(ordinal);
+    scope.pathKey = bytes(8, static_cast<char>('\x26' + ordinal));
+    scope.rootVolumeSerial = bytes(8, static_cast<char>('\x36' + ordinal));
+    scope.rootFileId = bytes(16, static_cast<char>('\x46' + ordinal));
+    scope.volumeKey = bytes(8, static_cast<char>('\x56' + ordinal));
+    seed.scopes.push_back(scope);
+
+    dedup::DiscoveryVolumeSeed volume;
+    volume.volumeKey = scope.volumeKey;
+    volume.volumeSerial = scope.rootVolumeSerial;
+    seed.volumes.push_back(volume);
+  }
+
+  QString error;
+  const auto session = dedup::DurableScanState::createBaselineSession(database, seed, &error);
+  QVERIFY2(session.has_value(), qPrintable(error));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 AND generation=1")
+        .arg(session->id)),
+    qint64{2});
+
+  QSqlQuery roots(database);
+  QVERIFY(roots.prepare(QStringLiteral(
+    "SELECT id FROM scan_discovery_dirs WHERE session_id=? AND generation=1 "
+    "ORDER BY scope_ordinal")));
+  roots.addBindValue(session->id);
+  QVERIFY2(roots.exec(), qPrintable(roots.lastError().text()));
+  QVector<qint64> rootIds;
+  while (roots.next())
+  {
+    rootIds.push_back(roots.value(0).toLongLong());
+  }
+  QCOMPARE(rootIds.size(), 2);
+
+  // Keep a child in the old frontier so the regression covers the full
+  // subtree, not only the two duplicate root rows.
+  QSqlQuery child(database);
+  QVERIFY(child.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_dirs("
+    "session_id,scope_ordinal,generation,relative_path,relative_path_key,"
+    "volume_key,directory_file_id,parent_directory_id,state) "
+    "VALUES(?,0,1,'nested',?,?,?, ?,0)")));
+  child.addBindValue(session->id);
+  child.addBindValue(QByteArrayLiteral("old-child-key"));
+  child.addBindValue(seed.scopes.at(0).volumeKey);
+  child.addBindValue(bytes(16, '\x66'));
+  child.addBindValue(rootIds.constFirst());
+  QVERIFY2(child.exec(), qPrintable(child.lastError().text()));
+
+  QVERIFY2(seedCanonicalFile(database, session->id), qPrintable(error));
+  QVERIFY(insertDirectoryIssue(
+    database,
+    session->id,
+    seed.scopes.at(0).pathKey,
+    QByteArrayLiteral("old-child-key"),
+    seed.scopes.at(0).locator,
+    QStringLiteral("C:/media-0/nested"),
+    QStringLiteral("old frontier issue")));
+
+  const QVector<QByteArray> paths{
+    QByteArrayLiteral("media-path-a"), QByteArrayLiteral("media-path-b")};
+  QVERIFY2(database.transaction(), qPrintable(database.lastError().text()));
+  qint64 inserted = 0;
+  QVERIFY2(
+    dedup::DurableScanState::registerDiscoveryCandidatePathKeys(
+      database, session->id, {paths.at(0), paths.at(0), paths.at(1), paths.at(1)}, &inserted, &error),
+    qPrintable(error));
+  QCOMPARE(inserted, qint64{2});
+  QVERIFY2(database.commit(), qPrintable(database.lastError().text()));
+
+  QVERIFY2(
+    dedup::DurableScanState::transitionMediaMode(
+      database, session->id, dedup::MediaMode::Both, bytes(32, '\x17'), &error),
+    qPrintable(error));
+  const auto widened = dedup::DurableScanState::sessionById(database, session->id, &error);
+  QVERIFY2(widened.has_value(), qPrintable(error));
+  QCOMPARE(widened->generation, 2);
+  QCOMPARE(widened->mediaMode, dedup::MediaMode::Both);
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT candidate_plan_state FROM scan_discovery_sessions WHERE id=%1")
+        .arg(session->id)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT candidate_count_valid FROM scan_discovery_sessions WHERE id=%1")
+        .arg(session->id)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
+        .arg(session->id)),
+    qint64{0});
+
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 AND generation=1")
+        .arg(session->id)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 AND generation=2")
+        .arg(session->id)),
+    qint64{2});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM (SELECT scope_ordinal FROM scan_discovery_dirs "
+        "WHERE session_id=%1 AND generation=2 GROUP BY scope_ordinal "
+        "HAVING COUNT(*)<>1)")
+        .arg(session->id)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 "
+        "AND generation=2 AND relative_path_key=X'00'")
+        .arg(session->id)),
+    qint64{2});
+
+  // Widening resets the current count but retains retired membership history. Replaying
+  // the same paths under the new generation must update each key once, not
+  // fabricate duplicate candidates from the retired frontier.
+  QVERIFY2(database.transaction(), qPrintable(database.lastError().text()));
+  inserted = 0;
+  QVERIFY2(
+    dedup::DurableScanState::registerDiscoveryCandidatePathKeys(
+      database, session->id, {paths.at(0), paths.at(0), paths.at(1), paths.at(1)}, &inserted, &error),
+    qPrintable(error));
+  QCOMPARE(inserted, qint64{2});
+  QVERIFY2(database.commit(), qPrintable(database.lastError().text()));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_candidate_membership WHERE session_id=%1")
+        .arg(session->id)),
+    qint64{2});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM (SELECT DISTINCT prefix_id,leaf_hash "
+        "FROM scan_discovery_candidate_membership WHERE session_id=%1)")
+        .arg(session->id)),
+    qint64{2});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_candidate_membership "
+        "WHERE session_id=%1 AND plan_generation=2")
+        .arg(session->id)),
+    qint64{2});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM (SELECT prefix_id,leaf_hash FROM scan_discovery_candidate_membership "
+        "WHERE session_id=%1 AND plan_generation=2 GROUP BY prefix_id,leaf_hash HAVING COUNT(*)<>1)")
+        .arg(session->id)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
+        .arg(session->id)),
+    qint64{2});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT COUNT(*) FROM files WHERE discovery_session_id=%1").arg(session->id)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT COUNT(*) FROM scan_directory_issues WHERE session_id=%1")
+        .arg(session->id)),
+    qint64{1});
+}
+
+void DurableScanStateTests::excludedWorkRepairIsBoundedIdempotentAndPreservesIssueHistory()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(sessionId > 0);
+  QVERIFY(seedIncludedScope(database, sessionId));
+  QVERIFY(seedVolumeAndDirectory(database, sessionId));
+
+  QSqlQuery exclusion(database);
+  QVERIFY(exclusion.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_scopes("
+    "session_id,scope_kind,ordinal,locator,path_key,root_volume_serial,"
+    "root_file_id,volume_key,enabled) VALUES(?,1,0,?,?,?,?,?,1)")));
+  exclusion.addBindValue(sessionId);
+  exclusion.addBindValue(QStringLiteral("C:\\scope\\blocked"));
+  exclusion.addBindValue(bytes(8, '\x24'));
+  exclusion.addBindValue(bytes(8, '\x33'));
+  exclusion.addBindValue(bytes(16, '\x56'));
+  exclusion.addBindValue(bytes(8, '\x22'));
+  QVERIFY2(exclusion.exec(), qPrintable(exclusion.lastError().text()));
+
+  const qint64 rootId = scalar(
+    database,
+    QStringLiteral(
+      "SELECT id FROM scan_discovery_dirs WHERE session_id=%1 AND relative_path=''")
+      .arg(sessionId));
+  QVERIFY(rootId > 0);
+  QVERIFY(exec(
+    database,
+    QStringLiteral("UPDATE scan_discovery_dirs SET state=2 WHERE id=%1").arg(rootId)));
+
+  const auto insertDirectory = [&](const QString& relativePath,
+                                   const QByteArray& pathKey,
+                                   const QByteArray& fileId,
+                                   const qint64 parentId) {
+    QSqlQuery directory(database);
+    directory.prepare(QStringLiteral(
+      "INSERT INTO scan_discovery_dirs("
+      "session_id,scope_ordinal,generation,relative_path,relative_path_key,"
+      "volume_key,directory_file_id,parent_directory_id,state) "
+      "VALUES(?,0,1,?,?,?,?,?,0)"));
+    directory.addBindValue(sessionId);
+    directory.addBindValue(relativePath);
+    directory.addBindValue(pathKey);
+    directory.addBindValue(bytes(8, '\x22'));
+    directory.addBindValue(fileId);
+    directory.addBindValue(parentId);
+    if (!directory.exec())
+    {
+      return qint64{0};
+    }
+    return directory.lastInsertId().toLongLong();
+  };
+  const qint64 blockedId =
+    insertDirectory(QStringLiteral("blocked"), canonicalKey("C:/scope/blocked"), bytes(16, '\x71'), rootId);
+  const qint64 blockedChildId = insertDirectory(
+    QStringLiteral("blocked\\child"), canonicalKey("C:/scope/blocked/child"), bytes(16, '\x72'), blockedId);
+  const qint64 siblingId = insertDirectory(
+    QStringLiteral("blocked-sibling"), canonicalKey("C:/scope/blocked-sibling"), bytes(16, '\x73'), rootId);
+  QVERIFY(blockedId > 0);
+  QVERIFY(blockedChildId > 0);
+  QVERIFY(siblingId > 0);
+
+  const auto insertCandidate = [&](const qint64 directoryId,
+                                   const QString& relativePath,
+                                   const QByteArray& pathKey,
+                                   const QByteArray& fileId,
+                                   const bool spool) {
+    QSqlQuery candidate(database);
+    candidate.prepare(
+      spool
+        ? QStringLiteral(
+            "INSERT INTO scan_discovery_file_spool("
+            "session_id,directory_id,entry_kind,entry_key,relative_path,volume_serial,file_id,"
+            "parent_volume_serial,parent_file_id,media_type,created_ms,updated_ms) "
+            "VALUES(?,?,1,?,?,?,?,?,?,1,100,100)")
+        : QStringLiteral(
+            "INSERT INTO scan_discovery_files("
+            "session_id,directory_id,relative_path,path_key,volume_serial,file_id,"
+            "media_type,state,created_ms,updated_ms) VALUES(?,?,?,?,?,?,1,0,100,100)"));
+    candidate.addBindValue(sessionId);
+    candidate.addBindValue(directoryId);
+    if (spool)
+    {
+      candidate.addBindValue(pathKey);
+      candidate.addBindValue(relativePath);
+    }
+    else
+    {
+      candidate.addBindValue(relativePath);
+      candidate.addBindValue(pathKey);
+    }
+    candidate.addBindValue(bytes(8, '\x33'));
+    candidate.addBindValue(fileId);
+    if (spool)
+    {
+      candidate.addBindValue(bytes(8, '\x33'));
+      candidate.addBindValue(bytes(16, '\x55'));
+    }
+    return candidate.exec();
+  };
+  QVERIFY(insertCandidate(
+    blockedId,
+    QStringLiteral("blocked/a.jpg"),
+    canonicalKey("C:/scope/blocked/a.jpg"),
+    bytes(16, '\x74'),
+    false));
+  QVERIFY(insertCandidate(
+    blockedChildId,
+    QStringLiteral("blocked/child/b.jpg"),
+    canonicalKey("C:/scope/blocked/child/b.jpg"),
+    bytes(16, '\x75'),
+    true));
+  QVERIFY(insertCandidate(
+    siblingId,
+    QStringLiteral("blocked-sibling/keep.jpg"),
+    canonicalKey("C:/scope/blocked-sibling/keep.jpg"),
+    bytes(16, '\x76'),
+    false));
+
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "INSERT INTO scan_directory_issues("
+      "session_id,scope_ordinal,scope_path_key,directory_path_key,"
+      "scope_locator,directory_locator,reason_category,reason_text,"
+      "first_seen_ms,last_seen_ms,occurrence_count) "
+      "VALUES(%1,0,X'21',X'%2','C:/scope','C:/scope/blocked',"
+      "0,'Access denied',100,100,1)")
+      .arg(sessionId)
+      .arg(QString::fromLatin1(canonicalKey("C:/scope/blocked").toHex()))));
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "INSERT INTO scan_directory_issues("
+      "session_id,scope_ordinal,scope_path_key,directory_path_key,"
+      "scope_locator,directory_locator,reason_category,reason_text,"
+      "first_seen_ms,last_seen_ms,occurrence_count) "
+      "VALUES(%1,0,X'21',X'%2','C:/scope','C:/scope/blocked-sibling',"
+      "0,'Sibling access denied',100,100,1)")
+      .arg(sessionId)
+      .arg(QString::fromLatin1(canonicalKey("C:/scope/blocked-sibling").toHex()))));
+
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "INSERT INTO scan_runs(started_ms,finished_ms,media_mode,is_partial) "
+      "VALUES(100,200,0,1)")));
+  const qint64 runId = scalar(database, QStringLiteral("SELECT MAX(id) FROM scan_runs"));
+  QVERIFY(runId > 0);
+  const auto insertCached = [&](const QString& table, const QString& path, const int suffix) {
+    qint64 dirId = 0;
+    QString leafName;
+    if (!dedup::ensureFileDirectoryForPath(database, path, &dirId, &leafName))
+    {
+      return false;
+    }
+    QSqlQuery cached(database);
+    cached.prepare(QStringLiteral(
+      "INSERT INTO %1("
+      "dir_id,leaf_name,hash,size_bytes,media_type,last_seen_run,discovery_session_id) "
+      "VALUES(?,?,?,?,0,?,?)")
+                     .arg(table));
+    cached.addBindValue(dirId);
+    cached.addBindValue(leafName);
+    cached.addBindValue(QCryptographicHash::hash(
+      QByteArrayLiteral("durable-retired-") + QByteArray::number(suffix),
+      QCryptographicHash::Sha256));
+    cached.addBindValue(100 + suffix);
+    cached.addBindValue(runId);
+    cached.addBindValue(sessionId);
+    return cached.exec();
+  };
+  int suffix = 1;
+  for (const QString& table :
+       {QStringLiteral("files"),
+        QStringLiteral("scan_stage_files"),
+        QStringLiteral("scan_publish_files")})
+  {
+    QVERIFY(insertCached(table, QStringLiteral("C:/scope/blocked"), suffix++));
+    QVERIFY(insertCached(table, QStringLiteral("C:/scope/blocked/child/file.mov"), suffix++));
+    QVERIFY(insertCached(table, QStringLiteral("C:/scope/blocked-sibling/keep.mov"), suffix++));
+  }
+
+  const auto insertChange = [&](const qint64 usn,
+                                const QString& oldPath,
+                                const QString& newPath,
+                                const char identityByte) {
+    const auto oldKey = dedup::binaryPathKeyForDatabase(QStringView(oldPath));
+    const auto newKey = dedup::binaryPathKeyForDatabase(QStringView(newPath));
+    if (!oldKey || !newKey)
+    {
+      return false;
+    }
+    QSqlQuery change(database);
+    change.prepare(QStringLiteral(
+      "INSERT INTO scan_change_queue("
+      "session_id,volume_key,usn,reason_mask,file_id,parent_file_id,"
+      "old_path_key,new_path_key,change_kind,state) "
+      "VALUES(?,?,?,?,?,?,?,?,0,0)"));
+    change.addBindValue(sessionId);
+    change.addBindValue(bytes(8, '\x22'));
+    change.addBindValue(usn);
+    change.addBindValue(1);
+    change.addBindValue(bytes(16, identityByte));
+    change.addBindValue(bytes(16, '\x55'));
+    change.addBindValue(*oldKey);
+    change.addBindValue(*newKey);
+    return change.exec();
+  };
+  QVERIFY(insertChange(
+    101,
+    QStringLiteral("C:/scope/blocked/old.mov"),
+    QStringLiteral("C:/scope/blocked/new.mov"),
+    '\x77'));
+  QVERIFY(insertChange(
+    102,
+    QStringLiteral("C:/scope/blocked-sibling/old.mov"),
+    QStringLiteral("C:/scope/blocked-sibling/new.mov"),
+    '\x78'));
+
+  // A newer failed compatible session and a newer active incompatible session
+  // do not supersede the requested authoritative compatible session.
+  QSqlQuery newerSession(database);
+  QVERIFY(newerSession.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_sessions("
+    "configuration_digest,generation,state,coverage_state,media_mode,"
+    "authorization_epoch,created_ms,updated_ms) VALUES(?,2,6,0,0,1,200,200)")));
+  newerSession.addBindValue(bytes(32, '\x11'));
+  QVERIFY2(newerSession.exec(), qPrintable(newerSession.lastError().text()));
+  newerSession.finish();
+  QVERIFY(newerSession.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_sessions("
+    "configuration_digest,generation,state,coverage_state,media_mode,"
+    "authorization_epoch,created_ms,updated_ms) VALUES(?,1,0,0,0,1,300,300)")));
+  newerSession.addBindValue(bytes(32, '\x12'));
+  QVERIFY2(newerSession.exec(), qPrintable(newerSession.lastError().text()));
+
+  QString error;
+  int repairCalls = 0;
+  bool moreRemaining = false;
+  do
+  {
+    const auto repaired =
+      dedup::DurableScanState::repairExcludedWork(database, sessionId, 2, &error);
+    QVERIFY2(repaired.has_value(), qPrintable(error));
+    QVERIFY(repaired->rowsRetired >= 0);
+    QVERIFY(repaired->rowsRetired <= 2);
+    moreRemaining = repaired->moreRemaining;
+    ++repairCalls;
+    QVERIFY2(repairCalls < 32, "Excluded-work repair did not converge.");
+  } while (moreRemaining);
+  QVERIFY(repairCalls > 1);
+
+  const auto repeated =
+    dedup::DurableScanState::repairExcludedWork(database, sessionId, 2, &error);
+  QVERIFY2(repeated.has_value(), qPrintable(error));
+  QCOMPARE(repeated->rowsRetired, qint64{0});
+  QVERIFY(!repeated->moreRemaining);
+
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs "
+        "WHERE session_id=%1 AND replace(relative_path,'\\','/') "
+        "LIKE 'blocked/%%' COLLATE NOCASE")
+        .arg(sessionId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_change_queue WHERE session_id=%1")
+        .arg(sessionId)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs "
+        "WHERE session_id=%1 AND relative_path='blocked'")
+        .arg(sessionId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs "
+        "WHERE session_id=%1 AND relative_path='blocked-sibling'")
+        .arg(sessionId)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_files "
+        "WHERE session_id=%1")
+        .arg(sessionId)),
+    qint64{1});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_file_spool "
+        "WHERE session_id=%1")
+        .arg(sessionId)),
+    qint64{0});
+  const auto keepSplit = dedup::splitCanonicalFilePath(u"C:/scope/blocked-sibling/keep.mov");
+  QVERIFY(keepSplit.has_value());
+  for (const QString& table :
+       {QStringLiteral("files"),
+        QStringLiteral("scan_stage_files"),
+        QStringLiteral("scan_publish_files")})
+  {
+    QCOMPARE(
+      scalar(
+        database,
+        QStringLiteral("SELECT COUNT(*) FROM %1").arg(table)),
+      qint64{1});
+    QCOMPARE(
+      scalar(
+        database,
+        QStringLiteral(
+          "SELECT COUNT(*) FROM %1 t JOIN file_directories d ON d.dir_id=t.dir_id "
+          "WHERE d.dir_key=X'%2' AND t.leaf_name='%3'")
+          .arg(
+            table,
+            QString::fromLatin1(keepSplit->dirKey.toHex()),
+            keepSplit->leafName)),
+      qint64{1});
+  }
+  QCOMPARE(
+    scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_directory_issues")),
+    qint64{2});
+  const dedup::DiscoveryProgress progress =
+    dedup::DurableScanState::progress(database, sessionId, &error);
+  QVERIFY2(error.isEmpty(), qPrintable(error));
+  QCOMPARE(progress.scopes.size(), 1);
+  QCOMPARE(progress.scopes.constFirst().activeIssues, qint64{1});
+  QCOMPARE(progress.volumes.size(), 1);
+  QCOMPARE(progress.volumes.constFirst().activeIssues, qint64{1});
+}
+
+void DurableScanStateTests::excludedWorkRepairUsesIndexedCacheKeyLanes()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(sessionId > 0);
+  QVERIFY(seedIncludedScope(database, sessionId));
+  QVERIFY(seedVolumeAndDirectory(database, sessionId));
+
+  QSqlQuery exclusion(database);
+  QVERIFY(exclusion.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_scopes("
+    "session_id,scope_kind,ordinal,locator,path_key,root_volume_serial,"
+    "root_file_id,volume_key,enabled) VALUES(?,1,0,?,?,?,?,?,1)")));
+  exclusion.addBindValue(sessionId);
+  exclusion.addBindValue(QStringLiteral("C:\\scope\\blocked"));
+  exclusion.addBindValue(bytes(8, '\x24'));
+  exclusion.addBindValue(bytes(8, '\x33'));
+  exclusion.addBindValue(bytes(16, '\x56'));
+  exclusion.addBindValue(bytes(8, '\x22'));
+  QVERIFY2(exclusion.exec(), qPrintable(exclusion.lastError().text()));
+
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "INSERT INTO scan_runs(started_ms,finished_ms,media_mode,is_partial) "
+      "VALUES(100,200,0,1)")));
+  const qint64 runId = scalar(database, QStringLiteral("SELECT MAX(id) FROM scan_runs"));
+  QVERIFY(runId > 0);
+
+  // Keep most of the cache unrelated to the exclusion.  The repair query is
+  // expected to seek the four affected key/path lanes rather than inspect
+  // these 60,000 rows before applying its bounded deletion limit.
+  qint64 unrelatedDirId = 0;
+  QString unrelatedLeafIgnored;
+  QString unrelatedDirError;
+  QVERIFY2(
+    dedup::ensureFileDirectoryForPath(
+      database, u"C:/unrelated/0.bin", &unrelatedDirId, &unrelatedLeafIgnored, &unrelatedDirError),
+    qPrintable(unrelatedDirError));
+  QVERIFY2(database.transaction(), qPrintable(database.lastError().text()));
+  QSqlQuery unrelated(database);
+  QVERIFY(unrelated.prepare(QStringLiteral(
+    "INSERT INTO files(dir_id,leaf_name,hash,size_bytes,media_type,last_seen_run,"
+    "discovery_session_id) VALUES(?,?,?,?,0,?,?)")));
+  bool unrelatedInserted = true;
+  QString unrelatedError;
+  for (int index = 0; index < 60'000; ++index)
+  {
+    unrelated.bindValue(0, unrelatedDirId);
+    unrelated.bindValue(1, QStringLiteral("%1.bin").arg(index));
+    unrelated.bindValue(2, QByteArray(32, static_cast<char>(index & 0xff)));
+    unrelated.bindValue(3, 100 + index);
+    unrelated.bindValue(4, runId);
+    unrelated.bindValue(5, sessionId);
+    if (!unrelated.exec())
+    {
+      unrelatedInserted = false;
+      unrelatedError = unrelated.lastError().text();
+      break;
+    }
+  }
+  if (!unrelatedInserted)
+  {
+    database.rollback();
+  }
+  QVERIFY2(unrelatedInserted, qPrintable(unrelatedError));
+  QVERIFY2(database.commit(), qPrintable(database.lastError().text()));
+
+  struct CachedTarget
+  {
+    QString dirPath;
+    QByteArray dirKey;
+    QString leafName;
+  };
+  const QString excludedRoot = QStringLiteral("C:/scope/blocked");
+  const auto rootSplit = dedup::splitCanonicalFilePath(QStringView(excludedRoot));
+  const auto childSplit =
+    dedup::splitCanonicalFilePath(u"C:/scope/blocked/child/canonical.jpg");
+  QVERIFY(rootSplit.has_value());
+  QVERIFY(childSplit.has_value());
+  const QVector<CachedTarget> targets{
+    {rootSplit->dirPath, rootSplit->dirKey, rootSplit->leafName},
+    {childSplit->dirPath, childSplit->dirKey, childSplit->leafName},
+    {QStringLiteral("c:\\SCOPE\\BLOCKED\\"),
+     QByteArrayLiteral("legacy-key"),
+     QStringLiteral("legacy.mov")},
+    {QStringLiteral("C:/scope/blocked/"), QByteArray("WL\x01", 3), QStringLiteral("shortkey.bin")}};
+
+  const auto insertCached = [&](const QString& table, const CachedTarget& target) {
+    qint64 targetDirId = 0;
+    QString targetDirError;
+    if (!dedup::ensureFileDirectoryId(
+          database, target.dirPath, target.dirKey, &targetDirId, &targetDirError))
+    {
+      return false;
+    }
+    QSqlQuery cached(database);
+    cached.prepare(QStringLiteral(
+      "INSERT INTO %1(dir_id,leaf_name,hash,size_bytes,media_type,last_seen_run,"
+      "discovery_session_id) VALUES(?,?,?,?,0,?,?)")
+                     .arg(table));
+    cached.addBindValue(targetDirId);
+    cached.addBindValue(target.leafName);
+    cached.addBindValue(QCryptographicHash::hash(
+      QByteArrayLiteral("excluded-repair-target")
+        + (target.dirPath + target.leafName).toUtf8(),
+      QCryptographicHash::Sha256));
+    cached.addBindValue(100);
+    cached.addBindValue(runId);
+    cached.addBindValue(sessionId);
+    return cached.exec();
+  };
+  const auto siblingSplit =
+    dedup::splitCanonicalFilePath(u"C:/scope/blocked-sibling/keep.mov");
+  QVERIFY(siblingSplit.has_value());
+  const CachedTarget sibling{
+    siblingSplit->dirPath, siblingSplit->dirKey, siblingSplit->leafName};
+  for (const QString& table :
+       {QStringLiteral("scan_stage_files"),
+        QStringLiteral("scan_publish_files"),
+        QStringLiteral("files")})
+  {
+    for (const CachedTarget& target : targets)
+    {
+      QVERIFY2(insertCached(table, target), qPrintable(database.lastError().text()));
+    }
+    QVERIFY2(insertCached(table, sibling), qPrintable(database.lastError().text()));
+  }
+  // Keep one non-canonical dir_key row in scan_stage_files so repair covers
+  // malformed-key fallback alongside canonical directory ranges.
+  const CachedTarget nonCanonicalStage{
+    QStringLiteral("c:/SCOPE/BLOCKED/"),
+    QByteArrayLiteral("legacy-stage-key"),
+    QStringLiteral("legacy-text.mov")};
+  QVERIFY2(insertCached(QStringLiteral("scan_stage_files"), nonCanonicalStage),
+           qPrintable(database.lastError().text()));
+
+  // Retain one pre-v9/orphaned stage row.  Current connections enforce the
+  // scan-run foreign key, but repair must still be able to clean rows left by
+  // an older connection (or a damaged cache) without silently dropping them
+  // from the stage-run enumeration.
+  QVERIFY(exec(database, QStringLiteral("PRAGMA foreign_keys=OFF")));
+  qint64 orphanDirId = 0;
+  QString orphanLeaf;
+  QString orphanError;
+  QVERIFY2(
+    dedup::ensureFileDirectoryForPath(
+      database, u"C:/scope/blocked/orphan.mov", &orphanDirId, &orphanLeaf, &orphanError),
+    qPrintable(orphanError));
+  QSqlQuery orphan(database);
+  QVERIFY(orphan.prepare(QStringLiteral(
+    "INSERT INTO scan_stage_files(dir_id,leaf_name,hash,size_bytes,media_type,last_seen_run,"
+    "discovery_session_id) VALUES(?,?,?,?,0,?,?)")));
+  orphan.addBindValue(orphanDirId);
+  orphan.addBindValue(orphanLeaf);
+  orphan.addBindValue(QCryptographicHash::hash(
+    QByteArrayLiteral("excluded-repair-orphan"), QCryptographicHash::Sha256));
+  orphan.addBindValue(100);
+  orphan.addBindValue(qint64{999});
+  orphan.addBindValue(sessionId);
+  QVERIFY2(orphan.exec(), qPrintable(orphan.lastError().text()));
+  orphan.finish();
+  QVERIFY(exec(database, QStringLiteral("PRAGMA foreign_keys=ON")));
+
+  const auto explainPlan = [&](const QString& statement, const QVariantList& values) {
+    QSqlQuery plan(database);
+    if (!plan.prepare(QStringLiteral("EXPLAIN QUERY PLAN ") + statement))
+    {
+      return QStringLiteral("ERROR: ") + plan.lastError().text();
+    }
+    for (int index = 0; index < values.size(); ++index)
+    {
+      plan.bindValue(index, values.at(index));
+    }
+    if (!plan.exec())
+    {
+      return QStringLiteral("ERROR: ") + plan.lastError().text();
+    }
+    QStringList details;
+    while (plan.next())
+    {
+      details.push_back(plan.value(3).toString());
+    }
+    return details.join(QStringLiteral(" | "));
+  };
+  const auto range = dedup::directoryKeyRangeForScopePath(QStringView(excludedRoot));
+  QVERIFY(range.has_value());
+
+  const QString exactPlan = explainPlan(
+    QStringLiteral(
+      "DELETE FROM files WHERE rowid IN ("
+      "SELECT w.rowid FROM files AS w "
+      "WHERE (w.dir_id=(SELECT dir_id FROM file_directories WHERE dir_key=?) AND w.leaf_name=?) "
+      "LIMIT ?)"),
+    {childSplit->dirKey, childSplit->leafName, 1});
+  QVERIFY2(exactPlan.contains(QStringLiteral("SEARCH"), Qt::CaseInsensitive), qPrintable(exactPlan));
+  QVERIFY2(!exactPlan.contains(QStringLiteral("SCAN files"), Qt::CaseInsensitive), qPrintable(exactPlan));
+  const QString prefixPlan = explainPlan(
+    QStringLiteral(
+      "DELETE FROM files WHERE rowid IN ("
+      "SELECT w.rowid FROM files AS w "
+      "WHERE (w.dir_id IN (SELECT dir_id FROM file_directories WHERE dir_key>=? AND dir_key<?)) "
+      "LIMIT ?)"),
+    {range->prefix, range->upper, 1});
+  QVERIFY2(prefixPlan.contains(QStringLiteral("SEARCH"), Qt::CaseInsensitive), qPrintable(prefixPlan));
+  QVERIFY2(!prefixPlan.contains(QStringLiteral("SCAN files"), Qt::CaseInsensitive), qPrintable(prefixPlan));
+  const QString stageRunPlan = explainPlan(
+    QStringLiteral("SELECT MIN(last_seen_run) FROM scan_stage_files"), {});
+  QVERIFY2(
+    stageRunPlan.contains(QStringLiteral("SEARCH"), Qt::CaseInsensitive),
+    qPrintable(stageRunPlan));
+  QVERIFY2(
+    !stageRunPlan.contains(QStringLiteral("SCAN scan_stage_files"), Qt::CaseInsensitive),
+    qPrintable(stageRunPlan));
+  const QString stageContinuationPlan = explainPlan(
+    QStringLiteral(
+      "SELECT MIN(last_seen_run) FROM scan_stage_files WHERE last_seen_run > ?"),
+    {runId});
+  QVERIFY2(
+    stageContinuationPlan.contains(QStringLiteral("SEARCH"), Qt::CaseInsensitive),
+    qPrintable(stageContinuationPlan));
+  QVERIFY2(
+    !stageContinuationPlan.contains(QStringLiteral("SCAN scan_stage_files"), Qt::CaseInsensitive),
+    qPrintable(stageContinuationPlan));
+  const QString malformedDirKeyPredicate = QStringLiteral(
+    "((d.dir_key<X'574C01' OR d.dir_key=X'574C01' OR d.dir_key>=X'574C02') "
+    "AND (typeof(d.dir_key)<>'blob' OR length(d.dir_key)<4 OR substr(d.dir_key,1,3)<>X'574C01'))");
+  const QString malformedPlan = explainPlan(
+    QStringLiteral(
+      "DELETE FROM files WHERE rowid IN (SELECT w.rowid FROM files AS w WHERE ("
+      "w.dir_id IN (SELECT d.dir_id FROM file_directories AS d WHERE %1) "
+      "AND EXISTS (SELECT 1 FROM file_directories AS d WHERE d.dir_id=w.dir_id "
+      "AND %1 AND (replace(d.dir_path || w.leaf_name,'\\','/')=? COLLATE NOCASE OR "
+      "replace(d.dir_path || w.leaf_name,'\\','/') LIKE ? ESCAPE '!' COLLATE NOCASE))) LIMIT ?)")
+      .arg(malformedDirKeyPredicate),
+    {excludedRoot, QStringLiteral("C:/scope/blocked/%"), 1});
+  QVERIFY2(!malformedPlan.contains(QStringLiteral("SCAN files"), Qt::CaseInsensitive), qPrintable(malformedPlan));
+
+  QString error;
+  const auto repaired = dedup::DurableScanState::repairExcludedWork(
+    database, sessionId, 4'096, &error);
+  QVERIFY2(repaired.has_value(), qPrintable(error));
+  QCOMPARE(repaired->rowsRetired, qint64{14});
+  QVERIFY(!repaired->moreRemaining);
+
+  for (const QString& table :
+       {QStringLiteral("scan_stage_files"),
+        QStringLiteral("scan_publish_files"),
+        QStringLiteral("files")})
+  {
+    QCOMPARE(
+      scalar(
+        database,
+        QStringLiteral(
+          "SELECT COUNT(*) FROM %1 AS w "
+          "JOIN file_directories AS dir ON dir.dir_id=w.dir_id "
+          "WHERE (dir.dir_path || w.leaf_name)='C:/scope/blocked' COLLATE NOCASE OR "
+          "replace(dir.dir_path || w.leaf_name,'\\','/') LIKE 'C:/scope/blocked/%%' COLLATE NOCASE")
+          .arg(table)),
+      qint64{0});
+    QCOMPARE(
+      scalar(
+        database,
+        QStringLiteral(
+          "SELECT COUNT(*) FROM %1 AS w "
+          "JOIN file_directories AS dir ON dir.dir_id=w.dir_id "
+          "WHERE dir.dir_path='C:/scope/blocked-sibling/' AND w.leaf_name='keep.mov'")
+          .arg(table)),
+      qint64{1});
+  }
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM files "
+        "JOIN file_directories AS dir ON dir.dir_id=files.dir_id "
+        "WHERE dir.dir_path LIKE 'C:/unrelated/%%'")),
+    qint64{60'000});
+  const auto repeated = dedup::DurableScanState::repairExcludedWork(
+    database, sessionId, 4'096, &error);
+  QVERIFY2(repeated.has_value(), qPrintable(error));
+  QCOMPARE(repeated->rowsRetired, qint64{0});
+  QVERIFY(!repeated->moreRemaining);
+}
+
+void DurableScanStateTests::excludedWorkRepairUsesBoundedCanonicalDirectoryRanges()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(sessionId > 0);
+  QVERIFY(seedIncludedScope(database, sessionId));
+  QVERIFY(seedVolumeAndDirectory(database, sessionId));
+  const qint64 rootId = scalar(
+    database,
+    QStringLiteral(
+      "SELECT id FROM scan_discovery_dirs WHERE session_id=%1 AND relative_path='' LIMIT 1")
+      .arg(sessionId));
+  QVERIFY(rootId > 0);
+
+  QSqlQuery exclusion(database);
+  QVERIFY(exclusion.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_scopes("
+    "session_id,scope_kind,ordinal,locator,path_key,root_volume_serial,"
+    "root_file_id,volume_key,enabled) VALUES(?,1,0,?,?,?,?,?,1)")));
+  exclusion.addBindValue(sessionId);
+  exclusion.addBindValue(QStringLiteral("C:/scope/blocked"));
+  exclusion.addBindValue(bytes(8, '\x24'));
+  exclusion.addBindValue(bytes(8, '\x33'));
+  exclusion.addBindValue(bytes(16, '\x56'));
+  exclusion.addBindValue(bytes(8, '\x22'));
+  QVERIFY2(exclusion.exec(), qPrintable(exclusion.lastError().text()));
+
+  const QString excludedPath = QStringLiteral("C:/scope/blocked");
+  const auto excludedKey = dedup::binaryPathKeyForDatabase(QStringView(excludedPath));
+  QVERIFY(excludedKey.has_value());
+
+  QSqlQuery directories(database);
+  QVERIFY(directories.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_dirs("
+    "session_id,scope_ordinal,generation,relative_path,relative_path_key,volume_key,"
+    "directory_file_id,parent_directory_id,state) VALUES(?,0,1,?,?,?,?,?,0)")));
+  QVERIFY(database.transaction());
+  bool inserted = true;
+  QString insertError;
+  auto insertDirectory = [&](const QString& path, const QByteArray& pathKey,
+                             const qint64 parentId, const int index) {
+    QByteArray fileId = QByteArray::number(index).rightJustified(16, '0');
+    directories.bindValue(0, sessionId);
+    directories.bindValue(1, path);
+    directories.bindValue(2, pathKey);
+    directories.bindValue(3, bytes(8, '\x22'));
+    directories.bindValue(4, fileId);
+    directories.bindValue(5, parentId);
+    if (!directories.exec())
+    {
+      insertError = directories.lastError().text();
+      return false;
+    }
+    directories.finish();
+    return true;
+  };
+  if (!insertDirectory(excludedPath, *excludedKey, rootId, 1))
+  {
+    inserted = false;
+  }
+  if (inserted && !insertDirectory(
+        QStringLiteral("blocked/legacy"), QByteArray(1, '\x01'), rootId, 2))
+  {
+    inserted = false;
+  }
+  constexpr int kUnrelatedDirectories = 60'000;
+  for (int index = 0; inserted && index < kUnrelatedDirectories; ++index)
+  {
+    const QString path = QStringLiteral("C:/scope/unrelated/%1").arg(index);
+    const auto pathKey = dedup::binaryPathKeyForDatabase(QStringView(path));
+    if (!pathKey || !insertDirectory(path, *pathKey, rootId, index + 2))
+    {
+      inserted = false;
+      if (insertError.isEmpty())
+      {
+        insertError = QStringLiteral("Failed to encode or insert an unrelated directory.");
+      }
+      break;
+    }
+  }
+  if (inserted)
+  {
+    inserted = database.commit();
+    if (!inserted)
+    {
+      insertError = database.lastError().text();
+    }
+  }
+  else
+  {
+    static_cast<void>(database.rollback());
+  }
+  QVERIFY2(inserted, qPrintable(insertError));
+  QVERIFY(exec(
+    database,
+    QStringLiteral("UPDATE scan_discovery_sessions SET generation=2 WHERE id=%1")
+      .arg(sessionId)));
+  // Retain a matching canonical frontier row in the current generation as
+  // well.  Journal-backed rows from generation 1 and a rebuilt sibling from
+  // generation 2 must both be repaired without widening either indexed seek
+  // to a generation-independent path scan.
+  QSqlQuery currentGenerationDirectory(database);
+  QVERIFY(currentGenerationDirectory.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_dirs("
+    "session_id,scope_ordinal,generation,relative_path,relative_path_key,volume_key,"
+    "directory_file_id,parent_directory_id,state) VALUES(?,0,2,?,?,?,?,?,0)")));
+  currentGenerationDirectory.addBindValue(sessionId);
+  currentGenerationDirectory.addBindValue(excludedPath);
+  currentGenerationDirectory.addBindValue(*excludedKey);
+  currentGenerationDirectory.addBindValue(bytes(8, '\x22'));
+  currentGenerationDirectory.addBindValue(bytes(16, '\x58'));
+  currentGenerationDirectory.addBindValue(rootId);
+  QVERIFY2(
+    currentGenerationDirectory.exec(),
+    qPrintable(currentGenerationDirectory.lastError().text()));
+  const qint64 excludedDirectoryId = scalar(
+    database,
+    QStringLiteral(
+      "SELECT id FROM scan_discovery_dirs WHERE session_id=%1 AND relative_path='C:/scope/blocked' "
+      "LIMIT 1")
+      .arg(sessionId));
+  QVERIFY(excludedDirectoryId > 0);
+
+  QSqlQuery file(database);
+  QVERIFY(file.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_files("
+    "session_id,directory_id,relative_path,path_key,volume_serial,file_id,"
+    "parent_volume_serial,parent_file_id,media_type,state,created_ms,updated_ms) "
+    "VALUES(?,?,?,?,?,?,?, ?,1,0,100,100)")));
+  file.addBindValue(sessionId);
+  file.addBindValue(excludedDirectoryId);
+  file.addBindValue(QStringLiteral("C:/scope/blocked/keep.jpg"));
+  const auto filePathKey = dedup::binaryPathKeyForDatabase(
+    QStringView(QStringLiteral("C:/scope/blocked/keep.jpg")));
+  QVERIFY(filePathKey.has_value());
+  file.addBindValue(*filePathKey);
+  file.addBindValue(bytes(8, '\x33'));
+  file.addBindValue(bytes(16, '\x57'));
+  file.addBindValue(bytes(8, '\x33'));
+  file.addBindValue(bytes(16, '\x56'));
+  QVERIFY2(file.exec(), qPrintable(file.lastError().text()));
+  file.finish();
+
+  const auto explainPlan = [&](const QString& statement, const QVariantList& values) {
+    QSqlQuery plan(database);
+    if (!plan.prepare(QStringLiteral("EXPLAIN QUERY PLAN ") + statement))
+    {
+      return QStringLiteral("ERROR: ") + plan.lastError().text();
+    }
+    for (int index = 0; index < values.size(); ++index)
+    {
+      plan.bindValue(index, values.at(index));
+    }
+    if (!plan.exec())
+    {
+      return QStringLiteral("ERROR: ") + plan.lastError().text();
+    }
+    QStringList details;
+    while (plan.next())
+    {
+      details.push_back(plan.value(3).toString());
+    }
+    return details.join(QStringLiteral(" | "));
+  };
+  const QByteArray upperKey = [&]() {
+    QByteArray upper = *excludedKey;
+    upper.append('/');
+    upper.append('\0');
+    qsizetype index = upper.size() - 1;
+    while (index >= 0 && static_cast<unsigned char>(upper.at(index)) == 0xffU)
+    {
+      --index;
+    }
+    if (index >= 0)
+    {
+      upper[index] = static_cast<char>(static_cast<unsigned char>(upper.at(index)) + 1U);
+      upper.truncate(index + 1);
+    }
+    return upper;
+  }();
+  const QString directoryPlan = explainPlan(
+    QStringLiteral(
+      "SELECT d.id FROM scan_discovery_dirs AS d WHERE d.session_id=? "
+      "AND d.scope_ordinal=? AND d.generation=? AND length(d.relative_path_key)>=10 "
+      "AND d.relative_path_key>=X'574C0101' AND d.relative_path_key<X'574C0103' "
+      "AND d.relative_path_key>=? AND d.relative_path_key<? LIMIT ?"),
+    {sessionId, 0, 1, *excludedKey, upperKey, 1});
+  QVERIFY2(directoryPlan.contains(QStringLiteral("SEARCH"), Qt::CaseInsensitive),
+           qPrintable(directoryPlan));
+  QVERIFY2(!directoryPlan.contains(QStringLiteral("SCAN scan_discovery_dirs"), Qt::CaseInsensitive),
+           qPrintable(directoryPlan));
+  const QString rootSentinelPlan = explainPlan(
+    QStringLiteral(
+      "SELECT d.id FROM scan_discovery_dirs AS d WHERE d.session_id=? "
+      "AND d.scope_ordinal=? AND d.generation=? "
+      "AND d.relative_path_key<X'574C0101' "
+      "AND (replace(d.relative_path,'\\','/')=? COLLATE NOCASE OR "
+      "replace(d.relative_path,'\\','/') LIKE ? ESCAPE '!' COLLATE NOCASE) LIMIT ?"),
+    {sessionId, 0, 1, QStringLiteral("blocked"), QStringLiteral("blocked/%"), 1});
+  QVERIFY2(rootSentinelPlan.contains(QStringLiteral("SEARCH"), Qt::CaseInsensitive),
+           qPrintable(rootSentinelPlan));
+  QVERIFY2(!rootSentinelPlan.contains(QStringLiteral("SCAN scan_discovery_dirs"), Qt::CaseInsensitive),
+           qPrintable(rootSentinelPlan));
+  const QString generationPlan = explainPlan(
+    QStringLiteral(
+      "SELECT MIN(generation) FROM scan_discovery_dirs "
+      "WHERE session_id=? AND scope_ordinal=?"),
+    {sessionId, 0});
+  QVERIFY2(generationPlan.contains(QStringLiteral("SEARCH"), Qt::CaseInsensitive),
+           qPrintable(generationPlan));
+  QVERIFY2(!generationPlan.contains(QStringLiteral("SCAN scan_discovery_dirs"), Qt::CaseInsensitive),
+           qPrintable(generationPlan));
+  const QString generationContinuationPlan = explainPlan(
+    QStringLiteral(
+      "SELECT MIN(generation) FROM scan_discovery_dirs "
+      "WHERE session_id=? AND scope_ordinal=? AND generation>?"),
+    {sessionId, 0, 1});
+  QVERIFY2(
+    generationContinuationPlan.contains(QStringLiteral("SEARCH"), Qt::CaseInsensitive),
+    qPrintable(generationContinuationPlan));
+  QVERIFY2(
+    !generationContinuationPlan.contains(QStringLiteral("SCAN scan_discovery_dirs"), Qt::CaseInsensitive),
+    qPrintable(generationContinuationPlan));
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "CREATE TEMP TABLE dedup_excluded_directory_ids(directory_id INTEGER PRIMARY KEY) "
+      "WITHOUT ROWID")));
+  QVERIFY(exec(
+    database,
+    QStringLiteral("INSERT INTO temp.dedup_excluded_directory_ids VALUES(%1)")
+      .arg(excludedDirectoryId)));
+  const QString childPlan = explainPlan(
+    QStringLiteral(
+      "DELETE FROM scan_discovery_files WHERE id IN (SELECT work.id FROM "
+      "temp.dedup_excluded_directory_ids AS affected CROSS JOIN scan_discovery_files AS work "
+      "WHERE work.session_id=? AND work.directory_id=affected.directory_id LIMIT ?)"),
+    {sessionId, 1});
+  QVERIFY2(childPlan.contains(QStringLiteral("SEARCH"), Qt::CaseInsensitive),
+           qPrintable(childPlan));
+  QVERIFY2(!childPlan.contains(QStringLiteral("SCAN scan_discovery_files"), Qt::CaseInsensitive),
+           qPrintable(childPlan));
+
+  QString error;
+  const auto repaired = dedup::DurableScanState::repairExcludedWork(
+    database, sessionId, 4'096, &error);
+  QVERIFY2(repaired.has_value(), qPrintable(error));
+  // Both generations of the canonical directory, its file, and the
+  // sentinel-lane row below the canonical key space.
+  QCOMPARE(repaired->rowsRetired, qint64{4});
+  QVERIFY(!repaired->moreRemaining);
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT COUNT(*) FROM scan_discovery_dirs WHERE id=%1")
+        .arg(excludedDirectoryId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT COUNT(*) FROM scan_discovery_files WHERE directory_id=%1")
+        .arg(excludedDirectoryId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 "
+        "AND replace(relative_path,'\\','/') LIKE 'C:/scope/unrelated/%%'")
+        .arg(sessionId)),
+    qint64{kUnrelatedDirectories});
+  const auto repeated = dedup::DurableScanState::repairExcludedWork(
+    database, sessionId, 4'096, &error);
+  QVERIFY2(repeated.has_value(), qPrintable(error));
+  QCOMPARE(repeated->rowsRetired, qint64{0});
+  QVERIFY(!repeated->moreRemaining);
+}
+
+void DurableScanStateTests::excludedWorkRepairLeafPageAvoidsDepthSortAndPreservesParentSemantics()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(sessionId > 0);
+  QVERIFY(seedIncludedScope(database, sessionId));
+  QVERIFY(seedVolumeAndDirectory(database, sessionId));
+  const qint64 rootId = scalar(
+    database,
+    QStringLiteral(
+      "SELECT id FROM scan_discovery_dirs WHERE session_id=%1 AND relative_path='' LIMIT 1")
+      .arg(sessionId));
+  QVERIFY(rootId > 0);
+
+  const QString excludedRoot = QStringLiteral("C:/scope/blocked");
+  const auto excludedRootKey = dedup::binaryPathKeyForDatabase(QStringView(excludedRoot));
+  QVERIFY(excludedRootKey.has_value());
+  QSqlQuery exclusion(database);
+  QVERIFY(exclusion.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_scopes("
+    "session_id,scope_kind,ordinal,locator,path_key,root_volume_serial,"
+    "root_file_id,volume_key,enabled) VALUES(?,1,0,?,?,?,?,?,1)")));
+  exclusion.addBindValue(sessionId);
+  exclusion.addBindValue(excludedRoot);
+  exclusion.addBindValue(*excludedRootKey);
+  exclusion.addBindValue(bytes(8, '\x33'));
+  exclusion.addBindValue(bytes(16, '\x66'));
+  exclusion.addBindValue(bytes(8, '\x22'));
+  QVERIFY2(exclusion.exec(), qPrintable(exclusion.lastError().text()));
+
+  // Keep a large unrelated frontier in the same session.  The matching leaf
+  // page must remain bounded and must not pay for a depth sort over all these
+  // directories before applying LIMIT.
+  QVERIFY2(database.transaction(), qPrintable(database.lastError().text()));
+  QSqlQuery unrelated(database);
+  QVERIFY(unrelated.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_dirs("
+    "session_id,scope_ordinal,generation,relative_path,relative_path_key,"
+    "volume_key,directory_file_id,state,pending_file_jobs) "
+    "VALUES(?,0,1,?,?,?,?,2,0)")));
+  bool unrelatedInserted = true;
+  QString unrelatedError;
+  for (int index = 0; index < 60'000; ++index)
+  {
+    unrelated.bindValue(0, sessionId);
+    unrelated.bindValue(1, QStringLiteral("unrelated/%1").arg(index));
+    unrelated.bindValue(2, QByteArrayLiteral("unrelated-") + QByteArray::number(index));
+    unrelated.bindValue(3, bytes(8, '\x22'));
+    unrelated.bindValue(4, QByteArray(16, static_cast<char>(index & 0xff)));
+    if (!unrelated.exec())
+    {
+      unrelatedInserted = false;
+      unrelatedError = unrelated.lastError().text();
+      break;
+    }
+  }
+  if (!unrelatedInserted)
+  {
+    database.rollback();
+  }
+  QVERIFY2(unrelatedInserted, qPrintable(unrelatedError));
+  QVERIFY2(database.commit(), qPrintable(database.lastError().text()));
+
+  QSqlQuery parent(database);
+  QVERIFY(parent.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_dirs("
+    "session_id,scope_ordinal,generation,relative_path,relative_path_key,"
+    "volume_key,directory_file_id,parent_directory_id,state,pending_file_jobs) "
+    "VALUES(?,0,1,?,?,?,?,?,2,0)")));
+  parent.bindValue(0, sessionId);
+  parent.bindValue(1, QStringLiteral("blocked/a"));
+  parent.bindValue(2, canonicalKey("C:/scope/blocked/a"));
+  parent.bindValue(3, bytes(8, '\x22'));
+  parent.bindValue(4, bytes(16, '\x67'));
+  parent.bindValue(5, rootId);
+  QVERIFY2(parent.exec(), qPrintable(parent.lastError().text()));
+  const qint64 parentAId = parent.lastInsertId().toLongLong();
+  QVERIFY(parentAId > 0);
+
+  QSqlQuery child(database);
+  QVERIFY(child.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_dirs("
+    "session_id,scope_ordinal,generation,relative_path,relative_path_key,"
+    "volume_key,directory_file_id,parent_directory_id,state,pending_file_jobs) "
+    "VALUES(?,0,1,?,?,?,?,?,2,0)")));
+  child.bindValue(0, sessionId);
+  child.bindValue(1, QStringLiteral("blocked/a/leaf"));
+  child.bindValue(2, canonicalKey("C:/scope/blocked/a/leaf"));
+  child.bindValue(3, bytes(8, '\x22'));
+  child.bindValue(4, bytes(16, '\x68'));
+  child.bindValue(5, parentAId);
+  QVERIFY2(child.exec(), qPrintable(child.lastError().text()));
+
+  QSqlQuery parentB(database);
+  QVERIFY(parentB.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_dirs("
+    "session_id,scope_ordinal,generation,relative_path,relative_path_key,"
+    "volume_key,directory_file_id,parent_directory_id,state,pending_file_jobs) "
+    "VALUES(?,0,1,?,?,?,?,?,2,0)")));
+  parentB.bindValue(0, sessionId);
+  parentB.bindValue(1, QStringLiteral("blocked/b"));
+  parentB.bindValue(2, canonicalKey("C:/scope/blocked/b"));
+  parentB.bindValue(3, bytes(8, '\x22'));
+  parentB.bindValue(4, bytes(16, '\x69'));
+  parentB.bindValue(5, rootId);
+  QVERIFY2(parentB.exec(), qPrintable(parentB.lastError().text()));
+  const qint64 parentBId = parentB.lastInsertId().toLongLong();
+  QVERIFY(parentBId > 0);
+
+  QSqlQuery childB(database);
+  QVERIFY(childB.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_dirs("
+    "session_id,scope_ordinal,generation,relative_path,relative_path_key,"
+    "volume_key,directory_file_id,parent_directory_id,state,pending_file_jobs) "
+    "VALUES(?,0,1,?,?,?,?,?,2,0)")));
+  childB.bindValue(0, sessionId);
+  childB.bindValue(1, QStringLiteral("blocked/b/leaf"));
+  childB.bindValue(2, canonicalKey("C:/scope/blocked/b/leaf"));
+  childB.bindValue(3, bytes(8, '\x22'));
+  childB.bindValue(4, bytes(16, '\x6a'));
+  childB.bindValue(5, parentBId);
+  QVERIFY2(childB.exec(), qPrintable(childB.lastError().text()));
+
+  const auto explainPlan = [&](const QString& statement) {
+    QSqlQuery plan(database);
+    if (!plan.exec(QStringLiteral("EXPLAIN QUERY PLAN ") + statement))
+    {
+      return QStringLiteral("ERROR: ") + plan.lastError().text();
+    }
+    QStringList details;
+    while (plan.next())
+    {
+      details.push_back(plan.value(3).toString());
+    }
+    return details.join(QStringLiteral(" | "));
+  };
+  const QString leafPredicate = QStringLiteral(
+    "d.session_id=%1 AND d.scope_ordinal=0 AND ("
+    "replace(d.relative_path,'\\','/')='blocked' COLLATE NOCASE OR "
+    "replace(d.relative_path,'\\','/') LIKE 'blocked/%%' ESCAPE '!' COLLATE NOCASE) ")
+                                  .arg(sessionId);
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "CREATE TEMP TABLE dedup_excluded_directory_page("
+      "directory_id INTEGER PRIMARY KEY,parent_directory_id INTEGER) WITHOUT ROWID")));
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "INSERT INTO temp.dedup_excluded_directory_page(directory_id,parent_directory_id) "
+      "VALUES(999999,NULL)")));
+  const QString pagePlan = explainPlan(
+    QStringLiteral(
+      "INSERT INTO temp.dedup_excluded_directory_page(directory_id,parent_directory_id) "
+      "SELECT d.id,d.parent_directory_id FROM scan_discovery_dirs AS d "
+      "WHERE %1"
+      "AND NOT EXISTS(SELECT 1 FROM scan_discovery_dirs AS child "
+      "WHERE child.parent_directory_id=d.id) "
+      "AND NOT EXISTS(SELECT 1 FROM scan_discovery_files AS file "
+      "WHERE file.directory_id=d.id) "
+      "AND NOT EXISTS(SELECT 1 FROM scan_discovery_file_spool AS spool "
+      "WHERE spool.session_id=d.session_id AND spool.directory_id=d.id) "
+      "LIMIT 1")
+      .arg(leafPredicate));
+  QVERIFY2(
+    !pagePlan.contains(QStringLiteral("USE TEMP B-TREE"), Qt::CaseInsensitive),
+    qPrintable(pagePlan));
+  const QString deletePlan = explainPlan(
+    QStringLiteral(
+      "DELETE FROM scan_discovery_dirs WHERE id IN("
+      "SELECT directory_id FROM temp.dedup_excluded_directory_page)"));
+  QVERIFY2(
+    deletePlan.contains(QStringLiteral("INTEGER PRIMARY KEY"), Qt::CaseInsensitive),
+    qPrintable(deletePlan));
+  QVERIFY2(
+    !deletePlan.contains(QStringLiteral("SCAN scan_discovery_dirs"), Qt::CaseInsensitive),
+    qPrintable(deletePlan));
+
+  const auto verifyNoCompletedParentOwnsChild = [&]() {
+    return scalar(
+             database,
+             QStringLiteral(
+               "SELECT COUNT(*) FROM scan_discovery_dirs AS parent "
+               "WHERE parent.session_id=%1 AND parent.state=3 "
+               "AND parent.relative_path IN ('blocked/a','blocked/b') "
+               "AND EXISTS(SELECT 1 FROM scan_discovery_dirs AS child "
+               "WHERE child.parent_directory_id=parent.id)")
+               .arg(sessionId))
+           == 0;
+  };
+
+  QString error;
+  const auto first = dedup::DurableScanState::repairExcludedWork(
+    database, sessionId, 1, &error);
+  QVERIFY2(first.has_value(), qPrintable(error));
+  QCOMPARE(first->rowsRetired, qint64{1});
+  QVERIFY(first->moreRemaining);
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 "
+        "AND replace(relative_path,'\\','/') LIKE 'blocked/%%' COLLATE NOCASE")
+        .arg(sessionId)),
+    qint64{3});
+  QVERIFY(verifyNoCompletedParentOwnsChild());
+
+  const auto second = dedup::DurableScanState::repairExcludedWork(
+    database, sessionId, 1, &error);
+  QVERIFY2(second.has_value(), qPrintable(error));
+  QCOMPARE(second->rowsRetired, qint64{1});
+  QVERIFY(second->moreRemaining);
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 "
+        "AND replace(relative_path,'\\','/') LIKE 'blocked/%%' COLLATE NOCASE")
+        .arg(sessionId)),
+    qint64{2});
+  QVERIFY(verifyNoCompletedParentOwnsChild());
+
+  const auto third = dedup::DurableScanState::repairExcludedWork(
+    database, sessionId, 1, &error);
+  QVERIFY2(third.has_value(), qPrintable(error));
+  QCOMPARE(third->rowsRetired, qint64{1});
+  QVERIFY(third->moreRemaining);
+  const auto fourth = dedup::DurableScanState::repairExcludedWork(
+    database, sessionId, 1, &error);
+  QVERIFY2(fourth.has_value(), qPrintable(error));
+  QCOMPARE(fourth->rowsRetired, qint64{1});
+  QVERIFY(!fourth->moreRemaining);
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 "
+        "AND replace(relative_path,'\\','/') LIKE 'blocked/%%' COLLATE NOCASE")
+        .arg(sessionId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 "
+        "AND relative_path LIKE 'unrelated/%%'")
+        .arg(sessionId)),
+    qint64{60'000});
+}
+
+void DurableScanStateTests::excludedWorkRepairResolvesCurrentConfigurationSession()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(sessionId > 0);
+  const QByteArray digest(32, '\x11');
+  QString error;
+
+  const auto resolved = dedup::DurableScanState::resolveExcludedWorkRepairSession(
+    database, digest, &error);
+  QVERIFY2(resolved.has_value(), qPrintable(error));
+  QCOMPARE(
+    resolved->status,
+    dedup::ExcludedWorkRepairSessionStatus::Ready);
+  QVERIFY(resolved->session.has_value());
+  QCOMPARE(resolved->session->id, sessionId);
+
+  const auto absent = dedup::DurableScanState::resolveExcludedWorkRepairSession(
+    database, QByteArray(32, '\x12'), &error);
+  QVERIFY2(absent.has_value(), qPrintable(error));
+  QCOMPARE(
+    absent->status,
+    dedup::ExcludedWorkRepairSessionStatus::NotApplicable);
+  QVERIFY(!absent->session.has_value());
+
+  // A failed newer row is not an authoritative repair candidate.
+  QSqlQuery failed(database);
+  QVERIFY(failed.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_sessions("
+    "configuration_digest,generation,state,coverage_state,media_mode,"
+    "authorization_epoch,created_ms,updated_ms) VALUES(?,2,6,0,0,1,200,200)")));
+  failed.addBindValue(digest);
+  QVERIFY2(failed.exec(), qPrintable(failed.lastError().text()));
+  const auto stillResolved = dedup::DurableScanState::resolveExcludedWorkRepairSession(
+    database, digest, &error);
+  QVERIFY2(stillResolved.has_value(), qPrintable(error));
+  QCOMPARE(stillResolved->status, dedup::ExcludedWorkRepairSessionStatus::Ready);
+  QCOMPARE(stillResolved->session->id, sessionId);
+}
+
+void DurableScanStateTests::excludedWorkRepairRejectsContractMismatchAndAmbiguousSession()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(sessionId > 0);
+  const QByteArray digest(32, '\x11');
+  QString error;
+
+  const auto mismatch = dedup::DurableScanState::repairExcludedWork(
+    database, sessionId, QByteArray(32, '\x22'), 4, &error);
+  QVERIFY(!mismatch.has_value());
+  QVERIFY(error.contains(QStringLiteral("does not match")));
+
+  QSqlQuery duplicate(database);
+  QVERIFY(duplicate.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_sessions("
+    "configuration_digest,generation,state,coverage_state,media_mode,"
+    "authorization_epoch,created_ms,updated_ms) VALUES(?,2,0,0,0,1,200,200)")));
+  duplicate.addBindValue(digest);
+  QVERIFY2(duplicate.exec(), qPrintable(duplicate.lastError().text()));
+  duplicate.finish();
+  duplicate.addBindValue(digest);
+  QVERIFY2(duplicate.exec(), qPrintable(duplicate.lastError().text()));
+  const auto ambiguous = dedup::DurableScanState::resolveExcludedWorkRepairSession(
+    database, digest, &error);
+  QVERIFY2(ambiguous.has_value(), qPrintable(error));
+  QCOMPARE(ambiguous->status, dedup::ExcludedWorkRepairSessionStatus::Ambiguous);
+  QVERIFY(!ambiguous->session.has_value());
+
+  error.clear();
+  const auto rejected = dedup::DurableScanState::repairExcludedWork(
+    database, sessionId, digest, 4, &error);
+  QVERIFY(!rejected.has_value());
+  QVERIFY(error.contains(QStringLiteral("ambiguous"), Qt::CaseInsensitive));
+}
+
+void DurableScanStateTests::progressReportsBoundedScopeAndVolumeAggregates()
+{
+  TemporaryDatabase temporary;
+  QVERIFY2(temporary.isValid(), qPrintable(temporary.error()));
+  QSqlDatabase& database = temporary.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(sessionId > 0);
+  QVERIFY(seedVolumeAndDirectory(database, sessionId));
+
+  QSqlQuery scopes(database);
+  QVERIFY(scopes.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_scopes("
+    "session_id,scope_kind,ordinal,locator,path_key,root_volume_serial,"
+    "root_file_id,volume_key,enabled) VALUES(?,0,?,?,?,?,?,?,1)")));
+  for (int ordinal = 0; ordinal < 260; ++ordinal)
+  {
+    scopes.bindValue(0, sessionId);
+    scopes.bindValue(1, ordinal);
+    scopes.bindValue(2, QStringLiteral("C:/scope-%1").arg(ordinal));
+    scopes.bindValue(3, QByteArray::number(ordinal + 1));
+    scopes.bindValue(4, bytes(8, '\x33'));
+    scopes.bindValue(5, bytes(16, '\x55'));
+    scopes.bindValue(6, bytes(8, '\x22'));
+    QVERIFY2(scopes.exec(), qPrintable(scopes.lastError().text()));
+  }
+
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "INSERT INTO scan_discovery_dirs("
+      "session_id,scope_ordinal,generation,relative_path,relative_path_key,"
+      "volume_key,directory_file_id,state,error) "
+      "VALUES(%1,0,1,'done',X'10',X'2222222222222222',"
+      "X'56565656565656565656565656565656',3,'')")
+      .arg(sessionId)));
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "INSERT INTO scan_discovery_dirs("
+      "session_id,scope_ordinal,generation,relative_path,relative_path_key,"
+      "volume_key,directory_file_id,state,error) "
+      "VALUES(%1,0,1,'rejected',X'11',X'2222222222222222',"
+      "X'57575757575757575757575757575757',3,'unavailable')")
+      .arg(sessionId)));
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "INSERT INTO scan_change_queue("
+      "session_id,volume_key,usn,reason_mask,file_id,parent_file_id,"
+      "change_kind,state) VALUES"
+      "(%1,X'2222222222222222',11,1,X'61616161616161616161616161616161',"
+      "X'62626262626262626262626262626262',0,0),"
+      "(%1,X'2222222222222222',12,1,X'63636363636363636363636363636363',"
+      "X'64646464646464646464646464646464',0,1)")
+      .arg(sessionId)));
+
+  QString error;
+  const dedup::DiscoveryProgress progress =
+    dedup::DurableScanState::progress(database, sessionId, &error);
+  QVERIFY2(error.isEmpty(), qPrintable(error));
+  QCOMPARE(progress.scopes.size(), 256);
+  QCOMPARE(progress.volumes.size(), 1);
+  QCOMPARE(progress.scopes.constFirst().locator, QStringLiteral("C:/scope-0"));
+  QCOMPARE(progress.scopes.constFirst().directoriesCompleted, qint64{1});
+  QCOMPARE(progress.scopes.constFirst().directoriesPending, qint64{1});
+  QCOMPARE(progress.scopes.constFirst().directoriesRejected, qint64{1});
+  QCOMPARE(progress.volumes.constFirst().includedScopeCount, 260);
+  QCOMPARE(progress.volumes.constFirst().directoriesCompleted, qint64{1});
+  QCOMPARE(progress.volumes.constFirst().directoriesPending, qint64{1});
+  QCOMPARE(progress.volumes.constFirst().directoriesRejected, qint64{1});
+  QCOMPARE(progress.volumes.constFirst().changesProcessed, qint64{1});
+  QCOMPARE(progress.volumes.constFirst().changesPending, qint64{1});
+
+  QSqlQuery plan(database);
+  QVERIFY(plan.exec(QStringLiteral(
+    "EXPLAIN QUERY PLAN SELECT scope_ordinal,state,error "
+    "FROM scan_discovery_dirs WHERE session_id=1 ORDER BY scope_ordinal")));
+  QString planText;
+  while (plan.next())
+  {
+    planText += plan.value(3).toString();
+  }
+  QVERIFY(planText.contains(QStringLiteral("idx_scan_discovery_dirs_scope_progress")));
+}
+
+void DurableScanStateTests::cloudFilePostponementPreservesWorkBackoffAndRejectsLateAttempts()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(seedIncludedScope(database, sessionId));
+  QVERIFY(seedVolumeAndDirectory(database, sessionId));
+  QString error;
+  const qint64 directoryId = scalar(database, QStringLiteral("SELECT id FROM scan_discovery_dirs"));
+  QVERIFY(exec(database, QStringLiteral(
+    "INSERT INTO scan_discovery_files(session_id,directory_id,relative_path,path_key,volume_serial,"
+    "file_id,state,created_ms,updated_ms) VALUES(%1,%2,'cloud.jpg',X'01',zeroblob(8),"
+    "zeroblob(16),0,100,100),(%1,%2,'healthy.jpg',X'02',zeroblob(8),zeroblob(16),0,100,100)")
+      .arg(sessionId).arg(directoryId), &error));
+  QVERIFY(exec(database, QStringLiteral(
+    "UPDATE scan_discovery_dirs SET state=2,pending_file_jobs=2,cloud_backed=1"), &error));
+  auto leased = dedup::DurableScanState::leaseFileCandidates(database, sessionId, 1, &error);
+  QCOMPARE(leased.size(), 1);
+  QVERIFY(leased.constFirst().cloudBacked);
+  qint64 cloudId = leased.constFirst().id;
+  const QByteArray firstToken = QByteArrayLiteral("cloud-attempt-1");
+  QVERIFY2(dedup::DurableScanState::beginCloudAttempt(database, dedup::CloudWorkKind::File,
+    sessionId, cloudId, firstToken, &error), qPrintable(error));
+  const qint64 timestamp = QDateTime::currentMSecsSinceEpoch();
+  QVERIFY2(dedup::DurableScanState::postponeCloudAttempt(database, dedup::CloudWorkKind::File,
+    sessionId, cloudId, firstToken, QStringLiteral("No downloaded bytes"), &error, timestamp), qPrintable(error));
+  const auto summary = dedup::DurableScanState::cloudPendingSummary(database, sessionId, &error);
+  QVERIFY2(summary.has_value(), qPrintable(error));
+  QCOMPARE(summary->files, qint64{1});
+  QCOMPARE(summary->nextRetryMs, timestamp + 30'000);
+  auto capacity = dedup::DurableScanState::activeCandidateCounts(database, sessionId, &error);
+  QVERIFY(capacity.has_value());
+  QCOMPARE(capacity->total(), qint64{1});
+  leased = dedup::DurableScanState::leaseFileCandidates(database, sessionId, 2, &error);
+  QCOMPARE(leased.size(), 1);
+  QVERIFY(leased.constFirst().id != cloudId);
+  QVERIFY2(dedup::DurableScanState::finishFileCandidates(database, sessionId,
+    {leased.constFirst().id}, {}, {}, &error), qPrintable(error));
+  QVERIFY(dedup::DurableScanState::leaseFileCandidates(database, sessionId, 1, &error).isEmpty());
+  QVERIFY2(dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
+  QCOMPARE(scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_cloud_work")), qint64{1});
+  QVERIFY(!dedup::DurableScanState::completeSession(database, sessionId, &error));
+  error.clear();
+  const qint64 delays[]{60'000,120'000,240'000,300'000,300'000};
+  for (int attempt = 0; attempt < 5; ++attempt)
+  {
+    QVERIFY(exec(database, QStringLiteral("UPDATE scan_discovery_cloud_work SET next_retry_ms=1")));
+    leased = dedup::DurableScanState::leaseFileCandidates(database, sessionId, 1, &error);
+    QCOMPARE(leased.size(), 1);
+    QCOMPARE(leased.constFirst().id, cloudId);
+    const QByteArray token = QByteArrayLiteral("cloud-retry-") + QByteArray::number(attempt);
+    QVERIFY2(dedup::DurableScanState::beginCloudAttempt(database, dedup::CloudWorkKind::File,
+      sessionId, cloudId, token, &error), qPrintable(error));
+    const auto stale = dedup::DurableScanState::cloudAttemptIsCurrent(database,
+      dedup::CloudWorkKind::File, sessionId, cloudId, firstToken, &error);
+    QVERIFY(stale.has_value() && !*stale);
+    QVERIFY2(dedup::DurableScanState::postponeCloudAttempt(database, dedup::CloudWorkKind::File,
+      sessionId, cloudId, token, QStringLiteral("Still stalled"), &error, timestamp), qPrintable(error));
+    QCOMPARE(scalar(database, QStringLiteral("SELECT next_retry_ms FROM scan_discovery_cloud_work")),
+      timestamp + delays[attempt]);
+  }
+  // Returning an in-flight lease must revoke its token before the row can be
+  // re-leased, even if the old helper replies before the next helper starts.
+  const qint64 previousCloudId = cloudId;
+  QVERIFY2(exec(database, QStringLiteral(
+    "UPDATE scan_discovery_volumes SET journal_supported=0,journal_id=NULL,state=1"), &error),
+    qPrintable(error));
+  QVERIFY2(dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
+  QCOMPARE(scalar(database, QStringLiteral(
+    "SELECT retry_count FROM scan_discovery_cloud_work")), qint64{6});
+  QCOMPARE(scalar(database, QStringLiteral(
+    "SELECT COUNT(*) FROM scan_discovery_cloud_work WHERE file_id IS NULL")), qint64{1});
+  auto rebuilt = dedup::DurableScanState::leaseNextDirectory(database, sessionId,
+    QByteArrayLiteral("rebuilt-root-lease"), &error);
+  QVERIFY2(rebuilt.has_value(), qPrintable(error));
+  const QVector<dedup::DiscoveryFileCandidate> rediscovered{{
+    .relativePath=QStringLiteral("cloud.jpg"), .pathKey=QByteArray::fromHex("01"),
+    .volumeSerial=bytes(8, '\0'), .fileId=bytes(16, '\0'),
+    .parentVolumeSerial=bytes(8, '\0'), .parentFileId=bytes(16, '\0')}};
+  QVERIFY2(commitEnumeration(database, *rebuilt,
+    {}, rediscovered, &error), qPrintable(error));
+  QVERIFY(exec(database, QStringLiteral("UPDATE scan_discovery_cloud_work SET next_retry_ms=1")));
+  leased = dedup::DurableScanState::leaseFileCandidates(database, sessionId, 1, &error);
+  QCOMPARE(leased.size(), 1);
+  cloudId = leased.constFirst().id;
+  QVERIFY(cloudId != previousCloudId);
+  QCOMPARE(scalar(database, QStringLiteral("SELECT work_id FROM scan_discovery_cloud_work")), cloudId);
+  QCOMPARE(scalar(database, QStringLiteral("SELECT retry_count FROM scan_discovery_cloud_work")), qint64{6});
+  const QByteArray cancelledToken = QByteArrayLiteral("cancelled-cloud-attempt");
+  QVERIFY(dedup::DurableScanState::beginCloudAttempt(database, dedup::CloudWorkKind::File,
+    sessionId, cloudId, cancelledToken, &error));
+  QVERIFY(dedup::DurableScanState::returnLeasedFileJobs(database, sessionId, {cloudId}, &error));
+  leased = dedup::DurableScanState::leaseFileCandidates(database, sessionId, 1, &error);
+  QCOMPARE(leased.size(), 1);
+  const auto stale = dedup::DurableScanState::cloudAttemptIsCurrent(database,
+    dedup::CloudWorkKind::File, sessionId, cloudId, cancelledToken, &error);
+  QVERIFY(stale.has_value() && !*stale);
+  QVERIFY(dedup::DurableScanState::beginCloudAttempt(database, dedup::CloudWorkKind::File,
+    sessionId, cloudId, QByteArrayLiteral("final-attempt"), &error));
+  QVERIFY(dedup::DurableScanState::finishCloudAttempt(database, dedup::CloudWorkKind::File,
+    sessionId, cloudId, QByteArrayLiteral("final-attempt"), &error));
+  QCOMPARE(scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_cloud_work")), qint64{0});
+}
+
+void DurableScanStateTests::cloudDirectoryPostponementPreservesCommittedChildrenAcrossRecovery()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  QString error;
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(seedIncludedScope(database, sessionId));
+  QVERIFY(seedVolumeAndDirectory(database, sessionId));
+  auto directory = dedup::DurableScanState::leaseNextDirectory(database, sessionId,
+    QByteArrayLiteral("root-lease"), &error);
+  QVERIFY2(directory.has_value(), qPrintable(error));
+  const qint64 rootId = directory->id;
+  directory->cloudBacked = true;
+  QVERIFY(dedup::DurableScanState::beginCloudAttempt(database, dedup::CloudWorkKind::Directory,
+    sessionId, rootId, QByteArrayLiteral("root-attempt"), &error));
+  const QVector<dedup::DiscoveryChildDirectory> children{{
+    .relativePath=QStringLiteral("child"), .relativePathKey=QByteArrayLiteral("child"),
+    .volumeKey=bytes(8, '\x22'), .directoryFileId=bytes(16, '\x66')}};
+  // Compact frontier rows reconstruct this canonical key from scope + leaf;
+  // the membership ledger must receive the same identity at admission.
+  const auto cloudPathKey = dedup::binaryPathKeyForDatabase(QStringView(u"C:/scope/cloud.jpg"));
+  QVERIFY(cloudPathKey.has_value());
+  const QVector<dedup::DiscoveryFileCandidate> files{{
+    .relativePath=QStringLiteral("cloud.jpg"), .pathKey=*cloudPathKey,
+    .volumeSerial=bytes(8, '\x33'), .fileId=bytes(16, '\x77'),
+    .parentVolumeSerial=bytes(8, '\x33'), .parentFileId=bytes(16, '\x55'),
+    .attributes=dedup::kFileAttributeReparsePoint, .reparseTag=0x9000101AU}};
+  QVERIFY2(dedup::DurableScanState::appendDirectoryEnumerationChunk(database, *directory,
+    children, files, &error), qPrintable(error));
+  QCOMPARE(scalar(database, QStringLiteral("SELECT reparse_tag FROM scan_discovery_file_spool")),
+    qint64{0x9000101AU});
+  QVERIFY2(dedup::DurableScanState::postponeCloudAttempt(database, dedup::CloudWorkKind::Directory,
+    sessionId, rootId, QByteArrayLiteral("root-attempt"), QStringLiteral("Directory identity changed"),
+    &error, 0, true),
+    qPrintable(error));
+  QCOMPARE(scalar(database, QStringLiteral("SELECT rediscovery_required FROM scan_discovery_cloud_work")),
+    qint64{1});
+  auto child = dedup::DurableScanState::leaseNextDirectory(database, sessionId,
+    QByteArrayLiteral("child-lease"), &error);
+  QVERIFY2(child.has_value(), qPrintable(error));
+  QVERIFY(child->id != rootId);
+  QVERIFY(child->cloudBacked);
+  QVERIFY(dedup::DurableScanState::finishDirectoryEnumeration(database, *child, &error));
+  QVERIFY(exec(database, QStringLiteral("UPDATE scan_discovery_cloud_work SET next_retry_ms=1")));
+  directory = dedup::DurableScanState::leaseNextDirectory(database, sessionId,
+    QByteArrayLiteral("root-retry-lease"), &error);
+  QVERIFY2(directory.has_value(), qPrintable(error));
+  QCOMPARE(directory->id, rootId);
+  QVERIFY(dedup::DurableScanState::beginCloudAttempt(database, dedup::CloudWorkKind::Directory,
+    sessionId, rootId, QByteArrayLiteral("root-retry-attempt"), &error));
+  QVERIFY2(dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
+  QCOMPARE(scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_dirs")), qint64{2});
+  QCOMPARE(scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_file_spool")), qint64{1});
+  directory = dedup::DurableScanState::leaseNextDirectory(database, sessionId,
+    QByteArrayLiteral("root-resume-lease"), &error);
+  QVERIFY2(directory.has_value(), qPrintable(error));
+  QVERIFY2(dedup::DurableScanState::appendDirectoryEnumerationChunk(database, *directory,
+    children, files, &error), qPrintable(error));
+  QVERIFY(dedup::DurableScanState::returnOutstandingLeases(database, sessionId, &error));
+  QCOMPARE(scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_dirs")), qint64{2});
+  QCOMPARE(scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_file_spool")), qint64{1});
+  QCOMPARE(scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_cloud_work")), qint64{1});
+  QVERIFY2(exec(database, QStringLiteral(
+    "UPDATE scan_discovery_volumes SET journal_supported=0,journal_id=NULL,state=1"), &error),
+    qPrintable(error));
+  QVERIFY2(dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
+  QCOMPARE(scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_cloud_work")), qint64{1});
+  directory = dedup::DurableScanState::leaseNextDirectory(database, sessionId,
+    QByteArrayLiteral("rebuilt-cloud-root-lease"), &error);
+  QVERIFY2(directory.has_value(), qPrintable(error));
+  QVERIFY(directory->id != rootId);
+  QVERIFY(directory->cloudBacked);
+  QCOMPARE(scalar(database, QStringLiteral("SELECT work_id FROM scan_discovery_cloud_work")), directory->id);
+  QCOMPARE(scalar(database, QStringLiteral("SELECT rediscovery_required FROM scan_discovery_cloud_work")),
+    qint64{0});
+  // A committed prefix may complete after its parent enumeration times out.
+  // The parked parent remains Pending and must not make that file lease stale.
+  QVERIFY(dedup::DurableScanState::beginCloudAttempt(database, dedup::CloudWorkKind::Directory,
+    sessionId, directory->id, QByteArrayLiteral("prefix-attempt"), &error));
+  QVERIFY2(dedup::DurableScanState::appendDirectoryEnumerationChunk(database, *directory,
+    {}, files, &error), qPrintable(error));
+  QVERIFY(dedup::DurableScanState::postponeCloudAttempt(database, dedup::CloudWorkKind::Directory,
+    sessionId, directory->id, QByteArrayLiteral("prefix-attempt"), QStringLiteral("Stalled after prefix"), &error));
+  const auto prefix = dedup::DurableScanState::leaseFileCandidates(database, sessionId, 1, &error);
+  QCOMPARE(prefix.size(), 1);
+  QCOMPARE(prefix.constFirst().pathKey, *cloudPathKey);
+  QCOMPARE(prefix.constFirst().attributes, dedup::kFileAttributeReparsePoint);
+  QCOMPARE(prefix.constFirst().reparseTag, quint32{0x9000101AU});
+  // The admitted cloud tag must survive append, recovery and spool promotion.
+  // Dropping it would make the real helper reject a reparse-backed media file.
+  dedup::CloudFileWorkerRequest request;
+  request.relativePath = prefix.constFirst().relativePath;
+  request.expectedIdentity.attributes = prefix.constFirst().attributes;
+  request.expectedIdentity.reparseTag = prefix.constFirst().reparseTag;
+  request.expectedParentIdentity.emplace();
+  request.allowedMediaExtensions = {QStringLiteral("jpg")};
+  request.attemptToken = QStringLiteral("durable-cloud-tag-roundtrip");
+  QString requestError;
+  QVERIFY2(dedup::validateCloudFileRequest(request, &requestError), qPrintable(requestError));
+  request.expectedIdentity.reparseTag = 0;
+  QVERIFY(!dedup::validateCloudFileRequest(request, &requestError));
+  QVERIFY2(dedup::DurableScanState::finishFileCandidates(database, sessionId,
+    {prefix.constFirst().id}, {}, {}, &error), qPrintable(error));
+  QCOMPARE(scalar(database, QStringLiteral("SELECT state FROM scan_discovery_dirs WHERE id=%1")
+    .arg(directory->id)), qint64{0});
+  QCOMPARE(scalar(database, QStringLiteral("SELECT pending_file_jobs FROM scan_discovery_dirs WHERE id=%1")
+    .arg(directory->id)), qint64{0});
+}
+
+void DurableScanStateTests::slowVolumeDeferralPersistsAndRetriesWithoutDroppingWork()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(sessionId > 0);
+  QVERIFY(seedIncludedScope(database, sessionId));
+  QVERIFY(seedVolumeAndDirectory(database, sessionId));
+
+  const qint64 directoryId = scalar(
+    database, QStringLiteral("SELECT id FROM scan_discovery_dirs WHERE session_id=%1").arg(sessionId));
+  QVERIFY(directoryId > 0);
+  QSqlQuery candidate(database);
+  candidate.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_files("
+    "session_id,directory_id,relative_path,path_key,volume_serial,file_id,"
+    "media_type,state,created_ms,updated_ms) VALUES(?,?,'slow.mov',?,?,?,2,0,100,100)"));
+  candidate.addBindValue(sessionId);
+  candidate.addBindValue(directoryId);
+  candidate.addBindValue(bytes(8, '\x61'));
+  candidate.addBindValue(bytes(8, '\x33'));
+  candidate.addBindValue(bytes(16, '\x71'));
+  QVERIFY2(candidate.exec(), qPrintable(candidate.lastError().text()));
+  QVERIFY(exec(
+    database,
+    QStringLiteral("UPDATE scan_discovery_dirs SET pending_file_jobs=1 WHERE id=%1")
+      .arg(directoryId)));
+
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "UPDATE scan_discovery_sessions SET state=5,coverage_state=1,completed_ms=100 "
+      "WHERE id=%1")
+      .arg(sessionId)));
+  QString error;
+  auto onlyDeferred =
+    dedup::DurableScanState::onlyDeferredVolumeWorkRemains(database, sessionId, &error);
+  QVERIFY2(onlyDeferred.has_value(), qPrintable(error));
+  QVERIFY(!*onlyDeferred);
+  QVERIFY2(
+    dedup::DurableScanState::deferVolume(
+      database,
+      sessionId,
+      bytes(8, '\x22'),
+      QStringLiteral("Metadata validation exceeded the latency threshold."),
+      13'870,
+      0.8,
+      &error),
+    qPrintable(error));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT coverage_state FROM scan_discovery_sessions WHERE id=%1")
+        .arg(sessionId)),
+    qint64{0});
+
+  auto deferred = dedup::DurableScanState::isVolumeDeferred(
+    database, sessionId, bytes(8, '\x22'), &error);
+  QVERIFY2(deferred.has_value(), qPrintable(error));
+  QVERIFY(*deferred);
+  // The pending file is parked on the deferred volume, so no ordinary take
+  // can advance the frontier until the volume is explicitly retried.
+  onlyDeferred =
+    dedup::DurableScanState::onlyDeferredVolumeWorkRemains(database, sessionId, &error);
+  QVERIFY2(onlyDeferred.has_value(), qPrintable(error));
+  QVERIFY(*onlyDeferred);
+  const auto rows = dedup::DurableScanState::deferredVolumes(database, sessionId, &error);
+  QVERIFY2(error.isEmpty(), qPrintable(error));
+  QCOMPARE(rows.size(), 1);
+  QCOMPARE(rows.constFirst().metadataP95Ms, qint64{13'870});
+  QCOMPARE(rows.constFirst().metadataThroughputPerSecond, 0.8);
+  QCOMPARE(rows.constFirst().retryCount, 0);
+
+  QVERIFY2(dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
+  deferred = dedup::DurableScanState::isVolumeDeferred(
+    database, sessionId, bytes(8, '\x22'), &error);
+  QVERIFY(deferred.has_value());
+  QVERIFY(*deferred);
+  const dedup::DiscoveryProgress progress =
+    dedup::DurableScanState::progress(database, sessionId, &error);
+  QVERIFY2(error.isEmpty(), qPrintable(error));
+  QCOMPARE(progress.directoriesPending, qint64{0});
+  QCOMPARE(progress.directoriesDeferred, qint64{1});
+  QCOMPARE(progress.filesPending, qint64{0});
+  QCOMPARE(progress.filesDeferred, qint64{1});
+  QCOMPARE(progress.volumes.size(), 1);
+  QVERIFY(progress.volumes.constFirst().deferred);
+  QCOMPARE(progress.volumes.constFirst().directoriesPending, qint64{0});
+  QCOMPARE(progress.volumes.constFirst().directoriesDeferred, qint64{1});
+  QCOMPARE(progress.volumes.constFirst().filesDeferred, qint64{1});
+  QCOMPARE(progress.scopes.size(), 1);
+  QVERIFY(progress.scopes.constFirst().volumeDeferred);
+  QCOMPARE(progress.scopes.constFirst().directoriesPending, qint64{0});
+  QCOMPARE(progress.scopes.constFirst().directoriesDeferred, qint64{1});
+  QCOMPARE(progress.scopes.constFirst().filesDeferred, qint64{1});
+
+  QVERIFY2(
+    dedup::DurableScanState::retryDeferredVolume(
+      database, sessionId, bytes(8, '\x22'), &error),
+    qPrintable(error));
+  deferred = dedup::DurableScanState::isVolumeDeferred(
+    database, sessionId, bytes(8, '\x22'), &error);
+  QVERIFY(deferred.has_value());
+  QVERIFY(!*deferred);
+  QCOMPARE(
+    scalar(database, QStringLiteral("SELECT retry_count FROM scan_discovery_volume_deferrals")),
+    qint64{1});
+  QCOMPARE(dedup::DurableScanState::deferredVolumes(database, sessionId, &error).size(), 0);
+  QCOMPARE(
+    scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_files")), qint64{1});
+  onlyDeferred =
+    dedup::DurableScanState::onlyDeferredVolumeWorkRemains(database, sessionId, &error);
+  QVERIFY2(onlyDeferred.has_value(), qPrintable(error));
+  QVERIFY(!*onlyDeferred);
+}
+
+void DurableScanStateTests::deferredVolumeIsExcludedFromDurableAdmission()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(sessionId > 0);
+  QVERIFY(seedIncludedScope(database, sessionId));
+  QVERIFY(seedVolumeAndDirectory(database, sessionId));
+
+  QSqlQuery volume(database);
+  volume.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_volumes("
+    "session_id,volume_key,volume_serial,journal_supported,baseline_usn,cursor_usn,state) "
+    "VALUES(?,?,?,0,0,0,0)"));
+  volume.addBindValue(sessionId);
+  volume.addBindValue(bytes(8, '\x23'));
+  volume.addBindValue(bytes(8, '\x34'));
+  QVERIFY2(volume.exec(), qPrintable(volume.lastError().text()));
+  QSqlQuery scope(database);
+  scope.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_scopes("
+    "session_id,scope_kind,ordinal,locator,path_key,root_volume_serial,root_file_id,"
+    "volume_key,enabled) VALUES(?,0,1,'D:/scope',?,?,?,?,1)"));
+  scope.addBindValue(sessionId);
+  scope.addBindValue(bytes(8, '\x24'));
+  scope.addBindValue(bytes(8, '\x34'));
+  scope.addBindValue(bytes(16, '\x56'));
+  scope.addBindValue(bytes(8, '\x23'));
+  QVERIFY2(scope.exec(), qPrintable(scope.lastError().text()));
+  QSqlQuery directory(database);
+  directory.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_dirs("
+    "session_id,scope_ordinal,generation,relative_path,relative_path_key,volume_key,"
+    "directory_file_id,state) VALUES(?,1,1,'',?,?,?,0)"));
+  directory.addBindValue(sessionId);
+  directory.addBindValue(bytes(1, '\x01'));
+  directory.addBindValue(bytes(8, '\x23'));
+  directory.addBindValue(bytes(16, '\x56'));
+  QVERIFY2(directory.exec(), qPrintable(directory.lastError().text()));
+
+  const qint64 slowDirectoryId = scalar(
+    database,
+    QStringLiteral(
+      "SELECT id FROM scan_discovery_dirs WHERE session_id=%1 AND scope_ordinal=0")
+      .arg(sessionId));
+  const qint64 fastDirectoryId = scalar(
+    database,
+    QStringLiteral(
+      "SELECT id FROM scan_discovery_dirs WHERE session_id=%1 AND scope_ordinal=1")
+      .arg(sessionId));
+  QVERIFY(slowDirectoryId > 0);
+  QVERIFY(fastDirectoryId > 0);
+  const auto addCandidate = [&](const qint64 directoryId, const QString& path, const char key) {
+    QSqlQuery insert(database);
+    insert.prepare(QStringLiteral(
+      "INSERT INTO scan_discovery_files("
+      "session_id,directory_id,relative_path,path_key,volume_serial,file_id,"
+      "media_type,state,created_ms,updated_ms) VALUES(?,?,?,?,?,?,2,0,100,100)"));
+    insert.addBindValue(sessionId);
+    insert.addBindValue(directoryId);
+    insert.addBindValue(path);
+    insert.addBindValue(bytes(8, key));
+    insert.addBindValue(bytes(8, static_cast<char>(key + 1)));
+    insert.addBindValue(bytes(16, static_cast<char>(key + 2)));
+    return insert.exec();
+  };
+  QVERIFY(addCandidate(slowDirectoryId, QStringLiteral("slow.mov"), '\x61'));
+  QVERIFY(addCandidate(fastDirectoryId, QStringLiteral("fast.mov"), '\x71'));
+  QSqlQuery fillSlowVolume(database);
+  QVERIFY(fillSlowVolume.prepare(QStringLiteral(
+    "WITH digit(value) AS ("
+    "VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12),(13),(14),(15)"
+    "), numbers(value) AS ("
+    "SELECT a.value+16*b.value+256*c.value+4096*d.value "
+    "FROM digit a CROSS JOIN digit b CROSS JOIN digit c CROSS JOIN digit d"
+    ") INSERT INTO scan_discovery_files("
+    "session_id,directory_id,relative_path,path_key,volume_serial,file_id,"
+    "media_type,state,created_ms,updated_ms) "
+    "SELECT ?,?,printf('slow-%05x.mov',value),"
+    "CAST(printf('slow-%05x',value) AS BLOB),?,zeroblob(16),2,0,100,100 "
+    "FROM numbers WHERE value>0")));
+  fillSlowVolume.addBindValue(sessionId);
+  fillSlowVolume.addBindValue(slowDirectoryId);
+  fillSlowVolume.addBindValue(bytes(8, '\x33'));
+  QVERIFY2(fillSlowVolume.exec(), qPrintable(fillSlowVolume.lastError().text()));
+  QCOMPARE(
+    scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_files")),
+    dedup::kMaximumPendingDiscoveryFiles + 1);
+  // The lease path intentionally trusts the trigger-maintained pending count
+  // and uses its sparse directory index.  Synchronize this hand-seeded
+  // legacy-style fixture before exercising the deferred-volume decision.
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "UPDATE scan_discovery_dirs AS directory SET pending_file_jobs=("
+      "SELECT COUNT(*) FROM scan_discovery_files AS file "
+      "WHERE file.directory_id=directory.id) WHERE directory.session_id=%1")
+      .arg(sessionId)));
+
+  QString error;
+  QVERIFY2(
+    dedup::DurableScanState::deferVolume(
+      database,
+      sessionId,
+      bytes(8, '\x22'),
+      QStringLiteral("Slow metadata"),
+      10'000,
+      0.5,
+      &error),
+    qPrintable(error));
+  const auto files =
+    dedup::DurableScanState::leaseFileCandidates(database, sessionId, 2, &error);
+  QVERIFY2(error.isEmpty(), qPrintable(error));
+  QCOMPARE(files.size(), 1);
+  QCOMPARE(files.constFirst().relativePath, QStringLiteral("fast.mov"));
+
+  const auto leasedDirectory = dedup::DurableScanState::leaseNextDirectory(
+    database, sessionId, bytes(16, '\x42'), &error);
+  QVERIFY2(leasedDirectory.has_value(), qPrintable(error));
+  QCOMPARE(leasedDirectory->volumeKey, bytes(8, '\x23'));
+
+  QVERIFY2(
+    dedup::DurableScanState::retryDeferredVolume(
+      database, sessionId, bytes(8, '\x22'), &error),
+    qPrintable(error));
+  const auto slowFiles =
+    dedup::DurableScanState::leaseFileCandidates(database, sessionId, 1, &error);
+  QCOMPARE(slowFiles.size(), 1);
+  QCOMPARE(slowFiles.constFirst().relativePath, QStringLiteral("slow.mov"));
+  QVERIFY2(
+    dedup::DurableScanState::deferVolume(
+      database,
+      sessionId,
+      bytes(8, '\x22'),
+      QStringLiteral("Still slow"),
+      12'000,
+      0.4,
+      &error),
+    qPrintable(error));
+  QVERIFY2(
+    dedup::DurableScanState::returnLeasedFileJobsForVolume(
+      database, sessionId, bytes(8, '\x22'), &error),
+    qPrintable(error));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT state FROM scan_discovery_files WHERE relative_path='slow.mov'")),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT retry_count FROM scan_discovery_files WHERE relative_path='slow.mov'")),
+    qint64{1});
+}
+
+void DurableScanStateTests::sparseDirectoryLeasesRotateDurablyAcrossVolumes()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(seedIncludedScope(database, sessionId));
+  QVERIFY(seedVolumeAndDirectory(database, sessionId));
+
+  QSqlQuery volume(database);
+  volume.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_volumes("
+    "session_id,volume_key,volume_serial,journal_supported,journal_id,"
+    "baseline_usn,cursor_usn,state) VALUES(?,?,?,1,?,10,10,0)"));
+  volume.addBindValue(sessionId);
+  volume.addBindValue(bytes(8, '\x23'));
+  volume.addBindValue(bytes(8, '\x34'));
+  volume.addBindValue(bytes(8, '\x45'));
+  QVERIFY2(volume.exec(), qPrintable(volume.lastError().text()));
+  QSqlQuery scope(database);
+  scope.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_scopes("
+    "session_id,scope_kind,ordinal,locator,path_key,root_volume_serial,root_file_id,"
+    "volume_key,enabled) VALUES(?,0,1,'D:/scope',?,?,?,?,1)"));
+  scope.addBindValue(sessionId);
+  scope.addBindValue(bytes(8, '\x24'));
+  scope.addBindValue(bytes(8, '\x34'));
+  scope.addBindValue(bytes(16, '\x56'));
+  scope.addBindValue(bytes(8, '\x23'));
+  QVERIFY2(scope.exec(), qPrintable(scope.lastError().text()));
+
+  QSqlQuery directory(database);
+  directory.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_dirs("
+    "session_id,scope_ordinal,generation,relative_path,relative_path_key,volume_key,"
+    "directory_file_id,state) VALUES(?,?,?,?,?,?,?,0)"));
+  for (int volumeOrdinal = 0; volumeOrdinal < 2; ++volumeOrdinal)
+  {
+    const int firstIndex = volumeOrdinal == 0 ? 1 : 0;
+    for (int index = firstIndex; index < 4; ++index)
+    {
+      directory.bindValue(0, sessionId);
+      directory.bindValue(1, volumeOrdinal);
+      directory.bindValue(2, 1);
+      directory.bindValue(3, QStringLiteral("dir-%1").arg(index));
+      directory.bindValue(4, QByteArray::number(volumeOrdinal * 10 + index + 1));
+      directory.bindValue(5, bytes(8, static_cast<char>('\x22' + volumeOrdinal)));
+      directory.bindValue(6, bytes(16, static_cast<char>('\x60' + volumeOrdinal * 4 + index)));
+      QVERIFY2(directory.exec(), qPrintable(directory.lastError().text()));
+    }
+  }
+
+  QHash<QByteArray, int> leasedCounts;
+  QString error;
+  for (int index = 0; index < 8; ++index)
+  {
+    const auto leased = dedup::DurableScanState::leaseNextDirectory(
+      database, sessionId, bytes(16, static_cast<char>('\x70' + index)), &error);
+    QVERIFY2(leased.has_value(), qPrintable(error));
+    leasedCounts[leased->volumeKey] = leasedCounts.value(leased->volumeKey) + 1;
+  }
+  QCOMPARE(leasedCounts.value(bytes(8, '\x22')), 4);
+  QCOMPARE(leasedCounts.value(bytes(8, '\x23')), 4);
+  QVERIFY2(dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
+  const auto next = dedup::DurableScanState::leaseNextDirectory(
+    database, sessionId, bytes(16, '\x7f'), &error);
+  QVERIFY2(next.has_value(), qPrintable(error));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT MIN(directory_lease_count) FROM scan_discovery_volume_admission")),
+    qint64{4});
+}
+
+void DurableScanStateTests::singleFileLeasesDoNotStarveLaterVolumes()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(seedIncludedScope(database, sessionId));
+  QVERIFY(seedVolumeAndDirectory(database, sessionId));
+  QVERIFY(exec(database, QStringLiteral("UPDATE scan_discovery_dirs SET state=2")));
+
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "INSERT INTO scan_discovery_volumes("
+      "session_id,volume_key,volume_serial,journal_supported,baseline_usn,cursor_usn,state) "
+      "VALUES(%1,X'2323232323232323',X'3434343434343434',0,0,0,0)")
+      .arg(sessionId)));
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "INSERT INTO scan_discovery_dirs("
+      "session_id,scope_ordinal,generation,relative_path,relative_path_key,volume_key,"
+      "directory_file_id,state) VALUES(%1,1,1,'',X'01',X'2323232323232323',"
+      "X'56565656565656565656565656565656',2)")
+      .arg(sessionId)));
+  const qint64 firstDirectory = scalar(
+    database,
+    QStringLiteral("SELECT id FROM scan_discovery_dirs WHERE scope_ordinal=0"));
+  const qint64 secondDirectory = scalar(
+    database,
+    QStringLiteral("SELECT id FROM scan_discovery_dirs WHERE scope_ordinal=1"));
+  QSqlQuery file(database);
+  file.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_files("
+    "session_id,directory_id,relative_path,path_key,volume_serial,file_id,"
+    "media_type,state,created_ms,updated_ms) VALUES(?,?,?,?,?,?,2,0,100,100)"));
+  for (int volumeOrdinal = 0; volumeOrdinal < 2; ++volumeOrdinal)
+  {
+    for (int index = 0; index < 4; ++index)
+    {
+      file.bindValue(0, sessionId);
+      file.bindValue(1, volumeOrdinal == 0 ? firstDirectory : secondDirectory);
+      file.bindValue(2, QStringLiteral("%1-%2.mov").arg(volumeOrdinal).arg(index));
+      file.bindValue(3, QByteArray::number(volumeOrdinal * 10 + index + 1));
+      file.bindValue(4, bytes(8, static_cast<char>('\x33' + volumeOrdinal)));
+      file.bindValue(5, bytes(16, static_cast<char>('\x60' + volumeOrdinal * 4 + index)));
+      QVERIFY2(file.exec(), qPrintable(file.lastError().text()));
+    }
+  }
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "UPDATE scan_discovery_dirs SET pending_file_jobs=4 "
+      "WHERE session_id=%1 AND state=2")
+      .arg(sessionId)));
+
+  QVector<int> order;
+  QString error;
+  for (int index = 0; index < 8; ++index)
+  {
+    const auto leased =
+      dedup::DurableScanState::leaseFileCandidates(database, sessionId, 1, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(leased.size(), 1);
+    QCOMPARE(leased.constFirst().scopeOrdinal, order.size() % 2);
+    QCOMPARE(
+      leased.constFirst().volumeKey,
+      order.size() % 2 == 0 ? bytes(8, static_cast<char>(0x22))
+                            : bytes(8, static_cast<char>(0x23)));
+    order.push_back(leased.constFirst().relativePath.startsWith(QStringLiteral("0-")) ? 0 : 1);
+  }
+  QCOMPARE(order, QVector<int>({0, 1, 0, 1, 0, 1, 0, 1}));
+}
+
+void DurableScanStateTests::imbalancedFileAdmissionBalancesBoundedLeaseRounds()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(sessionId > 0);
+  QVERIFY(seedIncludedScope(database, sessionId));
+  QVERIFY(seedVolumeAndDirectory(database, sessionId));
+
+  const QByteArray volumeA = bytes(8, '\x22');
+  const QByteArray volumeB = bytes(8, '\x23');
+  const QByteArray serialA = bytes(8, '\x33');
+  const QByteArray serialB = bytes(8, '\x34');
+  const qint64 directoryA = scalar(
+    database,
+    QStringLiteral(
+      "SELECT id FROM scan_discovery_dirs WHERE session_id=%1 AND scope_ordinal=0")
+      .arg(sessionId));
+  QVERIFY(directoryA > 0);
+
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "UPDATE scan_discovery_dirs SET state=2,pending_file_jobs=256 "
+      "WHERE session_id=%1 AND scope_ordinal=0")
+      .arg(sessionId)));
+
+  QSqlQuery volume(database);
+  QVERIFY(volume.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_volumes(session_id,volume_key,volume_serial,"
+    "journal_supported,journal_id,baseline_usn,cursor_usn,fence_usn,state) "
+    "VALUES(?,?,?,1,?,10,10,0,0)")));
+  volume.addBindValue(sessionId);
+  volume.addBindValue(volumeB);
+  volume.addBindValue(serialB);
+  volume.addBindValue(bytes(8, '\x45'));
+  QVERIFY2(volume.exec(), qPrintable(volume.lastError().text()));
+
+  QSqlQuery scope(database);
+  QVERIFY(scope.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_scopes(session_id,scope_kind,ordinal,locator,path_key,"
+    "root_volume_serial,root_file_id,volume_key,enabled) VALUES(?,0,1,?,?,?,?,?,1)")));
+  scope.addBindValue(sessionId);
+  scope.addBindValue(QStringLiteral("D:/lane-b"));
+  scope.addBindValue(QByteArrayLiteral("lane-b-scope"));
+  scope.addBindValue(serialB);
+  scope.addBindValue(bytes(16, '\x56'));
+  scope.addBindValue(volumeB);
+  QVERIFY2(scope.exec(), qPrintable(scope.lastError().text()));
+
+  QSqlQuery directory(database);
+  QVERIFY(directory.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_dirs(session_id,scope_ordinal,generation,relative_path,"
+    "relative_path_key,volume_key,directory_file_id,state,pending_file_jobs) "
+    "VALUES(?,1,1,'',X'00',?,?,2,256)")));
+  directory.addBindValue(sessionId);
+  directory.addBindValue(volumeB);
+  directory.addBindValue(bytes(16, '\x56'));
+  QVERIFY2(directory.exec(), qPrintable(directory.lastError().text()));
+  const qint64 directoryB = directory.lastInsertId().toLongLong();
+  QVERIFY(directoryB > directoryA);
+
+  QString insertError;
+  const auto insertLane = [&](
+                          const qint64 directoryId,
+                          const QByteArray& volumeSerial,
+                          const QString& prefix) {
+    QSqlQuery files(database);
+    if (!files.prepare(QStringLiteral(
+          "WITH digit(value) AS ("
+          "VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12),(13),(14),(15)),"
+          "numbers(value) AS (SELECT a.value+16*b.value FROM digit AS a CROSS JOIN digit AS b) "
+          "INSERT INTO scan_discovery_files(session_id,directory_id,relative_path,path_key,"
+          "volume_serial,file_id,media_type,state,created_ms,updated_ms) "
+          "SELECT ?,?,printf(? || '-%04x.dat',value),"
+          "CAST(printf(? || '-%04x',value) AS BLOB),"
+          "?,CAST(printf('%08x%08x',value,0) AS BLOB),1,0,100,100 "
+          "FROM numbers ORDER BY value")))
+    {
+      insertError = files.lastError().text();
+      return false;
+    }
+    files.addBindValue(sessionId);
+    files.addBindValue(directoryId);
+    files.addBindValue(prefix);
+    files.addBindValue(prefix);
+    files.addBindValue(volumeSerial);
+    if (!files.exec())
+    {
+      insertError = files.lastError().text();
+      return false;
+    }
+    return true;
+  };
+  QVERIFY2(insertLane(directoryA, serialA, QStringLiteral("lane-a")), qPrintable(insertError));
+  QVERIFY2(insertLane(directoryB, serialB, QStringLiteral("lane-b")), qPrintable(insertError));
+
+  QSqlQuery admission(database);
+  QVERIFY(admission.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_volume_admission(session_id,volume_key,directory_lease_count,"
+    "file_lease_count,updated_ms) VALUES(?,?,0,?,100)")));
+  admission.addBindValue(sessionId);
+  admission.addBindValue(volumeA);
+  admission.addBindValue(qint64{0});
+  QVERIFY2(admission.exec(), qPrintable(admission.lastError().text()));
+  admission.finish();
+  admission.bindValue(0, sessionId);
+  admission.bindValue(1, volumeB);
+  admission.bindValue(2, qint64{1'000'000});
+  QVERIFY2(admission.exec(), qPrintable(admission.lastError().text()));
+
+  QString error;
+  const auto initialCounts = dedup::DurableScanState::activeCandidateCounts(
+    database, sessionId, &error);
+  QVERIFY2(initialCounts.has_value(), qPrintable(error));
+  QCOMPARE(initialCounts->pending, qint64{512});
+  QCOMPARE(initialCounts->leased, qint64{0});
+
+  error.clear();
+  const QVector<dedup::DiscoveryFileCandidate> leased =
+    dedup::DurableScanState::leaseFileCandidates(database, sessionId, 256, &error, 512);
+  QVERIFY2(error.isEmpty(), qPrintable(error));
+  QCOMPARE(leased.size(), 256);
+
+  QHash<QByteArray, int> laneOffsets;
+  QSet<qint64> leasedIds;
+  for (qsizetype index = 0; index < leased.size(); ++index)
+  {
+    const dedup::DiscoveryFileCandidate& candidate = leased.at(index);
+    const QByteArray expectedVolume = index % 2 == 0 ? volumeA : volumeB;
+    const QString expectedPrefix = index % 2 == 0 ? QStringLiteral("lane-a")
+                                                  : QStringLiteral("lane-b");
+    QCOMPARE(candidate.volumeKey, expectedVolume);
+    const int laneOffset = laneOffsets.value(expectedVolume);
+    QCOMPARE(
+      candidate.relativePath,
+      QStringLiteral("%1-%2.dat").arg(expectedPrefix).arg(laneOffset, 4, 16, QChar('0')));
+    QVERIFY(candidate.id > 0);
+    QVERIFY(!leasedIds.contains(candidate.id));
+    leasedIds.insert(candidate.id);
+    laneOffsets[expectedVolume] = laneOffset + 1;
+  }
+  QCOMPARE(laneOffsets.value(volumeA), 128);
+  QCOMPARE(laneOffsets.value(volumeB), 128);
+
+  const auto finalCounts = dedup::DurableScanState::activeCandidateCounts(
+    database, sessionId, &error);
+  QVERIFY2(finalCounts.has_value(), qPrintable(error));
+  QCOMPARE(finalCounts->pending, qint64{256});
+  QCOMPARE(finalCounts->leased, qint64{256});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_files WHERE session_id=%1 AND state=1")
+        .arg(sessionId)),
+    qint64{256});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_files WHERE session_id=%1 AND state=0")
+        .arg(sessionId)),
+    qint64{256});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT pending_count FROM scan_discovery_active_volume_counts "
+        "WHERE session_id=%1 AND volume_key=X'2222222222222222'")
+        .arg(sessionId)),
+    qint64{128});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT leased_count FROM scan_discovery_active_volume_counts "
+        "WHERE session_id=%1 AND volume_key=X'2222222222222222'")
+        .arg(sessionId)),
+    qint64{128});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT pending_count FROM scan_discovery_active_volume_counts "
+        "WHERE session_id=%1 AND volume_key=X'2323232323232323'")
+        .arg(sessionId)),
+    qint64{128});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT leased_count FROM scan_discovery_active_volume_counts "
+        "WHERE session_id=%1 AND volume_key=X'2323232323232323'")
+        .arg(sessionId)),
+    qint64{128});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT file_lease_count FROM scan_discovery_volume_admission "
+        "WHERE session_id=%1 AND volume_key=X'2222222222222222'")
+        .arg(sessionId)),
+    qint64{128});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT file_lease_count FROM scan_discovery_volume_admission "
+        "WHERE session_id=%1 AND volume_key=X'2323232323232323'")
+        .arg(sessionId)),
+    qint64{1'000'128});
+
+  error.clear();
+  const QVector<dedup::DiscoveryFileCandidate> secondLeased =
+    dedup::DurableScanState::leaseFileCandidates(database, sessionId, 256, &error, 512);
+  QVERIFY2(error.isEmpty(), qPrintable(error));
+  QCOMPARE(secondLeased.size(), 256);
+
+  QHash<QByteArray, int> secondLaneOffsets;
+  QSet<qint64> secondLeasedIds;
+  for (qsizetype index = 0; index < secondLeased.size(); ++index)
+  {
+    const dedup::DiscoveryFileCandidate& candidate = secondLeased.at(index);
+    const QByteArray expectedVolume = index % 2 == 0 ? volumeA : volumeB;
+    const QString expectedPrefix = index % 2 == 0 ? QStringLiteral("lane-a")
+                                                  : QStringLiteral("lane-b");
+    QCOMPARE(candidate.volumeKey, expectedVolume);
+    const int laneOffset = 128 + secondLaneOffsets.value(expectedVolume);
+    QCOMPARE(
+      candidate.relativePath,
+      QStringLiteral("%1-%2.dat").arg(expectedPrefix).arg(laneOffset, 4, 16, QChar('0')));
+    QVERIFY(candidate.id > 0);
+    QVERIFY(!leasedIds.contains(candidate.id));
+    QVERIFY(!secondLeasedIds.contains(candidate.id));
+    secondLeasedIds.insert(candidate.id);
+    secondLaneOffsets[expectedVolume] = secondLaneOffsets.value(expectedVolume) + 1;
+  }
+  QCOMPARE(secondLaneOffsets.value(volumeA), 128);
+  QCOMPARE(secondLaneOffsets.value(volumeB), 128);
+  QCOMPARE(secondLeasedIds.size(), 256);
+
+  const auto exhaustedCounts = dedup::DurableScanState::activeCandidateCounts(
+    database, sessionId, &error);
+  QVERIFY2(exhaustedCounts.has_value(), qPrintable(error));
+  QCOMPARE(exhaustedCounts->pending, qint64{0});
+  QCOMPARE(exhaustedCounts->leased, qint64{512});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT pending_count FROM scan_discovery_active_volume_counts "
+        "WHERE session_id=%1 AND volume_key=X'2222222222222222'")
+        .arg(sessionId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT leased_count FROM scan_discovery_active_volume_counts "
+        "WHERE session_id=%1 AND volume_key=X'2222222222222222'")
+        .arg(sessionId)),
+    qint64{256});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT pending_count FROM scan_discovery_active_volume_counts "
+        "WHERE session_id=%1 AND volume_key=X'2323232323232323'")
+        .arg(sessionId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT leased_count FROM scan_discovery_active_volume_counts "
+        "WHERE session_id=%1 AND volume_key=X'2323232323232323'")
+        .arg(sessionId)),
+    qint64{256});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT file_lease_count FROM scan_discovery_volume_admission "
+        "WHERE session_id=%1 AND volume_key=X'2222222222222222'")
+        .arg(sessionId)),
+    qint64{256});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT file_lease_count FROM scan_discovery_volume_admission "
+        "WHERE session_id=%1 AND volume_key=X'2323232323232323'")
+        .arg(sessionId)),
+    qint64{1'000'256});
+
+  QVector<qint64> allLeasedIds;
+  allLeasedIds.reserve(leasedIds.size() + secondLeasedIds.size());
+  for (const qint64 id : leasedIds)
+  {
+    allLeasedIds.push_back(id);
+  }
+  for (const qint64 id : secondLeasedIds)
+  {
+    allLeasedIds.push_back(id);
+  }
+  QCOMPARE(allLeasedIds.size(), 512);
+  error.clear();
+  QVERIFY2(
+    dedup::DurableScanState::returnLeasedFileJobs(
+      database, sessionId, allLeasedIds, &error),
+    qPrintable(error));
+
+  const auto returnedCounts = dedup::DurableScanState::activeCandidateCounts(
+    database, sessionId, &error);
+  QVERIFY2(returnedCounts.has_value(), qPrintable(error));
+  QCOMPARE(returnedCounts->pending, qint64{512});
+  QCOMPARE(returnedCounts->leased, qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_files WHERE session_id=%1 AND state=0")
+        .arg(sessionId)),
+    qint64{512});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM scan_discovery_files WHERE session_id=%1 AND state=1")
+        .arg(sessionId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT pending_count FROM scan_discovery_active_volume_counts "
+        "WHERE session_id=%1 AND volume_key=X'2222222222222222'")
+        .arg(sessionId)),
+    qint64{256});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT leased_count FROM scan_discovery_active_volume_counts "
+        "WHERE session_id=%1 AND volume_key=X'2222222222222222'")
+        .arg(sessionId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT pending_count FROM scan_discovery_active_volume_counts "
+        "WHERE session_id=%1 AND volume_key=X'2323232323232323'")
+        .arg(sessionId)),
+    qint64{256});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT leased_count FROM scan_discovery_active_volume_counts "
+        "WHERE session_id=%1 AND volume_key=X'2323232323232323'")
+        .arg(sessionId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT file_lease_count FROM scan_discovery_volume_admission "
+        "WHERE session_id=%1 AND volume_key=X'2222222222222222'")
+        .arg(sessionId)),
+    qint64{256});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral(
+        "SELECT file_lease_count FROM scan_discovery_volume_admission "
+        "WHERE session_id=%1 AND volume_key=X'2323232323232323'")
+        .arg(sessionId)),
+    qint64{1'000'256});
+}
+
+void DurableScanStateTests::softLanesShareTheGlobalCandidateCap()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(seedIncludedScope(database, sessionId));
+  QVERIFY(seedVolumeAndDirectory(database, sessionId));
+  QVERIFY(exec(database, QStringLiteral("UPDATE scan_discovery_dirs SET state=2")));
+
+  QVector<qint64> directoryIds;
+  directoryIds.push_back(scalar(database, QStringLiteral("SELECT id FROM scan_discovery_dirs")));
+  for (int ordinal = 1; ordinal < 8; ++ordinal)
+  {
+    const QByteArray volumeKey = bytes(8, static_cast<char>('\x22' + ordinal));
+    const QByteArray volumeSerial = bytes(8, static_cast<char>('\x33' + ordinal));
+    QSqlQuery volume(database);
+    volume.prepare(QStringLiteral(
+      "INSERT INTO scan_discovery_volumes("
+      "session_id,volume_key,volume_serial,journal_supported,baseline_usn,cursor_usn,state) "
+      "VALUES(?,?,?,0,0,0,0)"));
+    volume.addBindValue(sessionId);
+    volume.addBindValue(volumeKey);
+    volume.addBindValue(volumeSerial);
+    QVERIFY2(volume.exec(), qPrintable(volume.lastError().text()));
+    QSqlQuery directory(database);
+    directory.prepare(QStringLiteral(
+      "INSERT INTO scan_discovery_dirs("
+      "session_id,scope_ordinal,generation,relative_path,relative_path_key,volume_key,"
+      "directory_file_id,state) VALUES(?,?,1,'',?,?,?,2)"));
+    directory.addBindValue(sessionId);
+    directory.addBindValue(ordinal);
+    directory.addBindValue(QByteArray::number(ordinal + 1));
+    directory.addBindValue(volumeKey);
+    directory.addBindValue(bytes(16, static_cast<char>('\x50' + ordinal)));
+    QVERIFY2(directory.exec(), qPrintable(directory.lastError().text()));
+    directoryIds.push_back(directory.lastInsertId().toLongLong());
+  }
+
+  for (int ordinal = 0; ordinal < 8; ++ordinal)
+  {
+    QSqlQuery spool(database);
+    const QString sql = QStringLiteral(
+      "WITH digit(value) AS ("
+      "VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9)),"
+      "numbers(value) AS (SELECT a.value+10*b.value+100*c.value+1000*d.value "
+      "FROM digit a CROSS JOIN digit b CROSS JOIN digit c CROSS JOIN digit d) "
+      "INSERT INTO scan_discovery_file_spool("
+      "session_id,directory_id,entry_kind,entry_key,relative_path,volume_serial,file_id,"
+      "parent_volume_serial,parent_file_id,media_type,created_ms,updated_ms) "
+      "SELECT ?,?,1,CAST(printf('v%d-%04d',?,value) AS BLOB),"
+      "printf('v%d-%04d.mov',?,value),?,zeroblob(16),?,zeroblob(16),"
+      "2,100,100 FROM numbers");
+    QVERIFY2(spool.prepare(sql), qPrintable(spool.lastError().text()));
+    spool.addBindValue(sessionId);
+    spool.addBindValue(directoryIds.at(ordinal));
+    spool.addBindValue(ordinal);
+    spool.addBindValue(ordinal);
+    spool.addBindValue(bytes(8, static_cast<char>('\x33' + ordinal)));
+    spool.addBindValue(bytes(8, static_cast<char>('\x33' + ordinal)));
+    QVERIFY2(spool.exec(), qPrintable(spool.lastError().text()));
+  }
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "UPDATE scan_discovery_dirs SET pending_file_jobs=10000 "
+      "WHERE session_id=%1 AND state=2")
+      .arg(sessionId)));
+  QCOMPARE(
+    scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_file_spool")),
+    qint64{80'000});
+
+  QString error;
+  const auto leased =
+    dedup::DurableScanState::leaseFileCandidates(database, sessionId, 1, &error);
+  QVERIFY2(error.isEmpty(), qPrintable(error));
+  QCOMPARE(leased.size(), 1);
+  QSqlQuery counts(database);
+  QVERIFY(counts.exec(QStringLiteral(
+    "SELECT directory.volume_key,COUNT(*) FROM scan_discovery_files AS file "
+    "JOIN scan_discovery_dirs AS directory ON directory.id=file.directory_id "
+    "WHERE file.state IN(0,1) GROUP BY directory.volume_key ORDER BY directory.volume_key")));
+  int volumeCount = 0;
+  while (counts.next())
+  {
+    QCOMPARE(
+      counts.value(1).toLongLong(),
+      dedup::kDiscoverySpoolPromotionBatchSize / qint64{8});
+    ++volumeCount;
+  }
+  QCOMPARE(volumeCount, 8);
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT COUNT(*) FROM scan_discovery_files WHERE state IN(0,1)")),
+    dedup::kDiscoverySpoolPromotionBatchSize);
+}
+
+void DurableScanStateTests::supersededSessionGcRangeDeletePreservesBoundariesAndActiveRows()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  QVERIFY(exec(database, QStringLiteral("PRAGMA journal_mode=WAL")));
+  QVERIFY(exec(database, QStringLiteral("PRAGMA wal_autocheckpoint=0")));
+
+  const qint64 superseded = seedSession(database, bytes(32, '\x21'));
+  const qint64 current = seedSession(database, bytes(32, '\x22'));
+  QVERIFY(superseded > 0 && current > superseded);
+  QVERIFY(seedIncludedScope(database, superseded));
+  QVERIFY(seedIncludedScope(database, current));
+  QVERIFY(seedVolumeAndDirectory(database, superseded));
+  QVERIFY(seedVolumeAndDirectory(database, current));
+  const qint64 dirSuperseded = scalar(
+    database,
+    QStringLiteral("SELECT id FROM scan_discovery_dirs WHERE session_id=%1 LIMIT 1").arg(superseded));
+  const qint64 dirCurrent = scalar(
+    database,
+    QStringLiteral("SELECT id FROM scan_discovery_dirs WHERE session_id=%1 LIMIT 1").arg(current));
+
+  const auto insertCompact = [&](const QString& table, const qint64 sessionId, const qint64 dirId,
+                                 const int state, const QString& prefix, const int count) {
+    const bool spool = table == QStringLiteral("scan_discovery_file_spool");
+    QSqlQuery q(database);
+    QVERIFY2(
+      q.prepare(
+        spool
+          ? QStringLiteral(
+              "INSERT INTO scan_discovery_file_spool("
+              "session_id,directory_id,entry_kind,entry_key,leaf_name,"
+              "volume_serial,file_id,parent_volume_serial,parent_file_id,created_ms,updated_ms) "
+              "VALUES(?,?,0,?,?,zeroblob(8),zeroblob(16),zeroblob(8),zeroblob(16),100,100)")
+          : QStringLiteral(
+              "INSERT INTO %1(session_id,directory_id,relative_path,path_key,leaf_name,leaf_key,"
+              "volume_serial,file_id,parent_volume_serial,parent_file_id,created_ms,updated_ms%2) "
+              "VALUES(?,?,NULL,NULL,?,?,zeroblob(8),zeroblob(16),zeroblob(8),zeroblob(16),100,100%3)")
+              .arg(table, state >= 0 ? QStringLiteral(",state,error") : QString{},
+                   state >= 0 ? QStringLiteral(",%1,''").arg(state) : QString{})),
+      qPrintable(q.lastError().text()));
+    for (int i = 0; i < count; ++i)
+    {
+      const QString leaf = QStringLiteral("%1-%2.jpg").arg(prefix).arg(i);
+      QByteArray leafKey("LK\1", 3);
+      leafKey.append(reinterpret_cast<const char*>(leaf.utf16()), leaf.size() * 2);
+      q.bindValue(0, sessionId);
+      q.bindValue(1, dirId);
+      q.bindValue(2, spool ? QVariant(leafKey) : QVariant(leaf));
+      q.bindValue(3, spool ? QVariant(leaf) : QVariant(leafKey));
+      QVERIFY2(q.exec(), qPrintable(q.lastError().text()));
+      q.finish();
+    }
+  };
+
+  // Seed 40 spool rows, plus mixed uniform (10x state=2, 5x state=3) and non-compact rows.
+  insertCompact(QStringLiteral("scan_discovery_file_spool"), superseded, dirSuperseded, -1,
+                QStringLiteral("sp"), 40);
+  insertCompact(QStringLiteral("scan_discovery_file_spool"), current, dirCurrent, -1,
+                QStringLiteral("cursp"), 7);
+  insertCompact(QStringLiteral("scan_discovery_files"), superseded, dirSuperseded, 2,
+                QStringLiteral("f2"), 10);
+  insertCompact(QStringLiteral("scan_discovery_files"), superseded, dirSuperseded, 3,
+                QStringLiteral("f3"), 5);
+  insertCompact(QStringLiteral("scan_discovery_files"), current, dirCurrent, 2,
+                QStringLiteral("curf"), 6);
+
+  QString error;
+  dedup::SupersededSessionGcContinuation continuation;
+  bool moreRemaining = true;
+  int steps = 0;
+  while (moreRemaining && steps++ < 32)
+  {
+    // Page size 13 exercises straddling across FileSpool and state 2->3 DiscoveryFiles boundaries.
+    const auto gc = dedup::DurableScanState::retireSupersededSessions(
+      database, current, 13, &error, 0, &continuation);
+    QVERIFY2(gc.has_value(), qPrintable(error));
+    moreRemaining = gc->moreRemaining;
+  }
+  QVERIFY(!moreRemaining);
+  QCOMPARE(scalar(database, QStringLiteral(
+    "SELECT COUNT(*) FROM scan_discovery_file_spool WHERE session_id=%1").arg(superseded)), qint64{0});
+  QCOMPARE(scalar(database, QStringLiteral(
+    "SELECT COUNT(*) FROM scan_discovery_files WHERE session_id=%1").arg(superseded)), qint64{0});
+  QCOMPARE(scalar(database, QStringLiteral(
+    "SELECT COUNT(*) FROM scan_discovery_file_spool WHERE session_id=%1").arg(current)), qint64{7});
+  QCOMPARE(scalar(database, QStringLiteral(
+    "SELECT COUNT(*) FROM scan_discovery_files WHERE session_id=%1").arg(current)), qint64{6});
+}
+
+void DurableScanStateTests::rollingStoragePressureReliefReclaimsMultipleFreelistPages()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  QVERIFY(exec(database, QStringLiteral("PRAGMA journal_mode=WAL")));
+  const qint64 current = seedSession(database, bytes(32, '\x33'));
+  QVERIFY(current > 0);
+
+  QVERIFY(exec(database, QStringLiteral("CREATE TABLE relief_blob(id INTEGER PRIMARY KEY, payload BLOB)")));
+  QVERIFY(database.transaction());
+  QSqlQuery insert(database);
+  QVERIFY(insert.prepare(QStringLiteral("INSERT INTO relief_blob(payload) VALUES(?)")));
+  const QByteArray payload(4096, 'r');
+  for (int i = 0; i < 120; ++i)
+  {
+    insert.bindValue(0, payload);
+    QVERIFY(insert.exec());
+    insert.finish();
+  }
+  QVERIFY(database.commit());
+  QVERIFY(exec(database, QStringLiteral("DROP TABLE relief_blob")));
+  const qint64 freelistBefore = scalar(database, QStringLiteral("PRAGMA freelist_count"));
+  QVERIFY(freelistBefore > 16);
+
+  const dedup::RollingStoragePressureReliefResult relief =
+    dedup::DurableScanState::relieveRollingSlotStoragePressure(
+      database, database.databaseName(), current, 16);
+  QVERIFY2(relief.ready(), qPrintable(relief.errorMessage));
+  QVERIFY(relief.incrementalVacuumAttempted);
+  QVERIFY(relief.incrementalVacuumPagesReclaimed > 16);
+  QVERIFY(relief.incrementalVacuumPagesReclaimed <= relief.incrementalVacuumPagesRequested);
+}
+
+void DurableScanStateTests::successfulFilePruneSupportsExpandedPageAndPreservesDefaults()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  QVERIFY(exec(database, QStringLiteral("PRAGMA journal_mode=WAL")));
+  const qint64 sessionId = seedSession(database, bytes(32, '\x44'));
+  QVERIFY(sessionId > 0);
+  QVERIFY(seedIncludedScope(database, sessionId));
+  QVERIFY(seedVolumeAndDirectory(database, sessionId));
+  QVERIFY(exec(database, QStringLiteral(
+    "UPDATE scan_discovery_sessions SET candidate_count_valid=1, unique_checked_count_valid=1 WHERE id=%1")
+    .arg(sessionId)));
+  const qint64 dirId = scalar(
+    database,
+    QStringLiteral("SELECT id FROM scan_discovery_dirs WHERE session_id=%1 LIMIT 1").arg(sessionId));
+  QVERIFY(exec(database, QStringLiteral(
+    "UPDATE scan_discovery_dirs SET state=3, error='', pending_file_jobs=0 WHERE id=%1").arg(dirId)));
+
+  QSqlQuery insFile(database);
+  QVERIFY(insFile.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_files(session_id,directory_id,relative_path,path_key,leaf_name,leaf_key,"
+    "volume_serial,file_id,parent_volume_serial,parent_file_id,created_ms,updated_ms,state,error) "
+    "VALUES(?,?,NULL,NULL,?,?,zeroblob(8),zeroblob(16),zeroblob(8),zeroblob(16),100,100,2,'')")));
+  QVector<QByteArray> memberKeys;
+  memberKeys.reserve(200);
+  for (int i = 0; i < 200; ++i)
+  {
+    const QString leaf = QStringLiteral("prune-%1.jpg").arg(i);
+    const QString fullPath = QStringLiteral("C:/scope/") + leaf;
+    const QByteArray fullKey = dedup::binaryPathKeyForDatabase(QStringView(fullPath)).value();
+    QByteArray leafKey("LK\1", 3);
+    leafKey.append(reinterpret_cast<const char*>(leaf.utf16()), leaf.size() * 2);
+    insFile.bindValue(0, sessionId);
+    insFile.bindValue(1, dirId);
+    insFile.bindValue(2, leaf);
+    insFile.bindValue(3, leafKey);
+    QVERIFY2(insFile.exec(), qPrintable(insFile.lastError().text()));
+    insFile.finish();
+    memberKeys.push_back(fullKey);
+  }
+  QString membershipError;
+  QVERIFY2(
+    dedup::DurableScanState::upsertCandidateMembershipKeys(
+      database, sessionId, 1, memberKeys, nullptr, &membershipError, 1, false),
+    qPrintable(membershipError));
+
+  // Default signature must retain 128-file page cap for compatibility.
+  QString error;
+  dedup::SuccessfulFilePruneCursor defaultCursor;
+  const auto defaultPage = dedup::DurableScanState::pruneSuccessfulFileWorkPage(
+    database, sessionId, 1, 0, defaultCursor, &error);
+  QVERIFY2(defaultPage.has_value(), qPrintable(error));
+  QCOMPARE(defaultPage->filesExamined, qint64{128});
+  QCOMPARE(defaultPage->rowsRemoved, qint64{128});
+
+  // Explicit expanded parameters drain the remaining 72 rows from a fresh cursor in one call.
+  dedup::SuccessfulFilePruneCursor expandedCursor;
+  const auto expandedPage = dedup::DurableScanState::pruneSuccessfulFileWorkPage(
+    database, sessionId, 1, 0, expandedCursor, &error, 64, 512);
+  QVERIFY2(expandedPage.has_value(), qPrintable(error));
+  QCOMPARE(expandedPage->rowsRemoved, qint64{72});
+  QCOMPARE(scalar(database, QStringLiteral(
+    "SELECT COUNT(*) FROM scan_discovery_files WHERE session_id=%1").arg(sessionId)), qint64{0});
+}
+
+void DurableScanStateTests::boundedSpoolCountersTrackInsertPromoteDeleteAndDirectoryCascade()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(sessionId > 0);
+  QVERIFY(seedIncludedScope(database, sessionId));
+  QVERIFY(seedVolumeAndDirectory(database, sessionId));
+
+  const qint64 dir1 = scalar(
+    database,
+    QStringLiteral("SELECT id FROM scan_discovery_dirs WHERE session_id=%1 ORDER BY id LIMIT 1")
+      .arg(sessionId));
+  QVERIFY(dir1 > 0);
+  QVERIFY(exec(
+    database,
+    QStringLiteral("UPDATE scan_discovery_dirs SET state=2,pending_file_jobs=2 WHERE id=%1")
+      .arg(dir1)));
+
+  const auto insertSpool = [&](const qint64 dirId, const int startIndex, const int count) {
+    QSqlQuery insert(database);
+    QVERIFY2(
+      insert.prepare(QStringLiteral(
+        "INSERT INTO scan_discovery_file_spool("
+        "session_id,directory_id,entry_kind,entry_key,relative_path,volume_serial,file_id,"
+        "parent_volume_serial,parent_file_id,media_type,created_ms,updated_ms) "
+        "VALUES(?,?,1,?,?,?,?,?,?,1,100,100)")),
+      qPrintable(insert.lastError().text()));
+    for (int i = 0; i < count; ++i)
+    {
+      const int idx = startIndex + i;
+      insert.bindValue(0, sessionId);
+      insert.bindValue(1, dirId);
+      insert.bindValue(2, QByteArrayLiteral("spool-key-") + QByteArray::number(idx));
+      insert.bindValue(3, QStringLiteral("spool-%1.jpg").arg(idx));
+      insert.bindValue(4, bytes(8, '\x33'));
+      insert.bindValue(5, bytes(16, static_cast<char>(0x40 + (idx % 32))));
+      insert.bindValue(6, bytes(8, '\x33'));
+      insert.bindValue(7, bytes(16, '\x55'));
+      QVERIFY2(insert.exec(), qPrintable(insert.lastError().text()));
+      insert.finish();
+    }
+  };
+
+  // Pre-insert 2 rows before initializing spool counters to test lazy seeding.
+  insertSpool(dir1, 0, 2);
+  QString error;
+  auto count = dedup::DurableScanState::spooledCandidateCount(database, sessionId, &error);
+  QVERIFY2(count.has_value(), qPrintable(error));
+  QCOMPARE(*count, qint64{2});
+
+  // Promoting via leaseFileCandidates deletes from spool and triggers decrement to 0.
+  const auto leased = dedup::DurableScanState::leaseFileCandidates(database, sessionId, 1, &error);
+  QVERIFY2(error.isEmpty(), qPrintable(error));
+  QCOMPARE(leased.size(), 1);
+  QCOMPARE(
+    scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_file_spool WHERE session_id=%1").arg(sessionId)),
+    qint64{0});
+  count = dedup::DurableScanState::spooledCandidateCount(database, sessionId, &error);
+  QVERIFY2(count.has_value(), qPrintable(error));
+  QCOMPARE(*count, qint64{0});
+
+  // Insert child directory and 3 spool rows -> trigger increments counter to 3.
+  QSqlQuery addDir(database);
+  QVERIFY2(
+    addDir.prepare(QStringLiteral(
+      "INSERT INTO scan_discovery_dirs("
+      "session_id,scope_ordinal,generation,relative_path,relative_path_key,"
+      "volume_key,directory_file_id,parent_directory_id,state) "
+      "VALUES(?,0,1,'child',?,?,?, ?,0)")),
+    qPrintable(addDir.lastError().text()));
+  addDir.bindValue(0, sessionId);
+  addDir.bindValue(1, QByteArrayLiteral("child-key"));
+  addDir.bindValue(2, bytes(8, '\x22'));
+  addDir.bindValue(3, bytes(16, '\x56'));
+  addDir.bindValue(4, dir1);
+  QVERIFY2(addDir.exec(), qPrintable(addDir.lastError().text()));
+  const qint64 dir2 = addDir.lastInsertId().toLongLong();
+  addDir.finish();
+  insertSpool(dir2, 10, 3);
+  count = dedup::DurableScanState::spooledCandidateCount(database, sessionId, &error);
+  QVERIFY2(count.has_value(), qPrintable(error));
+  QCOMPARE(*count, qint64{3});
+
+  // Cascade-deleting child directory subtracts via BEFORE DELETE trigger without underflow.
+  QVERIFY(exec(database, QStringLiteral("DELETE FROM scan_discovery_dirs WHERE id=%1").arg(dir2)));
+  count = dedup::DurableScanState::spooledCandidateCount(database, sessionId, &error);
+  QVERIFY2(count.has_value(), qPrintable(error));
+  QCOMPARE(*count, qint64{0});
+
+  // Deferred volume exclusions apply to spooledCandidateCount().
+  insertSpool(dir1, 20, 2);
+  count = dedup::DurableScanState::spooledCandidateCount(database, sessionId, &error);
+  QVERIFY2(count.has_value(), qPrintable(error));
+  QCOMPARE(*count, qint64{2});
+
+  QSqlQuery defer(database);
+  QVERIFY2(
+    defer.prepare(QStringLiteral(
+      "INSERT INTO scan_discovery_volume_deferrals("
+      "session_id,volume_key,reason,is_deferred,deferred_ms,updated_ms) "
+      "VALUES(?,?,'slow volume',1,100,100)")),
+    qPrintable(defer.lastError().text()));
+  defer.bindValue(0, sessionId);
+  defer.bindValue(1, bytes(8, '\x22'));
+  QVERIFY2(defer.exec(), qPrintable(defer.lastError().text()));
+  defer.finish();
+
+  count = dedup::DurableScanState::spooledCandidateCount(database, sessionId, &error);
+  QVERIFY2(count.has_value(), qPrintable(error));
+  QCOMPARE(*count, qint64{0});
+
+  QVERIFY(exec(
+    database,
+    QStringLiteral("UPDATE scan_discovery_volume_deferrals SET is_deferred=0 WHERE session_id=%1")
+      .arg(sessionId)));
+  count = dedup::DurableScanState::spooledCandidateCount(database, sessionId, &error);
+  QVERIFY2(count.has_value(), qPrintable(error));
+  QCOMPARE(*count, qint64{2});
+}
+
+void DurableScanStateTests::prefetchDirectoryLeaseEnforcesSpoolWatermarksAndPerVolumeSoftCap()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(sessionId > 0);
+
+  const QByteArray vol1 = bytes(8, '\x21');
+  const QByteArray vol2 = bytes(8, '\x22');
+  const QByteArray vol3Deferred = bytes(8, '\x23');
+  const QByteArray* volumes[] = {&vol1, &vol2, &vol3Deferred};
+  for (int i = 0; i < 3; ++i)
+  {
+    QSqlQuery scope(database);
+    QVERIFY2(
+      scope.prepare(QStringLiteral(
+        "INSERT INTO scan_discovery_scopes("
+        "session_id,scope_kind,ordinal,locator,path_key,root_volume_serial,"
+        "root_file_id,volume_key,enabled) VALUES(?,0,?,?,?,?,?,?,1)")),
+      qPrintable(scope.lastError().text()));
+    scope.bindValue(0, sessionId);
+    scope.bindValue(1, i);
+    scope.bindValue(2, QStringLiteral("C:/vol-%1").arg(i));
+    scope.bindValue(3, QByteArrayLiteral("scope-key-") + QByteArray::number(i));
+    scope.bindValue(4, bytes(8, static_cast<char>(0x30 + i)));
+    scope.bindValue(5, bytes(16, static_cast<char>(0x50 + i)));
+    scope.bindValue(6, *volumes[i]);
+    QVERIFY2(scope.exec(), qPrintable(scope.lastError().text()));
+
+    QSqlQuery vol(database);
+    QVERIFY2(
+      vol.prepare(QStringLiteral(
+        "INSERT INTO scan_discovery_volumes("
+        "session_id,volume_key,volume_serial,journal_supported,journal_id,"
+        "baseline_usn,cursor_usn,fence_usn,state) VALUES(?,?,?,1,?,10,10,0,0)")),
+      qPrintable(vol.lastError().text()));
+    vol.bindValue(0, sessionId);
+    vol.bindValue(1, *volumes[i]);
+    vol.bindValue(2, bytes(8, static_cast<char>(0x30 + i)));
+    vol.bindValue(3, bytes(8, static_cast<char>(0x40 + i)));
+    QVERIFY2(vol.exec(), qPrintable(vol.lastError().text()));
+  }
+  QSqlQuery defer(database);
+  QVERIFY2(
+    defer.prepare(QStringLiteral(
+      "INSERT INTO scan_discovery_volume_deferrals("
+      "session_id,volume_key,reason,is_deferred,deferred_ms,updated_ms) "
+      "VALUES(?,?,'slow',1,100,100)")),
+    qPrintable(defer.lastError().text()));
+  defer.bindValue(0, sessionId);
+  defer.bindValue(1, vol3Deferred);
+  QVERIFY2(defer.exec(), qPrintable(defer.lastError().text()));
+
+  const auto insertDir = [&](const int scopeOrdinal, const QByteArray& volKey, const QString& path,
+                             const int tokenByte) -> qint64 {
+    QSqlQuery dir(database);
+    dir.prepare(QStringLiteral(
+      "INSERT INTO scan_discovery_dirs("
+      "session_id,scope_ordinal,generation,relative_path,relative_path_key,"
+      "volume_key,directory_file_id,state) VALUES(?,?,1,?,?,?,?,0)"));
+    dir.bindValue(0, sessionId);
+    dir.bindValue(1, scopeOrdinal);
+    dir.bindValue(2, path);
+    dir.bindValue(3, path.toUtf8());
+    dir.bindValue(4, volKey);
+    dir.bindValue(5, bytes(16, static_cast<char>(tokenByte)));
+    if (!dir.exec())
+      return 0;
+    return dir.lastInsertId().toLongLong();
+  };
+
+  const qint64 d1a = insertDir(0, vol1, QStringLiteral("d1a"), 0x61);
+  const qint64 d1b = insertDir(0, vol1, QStringLiteral("d1b"), 0x62);
+  const qint64 d1c = insertDir(0, vol1, QStringLiteral("d1c"), 0x63);
+  const qint64 d2a = insertDir(1, vol2, QStringLiteral("d2a"), 0x64);
+  const qint64 d3a = insertDir(2, vol3Deferred, QStringLiteral("d3a"), 0x65);
+  QVERIFY(d1a > 0 && d1b > 0 && d1c > 0 && d2a > 0 && d3a > 0);
+
+  const auto insertSpoolRows = [&](const qint64 dirId, const int prefix, const int count) {
+    QSqlQuery ins(database);
+    QVERIFY2(
+      ins.prepare(QStringLiteral(
+        "INSERT INTO scan_discovery_file_spool("
+        "session_id,directory_id,entry_kind,entry_key,relative_path,volume_serial,file_id,"
+        "parent_volume_serial,parent_file_id,media_type,created_ms,updated_ms) "
+        "VALUES(?,?,1,?,?,?,?,?,?,1,100,100)")),
+      qPrintable(ins.lastError().text()));
+    for (int i = 0; i < count; ++i)
+    {
+      const QByteArray key =
+        QByteArrayLiteral("p-") + QByteArray::number(prefix) + '-' + QByteArray::number(i);
+      ins.bindValue(0, sessionId);
+      ins.bindValue(1, dirId);
+      ins.bindValue(2, key);
+      ins.bindValue(3, QStringLiteral("f-%1-%2.jpg").arg(prefix).arg(i));
+      ins.bindValue(4, bytes(8, '\x31'));
+      ins.bindValue(5, bytes(16, static_cast<char>(0x70 + (i % 16))));
+      ins.bindValue(6, bytes(8, '\x31'));
+      ins.bindValue(7, bytes(16, '\x55'));
+      QVERIFY2(ins.exec(), qPrintable(ins.lastError().text()));
+      ins.finish();
+    }
+  };
+
+  // Seed 4 spool rows on V1 (hits volumeSoft=4) and 10 rows on deferred V3 (must not block).
+  insertSpoolRows(d1a, 1, 4);
+  insertSpoolRows(d3a, 3, 10);
+
+  QString error;
+  bool capacityReached = false;
+  auto lease = dedup::DurableScanState::leaseNextDirectory(
+    database, sessionId, bytes(16, '\xa1'), &error, &capacityReached, true, 8, 4);
+  QVERIFY2(lease.has_value(), qPrintable(error));
+  QVERIFY(!capacityReached);
+  QCOMPARE(lease->volumeKey, vol2);
+
+  // V2 has no remaining pending dirs; V1 is above soft cap 4 but global non-deferred spool 4 < 8.
+  lease = dedup::DurableScanState::leaseNextDirectory(
+    database, sessionId, bytes(16, '\xa2'), &error, &capacityReached, true, 8, 4);
+  QVERIFY2(lease.has_value(), qPrintable(error));
+  QVERIFY(!capacityReached);
+  QCOMPARE(lease->volumeKey, vol1);
+
+  // Push V1 non-deferred spool to 8 == maxSpool (8): high watermark blocks prefetch.
+  insertSpoolRows(d1a, 2, 4);
+  lease = dedup::DurableScanState::leaseNextDirectory(
+    database, sessionId, bytes(16, '\xa3'), &error, &capacityReached, true, 8, 4);
+  QVERIFY(!lease.has_value());
+  QVERIFY2(error.isEmpty(), qPrintable(error));
+  QVERIFY(capacityReached);
+
+  // Hysteresis: removing 2 rows leaves 6 >= low watermark (5), still paused.
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "DELETE FROM scan_discovery_file_spool "
+      "WHERE (session_id,directory_id,entry_kind,entry_key) IN ("
+      "SELECT session_id,directory_id,entry_kind,entry_key FROM scan_discovery_file_spool "
+      "WHERE session_id=%1 AND directory_id=%2 LIMIT 2)")
+      .arg(sessionId).arg(d1a)));
+  lease = dedup::DurableScanState::leaseNextDirectory(
+    database, sessionId, bytes(16, '\xa4'), &error, &capacityReached, true, 5, 4);
+  QVERIFY(!lease.has_value());
+  QVERIFY2(error.isEmpty(), qPrintable(error));
+  QVERIFY(capacityReached);
+
+  // Dropping below low watermark (4 < 5) resumes leasing V1.
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "DELETE FROM scan_discovery_file_spool "
+      "WHERE (session_id,directory_id,entry_kind,entry_key) IN ("
+      "SELECT session_id,directory_id,entry_kind,entry_key FROM scan_discovery_file_spool "
+      "WHERE session_id=%1 AND directory_id=%2 LIMIT 2)")
+      .arg(sessionId).arg(d1a)));
+  lease = dedup::DurableScanState::leaseNextDirectory(
+    database, sessionId, bytes(16, '\xa5'), &error, &capacityReached, true, 5, 4);
+  QVERIFY2(lease.has_value(), qPrintable(error));
+  QVERIFY(!capacityReached);
+  QCOMPARE(lease->volumeKey, vol1);
+
+  // Release directory leases and retire session -> GC must drain spool counters and state cleanly.
+  QVERIFY(exec(
+    database,
+    QStringLiteral("UPDATE scan_discovery_dirs SET state=3,lease_token=NULL WHERE session_id=%1")
+      .arg(sessionId)));
+  QVERIFY(exec(
+    database,
+    QStringLiteral("UPDATE scan_discovery_sessions SET state=4 WHERE id=%1").arg(sessionId)));
+  const auto current =
+    dedup::DurableScanState::createBaselineSession(database, supersededGcSeed(2), &error);
+  QVERIFY2(current.has_value(), qPrintable(error));
+
+  bool moreRemaining = true;
+  int iterations = 0;
+  while (moreRemaining && iterations++ < 64)
+  {
+    const auto gc = dedup::DurableScanState::retireSupersededSessions(
+      database, current->id, 1024, &error);
+    QVERIFY2(gc.has_value(), qPrintable(error));
+    moreRemaining = gc->moreRemaining;
+  }
+  QVERIFY(!moreRemaining);
+  QCOMPARE(
+    scalar(database, QStringLiteral(
+      "SELECT COUNT(*) FROM scan_discovery_spool_volume_counts WHERE session_id=%1").arg(sessionId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(database, QStringLiteral(
+      "SELECT COUNT(*) FROM scan_discovery_spool_volume_count_state WHERE session_id=%1").arg(sessionId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(database, QStringLiteral(
+      "SELECT COUNT(*) FROM scan_discovery_file_spool WHERE session_id=%1").arg(sessionId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(database, QStringLiteral(
+      "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1").arg(sessionId)),
+    qint64{0});
+}
+
+void DurableScanStateTests::compactCandidateMembershipNormalizesPrefixesAndSupportsScopeRestartAndGc()
+{
+  // Part 1: Verify Drive, Drive-root, UNC, bare UNC root, and raw fallback normalization.
+  const auto key = [](const QString& path) {
+    return dedup::binaryPathKeyForDatabase(QStringView(path)).value();
+  };
+  {
+    TemporaryDatabase fixture;
+    QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+    QSqlDatabase& database = fixture.database();
+    const qint64 sessionId = seedSession(database);
+    QVERIFY(sessionId > 0);
+
+    const QVector<QByteArray> keys{
+      key(QStringLiteral("C:/Scope/Album/a.jpg")),
+      key(QStringLiteral("C:/Scope/Album/b.jpg")),
+      key(QStringLiteral("C:/Scope/Album/c.jpg")),
+      key(QStringLiteral("C:/root1.jpg")),
+      key(QStringLiteral("C:/root2.jpg")),
+      key(QStringLiteral("//nas01/photos/sub/1.jpg")),
+      key(QStringLiteral("//nas01/photos/sub/2.jpg")),
+      key(QStringLiteral("//nas01/photos/root.jpg")),
+      key(QStringLiteral("//nas01/photos")),
+      QByteArray::fromHex("deadbeef"),
+    };
+    const auto bareUncParts =
+      dedup::DurableScanState::compactMembershipKeyParts(key(QStringLiteral("//nas01/photos")));
+    QVERIFY(bareUncParts.dirKey.isEmpty() && !bareUncParts.dirKey.isNull());
+    QCOMPARE(bareUncParts.leafHash.size(), 16);
+    const auto rawParts =
+      dedup::DurableScanState::compactMembershipKeyParts(QByteArray::fromHex("deadbeef"));
+    QVERIFY(rawParts.dirKey.isEmpty() && !rawParts.dirKey.isNull());
+    QCOMPARE(rawParts.leafHash.size(), 16);
+    QVERIFY(bareUncParts.leafHash != rawParts.leafHash);
+
+    QString error;
+    qint64 changed = 0;
+    QVERIFY2(
+      dedup::DurableScanState::upsertCandidateMembershipKeys(
+        database, sessionId, 1, keys, &changed, &error),
+      qPrintable(error));
+    QCOMPARE(changed, qint64{keys.size()});
+    QCOMPARE(
+      scalar(
+        database,
+        QStringLiteral("SELECT COUNT(*) FROM scan_discovery_candidate_membership WHERE session_id=%1")
+          .arg(sessionId)),
+      qint64{keys.size()});
+    // Expect 5 distinct prefix rows:
+    // "WL1:1:C:/Scope/Album", "WL1:1:C:/", "WL1:2://nas01/photos/sub",
+    // "WL1:2://nas01/photos", and "" (fallback raw keys).
+    QCOMPARE(
+      scalar(
+        database,
+        QStringLiteral("SELECT COUNT(*) FROM scan_discovery_membership_prefixes WHERE session_id=%1")
+          .arg(sessionId)),
+      qint64{5});
+    QCOMPARE(
+      dedup::DurableScanState::lookupCandidateMembershipPlanGeneration(
+        database, sessionId, keys.first(), &error)
+        .value_or(-1),
+      1);
+    QCOMPARE(
+      dedup::DurableScanState::lookupCandidateMembershipPlanGeneration(
+        database, sessionId, key(QStringLiteral("C:/Scope/Album/missing.jpg")), &error)
+        .value_or(-1),
+      0);
+  }
+
+  // Part 2: Verify scope restart removes target subtree + unreferenced prefixes while
+  // preserving sibling prefix ("C:/Scope2"), and multi-page GC drains both tables.
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  QSqlDatabase& database = fixture.database();
+  QString error;
+  const auto seeded = seedIncompleteTraversalRestartTarget(database, &error);
+  QVERIFY2(seeded.has_value(), qPrintable(error));
+  const IncompleteTraversalRestartSeed target = *seeded;
+
+  // Replace synthetic target scope key with a real binary WL1 key so
+  // compactMembershipScopeRange resolves exact boundaries, and add sibling C:/Scope2.
+  const QByteArray scope1Key = key(QStringLiteral("C:/Scope"));
+  const QByteArray scope2Key = key(QStringLiteral("C:/Scope2"));
+  QSqlQuery updateScope(database);
+  updateScope.prepare(QStringLiteral(
+    "UPDATE scan_discovery_scopes SET locator='C:/Scope', path_key=? "
+    "WHERE session_id=? AND scope_kind=0 AND ordinal=0"));
+  updateScope.addBindValue(scope1Key);
+  updateScope.addBindValue(target.sessionId);
+  QVERIFY2(updateScope.exec(), qPrintable(updateScope.lastError().text()));
+  QSqlQuery updateIssue(database);
+  updateIssue.prepare(QStringLiteral(
+    "UPDATE scan_directory_issues SET scope_path_key=?, scope_locator='C:/Scope' WHERE id=?"));
+  updateIssue.addBindValue(scope1Key);
+  updateIssue.addBindValue(target.issueId);
+  QVERIFY2(updateIssue.exec(), qPrintable(updateIssue.lastError().text()));
+
+  const QByteArray siblingVolumeKey = bytes(8, '\x29');
+  QSqlQuery addSiblingVolume(database);
+  addSiblingVolume.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_volumes("
+    "session_id,volume_key,volume_serial,journal_supported,journal_id,baseline_usn,"
+    "cursor_usn,fence_usn,state) VALUES(?,?,?,1,?,10,10,10,3)"));
+  addSiblingVolume.addBindValue(target.sessionId);
+  addSiblingVolume.addBindValue(siblingVolumeKey);
+  addSiblingVolume.addBindValue(siblingVolumeKey);
+  addSiblingVolume.addBindValue(bytes(8, '\x49'));
+  QVERIFY2(addSiblingVolume.exec(), qPrintable(addSiblingVolume.lastError().text()));
+
+  QSqlQuery addSibling(database);
+  addSibling.prepare(QStringLiteral(
+    "INSERT INTO scan_discovery_scopes("
+    "session_id,scope_kind,ordinal,locator,path_key,root_volume_serial,root_file_id,"
+    "volume_key,enabled) VALUES(?,0,1,'C:/Scope2',?,?,?,?,1)"));
+  addSibling.addBindValue(target.sessionId);
+  addSibling.addBindValue(scope2Key);
+  addSibling.addBindValue(siblingVolumeKey);
+  addSibling.addBindValue(bytes(16, '\x67'));
+  addSibling.addBindValue(siblingVolumeKey);
+  QVERIFY2(addSibling.exec(), qPrintable(addSibling.lastError().text()));
+
+  const QVector<QByteArray> scopeMembers{
+    key(QStringLiteral("C:/Scope/a.jpg")),
+    key(QStringLiteral("C:/Scope/nested/b.jpg")),
+    key(QStringLiteral("C:/Scope2/keep.jpg")),
+  };
+  QVERIFY2(
+    dedup::DurableScanState::upsertCandidateMembershipKeys(
+      database, target.sessionId, 1, scopeMembers, nullptr, &error),
+    qPrintable(error));
+  QVERIFY2(
+    exec(
+      database,
+      QStringLiteral("UPDATE scan_discovery_sessions SET discovered_candidates=3 WHERE id=%1")
+        .arg(target.sessionId),
+      &error),
+    qPrintable(error));
+
+  QVERIFY2(
+    dedup::DurableScanState::restartIncompleteTraversalScope(
+      database,
+      target.sessionId,
+      target.issueId,
+      0,
+      scope1Key,
+      target.rootFileId,
+      target.volumeKey,
+      &error),
+    qPrintable(error));
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
+        .arg(target.sessionId)),
+    qint64{1});
+  QCOMPARE(
+    dedup::DurableScanState::lookupCandidateMembershipPlanGeneration(
+      database, target.sessionId, scopeMembers.at(0), &error)
+      .value_or(-1),
+    0);
+  QCOMPARE(
+    dedup::DurableScanState::lookupCandidateMembershipPlanGeneration(
+      database, target.sessionId, scopeMembers.at(1), &error)
+      .value_or(-1),
+    0);
+  QCOMPARE(
+    dedup::DurableScanState::lookupCandidateMembershipPlanGeneration(
+      database, target.sessionId, scopeMembers.at(2), &error)
+      .value_or(-1),
+    1);
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT COUNT(*) FROM scan_discovery_membership_prefixes WHERE session_id=%1")
+        .arg(target.sessionId)),
+    qint64{1});
+
+  const QVector<QByteArray> extraMembers{
+    key(QStringLiteral("C:/Scope/a.jpg")),
+    key(QStringLiteral("C:/Scope/b.jpg")),
+    key(QStringLiteral("C:/Scope2/keep2.jpg")),
+  };
+  QVERIFY2(
+    dedup::DurableScanState::upsertCandidateMembershipKeys(
+      database, target.sessionId, 1, extraMembers, nullptr, &error),
+    qPrintable(error));
+  QVERIFY2(
+    exec(
+      database,
+      QStringLiteral("UPDATE scan_discovery_dirs SET state=3,lease_token=NULL WHERE session_id=%1")
+        .arg(target.sessionId),
+      &error),
+    qPrintable(error));
+  QVERIFY2(
+    exec(
+      database,
+      QStringLiteral("UPDATE scan_discovery_volumes SET state=3 WHERE session_id=%1")
+        .arg(target.sessionId),
+      &error),
+    qPrintable(error));
+  QVERIFY2(
+    exec(
+      database,
+      QStringLiteral("UPDATE scan_directory_issues SET resolution=1 WHERE session_id=%1")
+        .arg(target.sessionId),
+      &error),
+    qPrintable(error));
+  const auto current =
+    dedup::DurableScanState::createBaselineSession(database, supersededGcSeed(2), &error);
+  QVERIFY2(current.has_value(), qPrintable(error));
+
+  int iterations = 0;
+  bool moreRemaining = true;
+  while (moreRemaining && iterations++ < 64)
+  {
+    const auto gc =
+      dedup::DurableScanState::retireSupersededSessions(database, current->id, 2, &error);
+    QVERIFY2(gc.has_value(), qPrintable(error));
+    moreRemaining = gc->moreRemaining;
+  }
+  QVERIFY(!moreRemaining);
+  QVERIFY(iterations >= 2);
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT COUNT(*) FROM scan_discovery_candidate_membership WHERE session_id=%1")
+        .arg(target.sessionId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT COUNT(*) FROM scan_discovery_membership_prefixes WHERE session_id=%1")
+        .arg(target.sessionId)),
+    qint64{0});
+  QCOMPARE(
+    scalar(
+      database,
+      QStringLiteral("SELECT phase FROM scan_discovery_gc_cursor WHERE session_id=%1")
+        .arg(target.sessionId)),
+    qint64{10});
+}
+
+void DurableScanStateTests::compactFileSpoolWithoutRowidEnforcesPlansAndCascade()
+{
+  TemporaryDatabase fixture;
+  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
+  auto& database = fixture.database();
+
+  QSqlQuery schemaSql(database);
+  QVERIFY2(
+    schemaSql.exec(QStringLiteral(
+      "SELECT sql FROM sqlite_schema WHERE type='table' AND name='scan_discovery_file_spool'")),
+    qPrintable(schemaSql.lastError().text()));
+  QVERIFY(schemaSql.next());
+  QVERIFY(schemaSql.value(0).toString().contains(QStringLiteral("WITHOUT ROWID"), Qt::CaseInsensitive));
+  schemaSql.finish();
+
+  QHash<QString, int> columns;
+  QSqlQuery tableInfo(database);
+  QVERIFY2(
+    tableInfo.exec(QStringLiteral("PRAGMA table_info(scan_discovery_file_spool)")),
+    qPrintable(tableInfo.lastError().text()));
+  while (tableInfo.next())
+  {
+    columns.insert(tableInfo.value(1).toString(), tableInfo.value(5).toInt());
+  }
+  QVERIFY(!columns.contains(QStringLiteral("id")));
+  QVERIFY(!columns.contains(QStringLiteral("leaf_key")));
+  QVERIFY(!columns.contains(QStringLiteral("path_key")));
+  QCOMPARE(columns.value(QStringLiteral("session_id"), -1), 1);
+  QCOMPARE(columns.value(QStringLiteral("directory_id"), -1), 2);
+  QCOMPARE(columns.value(QStringLiteral("entry_kind"), -1), 3);
+  QCOMPARE(columns.value(QStringLiteral("entry_key"), -1), 4);
+
+  QStringList nonAutoIndexes;
+  QSqlQuery indexList(database);
+  QVERIFY2(
+    indexList.exec(QStringLiteral("PRAGMA index_list(scan_discovery_file_spool)")),
+    qPrintable(indexList.lastError().text()));
+  while (indexList.next())
+  {
+    if (indexList.value(3).toString() != QStringLiteral("pk"))
+    {
+      nonAutoIndexes.push_back(indexList.value(1).toString());
+    }
+  }
+  QCOMPARE(
+    nonAutoIndexes, QStringList{QStringLiteral("idx_scan_discovery_file_spool_full_path_unique")});
+
+  const qint64 sessionId = seedSession(database);
+  QVERIFY(sessionId > 0);
+  QVERIFY(seedIncludedScope(database, sessionId));
+  QVERIFY(seedVolumeAndDirectory(database, sessionId));
+  const qint64 dir1 = scalar(
+    database,
+    QStringLiteral("SELECT id FROM scan_discovery_dirs WHERE session_id=%1 LIMIT 1").arg(sessionId));
+  QVERIFY(dir1 > 0);
+  QSqlQuery insertDir2(database);
+  QVERIFY2(
+    insertDir2.prepare(QStringLiteral(
+      "INSERT INTO scan_discovery_dirs("
+      "session_id,scope_ordinal,generation,relative_path,relative_path_key,volume_key,"
+      "directory_file_id,parent_directory_id,state) VALUES(?,0,1,'sub',X'737562',?,?,?,2)")),
+    qPrintable(insertDir2.lastError().text()));
+  insertDir2.bindValue(0, sessionId);
+  insertDir2.bindValue(1, bytes(8, '\x33'));
+  insertDir2.bindValue(2, bytes(16, '\x56'));
+  insertDir2.bindValue(3, QVariant{});
+  QVERIFY2(insertDir2.exec(), qPrintable(insertDir2.lastError().text()));
+  const qint64 dir2 = insertDir2.lastInsertId().toLongLong();
+  QVERIFY(dir2 > dir1);
+
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "CREATE TEMP TABLE IF NOT EXISTS dedup_deferred_file_promotion_keys("
+      "session_id INTEGER NOT NULL,directory_id INTEGER NOT NULL,"
+      "entry_kind INTEGER NOT NULL,entry_key BLOB NOT NULL,"
+      "PRIMARY KEY(session_id,directory_id,entry_kind,entry_key)) WITHOUT ROWID")));
+
+  const auto explain = [&](const QString& sql) {
+    QSqlQuery query(database);
+    if (!query.exec(QStringLiteral("EXPLAIN QUERY PLAN ") + sql))
+    {
+      return QStringLiteral("ERROR: ") + query.lastError().text();
+    }
+    QStringList parts;
+    while (query.next())
+    {
+      parts.push_back(query.value(3).toString());
+    }
+    return parts.join(QStringLiteral(" | "));
+  };
+
+  const QString promoPlan = explain(QStringLiteral(
+    "SELECT spool.session_id,spool.directory_id,spool.entry_kind,spool.entry_key "
+    "FROM scan_discovery_dirs AS directory "
+    "INDEXED BY idx_scan_discovery_dirs_volume_spool_promotable "
+    "CROSS JOIN scan_discovery_file_spool AS spool "
+    "WHERE directory.session_id=%1 AND directory.volume_key=X'3333333333333333' "
+    "AND (directory.state=1 OR (directory.state IN (0,2) AND directory.pending_file_jobs>0)) "
+    "AND spool.session_id=directory.session_id AND spool.directory_id=directory.id "
+    "ORDER BY directory.state,directory.id,spool.entry_kind,spool.entry_key LIMIT 64")
+    .arg(sessionId));
+  QVERIFY2(promoPlan.contains(QStringLiteral("PRIMARY KEY")), qPrintable(promoPlan));
+  QVERIFY2(!promoPlan.contains(QStringLiteral("SCAN scan_discovery_file_spool"), Qt::CaseInsensitive), qPrintable(promoPlan));
+  QVERIFY2(!promoPlan.contains(QStringLiteral("TEMP B-TREE"), Qt::CaseInsensitive), qPrintable(promoPlan));
+
+  const QString deletePlan = explain(QStringLiteral(
+    "DELETE FROM scan_discovery_file_spool "
+    "WHERE (session_id,directory_id,entry_kind,entry_key) IN ("
+    "SELECT session_id,directory_id,entry_kind,entry_key FROM temp.dedup_deferred_file_promotion_keys)"));
+  QVERIFY2(deletePlan.contains(QStringLiteral("PRIMARY KEY")), qPrintable(deletePlan));
+  QVERIFY2(!deletePlan.contains(QStringLiteral("SCAN scan_discovery_file_spool"), Qt::CaseInsensitive), qPrintable(deletePlan));
+
+  const QString gcSeekPlan = explain(QStringLiteral(
+    "SELECT directory_id,entry_kind,entry_key FROM scan_discovery_file_spool "
+    "WHERE session_id=%1 AND (directory_id,entry_kind,entry_key)>(0,0,X'01') "
+    "ORDER BY directory_id,entry_kind,entry_key LIMIT 64")
+    .arg(sessionId));
+  QVERIFY2(gcSeekPlan.contains(QStringLiteral("PRIMARY KEY")), qPrintable(gcSeekPlan));
+  QVERIFY2(!gcSeekPlan.contains(QStringLiteral("TEMP B-TREE"), Qt::CaseInsensitive), qPrintable(gcSeekPlan));
+
+  const QString gcRangePlan = explain(QStringLiteral(
+    "DELETE FROM scan_discovery_file_spool WHERE session_id=%1 "
+    "AND (directory_id,entry_kind,entry_key)>=(1,0,X'01') "
+    "AND (directory_id,entry_kind,entry_key)<=(2,0,X'02')")
+    .arg(sessionId));
+  QVERIFY2(gcRangePlan.contains(QStringLiteral("PRIMARY KEY")), qPrintable(gcRangePlan));
+  QVERIFY2(!gcRangePlan.contains(QStringLiteral("SCAN scan_discovery_file_spool"), Qt::CaseInsensitive), qPrintable(gcRangePlan));
+
+  const QString leafPlan = explain(QStringLiteral(
+    "SELECT 1 FROM scan_discovery_file_spool "
+    "WHERE session_id=%1 AND directory_id=%2 AND entry_kind=0 AND entry_key=X'4C4B016100' LIMIT 1")
+    .arg(sessionId)
+    .arg(dir1));
+  QVERIFY2(leafPlan.contains(QStringLiteral("PRIMARY KEY")), qPrintable(leafPlan));
+  QVERIFY2(!leafPlan.contains(QStringLiteral("SCAN scan_discovery_file_spool"), Qt::CaseInsensitive), qPrintable(leafPlan));
+
+  const QString legacyPlan = explain(QStringLiteral(
+    "SELECT 1 FROM scan_discovery_file_spool "
+    "WHERE session_id=%1 AND entry_kind=1 AND entry_key=X'0102' LIMIT 1")
+    .arg(sessionId));
+  QVERIFY2(legacyPlan.contains(QStringLiteral("idx_scan_discovery_file_spool_full_path_unique")), qPrintable(legacyPlan));
+  QVERIFY2(!legacyPlan.contains(QStringLiteral("SCAN scan_discovery_file_spool"), Qt::CaseInsensitive), qPrintable(legacyPlan));
+
+  // Verify composite FK (session_id, directory_id) ON DELETE CASCADE without any secondary dir index.
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "INSERT INTO scan_discovery_file_spool("
+      "session_id,directory_id,entry_kind,entry_key,relative_path,leaf_name,volume_serial,file_id,"
+      "parent_volume_serial,parent_file_id,media_type,created_ms,updated_ms) VALUES "
+      "(%1,%2,0,X'4C4B016100',NULL,'a.jpg',zeroblob(8),zeroblob(16),zeroblob(8),zeroblob(16),1,100,100),"
+      "(%1,%2,1,X'0102','a-leg.jpg',NULL,zeroblob(8),zeroblob(16),zeroblob(8),zeroblob(16),1,100,100),"
+      "(%1,%3,0,X'4C4B016200',NULL,'b.jpg',zeroblob(8),zeroblob(16),zeroblob(8),zeroblob(16),1,100,100)")
+      .arg(sessionId)
+      .arg(dir1)
+      .arg(dir2)));
+  QVERIFY(exec(database, QStringLiteral("DELETE FROM scan_discovery_dirs WHERE id=%1").arg(dir1)));
+  QCOMPARE(
+    scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_file_spool WHERE session_id=%1").arg(sessionId)),
+    qint64{1});
+  QCOMPARE(
+    scalar(database, QStringLiteral("SELECT directory_id FROM scan_discovery_file_spool WHERE session_id=%1").arg(sessionId)),
+    dir2);
+  QSqlQuery fkCheck(database);
+  QVERIFY2(fkCheck.exec(QStringLiteral("PRAGMA foreign_key_check")), qPrintable(fkCheck.lastError().text()));
+  QVERIFY(!fkCheck.next());
+}
+
+void DurableScanStateTests::configurableStorageReserveClampsAndBoundsOverflow()
+{
+  const auto resetReserve = qScopeGuard([]() {
+    dedup::DurableScanState::setDatabaseFreeSpaceReserveBytes(
+      dedup::kDatabaseFreeSpaceReserveBytes);
+  });
+
+  constexpr qint64 kGiB = 1024LL * 1024LL * 1024LL;
+  QCOMPARE(
+    dedup::DurableScanState::databaseFreeSpaceReserveBytes(),
+    dedup::kDatabaseFreeSpaceReserveBytes);
+  QCOMPARE(
+    dedup::kMinDatabaseFreeSpaceReserveBytes,
+    dedup::kCleanupFreeSpaceFloorBytes);
+  QCOMPARE(dedup::kMaxDatabaseFreeSpaceReserveBytes, qint64{1000} * kGiB);
+  QCOMPARE(dedup::kDatabaseFreeSpaceSliderMinGiB, 1.0);
+  QCOMPARE(dedup::kDatabaseFreeSpaceSliderMaxGiB, 50.0);
+
+  QCOMPARE(
+    dedup::DurableScanState::clampDatabaseFreeSpaceReserveBytes(0),
+    dedup::kMinDatabaseFreeSpaceReserveBytes);
+  QCOMPARE(
+    dedup::DurableScanState::clampDatabaseFreeSpaceReserveBytes(-1),
+    dedup::kMinDatabaseFreeSpaceReserveBytes);
+  QCOMPARE(
+    dedup::DurableScanState::clampDatabaseFreeSpaceReserveBytes(
+      std::numeric_limits<qint64>::max()),
+    dedup::kMaxDatabaseFreeSpaceReserveBytes);
+
+  dedup::DurableScanState::setDatabaseFreeSpaceReserveBytes(12 * kGiB);
+  QCOMPARE(dedup::DurableScanState::databaseFreeSpaceReserveBytes(), 12 * kGiB);
+
+  dedup::DurableScanState::setDatabaseFreeSpaceReserveBytes(
+    dedup::kMaxDatabaseFreeSpaceReserveBytes);
+  QCOMPARE(
+    dedup::DurableScanState::databaseFreeSpaceReserveBytes(),
+    dedup::kMaxDatabaseFreeSpaceReserveBytes);
+
   TemporaryDatabase fixture;
   QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
   QSqlDatabase& database = fixture.database();

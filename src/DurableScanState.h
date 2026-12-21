@@ -66,6 +66,15 @@ inline constexpr qint64 kDatabaseFreeSpaceReserveBytes = 5LL * 1024LL * 1024LL *
 // blocked by the lack of it). It still stops above this smaller floor plus
 // the bounded WAL growth of its next transaction.
 inline constexpr qint64 kCleanupFreeSpaceFloorBytes = 512LL * 1024LL * 1024LL;
+// User-configurable bounds for the database free-space reserve. The floor matches
+// kCleanupFreeSpaceFloorBytes (0.5 GiB) so SQLite WAL/staging commits retain a safe
+// minimum margin; the suggested slider spans 1–50 GiB while manual entry allows up
+// to 1000 GiB.
+inline constexpr qint64 kMinDatabaseFreeSpaceReserveBytes = kCleanupFreeSpaceFloorBytes;
+inline constexpr qint64 kMaxDatabaseFreeSpaceReserveBytes =
+  1000LL * 1024LL * 1024LL * 1024LL;
+inline constexpr double kDatabaseFreeSpaceSliderMinGiB = 1.0;
+inline constexpr double kDatabaseFreeSpaceSliderMaxGiB = 50.0;
 // Idle cleanup may use a larger projected WAL allowance per transaction while
 // the volume clears the cleanup floor plus this allowance. Charges are
 // conservative upper bounds (observed WAL growth is far below them), and
@@ -1267,16 +1276,22 @@ public:
   // Reuses the latest session when the media mode is unchanged, remapping
   // scope ordinals and invalidating only added, removed, or identity-replaced
   // roots and exclusions.  With a locator-only exclusion on either side only
-  // a pure exclusion add strictly inside an included root on an unfinished
-  // drive, on an unfinished non-journal session, is reconciled.  `handled` is
-  // false when a new baseline is still required for a transition this
-  // primitive cannot reconcile.
+  // an exclusion add strictly inside an included root on an unfinished drive
+  // (including one that swallows narrower child exclusions), on an unfinished
+  // non-journal session, is reconciled.  `handled` is false when a new
+  // baseline is still required for a transition this primitive cannot
+  // reconcile.  Large exclusion retirements commit in bounded pages of at most
+  // `retirePageRows` rows and stop cleanly between pages when `cancelled`
+  // returns true (returning `std::nullopt` with `*handled = true` and an empty
+  // `errorMessage`).
   [[nodiscard]] static std::optional<DiscoverySession> reconcileIncludedScopes(
     QSqlDatabase& database,
     const DiscoverySessionSeed& seed,
     bool* handled,
     bool* changed = nullptr,
-    QString* errorMessage = nullptr);
+    QString* errorMessage = nullptr,
+    const std::function<bool()>& cancelled = {},
+    int retirePageRows = 4'096);
 
   // Retires stale work that is exactly at or below any enabled exclusion in
   // the latest compatible discovery session. Each call changes at most
@@ -2138,6 +2153,10 @@ public:
     qint64 estimatedGrowthBytes,
     qint64* requiredFreeBytes = nullptr,
     QString* errorMessage = nullptr);
+
+  [[nodiscard]] static qint64 clampDatabaseFreeSpaceReserveBytes(qint64 bytes) noexcept;
+  [[nodiscard]] static qint64 databaseFreeSpaceReserveBytes() noexcept;
+  static void setDatabaseFreeSpaceReserveBytes(qint64 bytes) noexcept;
 
   // The reserve probe is safe before each bounded growth allowance and never
   // initiates a checkpoint.

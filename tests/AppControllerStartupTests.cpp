@@ -2152,6 +2152,8 @@ private slots:
   void provisionalPlannedTotalDrivesRemainingUntilPlanCloses();
   void storageReserveShortfallNeverReadsAsZero();
   void cleanupStorageReserveAdmitsBelowScanReserve();
+  void storageReserveRespectsConfiguredThresholdWhileCleanupFloorStaysPinned();
+  void minimumFreeDiskSpaceSettingPersistsClampsAndGatesScanStartAndResume();
   void uniqueCheckedProgressSurvivesMailboxCoalescing();
   void uniqueCheckedMailboxDoesNotMixOperationOwnership();
   void uniqueCheckedCancellationKeepsCommittedReceipt_data();
@@ -3028,6 +3030,7 @@ void AppControllerStartupTests::databaseCandidateValidationDistinguishesEmptyAnd
   controller.validateDatabaseDirectoryUrl(QUrl::fromLocalFile(emptyDestination.path()));
   QTRY_VERIFY_WITH_TIMEOUT(
     !controller.m_databaseCandidateWatcher.isRunning() && controller.candidateDatabaseValid(), 15000);
+  QTRY_VERIFY_WITH_TIMEOUT(controller.canChangeDatabaseLocation(), 10000);
   controller.migrateDatabaseToCandidate();
   QTRY_VERIFY_WITH_TIMEOUT(!controller.m_databaseStorageWatcher.isRunning(), 15000);
   QTRY_VERIFY_WITH_TIMEOUT(controller.m_databaseReady, 15000);
@@ -3085,6 +3088,7 @@ void AppControllerStartupTests::databaseCandidateValidationDistinguishesEmptyAnd
     QVERIFY(replacement.open(QIODevice::ReadOnly));
     const QByteArray replacementBytes = replacement.readAll();
     replacement.close();
+    QTRY_VERIFY_WITH_TIMEOUT(controller.canChangeDatabaseLocation(), 10000);
     controller.migrateDatabaseToCandidate();
     QVERIFY(controller.candidateDatabasePath().isEmpty());
     QTRY_VERIFY_WITH_TIMEOUT(!controller.m_databaseStorageWatcher.isRunning(), 15000);
@@ -14036,6 +14040,271 @@ void AppControllerStartupTests::cleanupStorageReserveAdmitsBelowScanReserve()
   dedup::DurableScanState::setStorageAvailableBytesForTesting(-1);
   QVERIFY(!dedup::DurableScanState::maintainCleanupStorageReserve(path, growth, nullptr, &error));
   QVERIFY(error.contains(QStringLiteral("unavailable")));
+}
+
+void AppControllerStartupTests::
+  storageReserveRespectsConfiguredThresholdWhileCleanupFloorStaysPinned()
+{
+  const auto resetState = qScopeGuard([]() {
+    dedup::DurableScanState::setStorageAvailableBytesForTesting(std::nullopt);
+    dedup::DurableScanState::setDatabaseFreeSpaceReserveBytes(
+      dedup::kDatabaseFreeSpaceReserveBytes);
+  });
+
+  const QString path = QStringLiteral("configurable-reserve-probe.sqlite");
+  constexpr qint64 kMiB = 1024LL * 1024LL;
+  constexpr qint64 kGiB = 1024LL * kMiB;
+
+  dedup::DurableScanState::setDatabaseFreeSpaceReserveBytes(2 * kGiB);
+  dedup::DurableScanState::setStorageAvailableBytesForTesting(2 * kGiB);
+  qint64 required = 0;
+  QString error;
+  QVERIFY2(
+    dedup::DurableScanState::maintainStorageReserve(path, 0, &required, &error),
+    qPrintable(error));
+  QCOMPARE(required, 2 * kGiB);
+
+  dedup::DurableScanState::setStorageAvailableBytesForTesting(2 * kGiB - 4096);
+  QVERIFY(!dedup::DurableScanState::maintainStorageReserve(path, 0, &required, &error));
+  QCOMPARE(required, 2 * kGiB);
+  QVERIFY2(error.contains(QStringLiteral("Free at least 1 MiB")), qPrintable(error));
+
+  dedup::DurableScanState::setDatabaseFreeSpaceReserveBytes(20 * kGiB);
+  dedup::DurableScanState::setStorageAvailableBytesForTesting(10 * kGiB);
+  error.clear();
+  QVERIFY(!dedup::DurableScanState::maintainStorageReserve(path, 0, &required, &error));
+  QCOMPARE(required, 20 * kGiB);
+  QVERIFY2(error.contains(QStringLiteral("10.00 GiB")), qPrintable(error));
+
+  // Cleanup frees space and remains admitted down to kCleanupFreeSpaceFloorBytes (512 MiB)
+  // even when the scan reserve is set far higher.
+  constexpr qint64 growth = 16 * kMiB;
+  dedup::DurableScanState::setStorageAvailableBytesForTesting(1 * kGiB);
+  qint64 available = 0;
+  error.clear();
+  QVERIFY2(
+    dedup::DurableScanState::maintainCleanupStorageReserve(path, growth, &available, &error),
+    qPrintable(error));
+  QCOMPARE(available, 1 * kGiB);
+
+  dedup::DurableScanState::setStorageAvailableBytesForTesting(
+    dedup::kCleanupFreeSpaceFloorBytes + growth - 1);
+  QVERIFY(!dedup::DurableScanState::maintainCleanupStorageReserve(path, growth, nullptr, &error));
+  QVERIFY2(error.contains(QStringLiteral("cleanup paused")), qPrintable(error));
+}
+
+void AppControllerStartupTests::
+  minimumFreeDiskSpaceSettingPersistsClampsAndGatesScanStartAndResume()
+{
+  const auto resetState = qScopeGuard([]() {
+    QSettings settings;
+    settings.remove(QStringLiteral("Storage/MinimumFreeDiskSpaceBytes"));
+    settings.sync();
+    dedup::DurableScanState::setDatabaseFreeSpaceReserveBytes(
+      dedup::kDatabaseFreeSpaceReserveBytes);
+  });
+
+  {
+    QSettings settings;
+    settings.remove(QStringLiteral("Storage/MinimumFreeDiskSpaceBytes"));
+    settings.sync();
+  }
+
+  constexpr qint64 kMiB = 1024LL * 1024LL;
+  constexpr qint64 kGiB = 1024LL * kMiB;
+
+  // 1. Default value and persistence round-trip.
+  {
+    AppController controller;
+    QCOMPARE(controller.minimumFreeDiskSpaceBytes(), dedup::kDatabaseFreeSpaceReserveBytes);
+    QVERIFY(qFuzzyCompare(controller.minimumFreeDiskSpaceGiB(), 5.0));
+    QVERIFY(qFuzzyCompare(controller.minimumFreeDiskSpaceMinGiB(), 0.5));
+    QVERIFY(qFuzzyCompare(controller.minimumFreeDiskSpaceMaxGiB(), 1000.0));
+    QVERIFY(qFuzzyCompare(controller.minimumFreeDiskSpaceSliderMinGiB(), 1.0));
+    QVERIFY(qFuzzyCompare(controller.minimumFreeDiskSpaceSliderMaxGiB(), 50.0));
+    QCOMPARE(
+      dedup::DurableScanState::databaseFreeSpaceReserveBytes(),
+      dedup::kDatabaseFreeSpaceReserveBytes);
+
+    QSignalSpy changedSpy(&controller, &AppController::minimumFreeDiskSpaceChanged);
+    QVERIFY(changedSpy.isValid());
+    controller.setMinimumFreeDiskSpaceGiB(1.5);
+    QCOMPARE(changedSpy.count(), 1);
+    QCOMPARE(controller.minimumFreeDiskSpaceBytes(), qint64{1536} * kMiB);
+    QVERIFY(qFuzzyCompare(controller.minimumFreeDiskSpaceGiB(), 1.5));
+    QCOMPARE(dedup::DurableScanState::databaseFreeSpaceReserveBytes(), qint64{1536} * kMiB);
+    QCOMPARE(
+      QSettings().value(QStringLiteral("Storage/MinimumFreeDiskSpaceBytes")).toLongLong(),
+      qint64{1536} * kMiB);
+
+    // No-op on identical value and non-finite inputs.
+    controller.setMinimumFreeDiskSpaceGiB(1.5);
+    controller.setMinimumFreeDiskSpaceGiB(std::numeric_limits<double>::quiet_NaN());
+    controller.setMinimumFreeDiskSpaceGiB(std::numeric_limits<double>::infinity());
+    controller.setMinimumFreeDiskSpaceGiB(-std::numeric_limits<double>::infinity());
+    QCOMPARE(changedSpy.count(), 1);
+    QCOMPARE(controller.minimumFreeDiskSpaceBytes(), qint64{1536} * kMiB);
+  }
+
+  {
+    AppController reloaded;
+    QCOMPARE(reloaded.minimumFreeDiskSpaceBytes(), qint64{1536} * kMiB);
+    QVERIFY(qFuzzyCompare(reloaded.minimumFreeDiskSpaceGiB(), 1.5));
+    QCOMPARE(dedup::DurableScanState::databaseFreeSpaceReserveBytes(), qint64{1536} * kMiB);
+  }
+
+  // 2. Corrupt and out-of-range QSettings values recover cleanly.
+  {
+    QSettings settings;
+    settings.setValue(
+      QStringLiteral("Storage/MinimumFreeDiskSpaceBytes"), QStringLiteral("not-a-number"));
+    settings.sync();
+    AppController corrupt;
+    QCOMPARE(corrupt.minimumFreeDiskSpaceBytes(), dedup::kDatabaseFreeSpaceReserveBytes);
+  }
+  {
+    QSettings settings;
+    settings.setValue(QStringLiteral("Storage/MinimumFreeDiskSpaceBytes"), qint64{0});
+    settings.sync();
+    AppController low;
+    QCOMPARE(low.minimumFreeDiskSpaceBytes(), dedup::kMinDatabaseFreeSpaceReserveBytes);
+  }
+  {
+    QSettings settings;
+    settings.setValue(
+      QStringLiteral("Storage/MinimumFreeDiskSpaceBytes"), std::numeric_limits<qint64>::max());
+    settings.sync();
+    AppController high;
+    QCOMPARE(high.minimumFreeDiskSpaceBytes(), dedup::kMaxDatabaseFreeSpaceReserveBytes);
+    high.setMinimumFreeDiskSpaceGiB(0.1);
+    QCOMPARE(high.minimumFreeDiskSpaceBytes(), dedup::kMinDatabaseFreeSpaceReserveBytes);
+    high.setMinimumFreeDiskSpaceGiB(5000.0);
+    QCOMPARE(high.minimumFreeDiskSpaceBytes(), dedup::kMaxDatabaseFreeSpaceReserveBytes);
+    high.setMinimumFreeDiskSpaceGiB(5.0);
+  }
+
+  // 3. Immediate gating of startScan, restartScan, optimizeStorage, and ScanStartPhase::Blocked recovery.
+  {
+    AppController controller;
+    controller.m_databaseReady = true;
+    controller.m_databaseInitializing = false;
+    controller.m_databaseStoragePhase = AppController::DatabaseStoragePhase::Idle;
+    controller.m_scopes = {QStringLiteral("C:/synthetic-scope")};
+    controller.m_enabledScopes = controller.m_scopes;
+    controller.m_databaseFreeBytes = -1;
+
+    // Unknown free space (-1) does not falsely lock out startup/unit tests.
+    QVERIFY(!controller.databaseFreeSpaceBelowMinimum());
+    QVERIFY(controller.canRequestScanStart());
+
+    QSignalSpy startSpy(&controller, &AppController::scanStartStateChanged);
+    QSignalSpy maintSpy(&controller, &AppController::storageMaintenanceChanged);
+    QVERIFY(startSpy.isValid());
+    QVERIFY(maintSpy.isValid());
+
+    controller.m_databaseFreeBytes = 4 * kGiB;
+    controller.setMinimumFreeDiskSpaceGiB(6.0);
+    QVERIFY(startSpy.count() > 0);
+    QVERIFY(maintSpy.count() > 0);
+    QVERIFY(controller.databaseFreeSpaceBelowMinimum());
+    QVERIFY(!controller.canRequestScanStart());
+    QVERIFY2(
+      controller.scanStartBlockReason().contains(QStringLiteral("Not enough free disk space")),
+      qPrintable(controller.scanStartBlockReason()));
+    QCOMPARE(
+      controller.optimizeStorageBlockReason(),
+      QStringLiteral("At least %1 of free space is required for storage optimization.")
+        .arg(controller.formatBytesForUi(6 * kGiB)));
+
+    controller.startScan();
+    QVERIFY(!controller.scanning());
+    QCOMPARE(
+      controller.scanStartPhase(), static_cast<int>(AppController::ScanStartPhase::Blocked));
+    QVERIFY2(
+      controller.statusMessage().contains(QStringLiteral("Not enough free disk space")),
+      qPrintable(controller.statusMessage()));
+
+    controller.m_scanKind = AppController::ScanKind::ResumeBaseline;
+    controller.restartScan();
+    QVERIFY(!controller.scanning());
+    QVERIFY2(
+      controller.statusMessage().contains(QStringLiteral("Not enough free disk space")),
+      qPrintable(controller.statusMessage()));
+
+    // Lowering the threshold below available free space immediately clears Blocked, stale status, and unlocks start/optimize.
+    controller.setMinimumFreeDiskSpaceGiB(3.0);
+    QVERIFY(!controller.databaseFreeSpaceBelowMinimum());
+    QVERIFY(controller.canRequestScanStart());
+    QCOMPARE(
+      controller.scanStartPhase(), static_cast<int>(AppController::ScanStartPhase::Idle));
+    QVERIFY(controller.scanStartBlockReason().isEmpty());
+    QCOMPARE(controller.statusMessage(), QStringLiteral("Ready"));
+    QVERIFY(controller.optimizeStorageBlockReason().isEmpty());
+
+    // Storage probe reporting recovered free space also clears Blocked and stale low-space status.
+    controller.setMinimumFreeDiskSpaceGiB(6.0);
+    controller.startScan();
+    QCOMPARE(
+      controller.scanStartPhase(), static_cast<int>(AppController::ScanStartPhase::Blocked));
+    QVERIFY(controller.statusMessage().contains(QStringLiteral("Not enough free disk space")));
+    {
+      AppController::DatabaseStorageMetricsProbeResult probe;
+      probe.generation = controller.m_databaseStorageMetricsGeneration;
+      probe.dataEpoch = controller.m_dataEpoch;
+      probe.databasePath = controller.m_database.databasePath();
+      probe.snapshot.available = true;
+      probe.snapshot.filesystem = QStringLiteral("NTFS");
+      probe.snapshot.freeBytes = 10 * kGiB;
+      QPromise<AppController::DatabaseStorageMetricsProbeResult> promise;
+      promise.start();
+      promise.addResult(probe);
+      promise.finish();
+      QObject::disconnect(&controller.m_databaseStorageMetricsWatcher, nullptr, &controller, nullptr);
+      controller.m_databaseStorageMetricsWatcher.setFuture(promise.future());
+      controller.m_databaseStorageMetricsWatcher.waitForFinished();
+      controller.onDatabaseStorageMetricsProbeFinished();
+    }
+    QVERIFY(!controller.databaseFreeSpaceBelowMinimum());
+    QVERIFY(controller.canRequestScanStart());
+    QCOMPARE(
+      controller.scanStartPhase(), static_cast<int>(AppController::ScanStartPhase::Idle));
+    QCOMPARE(controller.statusMessage(), QStringLiteral("Ready"));
+    controller.m_databaseFreeBytes = 4 * kGiB;
+    controller.setMinimumFreeDiskSpaceGiB(3.0);
+
+    // 4. Immediate gating of paused-scan resume (editable while paused).
+    controller.m_scanning = true;
+    controller.m_scanPauseState = AppController::ScanPauseState::Paused;
+    controller.m_scanPaused = true;
+    controller.m_scanControl = std::make_shared<ScanControl>();
+    QVERIFY(controller.canResumePausedScan());
+    QVERIFY(controller.resumePausedScanBlockReason().isEmpty());
+
+    QSignalSpy pauseSpy(&controller, &AppController::scanPauseStateChanged);
+    QVERIFY(pauseSpy.isValid());
+    controller.setMinimumFreeDiskSpaceGiB(10.0);
+    QVERIFY(pauseSpy.count() > 0);
+    QVERIFY(!controller.canResumePausedScan());
+    QVERIFY2(
+      controller.resumePausedScanBlockReason().contains(
+        QStringLiteral("Not enough free disk space")),
+      qPrintable(controller.resumePausedScanBlockReason()));
+
+    controller.resumeScan();
+    QCOMPARE(
+      controller.scanPauseState(), static_cast<int>(AppController::ScanPauseState::Paused));
+    QVERIFY2(
+      controller.statusMessage().contains(QStringLiteral("Not enough free disk space")),
+      qPrintable(controller.statusMessage()));
+
+    controller.setMinimumFreeDiskSpaceGiB(2.0);
+    QVERIFY(controller.canResumePausedScan());
+    QVERIFY(controller.resumePausedScanBlockReason().isEmpty());
+    QCOMPARE(controller.statusMessage(), QStringLiteral("Scan paused. Resume to continue."));
+    controller.resumeScan();
+    QCOMPARE(
+      controller.scanPauseState(), static_cast<int>(AppController::ScanPauseState::Resuming));
+  }
 }
 
 void AppControllerStartupTests::provisionalPlannedTotalDrivesRemainingUntilPlanCloses()

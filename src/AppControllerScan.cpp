@@ -336,7 +336,11 @@ bool AppController::canRequestScanStart() const
   {
     return false;
   }
-  return !activeScopes().isEmpty();
+  if (activeScopes().isEmpty())
+  {
+    return false;
+  }
+  return !databaseFreeSpaceBelowMinimum();
 }
 
 int AppController::scanStartPhase() const
@@ -399,6 +403,10 @@ QString AppController::scanStartBlockReason() const
   if (activeScopes().isEmpty())
   {
     return QStringLiteral("Turn on at least one scan location.");
+  }
+  if (databaseFreeSpaceBelowMinimum())
+  {
+    return lowFreeDiskSpaceScanBlockReason();
   }
   if (
     !m_scanStartBlockReason.isEmpty()
@@ -1341,6 +1349,26 @@ int AppController::scanPauseState() const
   return static_cast<int>(m_scanPauseState);
 }
 
+bool AppController::canResumePausedScan() const
+{
+  return m_scanning
+         && (m_scanPauseState == ScanPauseState::Pausing
+             || m_scanPauseState == ScanPauseState::Paused)
+         && !databaseFreeSpaceBelowMinimum();
+}
+
+QString AppController::resumePausedScanBlockReason() const
+{
+  if (m_scanning
+      && (m_scanPauseState == ScanPauseState::Pausing
+          || m_scanPauseState == ScanPauseState::Paused)
+      && databaseFreeSpaceBelowMinimum())
+  {
+    return lowFreeDiskSpaceScanBlockReason();
+  }
+  return {};
+}
+
 void AppController::startScan()
 {
   requestScanStart(false);
@@ -1470,6 +1498,12 @@ void AppController::requestScanStart(const bool requestedRestart)
   if (scanScopes.isEmpty())
   {
     rejectScanStart(QStringLiteral("Turn on at least one scan location."));
+    return;
+  }
+  if (databaseFreeSpaceBelowMinimum())
+  {
+    m_scanStartBlockedByLowDiskSpace = true;
+    rejectScanStart(lowFreeDiskSpaceScanBlockReason());
     return;
   }
 
@@ -2142,6 +2176,11 @@ void AppController::resumeScan()
   {
     return;
   }
+  if (databaseFreeSpaceBelowMinimum())
+  {
+    setStatus(lowFreeDiskSpaceScanBlockReason());
+    return;
+  }
 
   // A pause can last longer than the plateau threshold.  Start a fresh
   // no-progress window when the user resumes so the old pre-pause age cannot
@@ -2232,6 +2271,10 @@ void AppController::setScanStartState(
   const ScanStartPhase previousPhase = m_scanStartPhase;
   m_scanStartPhase = phase;
   m_scanStartBlockReason = boundedReason;
+  if (phase != ScanStartPhase::Blocked)
+  {
+    m_scanStartBlockedByLowDiskSpace = false;
+  }
   emit scanStartStateChanged();
   emit storageDiagnosticsChanged();
   notifyCanMoveMarkedToTrashDependencyChanged();

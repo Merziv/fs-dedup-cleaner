@@ -907,6 +907,18 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
     QSettings().value(QStringLiteral("Notifications/RecycleCompletionSound"), true).toBool();
   m_hashDuringDiscoveryEnabled =
     QSettings().value(QStringLiteral("Scan/HashDuringDiscovery"), false).toBool();
+  {
+    const QVariant savedMinimumFreeBytes =
+      QSettings().value(QStringLiteral("Storage/MinimumFreeDiskSpaceBytes"));
+    bool parsedMinimumFreeBytes = false;
+    const qint64 loadedMinimumFreeBytes =
+      savedMinimumFreeBytes.toLongLong(&parsedMinimumFreeBytes);
+    m_minimumFreeDiskSpaceBytes =
+      parsedMinimumFreeBytes
+        ? dedup::DurableScanState::clampDatabaseFreeSpaceReserveBytes(loadedMinimumFreeBytes)
+        : dedup::kDatabaseFreeSpaceReserveBytes;
+    dedup::DurableScanState::setDatabaseFreeSpaceReserveBytes(m_minimumFreeDiskSpaceBytes);
+  }
   loadScanCacheResetReviewState();
   m_resourceGovernor = std::make_shared<dedup::ResourceGovernor>();
   m_workScheduler = std::make_shared<dedup::WorkScheduler>();
@@ -1315,6 +1327,21 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
     &AppController::trashOperationInProgressChanged,
     this,
     notifyScanStartAvailability);
+  connect(
+    this,
+    &AppController::minimumFreeDiskSpaceChanged,
+    this,
+    &AppController::databaseStorageChanged);
+  connect(
+    this,
+    &AppController::databaseStorageChanged,
+    this,
+    [this]() {
+      if (m_scanning)
+      {
+        emit scanPauseStateChanged();
+      }
+    });
   connect(
     this,
     &AppController::databaseStorageChanged,

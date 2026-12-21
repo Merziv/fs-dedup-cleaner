@@ -15,6 +15,7 @@
 #include <QtSql/QSqlError>
 #include <QtSql/QSqlQuery>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <utility>
@@ -23,6 +24,8 @@ namespace dedup {
 using namespace durable_scan_internal;
 
 namespace {
+
+std::atomic<qint64> configuredDatabaseFreeSpaceReserveBytes{kDatabaseFreeSpaceReserveBytes};
 
 #ifdef FS_DEDUP_TESTING_STORAGE_RESERVE
 thread_local std::optional<qint64> storageAvailableBytesForTesting;
@@ -2005,6 +2008,28 @@ void DurableScanState::setStorageAvailableBytesForTesting(std::optional<qint64> 
 }
 #endif
 
+qint64 DurableScanState::clampDatabaseFreeSpaceReserveBytes(const qint64 bytes) noexcept
+{
+  return std::clamp(
+    bytes, kMinDatabaseFreeSpaceReserveBytes, kMaxDatabaseFreeSpaceReserveBytes);
+}
+
+qint64 DurableScanState::databaseFreeSpaceReserveBytes() noexcept
+{
+  return configuredDatabaseFreeSpaceReserveBytes.load(std::memory_order_acquire);
+}
+
+void DurableScanState::setDatabaseFreeSpaceReserveBytes(const qint64 bytes) noexcept
+{
+  configuredDatabaseFreeSpaceReserveBytes.store(
+    clampDatabaseFreeSpaceReserveBytes(bytes), std::memory_order_release);
+#ifndef FS_DEDUP_TESTING_STORAGE_RESERVE
+  StorageProbeCache& probeCache = storageProbeCache();
+  QMutexLocker locker(&probeCache.mutex);
+  probeCache.valid = false;
+#endif
+}
+
 bool DurableScanState::maintainStorageReserve(
   const QString& databasePath,
   const qint64 estimatedGrowthBytes,
@@ -2012,7 +2037,7 @@ bool DurableScanState::maintainStorageReserve(
   QString* errorMessage)
 {
   const StorageAdmission admission =
-    admitStorageGrowth(databasePath, estimatedGrowthBytes, kDatabaseFreeSpaceReserveBytes);
+    admitStorageGrowth(databasePath, estimatedGrowthBytes, databaseFreeSpaceReserveBytes());
   if (!admission.volumeReady)
     return fail(QStringLiteral("The database volume is unavailable."), errorMessage);
   if (requiredFreeBytes != nullptr)
