@@ -394,6 +394,7 @@ class AppController : public QObject
   Q_PROPERTY(int cacheVerificationOrder READ cacheVerificationOrder WRITE setCacheVerificationOrder NOTIFY cacheVerificationChanged)
   Q_PROPERTY(bool cacheVerificationPrioritizeOldest READ cacheVerificationPrioritizeOldest WRITE setCacheVerificationPrioritizeOldest NOTIFY cacheVerificationChanged)
   Q_PROPERTY(bool recycleCompletionSoundEnabled READ recycleCompletionSoundEnabled WRITE setRecycleCompletionSoundEnabled NOTIFY recycleCompletionSoundEnabledChanged)
+  Q_PROPERTY(QString themeMode READ themeMode WRITE setThemeMode NOTIFY themeModeChanged)
   Q_PROPERTY(qint64 cacheVerificationTotal READ cacheVerificationTotal NOTIFY cacheVerificationChanged)
   Q_PROPERTY(qint64 cacheVerificationChecked READ cacheVerificationChecked NOTIFY cacheVerificationChanged)
   Q_PROPERTY(qint64 cacheVerificationRemaining READ cacheVerificationRemaining NOTIFY cacheVerificationChanged)
@@ -1067,6 +1068,9 @@ public:
   int cacheVerificationOrder() const;
   bool cacheVerificationPrioritizeOldest() const;
   bool recycleCompletionSoundEnabled() const;
+  QString themeMode() const;
+  static QString normalizeThemeMode(const QString& raw);
+  static QString applySavedThemeModeFromSettings();
   qint64 cacheVerificationTotal() const;
   qint64 cacheVerificationChecked() const;
   qint64 cacheVerificationRemaining() const;
@@ -1235,6 +1239,7 @@ public:
   Q_INVOKABLE void setCacheVerificationOrder(int order);
   Q_INVOKABLE void setCacheVerificationPrioritizeOldest(bool enabled);
   Q_INVOKABLE void setRecycleCompletionSoundEnabled(bool enabled);
+  Q_INVOKABLE void setThemeMode(const QString& mode);
   Q_INVOKABLE void refreshCacheHealth();
   Q_INVOKABLE void copyCacheHealthSummary() const;
   Q_INVOKABLE void openCacheHealthScope(const QString& scope) const;
@@ -1351,6 +1356,7 @@ signals:
   void cacheHealthChanged();
   void cacheVerificationChanged();
   void recycleCompletionSoundEnabledChanged();
+  void themeModeChanged();
   void directoryIssuesChanged();
   void directoryIssueActionsAllowedChanged();
   void directoryIssueRetryStateChanged();
@@ -2696,6 +2702,7 @@ private:
   CacheVerificationOrder m_cacheVerificationOrder = CacheVerificationOrder::OldestFirst;
   bool m_cacheVerificationPrioritizeOldest = true;
   bool m_recycleCompletionSoundEnabled = true;
+  QString m_themeMode = QStringLiteral("system");
   bool m_manualCacheVerification = false;
   bool m_manualCacheVerificationRecovering = false;
   bool m_manualCacheVerificationRestartPending = false;

@@ -51,6 +51,8 @@
 #include <QtCore/QVariantMap>
 #include <QtCore/QVector>
 #include <QtConcurrent/QtConcurrentRun>
+#include <QtGui/QGuiApplication>
+#include <QtGui/QStyleHints>
 #include <QtSql/QSqlDatabase>
 #include <QtSql/QSqlError>
 #include <QtSql/QSqlQuery>
@@ -2454,6 +2456,7 @@ private slots:
   void issueDerivedMissingDirectoryExclusionPersistsAndDoesNotBlockScanning();
   void startupReparseExcludedScopeIsPreservedAndDoesNotBlockScanning();
   void scopeMutationPreservesCaseDistinctLocatorsAndScanFailsClosedUntilV6();
+  void themeModePersistsAppliesColorSchemeAndNormalizesInvalidSettings();
   void scopeStorageInfoProbesValidRootAndHandlesMissingOfflinePathSafely();
   void unifiedSummaryReusesSingleCacheAcrossMediaModesAndReportsExactOverviewMetrics();
   void samplePathSearchEscapesSqlLikeWildcardsLiterally();
@@ -25600,6 +25603,190 @@ void AppControllerStartupTests::
 #endif
 }
 
+namespace {
+
+int runThemeModeGuiHelper(int argc, char** argv)
+{
+  // Use the native Windows QPA plugin (no window is created or shown) because
+  // Qt's offscreen platform theme does not implement QPlatformTheme::requestColorScheme.
+  QGuiApplication app(argc, argv);
+  configureTestApplication();
+
+  QTemporaryDir settingsRoot;
+  if (!settingsRoot.isValid())
+  {
+    std::fprintf(stderr, "Failed to create temporary settings dir.\n");
+    return 10;
+  }
+  QSettings::setDefaultFormat(QSettings::IniFormat);
+  QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsRoot.path());
+
+  QStyleHints* const styleHints = QGuiApplication::styleHints();
+  if (styleHints == nullptr)
+  {
+    std::fprintf(stderr, "QGuiApplication::styleHints() unexpectedly null in GUI helper.\n");
+    return 11;
+  }
+
+  styleHints->setColorScheme(Qt::ColorScheme::Unknown);
+  const Qt::ColorScheme baselineScheme = styleHints->colorScheme();
+  const auto cleanupGuard = qScopeGuard([styleHints]() {
+    QSettings().remove(QStringLiteral("Appearance/ThemeMode"));
+    QSettings().sync();
+    styleHints->setColorScheme(Qt::ColorScheme::Unknown);
+  });
+
+  // Pre-load saved dark mode before any AppController exists.
+  QSettings().setValue(QStringLiteral("Appearance/ThemeMode"), QStringLiteral("dark"));
+  const QString preloadedDark = AppController::applySavedThemeModeFromSettings();
+  if (preloadedDark != QStringLiteral("dark") || styleHints->colorScheme() != Qt::ColorScheme::Dark)
+  {
+    std::fprintf(stderr, "Pre-load dark mode failed.\n");
+    return 12;
+  }
+
+  // Invalid persisted setting normalizes to "system" and resets override to baseline.
+  QSettings().setValue(QStringLiteral("Appearance/ThemeMode"), QStringLiteral("sepia"));
+  if (AppController::normalizeThemeMode(QStringLiteral("sepia")) != QStringLiteral("system"))
+  {
+    std::fprintf(stderr, "normalizeThemeMode(\"sepia\") did not return \"system\".\n");
+    return 13;
+  }
+  const QString preloadedInvalid = AppController::applySavedThemeModeFromSettings();
+  if (preloadedInvalid != QStringLiteral("system") || styleHints->colorScheme() != baselineScheme)
+  {
+    std::fprintf(stderr, "Pre-load invalid theme mode did not restore baseline scheme.\n");
+    return 14;
+  }
+
+  AppController controller;
+  if (controller.themeMode() != QStringLiteral("system") || styleHints->colorScheme() != baselineScheme)
+  {
+    std::fprintf(stderr, "Fresh AppController did not normalize invalid setting to system.\n");
+    return 15;
+  }
+
+  QSignalSpy spy(&controller, &AppController::themeModeChanged);
+
+  controller.setThemeMode(QStringLiteral("light"));
+  if (
+    controller.themeMode() != QStringLiteral("light")
+    || QSettings().value(QStringLiteral("Appearance/ThemeMode")).toString()
+         != QStringLiteral("light")
+    || styleHints->colorScheme() != Qt::ColorScheme::Light || spy.count() != 1)
+  {
+    std::fprintf(stderr, "setThemeMode(\"light\") failed.\n");
+    return 16;
+  }
+
+  // Redundant set must not re-emit.
+  controller.setThemeMode(QStringLiteral("light"));
+  if (spy.count() != 1)
+  {
+    std::fprintf(stderr, "Redundant setThemeMode(\"light\") emitted signal.\n");
+    return 17;
+  }
+
+  controller.setThemeMode(QStringLiteral("dark"));
+  if (
+    controller.themeMode() != QStringLiteral("dark")
+    || QSettings().value(QStringLiteral("Appearance/ThemeMode")).toString()
+         != QStringLiteral("dark")
+    || styleHints->colorScheme() != Qt::ColorScheme::Dark || spy.count() != 2)
+  {
+    std::fprintf(stderr, "setThemeMode(\"dark\") failed.\n");
+    return 18;
+  }
+
+  controller.setThemeMode(QStringLiteral("invalid"));
+  if (
+    controller.themeMode() != QStringLiteral("system")
+    || QSettings().value(QStringLiteral("Appearance/ThemeMode")).toString()
+         != QStringLiteral("system")
+    || styleHints->colorScheme() != baselineScheme || spy.count() != 3)
+  {
+    std::fprintf(stderr, "setThemeMode(\"invalid\") did not normalize to system/baseline.\n");
+    return 19;
+  }
+
+  return 0;
+}
+
+}  // namespace
+
+void AppControllerStartupTests::themeModePersistsAppliesColorSchemeAndNormalizesInvalidSettings()
+{
+  const QVariant originalSetting = QSettings().value(QStringLiteral("Appearance/ThemeMode"));
+  const auto cleanupGuard = qScopeGuard([&originalSetting]() {
+    if (originalSetting.isValid())
+    {
+      QSettings().setValue(QStringLiteral("Appearance/ThemeMode"), originalSetting);
+    }
+    else
+    {
+      QSettings().remove(QStringLiteral("Appearance/ThemeMode"));
+    }
+    QSettings().sync();
+    if (QStyleHints* const styleHints = QGuiApplication::styleHints())
+    {
+      styleHints->setColorScheme(Qt::ColorScheme::Unknown);
+    }
+  });
+
+  // Verify normalization rules directly.
+  QCOMPARE(AppController::normalizeThemeMode(QStringLiteral("sepia")), QStringLiteral("system"));
+  QCOMPARE(AppController::normalizeThemeMode(QStringLiteral("invalid")), QStringLiteral("system"));
+  QCOMPARE(AppController::normalizeThemeMode(QString()), QStringLiteral("system"));
+  QCOMPARE(AppController::normalizeThemeMode(QStringLiteral("system")), QStringLiteral("system"));
+  QCOMPARE(AppController::normalizeThemeMode(QStringLiteral("light")), QStringLiteral("light"));
+  QCOMPARE(AppController::normalizeThemeMode(QStringLiteral("dark")), QStringLiteral("dark"));
+  QCOMPARE(AppController::normalizeThemeMode(QStringLiteral(" DARK ")), QStringLiteral("dark"));
+  QCOMPARE(AppController::normalizeThemeMode(QStringLiteral("Light")), QStringLiteral("light"));
+
+  // Verify non-GUI (QCoreApplication, null styleHints) safety + persistence.
+  QSettings().setValue(QStringLiteral("Appearance/ThemeMode"), QStringLiteral("sepia"));
+  QCOMPARE(AppController::applySavedThemeModeFromSettings(), QStringLiteral("system"));
+
+  AppController controller;
+  QCOMPARE(controller.themeMode(), QStringLiteral("system"));
+
+  QSignalSpy spy(&controller, &AppController::themeModeChanged);
+  controller.setThemeMode(QStringLiteral("light"));
+  QCOMPARE(controller.themeMode(), QStringLiteral("light"));
+  QCOMPARE(
+    QSettings().value(QStringLiteral("Appearance/ThemeMode")).toString(),
+    QStringLiteral("light"));
+  QCOMPARE(spy.count(), 1);
+
+  controller.setThemeMode(QStringLiteral("dark"));
+  QCOMPARE(controller.themeMode(), QStringLiteral("dark"));
+  QCOMPARE(
+    QSettings().value(QStringLiteral("Appearance/ThemeMode")).toString(),
+    QStringLiteral("dark"));
+  QCOMPARE(spy.count(), 2);
+
+  controller.setThemeMode(QStringLiteral("invalid"));
+  QCOMPARE(controller.themeMode(), QStringLiteral("system"));
+  QCOMPARE(
+    QSettings().value(QStringLiteral("Appearance/ThemeMode")).toString(),
+    QStringLiteral("system"));
+  QCOMPARE(spy.count(), 3);
+
+  // Verify real QGuiApplication::styleHints()->setColorScheme() end-to-end in a GUI helper.
+  QProcess helper;
+  helper.start(
+    QCoreApplication::applicationFilePath(), {QStringLiteral("--helper-theme-mode-gui")});
+  QVERIFY2(helper.waitForStarted(10000), qPrintable(helper.errorString()));
+  QVERIFY2(helper.waitForFinished(15000), qPrintable(helper.errorString()));
+  QCOMPARE(helper.exitStatus(), QProcess::NormalExit);
+  QVERIFY2(
+    helper.exitCode() == 0,
+    qPrintable(
+      QStringLiteral("GUI theme helper failed with exit code %1: %2")
+        .arg(helper.exitCode())
+        .arg(QString::fromUtf8(helper.readAllStandardError()))));
+}
+
 void AppControllerStartupTests::scopeStorageInfoProbesValidRootAndHandlesMissingOfflinePathSafely()
 {
   QTemporaryDir tempDir;
@@ -25995,6 +26182,14 @@ void AppControllerStartupTests::directQueryFallbackAndNonRetainingScanClearReset
 
 int main(int argc, char** argv)
 {
+  for (int index = 1; index < argc; ++index)
+  {
+    if (std::strcmp(argv[index], "--helper-theme-mode-gui") == 0)
+    {
+      return runThemeModeGuiHelper(argc, argv);
+    }
+  }
+
   QCoreApplication app(argc, argv);
   configureTestApplication();
 

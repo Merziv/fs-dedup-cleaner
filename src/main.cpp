@@ -5,6 +5,7 @@
 #include "SingleInstanceGate.h"
 #include "ThumbnailProvider.h"
 #include "TrayController.h"
+#include "WindowChromeController.h"
 
 #include <QApplication>
 #include <QByteArray>
@@ -18,6 +19,7 @@
 #include <QQmlContext>
 #include <QQmlError>
 #include <QQuickStyle>
+#include <QQuickWindow>
 #include <QStandardPaths>
 #include <QUrl>
 #include <QWindow>
@@ -198,6 +200,7 @@ int main(int argc, char* argv[])
   QCoreApplication::setApplicationVersion(QStringLiteral(FS_DEDUP_APPLICATION_VERSION));
 
   QApplication app(argc, argv);
+  AppController::applySavedThemeModeFromSettings();
 
   SingleInstanceGate singleInstanceGate;
   QString singleInstanceError;
@@ -260,6 +263,7 @@ int main(int argc, char* argv[])
 
   AppController controller;
   TrayController trayController;
+  WindowChromeController windowChrome;
 
   // Preview helpers yield to scan reads while a scan runs. The shared flag
   // outlives both the controller and the engine-owned provider.
@@ -277,6 +281,7 @@ int main(int argc, char* argv[])
   engine.addImageProvider(QStringLiteral("thumbs"), thumbnailProvider.release());
   engine.rootContext()->setContextProperty(QStringLiteral("appController"), &controller);
   engine.rootContext()->setContextProperty(QStringLiteral("trayController"), &trayController);
+  engine.rootContext()->setContextProperty(QStringLiteral("windowChrome"), &windowChrome);
   // The lambda below is the only log sink for QML warnings: Qt's own copy would
   // write each one a second time under the "default" category.
   engine.setOutputWarningsToStandardError(false);
@@ -320,6 +325,10 @@ int main(int argc, char* argv[])
   {
     qCCritical(dedup::diagnostics::startup) << "QML startup failed: root object is not a window";
     return -1;
+  }
+  if (auto* rootQuickWindow = qobject_cast<QQuickWindow*>(rootWindow); rootQuickWindow != nullptr)
+  {
+    windowChrome.attach(rootQuickWindow);
   }
   trayController.setWindow(rootWindow);
   singleInstanceGate.setActivationHandler([&trayController]() { trayController.restoreWindow(); });

@@ -213,6 +213,14 @@ foreach(_license_name IN ITEMS LICENSE LICENSE.txt LICENSE.md)
   endif()
 endforeach()
 
+set(_qwindowkit_license "${PROJECT_SOURCE_DIR}/third_party/qwindowkit/LICENSE")
+if(EXISTS "${_qwindowkit_license}")
+  install(FILES "${_qwindowkit_license}" DESTINATION . RENAME NOTICE.txt)
+else()
+  message(FATAL_ERROR
+    "Required vendored QWindowKit Apache-2.0 license file is missing: ${_qwindowkit_license}")
+endif()
+
 if(FS_DEDUP_PACKAGE_ALLOWLIST_FILE)
   file(TO_CMAKE_PATH "${FS_DEDUP_PACKAGE_ALLOWLIST_FILE}" _allowlist_file)
   set(_allowlist_hook "${CMAKE_CURRENT_BINARY_DIR}/cpack/fs_dedup_apply_allowlist.cmake")

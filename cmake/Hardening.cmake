@@ -50,6 +50,34 @@ mark_as_advanced(
   FS_DEDUP_HARDENING_TARGETS
   FS_DEDUP_MANIFEST_TARGETS)
 
+function(_fs_dedup_is_third_party_target target out_var)
+  set(_is_third_party FALSE)
+  if(TARGET "${target}")
+    get_target_property(_target_source_dir "${target}" SOURCE_DIR)
+    if(_target_source_dir)
+      set(_third_party_root "${CMAKE_SOURCE_DIR}/third_party")
+      cmake_path(IS_PREFIX _third_party_root "${_target_source_dir}" NORMALIZE _is_third_party)
+    endif()
+  endif()
+  set(${out_var} "${_is_third_party}" PARENT_SCOPE)
+endfunction()
+
+function(_fs_dedup_collect_buildsystem_targets directory out_var)
+  set(_collected)
+  get_property(_local_targets DIRECTORY "${directory}" PROPERTY BUILDSYSTEM_TARGETS)
+  if(_local_targets)
+    list(APPEND _collected ${_local_targets})
+  endif()
+  get_property(_subdirs DIRECTORY "${directory}" PROPERTY SUBDIRECTORIES)
+  foreach(_subdir IN LISTS _subdirs)
+    _fs_dedup_collect_buildsystem_targets("${_subdir}" _subdir_targets)
+    if(_subdir_targets)
+      list(APPEND _collected ${_subdir_targets})
+    endif()
+  endforeach()
+  set(${out_var} "${_collected}" PARENT_SCOPE)
+endfunction()
+
 function(fs_dedup_apply_msvc_hardening target)
   if(NOT TARGET "${target}")
     message(FATAL_ERROR "Cannot harden missing target: ${target}")
@@ -69,21 +97,32 @@ function(fs_dedup_apply_msvc_hardening target)
     return()
   endif()
 
-  target_compile_options("${target}" PRIVATE
-    /W4
-    /WX
-    # Template-heavy ScanWorker and integration-test translation units exceed
-    # MSVC's default section limit in Debug builds.
-    /bigobj
-    /permissive-
-    /Zc:__cplusplus
-    # Serialize access to the shared MSVC program database when CMake builds
-    # the many test targets in parallel. Without /FS, full-CPU plain builds
-    # intermittently fail with C1041/C1090 despite every translation unit being valid.
-    /FS
-    /GS
-    /sdl
-  )
+  _fs_dedup_is_third_party_target("${target}" _is_third_party)
+  if(_is_third_party)
+    # Third-party vendored libraries keep security hardening (/GS, /guard:cf,
+    # /CETCOMPAT, ASLR/DEP, and ASAN when enabled) without escalating upstream
+    # compiler warnings into build failures via /W4 or /WX.
+    target_compile_options("${target}" PRIVATE
+      /FS
+      /GS
+    )
+  else()
+    target_compile_options("${target}" PRIVATE
+      /W4
+      /WX
+      # Template-heavy ScanWorker and integration-test translation units exceed
+      # MSVC's default section limit in Debug builds.
+      /bigobj
+      /permissive-
+      /Zc:__cplusplus
+      # Serialize access to the shared MSVC program database when CMake builds
+      # the many test targets in parallel. Without /FS, full-CPU plain builds
+      # intermittently fail with C1041/C1090 despite every translation unit being valid.
+      /FS
+      /GS
+      /sdl
+    )
+  endif()
   if(_is_linkable)
     target_link_options("${target}" PRIVATE /DYNAMICBASE /NXCOMPAT)
 
@@ -196,7 +235,7 @@ endif()
 function(_fs_dedup_apply_configured_release_engineering)
   set(_hardening_targets ${FS_DEDUP_HARDENING_TARGETS})
   if(NOT _hardening_targets)
-    get_property(_directory_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    _fs_dedup_collect_buildsystem_targets("${CMAKE_CURRENT_SOURCE_DIR}" _directory_targets)
     foreach(_candidate IN LISTS _directory_targets)
       get_target_property(_is_imported "${_candidate}" IMPORTED)
       get_target_property(_is_alias "${_candidate}" ALIASED_TARGET)

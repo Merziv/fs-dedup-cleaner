@@ -16,7 +16,7 @@ set(QT_SKIP_AUTO_QML_PLUGIN_INCLUSION ON CACHE BOOL
     "Skip automatic QML plugin package discovery during configure; windeployqt handles runtime deployment."
 )
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 Sql Concurrent Multimedia Widgets)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 QuickEffects QuickShapes Svg Sql Concurrent Multimedia Widgets)
 if(BUILD_TESTING)
     enable_testing()
     find_package(Qt6 6.8 REQUIRED COMPONENTS Test)
@@ -278,6 +278,8 @@ qt_add_executable(fs_dedup_cleaner
     src/ThumbnailProvider.h
     src/TrayController.cpp
     src/TrayController.h
+    src/WindowChromeController.cpp
+    src/WindowChromeController.h
     resources/app_icons.qrc
 )
 set_target_properties(fs_dedup_cleaner PROPERTIES AUTORCC ON)
@@ -384,16 +386,33 @@ target_include_directories(fs_dedup_cleaner PRIVATE src)
 target_compile_definitions(fs_dedup_cleaner PRIVATE
     FS_DEDUP_APPLICATION_VERSION="${PROJECT_VERSION}")
 
+# Make Qt private targets visible in the top-level scope before adding
+# QWindowKit so Qt6's finalizer target-walk does not warn on QWKCore/QWKQuick.
+set(QT_NO_PRIVATE_MODULE_WARNING ON)
+find_package(Qt6 6.8 QUIET COMPONENTS CorePrivate GuiPrivate QuickPrivate)
+set(QWINDOWKIT_BUILD_STATIC ON CACHE BOOL "Build static QWindowKit libraries" FORCE)
+set(QWINDOWKIT_BUILD_WIDGETS OFF CACHE BOOL "Disable QWindowKit widgets module" FORCE)
+set(QWINDOWKIT_BUILD_QUICK ON CACHE BOOL "Enable QWindowKit Qt Quick module" FORCE)
+set(QWINDOWKIT_BUILD_EXAMPLES OFF CACHE BOOL "Disable QWindowKit examples" FORCE)
+set(QWINDOWKIT_BUILD_TESTS OFF CACHE BOOL "Disable QWindowKit tests" FORCE)
+set(QWINDOWKIT_BUILD_DOCUMENTATIONS OFF CACHE BOOL "Disable QWindowKit documentation" FORCE)
+set(QWINDOWKIT_INSTALL OFF CACHE BOOL "Disable QWindowKit install rules" FORCE)
+add_subdirectory(third_party/qwindowkit EXCLUDE_FROM_ALL)
+
 target_link_libraries(fs_dedup_cleaner
     PRIVATE
         fs_dedup_app_core
         fs_dedup_storage_reserve_prod
         fs_dedup_media_ipc
+        QWindowKit::Quick
         Qt6::Core
         Qt6::Gui
         Qt6::Qml
         Qt6::Quick
         Qt6::QuickControls2
+        Qt6::QuickEffects
+        Qt6::QuickShapes
+        Qt6::Svg
         Qt6::Sql
         Qt6::Concurrent
         Qt6::Widgets
@@ -926,6 +945,9 @@ if(BUILD_TESTING)
             Qt6::Qml
             Qt6::Quick
             Qt6::QuickControls2
+            Qt6::QuickEffects
+            Qt6::QuickShapes
+            Qt6::Svg
             Qt6::Test)
     if(MSVC)
         # Qt 6.11's QJS engine templates trigger C4702 when instantiated by the
@@ -1205,7 +1227,7 @@ if(WIN32)
         "fs_dedup_database_query_helper.exe")
 
     set_target_properties(fs_dedup_cleaner PROPERTIES WIN32_EXECUTABLE TRUE)
-    target_link_libraries(fs_dedup_cleaner PRIVATE shell32 ole32 oleaut32 wbemuuid advapi32 bcrypt winmm)
+    target_link_libraries(fs_dedup_cleaner PRIVATE dwmapi shell32 ole32 oleaut32 wbemuuid advapi32 bcrypt winmm)
     if(TARGET fs_dedup_cleaner_appcontroller_tests)
         target_link_libraries(fs_dedup_cleaner_appcontroller_tests PRIVATE shell32 ole32 oleaut32 wbemuuid advapi32 bcrypt winmm)
     endif()

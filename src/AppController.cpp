@@ -35,6 +35,7 @@
 #include <QtCore/QUuid>
 #include <QtGui/QClipboard>
 #include <QtGui/QGuiApplication>
+#include <QtGui/QStyleHints>
 #include <QtSql/QSqlDatabase>
 #include <QtSql/QSqlError>
 #include <QtSql/QSqlQuery>
@@ -71,6 +72,27 @@ namespace {
 // writer wait, but only briefly after a durable discovery boundary moved.  A
 // heartbeat clears this marker; it is not a synthetic progress signal.
 constexpr qint64 kRecentScanDiscoveryMovementWindowMs = 2'000;
+
+void applyQtColorSchemeForThemeMode(const QString& normalizedMode)
+{
+  QStyleHints* const styleHints = QGuiApplication::styleHints();
+  if (styleHints == nullptr)
+  {
+    return;
+  }
+  if (normalizedMode == QStringLiteral("light"))
+  {
+    styleHints->setColorScheme(Qt::ColorScheme::Light);
+  }
+  else if (normalizedMode == QStringLiteral("dark"))
+  {
+    styleHints->setColorScheme(Qt::ColorScheme::Dark);
+  }
+  else
+  {
+    styleHints->setColorScheme(Qt::ColorScheme::Unknown);
+  }
+}
 
 struct ScanPlanSnapshot final
 {
@@ -945,6 +967,7 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
   loadCacheVerificationState();
   m_recycleCompletionSoundEnabled =
     QSettings().value(QStringLiteral("Notifications/RecycleCompletionSound"), true).toBool();
+  m_themeMode = applySavedThemeModeFromSettings();
   m_hashDuringDiscoveryEnabled =
     QSettings().value(QStringLiteral("Scan/HashDuringDiscovery"), false).toBool();
   {
@@ -3963,4 +3986,44 @@ bool AppController::pathContains(const QString& parentPath, const QString& child
 QString AppController::normalizePathForCompare(const QString& path)
 {
   return dedup::normalizePathForCompare(path);
+}
+
+QString AppController::normalizeThemeMode(const QString& raw)
+{
+  const QString cleaned = raw.trimmed().toLower();
+  if (cleaned == QStringLiteral("light"))
+  {
+    return QStringLiteral("light");
+  }
+  if (cleaned == QStringLiteral("dark"))
+  {
+    return QStringLiteral("dark");
+  }
+  return QStringLiteral("system");
+}
+
+QString AppController::applySavedThemeModeFromSettings()
+{
+  const QString normalized =
+    normalizeThemeMode(QSettings().value(QStringLiteral("Appearance/ThemeMode")).toString());
+  applyQtColorSchemeForThemeMode(normalized);
+  return normalized;
+}
+
+QString AppController::themeMode() const
+{
+  return m_themeMode;
+}
+
+void AppController::setThemeMode(const QString& mode)
+{
+  const QString normalized = normalizeThemeMode(mode);
+  if (m_themeMode == normalized)
+  {
+    return;
+  }
+  m_themeMode = normalized;
+  QSettings().setValue(QStringLiteral("Appearance/ThemeMode"), m_themeMode);
+  applyQtColorSchemeForThemeMode(m_themeMode);
+  emit themeModeChanged();
 }
