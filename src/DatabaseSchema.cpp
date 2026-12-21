@@ -2547,20 +2547,30 @@ QString missingRunWhereClause()
 
 QString missingRunPreflightSql()
 {
-  // One index seek per distinct last_seen_run (the loose MIN seek DurableScanState
-  // uses); the anti-join this replaced visited every files row when none was missing.
+  // Loose index scan over idx_files_seen that skips whole contiguous integer
+  // scan_runs ranges in one step: O(islands) seeks on files even if run ids
+  // become dense/per-file, with zero full-table scans or temp B-trees.
   // No INDEXED BY: the seen index does not exist yet on a fresh database and carries
   // the staging name after a publication swap.
   // MIN skips NULL: the baseline column is NOT NULL. A version-0 foreign table can still
   // reach this query with NULLs; they are not reported, and the layout gate then sends
   // that file to the clean reset.
-  // shortcut: one seek per distinct run id, upgrade if run ids ever become per-file.
   return QStringLiteral(
     "WITH RECURSIVE seen(run) AS ("
     "SELECT MIN(last_seen_run) FROM files "
     "UNION ALL "
-    "SELECT (SELECT MIN(last_seen_run) FROM files WHERE last_seen_run > seen.run) "
-    "FROM seen WHERE seen.run IS NOT NULL) "
+    "SELECT ("
+    "SELECT MIN(last_seen_run) FROM files "
+    "WHERE last_seen_run > COALESCE("
+    "(SELECT e.id FROM scan_runs AS e "
+    "WHERE typeof(seen.run) = 'integer' AND e.id >= seen.run "
+    "AND (e.id = 9223372036854775807 "
+    "OR NOT EXISTS (SELECT 1 FROM scan_runs AS n WHERE n.id = e.id + 1)) "
+    "ORDER BY e.id ASC LIMIT 1), "
+    "seen.run)) "
+    "FROM seen "
+    "WHERE seen.run IS NOT NULL "
+    "AND EXISTS (SELECT 1 FROM scan_runs WHERE scan_runs.id = seen.run)) "
     "SELECT 1 FROM seen WHERE run IS NOT NULL "
     "AND NOT EXISTS (SELECT 1 FROM scan_runs WHERE scan_runs.id = seen.run) "
     "LIMIT 1");
@@ -4399,6 +4409,16 @@ bool ensureDatabaseSchema(
         "last_error TEXT NOT NULL DEFAULT '',"
         "next_due_ms INTEGER NOT NULL DEFAULT 0 CHECK(next_due_ms >= 0)"
         ") WITHOUT ROWID")))
+  {
+    return false;
+  }
+  if (!execSql(QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS intrinsic_protected_prune_state ("
+        "id INTEGER PRIMARY KEY CHECK(id=1),"
+        "table_index INTEGER NOT NULL DEFAULT 0 CHECK(table_index>=0),"
+        "cursor_rowid INTEGER NOT NULL DEFAULT 0 CHECK(cursor_rowid>=0),"
+        "cursor_key BLOB NOT NULL DEFAULT X''"
+        ")")))
   {
     return false;
   }

@@ -158,6 +158,37 @@ QString cleanupVisibleCacheRowWhereClause()
          + QStringLiteral(" AND ") + intrinsicProtectedPathSqlClause(filePathSqlExpr());
 }
 
+QByteArray canonicalPrefixUpperBound(QByteArray prefix)
+{
+  bool advanced = false;
+  for (qsizetype index = prefix.size() - 1; index >= 0; --index)
+  {
+    const unsigned char value = static_cast<unsigned char>(prefix.at(index));
+    if (value != 0xffU)
+    {
+      prefix[index] = static_cast<char>(value + 1U);
+      prefix.truncate(index + 1);
+      advanced = true;
+      break;
+    }
+    prefix[index] = '\0';
+  }
+  if (!advanced)
+  {
+    prefix.append('\0');
+  }
+  return prefix;
+}
+
+dedup::DirectoryPrefixRange resolveDirectoryPrefixRange(const QByteArray& prefix)
+{
+  if (const auto parsed = dedup::directoryKeyRangeForScopeKey(prefix))
+  {
+    return *parsed;
+  }
+  return dedup::DirectoryPrefixRange{prefix, canonicalPrefixUpperBound(prefix)};
+}
+
 }  // namespace
 
 DatabaseManager::CacheCleanupResult DatabaseManager::verifyStaleCacheRowsFromDatabase(
@@ -209,26 +240,11 @@ DatabaseManager::CacheCleanupResult DatabaseManager::verifyStaleCacheRowsFromDat
     cursorKey = dedup::binaryPathKeyForDatabase(QStringView(options.resumeAfterPathKey))
                   .value_or(QByteArray{});
   }
-  qint64 cursorRowId = std::max<qint64>(0, options.resumeAfterRowId);
-  const int pageSize = maxCheckedPaths > 0 ? qBound(1, maxCheckedPaths, 4096) : 64;
-  const auto canonicalPrefixUpperBound = [](QByteArray prefix) {
-    bool advanced = false;
-    for (qsizetype index = prefix.size() - 1; index >= 0; --index)
-    {
-      const unsigned char value = static_cast<unsigned char>(prefix.at(index));
-      if (value != 0xffU)
-      {
-        prefix[index] = static_cast<char>(value + 1U);
-        prefix.truncate(index + 1);
-        advanced = true;
-        break;
-      }
-      prefix[index] = '\0';
-    }
-    if (!advanced)
-      prefix.append('\0');
-    return prefix;
-  };
+  qint64 cursorRowId = qMax<qint64>(0, options.resumeAfterRowId);
+  qint64 cursorLastAttemptMs = options.resumeAfterLastAttemptMs;
+  qint64 cursorLastSuccessfulMs = options.resumeAfterLastSuccessfulMs;
+  qint64 cursorFirstIndexedMs = options.resumeAfterFirstIndexedMs;
+  const int pageSize = maxCheckedPaths > 0 ? qBound(1, maxCheckedPaths, 512) : 64;
 
   QHash<QByteArray, int> sweepProgressIndex;
   const auto progressFor = [&](const CacheValidationObservation& observation,
@@ -288,32 +304,15 @@ DatabaseManager::CacheCleanupResult DatabaseManager::verifyStaleCacheRowsFromDat
   std::optional<dedup::DirectoryPrefixRange> scopeRange;
   if (!options.scopePathKeyPrefix.isEmpty())
   {
-    if (const auto parsed = dedup::directoryKeyRangeForScopeKey(options.scopePathKeyPrefix))
-    {
-      scopeRange = parsed;
-    }
-    else
-    {
-      scopeRange = dedup::DirectoryPrefixRange{
-        options.scopePathKeyPrefix, canonicalPrefixUpperBound(options.scopePathKeyPrefix)};
-    }
+    scopeRange = resolveDirectoryPrefixRange(options.scopePathKeyPrefix);
   }
   QVector<dedup::DirectoryPrefixRange> excludedScopeRanges;
   excludedScopeRanges.reserve(options.excludedScopePathKeyPrefixes.size());
   for (const QByteArray& excludedPrefix : options.excludedScopePathKeyPrefixes)
   {
-    if (excludedPrefix.isEmpty())
+    if (!excludedPrefix.isEmpty())
     {
-      continue;
-    }
-    if (const auto parsed = dedup::directoryKeyRangeForScopeKey(excludedPrefix))
-    {
-      excludedScopeRanges.push_back(*parsed);
-    }
-    else
-    {
-      excludedScopeRanges.push_back(
-        dedup::DirectoryPrefixRange{excludedPrefix, canonicalPrefixUpperBound(excludedPrefix)});
+      excludedScopeRanges.push_back(resolveDirectoryPrefixRange(excludedPrefix));
     }
   }
 
@@ -460,8 +459,15 @@ DatabaseManager::CacheCleanupResult DatabaseManager::verifyStaleCacheRowsFromDat
 
   while (!isCancelled())
   {
+    const int remainingLimit =
+      maxCheckedPaths > 0 ? (std::min)(pageSize, maxCheckedPaths - result.checkedPaths) : pageSize;
+    if (remainingLimit <= 0)
+    {
+      result.moreRemaining = true;
+      break;
+    }
     QVector<CacheValidationRow> rows;
-    rows.reserve(pageSize);
+    rows.reserve(remainingLimit);
 
     if (timestampedLane || options.duplicateGroup)
     {
@@ -582,20 +588,20 @@ DatabaseManager::CacheCleanupResult DatabaseManager::verifyStaleCacheRowsFromDat
         {
           if (unverifiedTimestamped)
           {
-            query.bindValue(bindIndex++, options.resumeAfterLastAttemptMs);
-            query.bindValue(bindIndex++, options.resumeAfterLastAttemptMs);
+            query.bindValue(bindIndex++, cursorLastAttemptMs);
+            query.bindValue(bindIndex++, cursorLastAttemptMs);
           }
           else
           {
-            query.bindValue(bindIndex++, options.resumeAfterLastSuccessfulMs);
-            query.bindValue(bindIndex++, options.resumeAfterLastSuccessfulMs);
+            query.bindValue(bindIndex++, cursorLastSuccessfulMs);
+            query.bindValue(bindIndex++, cursorLastSuccessfulMs);
           }
-          query.bindValue(bindIndex++, options.resumeAfterFirstIndexedMs);
-          query.bindValue(bindIndex++, options.resumeAfterFirstIndexedMs);
+          query.bindValue(bindIndex++, cursorFirstIndexedMs);
+          query.bindValue(bindIndex++, cursorFirstIndexedMs);
           query.bindValue(bindIndex++, cursorRowId);
         }
       }
-      query.bindValue(bindIndex, pageSize);
+      query.bindValue(bindIndex, remainingLimit);
       if (!query.exec())
       {
         result.errorMessage = query.lastError().text();
@@ -642,7 +648,7 @@ DatabaseManager::CacheCleanupResult DatabaseManager::verifyStaleCacheRowsFromDat
         sameDirQuery.bindValue(bindIndex++, cursorSplit->dirKey);
         bindExcludedScopeValues(sameDirQuery, bindIndex);
         sameDirQuery.bindValue(bindIndex++, cursorSplit->leafName);
-        sameDirQuery.bindValue(bindIndex, pageSize);
+        sameDirQuery.bindValue(bindIndex, remainingLimit);
         if (!sameDirQuery.exec())
         {
           result.errorMessage = sameDirQuery.lastError().text();
@@ -651,9 +657,9 @@ DatabaseManager::CacheCleanupResult DatabaseManager::verifyStaleCacheRowsFromDat
         consumeValidationRows(sameDirQuery, rows);
       }
 
-      if (rows.size() < pageSize)
+      if (rows.size() < remainingLimit)
       {
-        const int remaining = pageSize - static_cast<int>(rows.size());
+        const int remaining = remainingLimit - static_cast<int>(rows.size());
         const bool hasDirLower = cursorSplit.has_value() || !cursorKey.isEmpty();
         const QByteArray afterDirKey = cursorSplit.has_value() ? cursorSplit->dirKey : cursorKey;
         QSqlQuery nextDirQuery(db);
@@ -740,16 +746,26 @@ DatabaseManager::CacheCleanupResult DatabaseManager::verifyStaleCacheRowsFromDat
       result.resumeAfterRowId = cursorRowId;
       if (timestampedLane)
       {
-        result.resumeAfterLastAttemptMs = row.lastAttemptMs;
-        result.resumeAfterLastSuccessfulMs = row.lastSuccessfulMs;
-        result.resumeAfterFirstIndexedMs = row.firstIndexedMs;
+        cursorLastAttemptMs = row.lastAttemptMs;
+        cursorLastSuccessfulMs = row.lastSuccessfulMs;
+        cursorFirstIndexedMs = row.firstIndexedMs;
+        result.resumeAfterLastAttemptMs = cursorLastAttemptMs;
+        result.resumeAfterLastSuccessfulMs = cursorLastSuccessfulMs;
+        result.resumeAfterFirstIndexedMs = cursorFirstIndexedMs;
       }
 
       CacheCleanupResult::SweepProgress* sweepProgress = progressFor(observation, row);
 
       if (observation.state == dedup::LocalFileState::MissingOrNotRegularFile)
       {
-        result.stalePathKeys.push_back(row.path);
+        if (observation.reason == CacheCleanupResult::FindingReason::Excluded)
+        {
+          result.excludedPathKeys.push_back(row.path);
+        }
+        else
+        {
+          result.stalePathKeys.push_back(row.path);
+        }
         if (!result.affectedPathKeys.contains(row.pathKey))
         {
           result.affectedPathKeys.push_back(row.pathKey);
@@ -822,7 +838,7 @@ DatabaseManager::CacheCleanupResult DatabaseManager::verifyStaleCacheRowsFromDat
       result.moreRemaining = true;
       break;
     }
-    if (rows.size() < pageSize)
+    if (rows.size() < remainingLimit)
     {
       break;
     }
@@ -903,7 +919,7 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
   for (const QString& path : result.deferredPathKeys)
   {
     if (result.verifiedPathKeys.contains(path) || result.changedPathKeys.contains(path)
-        || result.stalePathKeys.contains(path))
+        || result.stalePathKeys.contains(path) || result.excludedPathKeys.contains(path))
     {
       return rollback(QStringLiteral("A deferred cache row also has a completed verification outcome."));
     }
@@ -924,6 +940,50 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
     qint64 beforeCount = 0;
   };
   QHash<QString, GroupSignature> affectedSignatures;
+  QSqlQuery groupOccurrenceCountQuery(db);
+  bool groupOccurrenceCountPrepared = false;
+  const auto countGroupOccurrences = [&](const QByteArray& hash,
+                                         const qint64 sizeBytes,
+                                         const int mediaType,
+                                         const int width,
+                                         const int height,
+                                         qint64* outCount) -> bool {
+    if (!groupOccurrenceCountPrepared)
+    {
+      QString countSql = QStringLiteral(
+        "SELECT COUNT(*) FROM files AS files "
+        "JOIN file_directories AS dir ON dir.dir_id=files.dir_id "
+        "WHERE files.hash = ? AND ")
+                         + validHashWhereClause() + QStringLiteral(
+        " AND files.size_bytes = ? AND files.media_type = ? AND files.width = ? "
+        "AND files.height = ? AND ")
+                         + validPathIdentityWhereClause() + QStringLiteral(" AND ")
+                         + completedRunWhereClause();
+      const QString activeFilter = cacheValidationActiveWhereClause(db);
+      if (!activeFilter.isEmpty())
+      {
+        countSql += QStringLiteral(" AND ") + activeFilter;
+      }
+      if (!groupOccurrenceCountQuery.prepare(countSql))
+      {
+        return false;
+      }
+      groupOccurrenceCountPrepared = true;
+    }
+    groupOccurrenceCountQuery.bindValue(0, hash);
+    groupOccurrenceCountQuery.bindValue(1, sizeBytes);
+    groupOccurrenceCountQuery.bindValue(2, mediaType);
+    groupOccurrenceCountQuery.bindValue(3, width);
+    groupOccurrenceCountQuery.bindValue(4, height);
+    if (!groupOccurrenceCountQuery.exec() || !groupOccurrenceCountQuery.next())
+    {
+      groupOccurrenceCountQuery.finish();
+      return false;
+    }
+    *outCount = groupOccurrenceCountQuery.value(0).toLongLong();
+    groupOccurrenceCountQuery.finish();
+    return true;
+  };
   // Keyed form for callers that already carry the persisted path_key (e.g.
   // findings), so the captured group matches exactly the row they upsert.
   const auto collectAffectedKey = [&](const QByteArray& key) -> bool {
@@ -977,37 +1037,14 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
     {
       return true;
     }
-    QSqlQuery count(db);
-    QString countSql = QStringLiteral(
-      "SELECT COUNT(*) FROM files AS files "
-      "JOIN file_directories AS dir ON dir.dir_id=files.dir_id "
-      "WHERE files.hash = ? AND ")
-                       + validHashWhereClause() + QStringLiteral(
-      " AND files.size_bytes = ? AND files.media_type = ? AND files.width = ? "
-      "AND files.height = ? AND ")
-                       + validPathIdentityWhereClause() + QStringLiteral(" AND ")
-                       + completedRunWhereClause();
-    const QString activeFilter = cacheValidationActiveWhereClause(db);
-    if (!activeFilter.isEmpty())
-    {
-      countSql += QStringLiteral(" AND ") + activeFilter;
-    }
-    if (!count.prepare(countSql))
-    {
-      return false;
-    }
-    count.bindValue(0, hash);
-    count.bindValue(1, sizeBytes);
-    count.bindValue(2, mediaType);
-    count.bindValue(3, width);
-    count.bindValue(4, height);
-    if (!count.exec() || !count.next())
+    qint64 beforeCount = 0;
+    if (!countGroupOccurrences(hash, sizeBytes, mediaType, width, height, &beforeCount))
     {
       return false;
     }
     affectedSignatures.insert(
       groupKey,
-      GroupSignature{hash, hashHex, sizeBytes, mediaType, width, height, count.value(0).toLongLong()});
+      GroupSignature{hash, hashHex, sizeBytes, mediaType, width, height, beforeCount});
     return true;
   };
   const auto collectAffectedPath = [&](const QString& path) -> bool {
@@ -1020,6 +1057,13 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
       if (!collectAffectedPath(path))
       {
         return rollback(QStringLiteral("Failed to capture affected duplicate-group identities."));
+      }
+    }
+    for (const QString& path : result.excludedPathKeys)
+    {
+      if (!collectAffectedPath(path))
+      {
+        return rollback(QStringLiteral("Failed to capture excluded duplicate-group identities."));
       }
     }
     for (const QString& path : result.changedPathKeys)
@@ -1091,35 +1135,13 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
     {
       const QString& groupKey = it.key();
       const GroupSignature& signature = it.value();
-      QSqlQuery count(db);
-      QString countSql = QStringLiteral(
-        "SELECT COUNT(*) FROM files AS files "
-        "JOIN file_directories AS dir ON dir.dir_id=files.dir_id "
-        "WHERE files.hash = ? AND ")
-                               + validHashWhereClause() + QStringLiteral(
-        " AND files.size_bytes = ? AND files.media_type = ? AND files.width = ? "
-        "AND files.height = ? AND ")
-                               + validPathIdentityWhereClause() + QStringLiteral(" AND ")
-                               + completedRunWhereClause();
-      const QString activeFilter = cacheValidationActiveWhereClause(db);
-      if (!activeFilter.isEmpty())
-      {
-        countSql += QStringLiteral(" AND ") + activeFilter;
-      }
-      if (!count.prepare(countSql))
+      qint64 afterCount = 0;
+      if (!countGroupOccurrences(
+            signature.hash, signature.sizeBytes, signature.mediaType, signature.width,
+            signature.height, &afterCount))
       {
         return false;
       }
-      count.bindValue(0, signature.hash);
-      count.bindValue(1, signature.sizeBytes);
-      count.bindValue(2, signature.mediaType);
-      count.bindValue(3, signature.width);
-      count.bindValue(4, signature.height);
-      if (!count.exec() || !count.next())
-      {
-        return false;
-      }
-      const qint64 afterCount = count.value(0).toLongLong();
       if (publication != nullptr)
       {
         publication->affectedDuplicateGroupKeys.push_back(groupKey);
@@ -1198,6 +1220,7 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
         || observed.sizeBytes > static_cast<dedup::FileSize>(std::numeric_limits<qint64>::max())
         || rechecksByPath.contains(expected.pathKey)
         || result.stalePathKeys.contains(expected.path)
+        || result.excludedPathKeys.contains(expected.path)
         || (sameContent ? !result.verifiedPathKeys.contains(expected.path)
                           || result.changedPathKeys.contains(expected.path)
                         : !result.changedPathKeys.contains(expected.path)
@@ -1318,7 +1341,8 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
     }
     return true;
   };
-  if (!deleteRows(result.stalePathKeys) || !deleteRows(result.changedPathKeys))
+  if (!deleteRows(result.stalePathKeys) || !deleteRows(result.excludedPathKeys)
+      || !deleteRows(result.changedPathKeys))
   {
     return rollback(QStringLiteral("Failed to remove stale cache rows."));
   }
@@ -1512,7 +1536,7 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
       const QByteArray cursorKey = !scopeComplete && progress != nullptr
                                       && !progress->cursorPathKey.isEmpty()
                                     ? progress->cursorPathKey
-                                    : QByteArray("");
+                                    : QByteArrayLiteral("");
       const qint64 cursorRowId = !scopeComplete && progress != nullptr
                                      && progress->cursorRowId > 0
                                    ? progress->cursorRowId
@@ -1547,10 +1571,11 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
             "cursor_rowid=CASE WHEN excluded.state=2 THEN 0 "
             "WHEN length(excluded.cursor_path_key)>0 "
             "THEN excluded.cursor_rowid ELSE cache_validation_sweeps.cursor_rowid END,"
-            "state=excluded.state,"
-            "last_started_ms=CASE WHEN excluded.state<>0 THEN "
-            "CASE WHEN cache_validation_sweeps.last_started_ms=0 THEN excluded.last_started_ms "
-            "ELSE cache_validation_sweeps.last_started_ms END "
+            "state=CASE WHEN excluded.availability=0 "
+            "THEN cache_validation_sweeps.state ELSE excluded.state END,"
+            "last_started_ms=CASE WHEN excluded.state<>0 "
+            "AND (cache_validation_sweeps.last_started_ms=0 OR cache_validation_sweeps.state=2) "
+            "THEN excluded.last_started_ms "
             "ELSE cache_validation_sweeps.last_started_ms END,"
             "last_completed_ms=CASE WHEN excluded.state=2 THEN excluded.last_completed_ms "
             "ELSE cache_validation_sweeps.last_completed_ms END,"
@@ -1560,7 +1585,8 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
             "unresolved_count=cache_validation_sweeps.unresolved_count+excluded.unresolved_count,"
             "availability=CASE WHEN excluded.availability=0 THEN cache_validation_sweeps.availability "
             "ELSE excluded.availability END,last_error=excluded.last_error,"
-            "next_due_ms=excluded.next_due_ms")))
+            "next_due_ms=CASE WHEN excluded.availability=0 THEN cache_validation_sweeps.next_due_ms "
+            "ELSE excluded.next_due_ms END")))
       {
         return rollback(sweep.lastError().text());
       }
@@ -1632,12 +1658,12 @@ DatabaseManager::CacheValidationSummaryResult
         "SELECT sweep.scope_path_key,sweep.scope_locator,sweep.state,sweep.cursor_path_key,"
         "sweep.cursor_rowid,sweep.last_started_ms,sweep.last_completed_ms,sweep.checked_count,"
         "sweep.removed_count,sweep.changed_count,sweep.unresolved_count,"
-        "sweep.availability,sweep.last_error,"
-        "(SELECT COUNT(*) FROM cache_validation_findings AS finding WHERE "
-        "finding.scope_path_key=sweep.scope_path_key AND finding.resolved_ms IS NULL),"
+        "sweep.availability,"
         "COALESCE(NULLIF(sweep.last_error,''),(SELECT finding.detail FROM cache_validation_findings AS finding WHERE "
         "finding.scope_path_key=sweep.scope_path_key AND finding.resolved_ms IS NULL "
-        "ORDER BY finding.last_seen_ms DESC LIMIT 1),'') "
+        "ORDER BY finding.last_seen_ms DESC LIMIT 1),''),"
+        "(SELECT COUNT(*) FROM cache_validation_findings AS finding WHERE "
+        "finding.scope_path_key=sweep.scope_path_key AND finding.resolved_ms IS NULL) "
         "FROM cache_validation_sweeps AS sweep ORDER BY sweep.scope_locator COLLATE NOCASE,"
         "sweep.scope_path_key")))
   {
@@ -2471,32 +2497,7 @@ DatabaseManager::CacheValidationPageResult DatabaseManager::loadCacheValidationP
   std::optional<dedup::DirectoryPrefixRange> scopeRange;
   if (!request.scopePathKeyPrefix.isEmpty())
   {
-    if (const auto parsed = dedup::directoryKeyRangeForScopeKey(request.scopePathKeyPrefix))
-    {
-      scopeRange = parsed;
-    }
-    else
-    {
-      QByteArray scopeUpperBound = request.scopePathKeyPrefix;
-      bool advanced = false;
-      for (qsizetype index = scopeUpperBound.size() - 1; index >= 0; --index)
-      {
-        const unsigned char value = static_cast<unsigned char>(scopeUpperBound.at(index));
-        if (value != 0xffU)
-        {
-          scopeUpperBound[index] = static_cast<char>(value + 1U);
-          scopeUpperBound.truncate(index + 1);
-          advanced = true;
-          break;
-        }
-        scopeUpperBound[index] = '\0';
-      }
-      if (!advanced)
-      {
-        scopeUpperBound.append('\0');
-      }
-      scopeRange = dedup::DirectoryPrefixRange{request.scopePathKeyPrefix, scopeUpperBound};
-    }
+    scopeRange = resolveDirectoryPrefixRange(request.scopePathKeyPrefix);
   }
   const bool unverifiedLane = request.timestampLane
                               == CacheValidationTimestampLane::NeverSuccessfullyVerified;
@@ -2869,35 +2870,10 @@ DatabaseManager::CacheValidationCountResult
     result.cancelled = true;
     return result;
   }
-  const auto resolveScopeRange = [](const QByteArray& prefix) {
-    if (const auto parsed = dedup::directoryKeyRangeForScopeKey(prefix))
-    {
-      return *parsed;
-    }
-    QByteArray upperBound = prefix;
-    bool advanced = false;
-    for (qsizetype index = upperBound.size() - 1; index >= 0; --index)
-    {
-      const unsigned char value = static_cast<unsigned char>(upperBound.at(index));
-      if (value != 0xffU)
-      {
-        upperBound[index] = static_cast<char>(value + 1U);
-        upperBound.truncate(index + 1);
-        advanced = true;
-        break;
-      }
-      upperBound[index] = '\0';
-    }
-    if (!advanced)
-    {
-      upperBound.append('\0');
-    }
-    return dedup::DirectoryPrefixRange{prefix, upperBound};
-  };
   std::optional<dedup::DirectoryPrefixRange> scopeRange;
   if (!request.scopePathKeyPrefix.isEmpty())
   {
-    scopeRange = resolveScopeRange(request.scopePathKeyPrefix);
+    scopeRange = resolveDirectoryPrefixRange(request.scopePathKeyPrefix);
   }
   QVector<dedup::DirectoryPrefixRange> excludedScopeRanges;
   excludedScopeRanges.reserve(request.excludedScopePathKeyPrefixes.size());
@@ -2905,7 +2881,7 @@ DatabaseManager::CacheValidationCountResult
   {
     if (!excludedPrefix.isEmpty())
     {
-      excludedScopeRanges.push_back(resolveScopeRange(excludedPrefix));
+      excludedScopeRanges.push_back(resolveDirectoryPrefixRange(excludedPrefix));
     }
   }
   const bool unverifiedLane =
@@ -3576,19 +3552,32 @@ DatabaseManager::IntrinsicProtectedPruneResult
       return !entryKey->isEmpty();
     };
 
-  QSqlQuery ensureState(db);
-  if (!ensureState.exec(QStringLiteral(
-        "CREATE TABLE IF NOT EXISTS intrinsic_protected_prune_state ("
-        "id INTEGER PRIMARY KEY CHECK(id=1),"
-        "table_index INTEGER NOT NULL DEFAULT 0 CHECK(table_index>=0),"
-        "cursor_rowid INTEGER NOT NULL DEFAULT 0 CHECK(cursor_rowid>=0),"
-        "cursor_key BLOB NOT NULL DEFAULT X''"
-        ")")))
+  QString tableCheckError;
+  if (!tableExists(
+        db, QStringLiteral("main"), QStringLiteral("intrinsic_protected_prune_state"),
+        &tableCheckError))
   {
-    result.errorMessage = ensureState.lastError().text();
-    if (errorMessage != nullptr)
-      *errorMessage = result.errorMessage;
-    return result;
+    if (!tableCheckError.isEmpty())
+    {
+      result.errorMessage = tableCheckError;
+      if (errorMessage != nullptr)
+        *errorMessage = result.errorMessage;
+      return result;
+    }
+    QSqlQuery ensureState(db);
+    if (!ensureState.exec(QStringLiteral(
+          "CREATE TABLE IF NOT EXISTS intrinsic_protected_prune_state ("
+          "id INTEGER PRIMARY KEY CHECK(id=1),"
+          "table_index INTEGER NOT NULL DEFAULT 0 CHECK(table_index>=0),"
+          "cursor_rowid INTEGER NOT NULL DEFAULT 0 CHECK(cursor_rowid>=0),"
+          "cursor_key BLOB NOT NULL DEFAULT X''"
+          ")")))
+    {
+      result.errorMessage = ensureState.lastError().text();
+      if (errorMessage != nullptr)
+        *errorMessage = result.errorMessage;
+      return result;
+    }
   }
 
   if (!db.transaction())

@@ -125,10 +125,10 @@ public:
     // scope does not make its cached rows permanently unverifiable.  When it
     // is empty, protectedScopes is used instead.
     QStringList configuredScopes;
-    // All enabled skipped folders. The verifier helper refuses a cached row
-    // under one of them by path text before the file is opened and reports it
-    // as missing, so the row leaves the cache.
-    // shortcut: only the query-helper path reads this, wire the in-process verifier too if production ever runs with useQueryHelper off.
+    // All enabled skipped folders. Both the disposable query-helper verifier and
+    // the in-process verifier refuse a cached row under one of them by
+    // normalized path text before opening the file and report it with
+    // FindingReason::Excluded so the row leaves the cache.
     QStringList lexicalExcludedScopes;
     QString resumeAfterPathKey;
     int maxCheckedPaths = 4096;

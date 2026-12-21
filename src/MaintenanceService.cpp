@@ -22,7 +22,9 @@
 #include <QtSql/QSqlError>
 #include <QtSql/QSqlQuery>
 #include <algorithm>
+#include <atomic>
 #include <exception>
+#include <iterator>
 #include <limits>
 #include <tuple>
 #include <utility>
@@ -176,9 +178,253 @@ void runAutomaticStorageMaintenance(
     result.cancelled = page.cancelled;
 }
 
+QStringList normalizedCleanupScopes(const dedup::MaintenanceService::CleanupRequest& request)
+{
+  QStringList scopes =
+    !request.configuredScopes.isEmpty() ? request.configuredScopes : request.protectedScopes;
+  scopes.erase(
+    std::remove_if(
+      scopes.begin(),
+      scopes.end(),
+      [](const QString& scope) { return scope.trimmed().isEmpty(); }),
+    scopes.end());
+  scopes.removeDuplicates();
+  return scopes;
+}
+
+struct PostValidationTablePruneResult final
+{
+  int invalidRowsRemoved = 0;
+  QString invalidDeleteError;
+  int intrinsicCacheRowsRemoved = 0;
+  int intrinsicTotalRowsRemoved = 0;
+  bool intrinsicMoreRemaining = false;
+};
+
+PostValidationTablePruneResult runPostValidationTablePrune(
+  QSqlDatabase& database,
+  const bool completedVerifierPage,
+  const int invalidBatchSize,
+  const bool runIntrinsicPrune,
+  const std::atomic_bool* invalidCancellationToken,
+  const std::atomic_bool* intrinsicCancellationToken)
+{
+  PostValidationTablePruneResult prune;
+  // An empty, successfully completed verifier page is enough to admit
+  // malformed-row cleanup so databases containing only malformed rows never
+  // stall forever.
+  if (completedVerifierPage && invalidBatchSize > 0)
+  {
+    prune.invalidRowsRemoved = DatabaseManager::deleteInvalidCacheRowsFromDatabase(
+      database, invalidBatchSize, &prune.invalidDeleteError, invalidCancellationToken);
+  }
+  // Retire cached rows under intrinsically protected Windows roots as a
+  // separate, low-priority maintenance quantum.  It runs only for automatic
+  // idle cleanup so manual runs and cancellation boundaries never acquire
+  // extra writer work behind the user's operation.
+  if (runIntrinsicPrune
+      && (intrinsicCancellationToken == nullptr
+          || !intrinsicCancellationToken->load(std::memory_order_acquire)))
+  {
+    QString intrinsicError;
+    const auto intrinsic = DatabaseManager::pruneIntrinsicProtectedRowsFromDatabase(
+      database, qMax(64, invalidBatchSize), &intrinsicError, intrinsicCancellationToken);
+    if (!intrinsic.errorMessage.isEmpty() || !intrinsicError.isEmpty())
+    {
+      // Policy cleanup is best effort.  A transient writer/cancel failure
+      // must not turn an otherwise successful verifier slice into a scan or
+      // maintenance failure.
+      qCWarning(dedup::diagnostics::database)
+        << "Deferred intrinsic protected-row cleanup did not complete"
+        << (intrinsicError.isEmpty() ? intrinsic.errorMessage : intrinsicError);
+    }
+    else
+    {
+      prune.intrinsicCacheRowsRemoved = intrinsic.cacheRowsRemoved;
+      prune.intrinsicTotalRowsRemoved =
+        intrinsic.cacheRowsRemoved + intrinsic.frontierRowsRemoved + intrinsic.issueRowsRemoved;
+      prune.intrinsicMoreRemaining = intrinsic.moreRemaining;
+    }
+  }
+  return prune;
+}
+
+void copyCommittedPublicationMetadata(
+  DatabaseManager::CacheCleanupResult& dst,
+  const DatabaseManager::CacheCleanupResult& src)
+{
+  dst.affectedPathKeys = src.affectedPathKeys;
+  dst.affectedDuplicateGroupKeys = src.affectedDuplicateGroupKeys;
+  dst.affectedDuplicateGroups = src.affectedDuplicateGroups;
+  dst.duplicateGroupCountDelta = src.duplicateGroupCountDelta;
+  dst.malformedRowsRemoved = src.malformedRowsRemoved;
+}
+
+void runPostValidationWalAndStorageMaintenance(
+  const dedup::MaintenanceService::CleanupRequest& request,
+  dedup::MaintenanceService::CleanupResult& result,
+  const bool manualFull,
+  const bool runWalCheckpointWhenCancelled)
+{
+  using Service = dedup::MaintenanceService;
+  const auto& cancellation = request.context.cancellationToken;
+  if (!result.error.has_value() && !result.partialCoverageBlocked
+      && (runWalCheckpointWhenCancelled || !result.cancelled))
+  {
+    try
+    {
+      result.walCheckpoint = request.writeCoordinator->execute([](QSqlDatabase& database) {
+        return DatabaseManager::checkpointWalAtSafeBoundary(database);
+      });
+      if (result.walCheckpoint.attempted)
+      {
+        qCInfo(dedup::diagnostics::database)
+          << "WAL checkpoint at maintenance boundary"
+          << result.walCheckpoint.walBytesBefore << result.walCheckpoint.walBytesAfter
+          << result.walCheckpoint.logFrames << result.walCheckpoint.checkpointedFrames
+          << result.walCheckpoint.escalatedToTruncate << result.walCheckpoint.busy
+          << result.walCheckpoint.blocker << result.walCheckpoint.errorMessage;
+      }
+    }
+    catch (const std::exception& error)
+    {
+      result.walCheckpoint.errorMessage = QString::fromUtf8(error.what());
+    }
+    if (manualFull && (!result.walCheckpoint.errorMessage.isEmpty()
+                       || result.walCheckpoint.busy
+                       || result.walCheckpoint.walBytesAfter
+                             > dedup::kMaximumWalBytesBeforePassiveCheckpoint))
+    {
+      result.resourceAdmissionDeferred = true;
+      result.readerAdmissionDeferred = true;
+      result.moreRemaining = true;
+      result.resourceWaitReason = !result.walCheckpoint.errorMessage.isEmpty()
+                                    ? result.walCheckpoint.errorMessage
+                                  : result.walCheckpoint.blocker.isEmpty()
+                                    ? QStringLiteral(
+                                        "Waiting for the database WAL to return below its safe ceiling.")
+                                    : result.walCheckpoint.blocker;
+      result.termination = Service::CacheVerificationTermination::WaitingForResources;
+    }
+  }
+
+  // Once the verifier's own publication and WAL checkpoint have reached a
+  // safe boundary, give ordinary idle maintenance a bounded GC or reclamation
+  // slice.  Manual verification owns its foreground cadence and must not run
+  // attached storage maintenance.
+  if (request.verificationMode == Service::CacheVerificationMode::AutomaticSlice
+      && request.attachedStorageMaintenanceAllowed
+      && !result.error.has_value() && !result.cancelled && !result.partialCoverageBlocked
+      && result.walCheckpoint.errorMessage.isEmpty() && !result.walCheckpoint.busy
+      && result.walCheckpoint.blocker.isEmpty()
+      && (cancellation == nullptr
+          || !cancellation->load(std::memory_order_acquire)))
+  {
+    try
+    {
+      runAutomaticStorageMaintenance(request, result);
+      if (!result.storageMaintenanceError.isEmpty())
+      {
+        qCWarning(dedup::diagnostics::database)
+          << "Idle storage maintenance was deferred" << result.storageMaintenanceError;
+      }
+    }
+    catch (const DbWriteCoordinator::Cancelled&)
+    {
+      // Optional idle storage work must not turn a successfully committed
+      // verification page into a failed result when cancellation wins its
+      // race at the second writer boundary.
+      result.storageMaintenanceError = QStringLiteral(
+        "Incremental storage maintenance was cancelled.");
+    }
+    catch (const std::exception& error)
+    {
+      result.storageMaintenanceError = QString::fromUtf8(error.what());
+      qCWarning(dedup::diagnostics::database)
+        << "Idle storage maintenance failed" << result.storageMaintenanceError;
+    }
+  }
+}
+
 // Combine streamed verification frames without ever making one publication
 // transaction larger than the caller's frame budget.  The normal helper emits
 // one row per frame, but this also accepts a small seed/summary frame.
+QStringList precomputeLexicalExcludedPrefixes(const QStringList& scopes)
+{
+  QStringList prefixes;
+  prefixes.reserve(scopes.size());
+  for (const QString& scope : scopes)
+  {
+    const QString normalized = dedup::normalizeScopePrefixForCompare(scope);
+    if (!normalized.isEmpty())
+      prefixes.push_back(normalized);
+  }
+  if (prefixes.isEmpty())
+    return prefixes;
+  std::sort(prefixes.begin(), prefixes.end());
+  QStringList minimal;
+  minimal.reserve(prefixes.size());
+  for (const QString& prefix : std::as_const(prefixes))
+  {
+    if (minimal.isEmpty() || !prefix.startsWith(minimal.constLast(), Qt::CaseSensitive))
+      minimal.push_back(prefix);
+  }
+  return minimal;
+}
+
+bool isPathUnderLexicalExcludedPrefixes(
+  const QStringList& sortedPrefixFreeExcluded, const QString& path)
+{
+  if (sortedPrefixFreeExcluded.isEmpty())
+    return false;
+  const QString child = dedup::normalizeScopePrefixForCompare(path);
+  if (child.isEmpty())
+    return false;
+  const auto it = std::upper_bound(
+    sortedPrefixFreeExcluded.cbegin(), sortedPrefixFreeExcluded.cend(), child);
+  if (it == sortedPrefixFreeExcluded.cbegin())
+    return false;
+  return child.startsWith(*std::prev(it), Qt::CaseSensitive);
+}
+
+QStringList lexicalExcludedScopesForScope(
+  const QString& scope, const QStringList& lexicalExcludedScopes)
+{
+  if (lexicalExcludedScopes.isEmpty())
+    return {};
+  const QString scopePrefix = dedup::normalizeScopePrefixForCompare(scope);
+  if (scopePrefix.isEmpty())
+    return lexicalExcludedScopes;
+  QVector<std::pair<QString, QString>> relevant;
+  relevant.reserve(lexicalExcludedScopes.size());
+  for (const QString& excluded : lexicalExcludedScopes)
+  {
+    const QString excludedPrefix = dedup::normalizeScopePrefixForCompare(excluded);
+    if (excludedPrefix.isEmpty())
+      continue;
+    if (scopePrefix.startsWith(excludedPrefix, Qt::CaseSensitive))
+      return {excluded};
+    if (excludedPrefix.startsWith(scopePrefix, Qt::CaseSensitive))
+      relevant.push_back({excludedPrefix, excluded});
+  }
+  if (relevant.isEmpty())
+    return {};
+  std::sort(relevant.begin(), relevant.end(), [](const auto& left, const auto& right) {
+    return left.first < right.first;
+  });
+  QStringList filtered;
+  filtered.reserve(relevant.size());
+  QString lastPrefix;
+  for (const auto& [prefix, original] : std::as_const(relevant))
+  {
+    if (!lastPrefix.isEmpty() && prefix.startsWith(lastPrefix, Qt::CaseSensitive))
+      continue;
+    lastPrefix = prefix;
+    filtered.push_back(original);
+  }
+  return filtered;
+}
+
 void appendPublicationChunk(
   DatabaseManager::CacheCleanupResult& destination,
   const DatabaseManager::CacheCleanupResult& source)
@@ -188,6 +434,7 @@ void appendPublicationChunk(
   destination.changedPaths += source.changedPaths;
   destination.unresolvedPaths += source.unresolvedPaths;
   destination.stalePathKeys += source.stalePathKeys;
+  destination.excludedPathKeys += source.excludedPathKeys;
   destination.changedPathKeys += source.changedPathKeys;
   destination.verifiedPathKeys += source.verifiedPathKeys;
   destination.deferredPathKeys += source.deferredPathKeys;
@@ -280,6 +527,7 @@ DatabaseManager::CacheCleanupResult makePublicationTail(
   tail.sweepSeeds = aggregate.sweepSeeds;
 
   QSet<QString> streamedStale;
+  QSet<QString> streamedExcluded;
   QSet<QString> streamedChanged;
   QSet<QString> streamedVerified;
   QSet<QString> streamedDeferred;
@@ -291,6 +539,8 @@ DatabaseManager::CacheCleanupResult makePublicationTail(
   {
     for (const QString& path : frame.stalePathKeys)
       streamedStale.insert(path);
+    for (const QString& path : frame.excludedPathKeys)
+      streamedExcluded.insert(path);
     for (const QString& path : frame.changedPathKeys)
     {
       streamedChanged.insert(path);
@@ -306,12 +556,17 @@ DatabaseManager::CacheCleanupResult makePublicationTail(
         streamedFindings.insert(finding.pathKey);
     }
     streamedUnresolvedCount += frame.unresolvedPaths;
-    streamedRemovedCount += frame.stalePathKeys.size();
+    streamedRemovedCount += frame.stalePathKeys.size() + frame.excludedPathKeys.size();
   }
   for (const QString& path : aggregate.stalePathKeys)
   {
     if (!streamedStale.contains(path))
       tail.stalePathKeys.push_back(path);
+  }
+  for (const QString& path : aggregate.excludedPathKeys)
+  {
+    if (!streamedExcluded.contains(path))
+      tail.excludedPathKeys.push_back(path);
   }
   for (const QString& path : aggregate.changedPathKeys)
   {
@@ -353,12 +608,7 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
 {
   using Service = dedup::MaintenanceService;
   using Cleanup = DatabaseManager::CacheCleanupResult;
-  QStringList scopes = !request.configuredScopes.isEmpty() ? request.configuredScopes
-                                                            : request.protectedScopes;
-  scopes.erase(std::remove_if(scopes.begin(), scopes.end(), [](const QString& scope) {
-                 return scope.trimmed().isEmpty();
-               }), scopes.end());
-  scopes.removeDuplicates();
+  QStringList scopes = normalizedCleanupScopes(request);
   const auto cancellation = request.context.cancellationToken;
   const bool manualFull = request.verificationMode == Service::CacheVerificationMode::ManualFull;
   result.preserveUncertainRows = !manualFull;
@@ -521,13 +771,25 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
       }
     }
   }
-  const int maximumRows = manualFull ? dedup::kDatabaseQueryHelperMaxCacheRows : 64;
+  if (!manualFull && scopes.size() > 1)
+  {
+    static std::atomic<quint64> automaticScopeRotation{0};
+    const qsizetype offset = static_cast<qsizetype>(
+      automaticScopeRotation.fetch_add(1, std::memory_order_relaxed)
+      % static_cast<quint64>(scopes.size()));
+    if (offset > 0)
+      std::rotate(scopes.begin(), scopes.begin() + offset, scopes.end());
+  }
+  constexpr int kAutomaticSliceMaxCacheRows = 512;
+  const int maximumRows = manualFull ? dedup::kDatabaseQueryHelperMaxCacheRows
+                                     : kAutomaticSliceMaxCacheRows;
   const qint64 maximumElapsed = manualFull ? qint64{2'000} : qint64{1'500};
-  const int quantum = qBound(1, request.maxCheckedPaths > 0 ? request.maxCheckedPaths : 64,
-                             maximumRows);
-  const qint64 elapsedQuantum = qMax<qint64>(1, request.maxElapsedMs > 0
-                                                  ? request.maxElapsedMs
-                                                  : maximumElapsed);
+  const int quantum = qBound(
+    1,
+    request.maxCheckedPaths > 0 ? request.maxCheckedPaths : kAutomaticSliceMaxCacheRows,
+    maximumRows);
+  const qint64 elapsedQuantum = qBound<qint64>(
+    1, request.maxElapsedMs > 0 ? request.maxElapsedMs : maximumElapsed, maximumElapsed);
   int remainingRows = quantum;
   QElapsedTimer sliceClock;
   sliceClock.start();
@@ -577,7 +839,7 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
       result.partialCoverageBlocked = true;
       result.resourceWaitReason = reserveError.isEmpty()
                                     ? QStringLiteral(
-                                        "The database volume cannot retain the required 5 GiB reserve.")
+                                        "The database volume cannot retain the required free-space reserve.")
                                     : reserveError;
       result.errorMessage = result.resourceWaitReason;
       result.moreRemaining = false;
@@ -595,6 +857,7 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
     result.moreRemaining = result.moreRemaining || partial.moreRemaining;
     result.cancelled = result.cancelled || partial.cancelled;
     result.stalePathKeys += partial.stalePathKeys;
+    result.excludedPathKeys += partial.excludedPathKeys;
     result.changedPathKeys += partial.changedPathKeys;
     result.verifiedPathKeys += partial.verifiedPathKeys;
     result.deferredPathKeys += partial.deferredPathKeys;
@@ -636,6 +899,7 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
   };
 
   int scopeIndex = 0;
+  int attemptedScopes = 0;
   while (scopeIndex < scopes.size())
   {
     const QString scope = scopes.at(scopeIndex++);
@@ -644,8 +908,9 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
       result.cancelled = true;
       break;
     }
-    if (manualFull && result.checkedPaths > 0 && request.maxElapsedMs > 0
-        && sliceClock.elapsed() >= request.maxElapsedMs)
+    if (request.maxElapsedMs > 0 && sliceClock.elapsed() >= request.maxElapsedMs
+        && ((manualFull && result.checkedPaths > 0)
+            || (!manualFull && attemptedScopes > 0)))
     {
       result.moreRemaining = true;
       break;
@@ -722,19 +987,26 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
     helperRequest.cacheScopePathKey = scopeKey;
     // Skipped folders go here, not into helperRequest.excludedScopes: a key
     // range is exact-case, would leave the cached row in place, and would hide
-    // the row from a manual run whose target count still includes it.
-    // shortcut: more than 512 skipped folders make the request fail to encode and the location is reported unavailable, split the list when profiles get that large.
-    helperRequest.lexicalExcludedScopes = request.lexicalExcludedScopes;
+    // the row from a manual run whose target count still includes it. Narrow to
+    // the minimal entries relevant to this scope; lists above 512 are chunked
+    // across stdin continuation frames by DatabaseQueryHelperClient.
+    helperRequest.lexicalExcludedScopes =
+      lexicalExcludedScopesForScope(scope, request.lexicalExcludedScopes);
     const auto scopeStateIt = manualScopeState.constFind(scopeKey);
     const bool hasDurableScopeState = scopeStateIt != manualScopeState.cend();
     const std::optional<DatabaseManager::CacheValidationRunScopeRecord> scopeBefore =
       hasDurableScopeState
         ? std::optional<DatabaseManager::CacheValidationRunScopeRecord>(*scopeStateIt)
         : std::nullopt;
+    // Never broadcast a scalar resumeAfterPathKey across scopes in
+    // AutomaticSlice: the helper loads each scope's durable cursor from
+    // cache_validation_sweeps when cacheCursorPathKey is empty.
     helperRequest.cacheCursorPathKey = hasDurableScopeState
       ? scopeStateIt->cursorPathKey
-      : dedup::binaryPathKeyForDatabase(QStringView(request.resumeAfterPathKey))
-          .value_or(QByteArray{});
+      : (manualFull
+           ? dedup::binaryPathKeyForDatabase(QStringView(request.resumeAfterPathKey))
+               .value_or(QByteArray{})
+           : QByteArray{});
     helperRequest.cacheCursorRowId = hasDurableScopeState
       ? scopeStateIt->cursorRowId
       : 0;
@@ -775,8 +1047,8 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
       ? qMax(1, qMin(64, remainingRows))
       : qMin(quantum, remainingRows);
     helperRequest.cacheMaxRows = scopeRows;
-    const qint64 remainingElapsed = manualFull && request.maxElapsedMs > 0
-      ? qMax<qint64>(1, request.maxElapsedMs - sliceClock.elapsed())
+    const qint64 remainingElapsed = request.maxElapsedMs > 0
+      ? qBound<qint64>(1, request.maxElapsedMs - sliceClock.elapsed(), maximumElapsed)
       : elapsedQuantum;
     helperRequest.cacheMaxElapsedMs = remainingElapsed;
     helperRequest.cacheVerificationMode = manualFull
@@ -826,9 +1098,15 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
       }
     }
 
+    ++attemptedScopes;
     dedup::DatabaseQueryHelperClient::Options helperOptions;
+    const qint64 minWallTimeoutMs =
+      helperRequest.cacheMaxElapsedMs >= dedup::kDatabaseQueryHelperWallTimeoutMs - 1'000
+        ? dedup::kDatabaseQueryHelperWallTimeoutMs
+        : helperRequest.cacheMaxElapsedMs + 1'000;
     helperOptions.wallTimeoutMs = qBound<qint64>(
-      1000, request.queryHelperWallTimeoutMs, dedup::kDatabaseQueryHelperWallTimeoutMs);
+      minWallTimeoutMs, request.queryHelperWallTimeoutMs,
+      dedup::kDatabaseQueryHelperWallTimeoutMs);
     dedup::DatabaseQueryHelperClient client(helperOptions);
     const auto helper = client.run(
       helperRequest,
@@ -1386,6 +1664,7 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
   Cleanup publicationTail = makePublicationTail(
     static_cast<const Cleanup&>(result), streamedFrames, publishedRows);
   if (publicationTail.checkedPaths > 0 || !publicationTail.stalePathKeys.isEmpty()
+      || !publicationTail.excludedPathKeys.isEmpty()
       || !publicationTail.changedPathKeys.isEmpty()
       || !publicationTail.verifiedPathKeys.isEmpty()
       || !publicationTail.deferredPathKeys.isEmpty()
@@ -1399,74 +1678,77 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
   }
   try
   {
+    struct HelperApplyOutcome final
+    {
+      bool success = true;
+      QString error;
+      Cleanup publication;
+      bool resourceAdmissionDeferred = false;
+      bool partialCoverageBlocked = false;
+      QString resourceWaitReason;
+      PostValidationTablePruneResult prune;
+    };
     const std::shared_ptr<std::atomic_bool> writerCancellation =
       publishAfterCancellation ? std::shared_ptr<std::atomic_bool>{} : cancellation;
-    const auto apply = request.writeCoordinator->execute(
+    const HelperApplyOutcome apply = request.writeCoordinator->execute(
       [payloads = std::move(publicationPayloads), cancellation, publishAfterCancellation,
        scopeUpdates = std::move(scopeUpdates), invalidBatch = qMax(0, request.invalidRowBatchSize),
        completedVerifierPage, manualFull, databasePath = request.databasePath,
        verificationRunId = request.verificationRunId, estimatedPublicationGrowth](
-         QSqlDatabase& database) {
-         QString error;
-         Cleanup publication;
-         bool success = true;
-         bool resourceAdmissionDeferred = false;
-         bool partialCoverageBlocked = false;
-         QString resourceWaitReason;
-         int intrinsicProtectedRowsRemoved = 0;
-         bool intrinsicProtectedRowsMoreRemaining = false;
-          const auto updateRunAggregate = [&](const QByteArray& currentScopeKey) -> bool {
-            if (verificationRunId <= 0)
-              return true;
-            QSqlQuery aggregate(database);
-            if (!aggregate.prepare(QStringLiteral(
-                  "SELECT COALESCE(SUM(checked_count),0),"
-                  "CASE WHEN SUM(CASE WHEN remaining_count<0 THEN 1 ELSE 0 END)>0 "
-                  "THEN -1 ELSE COALESCE(SUM(remaining_count),0) END,"
-                  "COALESCE(SUM(removed_count),0),COALESCE(SUM(changed_count),0),"
-                  "COALESCE(SUM(unresolved_count),0) "
-                  "FROM cache_validation_run_scopes WHERE run_id=?")))
-            {
-              error = aggregate.lastError().text();
-              return false;
-            }
-            aggregate.bindValue(0, verificationRunId);
-            if (!aggregate.exec() || !aggregate.next())
-            {
-              error = aggregate.lastError().isValid()
-                        ? aggregate.lastError().text()
-                        : QStringLiteral("Could not aggregate manual verification progress.");
-              return false;
-            }
-            QSqlQuery runUpdate(database);
-            if (!runUpdate.prepare(QStringLiteral(
-                  "UPDATE cache_validation_runs SET checked_count=?,remaining_count=?,"
-                  "removed_count=?,changed_count=?,unresolved_count=?,"
-                  "current_scope_path_key=?,updated_ms=? WHERE id=?")))
-            {
-              error = runUpdate.lastError().text();
-              return false;
-            }
-            runUpdate.bindValue(0, aggregate.value(0));
-            runUpdate.bindValue(1, aggregate.value(1));
-            runUpdate.bindValue(2, aggregate.value(2));
-            runUpdate.bindValue(3, aggregate.value(3));
-            runUpdate.bindValue(4, aggregate.value(4));
-            runUpdate.bindValue(5, currentScopeKey);
-            runUpdate.bindValue(6, QDateTime::currentDateTimeUtc().toMSecsSinceEpoch());
-            runUpdate.bindValue(7, verificationRunId);
-            if (!runUpdate.exec())
-            {
-              error = runUpdate.lastError().text();
-              return false;
-            }
-            return true;
-          };
-          for (const PublicationPayload& publicationPayload : payloads)
-          {
-            const Cleanup& payload = publicationPayload.cleanup;
-            if (manualFull && payload.checkedPaths > 0)
-            {
+         QSqlDatabase& database) -> HelperApplyOutcome {
+         HelperApplyOutcome outcome;
+         const auto updateRunAggregate = [&](const QByteArray& currentScopeKey) -> bool {
+           if (verificationRunId <= 0)
+             return true;
+           QSqlQuery aggregate(database);
+           if (!aggregate.prepare(QStringLiteral(
+                 "SELECT COALESCE(SUM(checked_count),0),"
+                 "CASE WHEN SUM(CASE WHEN remaining_count<0 THEN 1 ELSE 0 END)>0 "
+                 "THEN -1 ELSE COALESCE(SUM(remaining_count),0) END,"
+                 "COALESCE(SUM(removed_count),0),COALESCE(SUM(changed_count),0),"
+                 "COALESCE(SUM(unresolved_count),0) "
+                 "FROM cache_validation_run_scopes WHERE run_id=?")))
+           {
+             outcome.error = aggregate.lastError().text();
+             return false;
+           }
+           aggregate.bindValue(0, verificationRunId);
+           if (!aggregate.exec() || !aggregate.next())
+           {
+             outcome.error = aggregate.lastError().isValid()
+                               ? aggregate.lastError().text()
+                               : QStringLiteral("Could not aggregate manual verification progress.");
+             return false;
+           }
+           QSqlQuery runUpdate(database);
+           if (!runUpdate.prepare(QStringLiteral(
+                 "UPDATE cache_validation_runs SET checked_count=?,remaining_count=?,"
+                 "removed_count=?,changed_count=?,unresolved_count=?,"
+                 "current_scope_path_key=?,updated_ms=? WHERE id=?")))
+           {
+             outcome.error = runUpdate.lastError().text();
+             return false;
+           }
+           runUpdate.bindValue(0, aggregate.value(0));
+           runUpdate.bindValue(1, aggregate.value(1));
+           runUpdate.bindValue(2, aggregate.value(2));
+           runUpdate.bindValue(3, aggregate.value(3));
+           runUpdate.bindValue(4, aggregate.value(4));
+           runUpdate.bindValue(5, currentScopeKey);
+           runUpdate.bindValue(6, QDateTime::currentDateTimeUtc().toMSecsSinceEpoch());
+           runUpdate.bindValue(7, verificationRunId);
+           if (!runUpdate.exec())
+           {
+             outcome.error = runUpdate.lastError().text();
+             return false;
+           }
+           return true;
+         };
+         for (const PublicationPayload& publicationPayload : payloads)
+         {
+           const Cleanup& payload = publicationPayload.cleanup;
+           if (manualFull && payload.checkedPaths > 0)
+           {
              qint64 requiredFree = 0;
              QString reserveError;
              if (!dedup::DurableScanState::maintainStorageReserve(
@@ -1475,120 +1757,107 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
                    &requiredFree,
                    &reserveError))
              {
-               success = false;
-               partialCoverageBlocked = true;
-               resourceWaitReason = reserveError.isEmpty()
-                                      ? QStringLiteral(
-                                          "The database volume cannot retain the required 5 GiB reserve.")
-                                      : reserveError;
+               outcome.success = false;
+               outcome.partialCoverageBlocked = true;
+               outcome.resourceWaitReason = reserveError.isEmpty()
+                                              ? QStringLiteral(
+                                                  "The database volume cannot retain the required free-space reserve.")
+                                              : reserveError;
                break;
              }
              QString walError;
              if (!dedup::DurableScanState::maintainWalAtHeadBoundary(
                    database, databasePath, &walError))
              {
-               success = false;
+               outcome.success = false;
                const QString normalized = walError.toLower();
-               resourceAdmissionDeferred = normalized.contains(QStringLiteral("reader"))
-                                           || normalized.contains(QStringLiteral("pinned"))
-                                           || normalized.contains(QStringLiteral("busy"));
-               partialCoverageBlocked = !resourceAdmissionDeferred;
-               resourceWaitReason = walError.isEmpty()
-                                      ? QStringLiteral(
-                                          "The database WAL could not be checkpointed at a safe boundary.")
-                                      : walError;
+               outcome.resourceAdmissionDeferred = normalized.contains(QStringLiteral("reader"))
+                                                   || normalized.contains(QStringLiteral("pinned"))
+                                                   || normalized.contains(QStringLiteral("busy"));
+               outcome.partialCoverageBlocked = !outcome.resourceAdmissionDeferred;
+               outcome.resourceWaitReason = walError.isEmpty()
+                                              ? QStringLiteral(
+                                                  "The database WAL could not be checkpointed at a safe boundary.")
+                                              : walError;
                break;
              }
            }
-            // A streamed prefix is intentionally durable even when the owning
-            // operation has just been cancelled. The caller will not submit a
-            // successor until its persisted cursor is reloaded.  For ManualFull
-            // payloads, the run-scope cursor/counters are committed in this
-            // same transaction; a later payload can therefore never leave
-            // durable rows ahead of the resumable checkpoint.
-            Cleanup currentPublication;
-            const bool checkpointPayload =
-              manualFull && verificationRunId > 0 && publicationPayload.scopeCheckpoint.has_value();
-            if (checkpointPayload && !database.transaction())
-            {
-              success = false;
-              error = database.lastError().text();
-              break;
-            }
-            const bool payloadSuccess = DatabaseManager::applyCacheValidationResultToDatabase(
-              database, payload, &error,
-              (publishAfterCancellation ? nullptr : cancellation.get()), &currentPublication,
-              !checkpointPayload);
-            if (!payloadSuccess)
-            {
-              if (checkpointPayload)
-                database.rollback();
-              success = false;
-              break;
-            }
-            if (checkpointPayload)
-            {
-              const auto& checkpoint = *publicationPayload.scopeCheckpoint;
-              QString scopeError;
-              if (!DatabaseManager::updateCacheValidationRunScopeToDatabase(
-                    database, checkpoint, &scopeError, false))
-              {
-                database.rollback();
-                success = false;
-                error = scopeError;
-                break;
-              }
-              if (!updateRunAggregate(checkpoint.scopePathKey))
-              {
-                database.rollback();
-                success = false;
-                break;
-              }
-              if (!database.commit())
-              {
-                success = false;
-                error = database.lastError().text();
-                database.rollback();
-                break;
-              }
-            }
-            // `currentPublication` intentionally contains only metadata that
-            // must be calculated inside the writer transaction (affected
-            // group identities/counts). The verified, missing, changed, and
-            // unresolved row prefix lives in the immutable input payload.
-            // Retain both after a successful commit so a later payload's
-            // resource/write failure reports the exact durable prefix rather
-            // than zero rows (or the helper's uncommitted full page).
-            Cleanup committedPayload = payload;
-            committedPayload.affectedPathKeys = currentPublication.affectedPathKeys;
-            committedPayload.affectedDuplicateGroupKeys =
-              currentPublication.affectedDuplicateGroupKeys;
-            committedPayload.affectedDuplicateGroups =
-              currentPublication.affectedDuplicateGroups;
-            committedPayload.duplicateGroupCountDelta =
-              currentPublication.duplicateGroupCountDelta;
-            committedPayload.malformedRowsRemoved = currentPublication.malformedRowsRemoved;
-            appendPublicationChunk(publication, committedPayload);
-          }
-         int invalidRemoved = 0;
-         QString invalidError;
-          if (success && completedVerifierPage && invalidBatch > 0)
-            invalidRemoved = DatabaseManager::deleteInvalidCacheRowsFromDatabase(
-             database, invalidBatch, &invalidError,
-             publishAfterCancellation ? nullptr : cancellation.get());
+           // A streamed prefix is intentionally durable even when the owning
+           // operation has just been cancelled. The caller will not submit a
+           // successor until its persisted cursor is reloaded.  For ManualFull
+           // payloads, the run-scope cursor/counters are committed in this
+           // same transaction; a later payload can therefore never leave
+           // durable rows ahead of the resumable checkpoint.
+           Cleanup currentPublication;
+           const bool checkpointPayload =
+             manualFull && verificationRunId > 0 && publicationPayload.scopeCheckpoint.has_value();
+           if (checkpointPayload && !database.transaction())
+           {
+             outcome.success = false;
+             outcome.error = database.lastError().text();
+             break;
+           }
+           const bool payloadSuccess = DatabaseManager::applyCacheValidationResultToDatabase(
+             database, payload, &outcome.error,
+             (publishAfterCancellation ? nullptr : cancellation.get()), &currentPublication,
+             !checkpointPayload);
+           if (!payloadSuccess)
+           {
+             if (checkpointPayload)
+               database.rollback();
+             outcome.success = false;
+             break;
+           }
+           if (checkpointPayload)
+           {
+             const auto& checkpoint = *publicationPayload.scopeCheckpoint;
+             QString scopeError;
+             if (!DatabaseManager::updateCacheValidationRunScopeToDatabase(
+                   database, checkpoint, &scopeError, false))
+             {
+               database.rollback();
+               outcome.success = false;
+               outcome.error = scopeError;
+               break;
+             }
+             if (!updateRunAggregate(checkpoint.scopePathKey))
+             {
+               database.rollback();
+               outcome.success = false;
+               break;
+             }
+             if (!database.commit())
+             {
+               outcome.success = false;
+               outcome.error = database.lastError().text();
+               database.rollback();
+               break;
+             }
+           }
+           // `currentPublication` intentionally contains only metadata that
+           // must be calculated inside the writer transaction (affected
+           // group identities/counts). The verified, missing, changed, and
+           // unresolved row prefix lives in the immutable input payload.
+           // Retain both after a successful commit so a later payload's
+           // resource/write failure reports the exact durable prefix rather
+           // than zero rows (or the helper's uncommitted full page).
+           Cleanup committedPayload = payload;
+           copyCommittedPublicationMetadata(committedPayload, currentPublication);
+           appendPublicationChunk(outcome.publication, committedPayload);
+         }
          // Scope cursors and run-level counters are committed together.  The
          // row publications above remain individually bounded transactions;
          // this short metadata transaction closes the old crash window where
          // a cursor could advance without the run summary (or vice versa).
-         if (success && !scopeUpdates.isEmpty() && verificationRunId > 0)
+         if (outcome.success && !scopeUpdates.isEmpty() && verificationRunId > 0)
          {
            if (!database.transaction())
            {
-             success = false;
-             error = database.lastError().text();
+             outcome.success = false;
+             outcome.error = database.lastError().text();
            }
          }
-         if (success && !scopeUpdates.isEmpty())
+         if (outcome.success && !scopeUpdates.isEmpty())
          {
            for (const auto& scope : scopeUpdates)
            {
@@ -1596,148 +1865,69 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
              if (!DatabaseManager::updateCacheValidationRunScopeToDatabase(
                    database, scope, &scopeError, false))
              {
-               success = false;
-               error = scopeError;
+               outcome.success = false;
+               outcome.error = scopeError;
                break;
              }
            }
-           if (success && verificationRunId > 0)
+           if (outcome.success && verificationRunId > 0
+               && !updateRunAggregate(scopeUpdates.constLast().scopePathKey))
            {
-             QSqlQuery aggregate(database);
-             if (!aggregate.prepare(QStringLiteral(
-                   "SELECT COALESCE(SUM(checked_count),0),"
-                   "CASE WHEN SUM(CASE WHEN remaining_count<0 THEN 1 ELSE 0 END)>0 "
-                   "THEN -1 ELSE COALESCE(SUM(remaining_count),0) END,"
-                   "COALESCE(SUM(removed_count),0),COALESCE(SUM(changed_count),0),"
-                   "COALESCE(SUM(unresolved_count),0) "
-                   "FROM cache_validation_run_scopes WHERE run_id=?")))
-             {
-               success = false;
-               error = aggregate.lastError().text();
-             }
-             else
-             {
-               aggregate.bindValue(0, verificationRunId);
-               if (!aggregate.exec() || !aggregate.next())
-               {
-                 success = false;
-                 error = aggregate.lastError().isValid()
-                           ? aggregate.lastError().text()
-                           : QStringLiteral("Could not aggregate manual verification progress.");
-               }
-               else
-               {
-                 QSqlQuery runUpdate(database);
-                 if (!runUpdate.prepare(QStringLiteral(
-                       "UPDATE cache_validation_runs SET checked_count=?,remaining_count=?,"
-                       "removed_count=?,changed_count=?,unresolved_count=?,"
-                       "current_scope_path_key=?,updated_ms=? WHERE id=?")))
-                 {
-                   success = false;
-                   error = runUpdate.lastError().text();
-                 }
-                 else
-                 {
-                   runUpdate.bindValue(0, aggregate.value(0));
-                   runUpdate.bindValue(1, aggregate.value(1));
-                   runUpdate.bindValue(2, aggregate.value(2));
-                   runUpdate.bindValue(3, aggregate.value(3));
-                   runUpdate.bindValue(4, aggregate.value(4));
-                   runUpdate.bindValue(5, scopeUpdates.constLast().scopePathKey);
-                   runUpdate.bindValue(6, QDateTime::currentDateTimeUtc().toMSecsSinceEpoch());
-                   runUpdate.bindValue(7, verificationRunId);
-                   if (!runUpdate.exec())
-                   {
-                     success = false;
-                     error = runUpdate.lastError().text();
-                   }
-                 }
-               }
-             }
+             outcome.success = false;
            }
-           if (success && verificationRunId > 0 && !database.commit())
+           if (outcome.success && verificationRunId > 0 && !database.commit())
            {
-             success = false;
-             error = database.lastError().text();
+             outcome.success = false;
+             outcome.error = database.lastError().text();
            }
-           if (!success && verificationRunId > 0)
+           if (!outcome.success && verificationRunId > 0)
              database.rollback();
          }
-         // Retire cached rows under intrinsically protected Windows roots as
-         // a separate, low-priority maintenance quantum.  It runs only for
-         // automatic idle cleanup: a manual run or a cancellation boundary
-         // must never acquire extra writer work behind the user's operation.
-         // The database helper keeps this transaction bounded and reports
-         // whether a later yielded pass is still needed.
-         if (success && !manualFull && !publishAfterCancellation)
+         if (outcome.success)
          {
-           QString intrinsicError;
-           const auto intrinsic = DatabaseManager::pruneIntrinsicProtectedRowsFromDatabase(
-             database, qMax(64, invalidBatch), &intrinsicError,
-             cancellation == nullptr ? nullptr : cancellation.get());
-           if (!intrinsic.errorMessage.isEmpty() || !intrinsicError.isEmpty())
-           {
-             // Policy cleanup is best effort.  A transient writer/cancel
-             // failure must not turn an otherwise successful verifier slice
-             // into a scan or maintenance failure.
-             qCWarning(dedup::diagnostics::database)
-               << "Deferred intrinsic protected-row cleanup did not complete"
-               << (intrinsicError.isEmpty() ? intrinsic.errorMessage : intrinsicError);
-           }
-           else
-           {
-             intrinsicProtectedRowsRemoved = intrinsic.cacheRowsRemoved
-                                             + intrinsic.frontierRowsRemoved
-                                             + intrinsic.issueRowsRemoved;
-             intrinsicProtectedRowsMoreRemaining = intrinsic.moreRemaining;
-           }
+           outcome.prune = runPostValidationTablePrune(
+             database,
+             completedVerifierPage,
+             invalidBatch,
+             !manualFull && !publishAfterCancellation,
+             publishAfterCancellation ? nullptr : cancellation.get(),
+             cancellation.get());
          }
-         publication.malformedRowsRemoved = invalidRemoved;
-         return std::tuple{
-           success,
-           error,
-           invalidRemoved,
-           invalidError,
-           publication,
-           resourceAdmissionDeferred,
-           partialCoverageBlocked,
-           resourceWaitReason,
-           intrinsicProtectedRowsRemoved,
-           intrinsicProtectedRowsMoreRemaining};
+         outcome.publication.malformedRowsRemoved = outcome.prune.invalidRowsRemoved;
+         return outcome;
        },
       writerCancellation);
-    if (!std::get<0>(apply))
+    if (!apply.success)
     {
-      if (std::get<5>(apply) || std::get<6>(apply))
+      // Earlier bounded payloads may already have committed together with
+      // their run-scope checkpoints before a later resource/writer stop.
+      // Expose only the durable prefix (empty if nothing committed).
+      const Cleanup& committed = apply.publication;
+      result.checkedPaths = committed.checkedPaths;
+      result.removedPaths = committed.removedPaths;
+      result.changedPaths = committed.changedPaths;
+      result.unresolvedPaths = committed.unresolvedPaths;
+      result.stalePathKeys = committed.stalePathKeys;
+      result.excludedPathKeys = committed.excludedPathKeys;
+      result.changedPathKeys = committed.changedPathKeys;
+      result.verifiedPathKeys = committed.verifiedPathKeys;
+      result.deferredPathKeys = committed.deferredPathKeys;
+      result.deferredReason = committed.deferredReason;
+      result.preserveUncertainRows = committed.preserveUncertainRows;
+      result.unresolvedFindings = committed.unresolvedFindings;
+      result.sweepSeeds = committed.sweepSeeds;
+      result.sweepProgress = committed.sweepProgress;
+      result.resumeAfterPathKey = committed.resumeAfterPathKey;
+      result.resumeAfterPathKeyBlob = committed.resumeAfterPathKeyBlob;
+      result.resumeAfterRowId = committed.resumeAfterRowId;
+      result.resumeAfterLastAttemptMs = committed.resumeAfterLastAttemptMs;
+      result.resumeAfterLastSuccessfulMs = committed.resumeAfterLastSuccessfulMs;
+      result.resumeAfterFirstIndexedMs = committed.resumeAfterFirstIndexedMs;
+      if (apply.resourceAdmissionDeferred || apply.partialCoverageBlocked)
       {
-        // A resource guard can stop between two 256-row publications.  The
-        // helper aggregate includes the whole streamed page, so expose only
-        // the prefix that actually committed; otherwise the controller would
-        // advance its counters while the durable scope cursor quite correctly
-        // remains at the previous boundary.
-        const Cleanup& committed = std::get<4>(apply);
-        result.checkedPaths = committed.checkedPaths;
-        result.removedPaths = committed.removedPaths;
-        result.changedPaths = committed.changedPaths;
-        result.unresolvedPaths = committed.unresolvedPaths;
-        result.stalePathKeys = committed.stalePathKeys;
-        result.changedPathKeys = committed.changedPathKeys;
-        result.verifiedPathKeys = committed.verifiedPathKeys;
-        result.deferredPathKeys = committed.deferredPathKeys;
-        result.deferredReason = committed.deferredReason;
-        result.preserveUncertainRows = committed.preserveUncertainRows;
-        result.unresolvedFindings = committed.unresolvedFindings;
-        result.sweepSeeds = committed.sweepSeeds;
-        result.sweepProgress = committed.sweepProgress;
-        result.resumeAfterPathKey = committed.resumeAfterPathKey;
-        result.resumeAfterPathKeyBlob = committed.resumeAfterPathKeyBlob;
-        result.resumeAfterRowId = committed.resumeAfterRowId;
-        result.resumeAfterLastAttemptMs = committed.resumeAfterLastAttemptMs;
-        result.resumeAfterLastSuccessfulMs = committed.resumeAfterLastSuccessfulMs;
-        result.resumeAfterFirstIndexedMs = committed.resumeAfterFirstIndexedMs;
-        result.resourceAdmissionDeferred = std::get<5>(apply);
-        result.partialCoverageBlocked = std::get<6>(apply);
-        result.resourceWaitReason = std::get<7>(apply);
+        result.resourceAdmissionDeferred = apply.resourceAdmissionDeferred;
+        result.partialCoverageBlocked = apply.partialCoverageBlocked;
+        result.resourceWaitReason = apply.resourceWaitReason;
         result.readerAdmissionDeferred = result.readerAdmissionDeferred
                                          || result.resourceAdmissionDeferred;
         result.moreRemaining = result.resourceAdmissionDeferred;
@@ -1749,41 +1939,11 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
       }
       else
       {
-        // Earlier bounded payloads may already have committed together with
-        // their run-scope checkpoints before a later writer/admission error.
-        // Preserve that durable prefix in the returned telemetry instead of
-        // reporting the helper's full in-memory page (or zero rows) and making
-        // the controller believe the checkpoint was lost.
-        const Cleanup& committed = std::get<4>(apply);
-        // Apply this unconditionally. A failure before the first payload has
-        // an empty committed prefix; retaining the helper aggregate in that
-        // case would report rows/cursors that never reached SQLite.
-        result.checkedPaths = committed.checkedPaths;
-        result.removedPaths = committed.removedPaths + committed.stalePathKeys.size()
-                              + committed.changedPathKeys.size();
-        result.changedPaths = committed.changedPaths;
-        result.unresolvedPaths = committed.unresolvedPaths;
-        result.stalePathKeys = committed.stalePathKeys;
-        result.changedPathKeys = committed.changedPathKeys;
-        result.verifiedPathKeys = committed.verifiedPathKeys;
-        result.deferredPathKeys = committed.deferredPathKeys;
-        result.deferredReason = committed.deferredReason;
-        result.preserveUncertainRows = committed.preserveUncertainRows;
-        result.unresolvedFindings = committed.unresolvedFindings;
-        result.sweepSeeds = committed.sweepSeeds;
-        result.sweepProgress = committed.sweepProgress;
-        result.resumeAfterPathKey = committed.resumeAfterPathKey;
-        result.resumeAfterPathKeyBlob = committed.resumeAfterPathKeyBlob;
-        result.resumeAfterRowId = committed.resumeAfterRowId;
-        result.resumeAfterLastAttemptMs = committed.resumeAfterLastAttemptMs;
-        result.resumeAfterLastSuccessfulMs = committed.resumeAfterLastSuccessfulMs;
-        result.resumeAfterFirstIndexedMs = committed.resumeAfterFirstIndexedMs;
+        result.removedPaths += static_cast<int>(committed.stalePathKeys.size()
+                                                + committed.excludedPathKeys.size()
+                                                + committed.changedPathKeys.size());
         result.streamedRowsCommitted = committed.checkedPaths > 0;
-        result.affectedPathKeys = committed.affectedPathKeys;
-        result.affectedDuplicateGroupKeys = committed.affectedDuplicateGroupKeys;
-        result.affectedDuplicateGroups = committed.affectedDuplicateGroups;
-        result.duplicateGroupCountDelta = committed.duplicateGroupCountDelta;
-        result.malformedRowsRemoved = committed.malformedRowsRemoved;
+        copyCommittedPublicationMetadata(result, committed);
         if (request.context.cancellationRequested())
         {
           result.moreRemaining = true;
@@ -1797,90 +1957,30 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
         else
         {
           result.termination = Service::CacheVerificationTermination::Failed;
-          failCleanup(result, dedup::OperationErrorCode::WriteFailed, std::get<1>(apply), true);
+          failCleanup(result, dedup::OperationErrorCode::WriteFailed, apply.error, true);
         }
         return result;
       }
     }
-    result.streamedRowsCommitted = std::get<0>(apply)
+    result.streamedRowsCommitted = apply.success
                                      ? publishedRows > 0
-                                     : std::get<4>(apply).checkedPaths > 0;
-    result.removedPaths += result.stalePathKeys.size() + result.changedPathKeys.size()
-                           + std::get<2>(apply);
-    result.intrinsicProtectedRowsRemoved += std::get<8>(apply);
-    result.intrinsicProtectedRowsMoreRemaining = std::get<9>(apply);
-    result.removedPaths += std::get<8>(apply);
-    result.moreRemaining = result.moreRemaining || std::get<9>(apply);
-    result.affectedPathKeys.clear();
-    result.affectedDuplicateGroupKeys.clear();
-    result.affectedDuplicateGroups.clear();
-    result.duplicateGroupCountDelta = 0;
-    result.malformedRowsRemoved = 0;
-    result.affectedPathKeys += std::get<4>(apply).affectedPathKeys;
-    result.affectedDuplicateGroupKeys += std::get<4>(apply).affectedDuplicateGroupKeys;
-    result.affectedDuplicateGroups += std::get<4>(apply).affectedDuplicateGroups;
-    result.duplicateGroupCountDelta += std::get<4>(apply).duplicateGroupCountDelta;
-    result.malformedRowsRemoved += std::get<4>(apply).malformedRowsRemoved;
-    if (!std::get<3>(apply).isEmpty())
+                                     : apply.publication.checkedPaths > 0;
+    result.removedPaths += static_cast<int>(result.stalePathKeys.size()
+                                            + result.excludedPathKeys.size()
+                                            + result.changedPathKeys.size())
+                           + apply.prune.invalidRowsRemoved
+                           + apply.prune.intrinsicCacheRowsRemoved;
+    result.intrinsicProtectedRowsRemoved += apply.prune.intrinsicTotalRowsRemoved;
+    result.intrinsicProtectedRowsMoreRemaining = apply.prune.intrinsicMoreRemaining;
+    copyCommittedPublicationMetadata(result, apply.publication);
+    if (!apply.prune.invalidDeleteError.isEmpty())
     {
       // Malformed-row cleanup is independent best-effort maintenance.  Its
       // index/query failure must not make a completed verifier page repeat
       // forever with an unchanged cursor.
-      qWarning() << "Deferred malformed-cache cleanup did not complete"
-                 << std::get<3>(apply);
-    }
-    result.stalePathKeys.clear();
-    result.walCheckpoint = request.writeCoordinator->execute([](QSqlDatabase& database) {
-      return DatabaseManager::checkpointWalAtSafeBoundary(database);
-    });
-    if (manualFull && (!result.walCheckpoint.errorMessage.isEmpty()
-                       || result.walCheckpoint.busy
-                       || result.walCheckpoint.walBytesAfter
-                             > dedup::kMaximumWalBytesBeforePassiveCheckpoint))
-    {
-      result.resourceAdmissionDeferred = true;
-      result.readerAdmissionDeferred = true;
-      result.moreRemaining = true;
-      result.resourceWaitReason = !result.walCheckpoint.errorMessage.isEmpty()
-                                    ? result.walCheckpoint.errorMessage
-                                  : result.walCheckpoint.blocker.isEmpty()
-                                    ? QStringLiteral(
-                                        "Waiting for the database WAL to return below its safe ceiling.")
-                                    : result.walCheckpoint.blocker;
-      result.termination = Service::CacheVerificationTermination::WaitingForResources;
-    }
-
-    // Production helper-backed automatic cleanup follows the same bounded
-    // idle storage lane as the in-process verifier.  Keep it after the
-    // helper's publication and WAL checkpoint so no writer is reclaimed while
-    // a verification page is still in flight.  Manual verification owns its
-    // foreground cadence and must not unexpectedly run storage maintenance.
-    if (request.verificationMode == Service::CacheVerificationMode::AutomaticSlice
-        && request.attachedStorageMaintenanceAllowed
-        && !result.error.has_value() && !result.cancelled
-        && result.walCheckpoint.errorMessage.isEmpty() && !result.walCheckpoint.busy
-        && result.walCheckpoint.blocker.isEmpty()
-        && (cancellation == nullptr
-            || !cancellation->load(std::memory_order_acquire)))
-    {
-      try
-      {
-        runAutomaticStorageMaintenance(request, result);
-      }
-      catch (const DbWriteCoordinator::Cancelled&)
-      {
-        // Optional idle storage work must not turn a successfully committed
-        // verification page into a failed result when cancellation wins its
-        // race at the second writer boundary.
-        result.storageMaintenanceError = QStringLiteral(
-          "Incremental storage maintenance was cancelled.");
-      }
-      catch (const std::exception& error)
-      {
-        result.storageMaintenanceError = QString::fromUtf8(error.what());
-        qCWarning(dedup::diagnostics::database)
-          << "Idle storage maintenance failed" << result.storageMaintenanceError;
-      }
+      qCWarning(dedup::diagnostics::database)
+        << "Deferred malformed-cache cleanup did not complete"
+        << apply.prune.invalidDeleteError;
     }
   }
   catch (const DbWriteCoordinator::Cancelled&)
@@ -1893,6 +1993,7 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
     failCleanup(result, dedup::OperationErrorCode::InternalFailure,
                 QString::fromUtf8(error.what()), true);
   }
+  runPostValidationWalAndStorageMaintenance(request, result, manualFull, true);
   if (publishAfterCancellation && !result.error.has_value())
   {
     result.termination = Service::CacheVerificationTermination::Cancelled;
@@ -1976,7 +2077,6 @@ dedup::MaintenanceService::CleanupResult
   // observable cursor progress.  On very large databases even a bounded
   // DELETE can spend time selecting its first row; verification is the
   // user-requested foreground evidence and must get the first database slice.
-  int invalidRowsRemoved = 0;
   const QString connectionName =
     QStringLiteral("maintenance_read_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
   std::optional<DatabaseReadLease> readLease;
@@ -2067,16 +2167,7 @@ dedup::MaintenanceService::CleanupResult
   options.deleteMissingRows = false;
   options.deleteChangedRows = false;
 
-  QStringList protectedScopes = !request.configuredScopes.isEmpty()
-                                  ? std::move(request.configuredScopes)
-                                  : std::move(request.protectedScopes);
-  protectedScopes.erase(
-    std::remove_if(
-      protectedScopes.begin(),
-      protectedScopes.end(),
-      [](const QString& scope) { return scope.trimmed().isEmpty(); }),
-    protectedScopes.end());
-  protectedScopes.removeDuplicates();
+  const QStringList protectedScopes = normalizedCleanupScopes(request);
   struct ScopeBinding
   {
     QString locator;
@@ -2189,10 +2280,12 @@ dedup::MaintenanceService::CleanupResult
     return bestIndex;
   };
 
+  const QStringList lexicalExcludedPrefixes =
+    precomputeLexicalExcludedPrefixes(request.lexicalExcludedScopes);
   const auto filesystemProgressClock = std::make_shared<QElapsedTimer>();
   const DatabaseManager::CacheValidationProbe validationProbe =
     [scopeBindings, scopeIndexForPath, scopeSnapshots, progressCallback,
-     filesystemProgressClock](
+     filesystemProgressClock, lexicalExcludedPrefixes](
       const DatabaseManager::CacheValidationRow& row) {
       DatabaseManager::CacheValidationObservation observation;
       const qsizetype bindingIndex = scopeIndexForPath(row.path);
@@ -2231,6 +2324,13 @@ dedup::MaintenanceService::CleanupResult
         observation.state = dedup::LocalFileState::Unknown;
         observation.reason = DatabaseManager::CacheCleanupResult::FindingReason::Ambiguous;
         observation.detail = QStringLiteral("The cached locator could not be safely bounded by its authorized root.");
+        return observation;
+      }
+      if (isPathUnderLexicalExcludedPrefixes(lexicalExcludedPrefixes, row.path))
+      {
+        observation.state = dedup::LocalFileState::MissingOrNotRegularFile;
+        observation.reason = DatabaseManager::CacheCleanupResult::FindingReason::Excluded;
+        observation.detail = QStringLiteral("The cached path is under a skipped folder.");
         return observation;
       }
       const qsizetype requiredHandles = dedup::authorizedPathHandleReservation(relativePath);
@@ -2396,6 +2496,7 @@ dedup::MaintenanceService::CleanupResult
       scopeOptions.scopePathKeyPrefix.append('/');
       scopeOptions.scopePathKeyPrefix.append('\0');
     }
+    scopeOptions.resumeAfterPathKey.clear();
     const auto summaryIt = summaryByScope.constFind(binding.pathKey);
     if (summaryIt != summaryByScope.cend())
     {
@@ -2439,14 +2540,14 @@ dedup::MaintenanceService::CleanupResult
       {},
       {},
       probeResult.checkedPaths,
-      probeResult.removedPaths + invalidRowsRemoved,
+      probeResult.removedPaths,
       scopeOptions.resumeAfterPathKeyBlob,
       scopeOptions.resumeAfterRowId});
     const auto partial = DatabaseManager::verifyStaleCacheRowsFromDatabase(
       cleanupDatabase,
       cancellationToken.get(),
       scopedProbe,
-      [progressCallback, invalidRowsRemoved, &probeResult, &binding](
+      [progressCallback, &probeResult, &binding](
         const int checkedPaths, const int removedPaths) {
         if (progressCallback)
         {
@@ -2456,7 +2557,7 @@ dedup::MaintenanceService::CleanupResult
             {},
             {},
             probeResult.checkedPaths + checkedPaths,
-            probeResult.removedPaths + removedPaths + invalidRowsRemoved});
+            probeResult.removedPaths + removedPaths});
         }
       },
       scopeOptions);
@@ -2470,6 +2571,7 @@ dedup::MaintenanceService::CleanupResult
     probeResult.resumeAfterPathKeyBlob = partial.resumeAfterPathKeyBlob;
     probeResult.resumeAfterRowId = partial.resumeAfterRowId;
     probeResult.stalePathKeys.append(partial.stalePathKeys);
+    probeResult.excludedPathKeys.append(partial.excludedPathKeys);
     probeResult.changedPathKeys.append(partial.changedPathKeys);
     probeResult.verifiedPathKeys.append(partial.verifiedPathKeys);
     probeResult.deferredPathKeys.append(partial.deferredPathKeys);
@@ -2528,7 +2630,7 @@ dedup::MaintenanceService::CleanupResult
         {},
         {},
         probeResult.checkedPaths,
-        probeResult.removedPaths + invalidRowsRemoved,
+        probeResult.removedPaths,
         partial.resumeAfterPathKeyBlob,
         partial.resumeAfterRowId});
     }
@@ -2566,6 +2668,7 @@ dedup::MaintenanceService::CleanupResult
       probeResult.errorMessage = QStringLiteral(
         "The configured scope roots could not be revalidated within the handle budget; no rows were removed.");
       probeResult.stalePathKeys.clear();
+      probeResult.excludedPathKeys.clear();
       probeResult.changedPathKeys.clear();
       probeResult.verifiedPathKeys.clear();
       probeResult.deferredPathKeys.clear();
@@ -2585,6 +2688,7 @@ dedup::MaintenanceService::CleanupResult
         probeResult.errorMessage = QStringLiteral(
           "A configured scope changed while cache verification was running; no rows were removed.");
         probeResult.stalePathKeys.clear();
+        probeResult.excludedPathKeys.clear();
         probeResult.changedPathKeys.clear();
         probeResult.verifiedPathKeys.clear();
         probeResult.deferredPathKeys.clear();
@@ -2604,7 +2708,6 @@ dedup::MaintenanceService::CleanupResult
   // Moving here would leave the captured apply payload empty and report
   // removals without deleting their database rows.
   static_cast<DatabaseManager::CacheCleanupResult&>(result) = probeResult;
-  result.removedPaths += invalidRowsRemoved;
   if (result.cancelled)
   {
     failCleanup(
@@ -2618,8 +2721,16 @@ dedup::MaintenanceService::CleanupResult
     return result;
   }
 
+  const bool manualFull = request.verificationMode == CacheVerificationMode::ManualFull;
   try
   {
+    struct InProcessApplyOutcome final
+    {
+      bool success = false;
+      QString errorMessage;
+      DatabaseManager::CacheCleanupResult publication;
+      PostValidationTablePruneResult prune;
+    };
     reportProgress(ProgressUpdate{
       ProgressPhase::SavingResults,
       {},
@@ -2627,90 +2738,49 @@ dedup::MaintenanceService::CleanupResult
       QStringLiteral("Saving the completed cache-verification quanta."),
       probeResult.checkedPaths,
       probeResult.removedPaths});
-    const auto applyResult = request.writeCoordinator->execute(
+    const InProcessApplyOutcome applyResult = request.writeCoordinator->execute(
       [probeResult,
        cancellationToken,
        invalidBatchSize = qMax(0, request.invalidRowBatchSize),
-       completedInProcessVerifierPage](QSqlDatabase& database) {
-        QString errorMessage;
-        DatabaseManager::CacheCleanupResult publication;
-        const bool success = DatabaseManager::applyCacheValidationResultToDatabase(
-          database, probeResult, &errorMessage, cancellationToken.get(), &publication);
-        int invalidRemoved = 0;
-        QString invalidDeleteError;
-        // An empty, successfully completed verifier page is enough to admit
-        // this independent bounded cleanup.  Requiring a valid checked row
-        // made databases containing only malformed rows stall forever.
-        if (success && completedInProcessVerifierPage && invalidBatchSize > 0)
+       completedInProcessVerifierPage,
+       manualFull](QSqlDatabase& database) -> InProcessApplyOutcome {
+        InProcessApplyOutcome outcome;
+        outcome.success = DatabaseManager::applyCacheValidationResultToDatabase(
+          database, probeResult, &outcome.errorMessage, cancellationToken.get(), &outcome.publication);
+        if (outcome.success)
         {
-          invalidRemoved = DatabaseManager::deleteInvalidCacheRowsFromDatabase(
+          outcome.prune = runPostValidationTablePrune(
             database,
+            completedInProcessVerifierPage,
             invalidBatchSize,
-            &invalidDeleteError,
+            !manualFull,
+            cancellationToken.get(),
             cancellationToken.get());
         }
-        int intrinsicProtectedRowsRemoved = 0;
-        bool intrinsicProtectedRowsMoreRemaining = false;
-        if (success
-            && (cancellationToken == nullptr
-                || !cancellationToken->load(std::memory_order_acquire)))
-        {
-          QString intrinsicError;
-          const auto intrinsic = DatabaseManager::pruneIntrinsicProtectedRowsFromDatabase(
-            database, qMax(64, invalidBatchSize), &intrinsicError, cancellationToken.get());
-          if (!intrinsic.errorMessage.isEmpty() || !intrinsicError.isEmpty())
-          {
-            qCWarning(diagnostics::database)
-              << "Deferred intrinsic protected-row cleanup did not complete"
-              << (intrinsicError.isEmpty() ? intrinsic.errorMessage : intrinsicError);
-          }
-          else
-          {
-            intrinsicProtectedRowsRemoved = intrinsic.cacheRowsRemoved
-                                            + intrinsic.frontierRowsRemoved
-                                            + intrinsic.issueRowsRemoved;
-            intrinsicProtectedRowsMoreRemaining = intrinsic.moreRemaining;
-          }
-        }
-        publication.malformedRowsRemoved = invalidRemoved;
-        return std::tuple{
-          success,
-          errorMessage,
-          invalidRemoved,
-          invalidDeleteError,
-          publication,
-          intrinsicProtectedRowsRemoved,
-          intrinsicProtectedRowsMoreRemaining};
+        outcome.publication.malformedRowsRemoved = outcome.prune.invalidRowsRemoved;
+        return outcome;
       },
       cancellationToken);
-    if (!std::get<0>(applyResult))
+    if (!applyResult.success)
     {
-      failCleanup(result, OperationErrorCode::WriteFailed, std::get<1>(applyResult), true);
+      failCleanup(result, OperationErrorCode::WriteFailed, applyResult.errorMessage, true);
     }
     else
     {
-      result.removedPaths += probeResult.stalePathKeys.size() + probeResult.changedPathKeys.size();
-      invalidRowsRemoved = std::get<2>(applyResult);
-      result.intrinsicProtectedRowsRemoved += std::get<5>(applyResult);
-      result.intrinsicProtectedRowsMoreRemaining = std::get<6>(applyResult);
-      result.removedPaths += std::get<5>(applyResult);
-      result.moreRemaining = result.moreRemaining || std::get<6>(applyResult);
-      result.affectedPathKeys.clear();
-      result.affectedDuplicateGroupKeys.clear();
-      result.affectedDuplicateGroups.clear();
-      result.duplicateGroupCountDelta = 0;
-      result.malformedRowsRemoved = 0;
-      result.affectedPathKeys += std::get<4>(applyResult).affectedPathKeys;
-      result.affectedDuplicateGroupKeys += std::get<4>(applyResult).affectedDuplicateGroupKeys;
-      result.affectedDuplicateGroups += std::get<4>(applyResult).affectedDuplicateGroups;
-      result.duplicateGroupCountDelta += std::get<4>(applyResult).duplicateGroupCountDelta;
-      result.malformedRowsRemoved += std::get<4>(applyResult).malformedRowsRemoved;
-      if (!std::get<3>(applyResult).isEmpty())
+      result.removedPaths += static_cast<int>(probeResult.stalePathKeys.size()
+                                              + probeResult.excludedPathKeys.size()
+                                              + probeResult.changedPathKeys.size())
+                             + applyResult.prune.invalidRowsRemoved
+                             + applyResult.prune.intrinsicCacheRowsRemoved;
+      result.intrinsicProtectedRowsRemoved += applyResult.prune.intrinsicTotalRowsRemoved;
+      result.intrinsicProtectedRowsMoreRemaining = applyResult.prune.intrinsicMoreRemaining;
+      copyCommittedPublicationMetadata(result, applyResult.publication);
+      if (!applyResult.prune.invalidDeleteError.isEmpty())
       {
         qCWarning(diagnostics::database)
-          << "Deferred malformed-cache cleanup did not complete" << std::get<3>(applyResult);
+          << "Deferred malformed-cache cleanup did not complete"
+          << applyResult.prune.invalidDeleteError;
       }
-      result.removedPaths += invalidRowsRemoved;
     }
   }
   catch (const DbWriteCoordinator::Cancelled&)
@@ -2723,72 +2793,7 @@ dedup::MaintenanceService::CleanupResult
     failCleanup(result, OperationErrorCode::InternalFailure, QString::fromUtf8(error.what()), true);
   }
 
-  result.stalePathKeys.clear();
-  if (!result.error.has_value() && !result.cancelled)
-  {
-    try
-    {
-      result.walCheckpoint = request.writeCoordinator->execute([](QSqlDatabase& database) {
-        return DatabaseManager::checkpointWalAtSafeBoundary(database);
-      });
-      if (result.walCheckpoint.attempted)
-      {
-        qCInfo(diagnostics::database)
-          << "WAL checkpoint at maintenance boundary"
-          << result.walCheckpoint.walBytesBefore << result.walCheckpoint.walBytesAfter
-          << result.walCheckpoint.logFrames << result.walCheckpoint.checkpointedFrames
-          << result.walCheckpoint.escalatedToTruncate << result.walCheckpoint.busy
-          << result.walCheckpoint.blocker << result.walCheckpoint.errorMessage;
-      }
-    }
-    catch (const std::exception& error)
-    {
-      result.walCheckpoint.errorMessage = QString::fromUtf8(error.what());
-    }
-  }
-
-  // Once the verifier's own publication and WAL checkpoint have reached a
-  // safe boundary, give ordinary idle maintenance a bounded GC or reclamation
-  // slice. Reclamation has its own cadence and never extends a GC slice.
-  // This lane never performs VACUUM INTO; a foreground Optimize request owns
-  // that exclusive, explicitly confirmed fallback.  A storage-admission
-  // failure is retained as telemetry and keeps the normal cleanup result
-  // successful, while `moreRemaining` asks the scheduler for another slice.
-  if (
-    !result.error.has_value() && !result.cancelled
-    && request.verificationMode == CacheVerificationMode::AutomaticSlice
-    && request.attachedStorageMaintenanceAllowed
-    && result.walCheckpoint.errorMessage.isEmpty() && !result.walCheckpoint.busy
-    && result.walCheckpoint.blocker.isEmpty()
-    && (cancellationToken == nullptr
-        || !cancellationToken->load(std::memory_order_acquire)))
-  {
-    try
-    {
-      runAutomaticStorageMaintenance(request, result);
-      if (!result.storageMaintenanceError.isEmpty())
-      {
-        qCWarning(diagnostics::database)
-          << "Idle storage maintenance was deferred" << result.storageMaintenanceError;
-      }
-    }
-    catch (const DbWriteCoordinator::Cancelled&)
-    {
-      // The caller's cancellation boundary owns the terminal result.  Do not
-      // convert an otherwise committed idle verification page into a write
-      // failure just because the optional maintenance lane was pre-empted.
-      result.storageMaintenanceError = QStringLiteral(
-        "Incremental storage maintenance was cancelled.");
-      result.moreRemaining = true;
-    }
-    catch (const std::exception& error)
-    {
-      result.storageMaintenanceError = QString::fromUtf8(error.what());
-      result.moreRemaining = true;
-      qCWarning(diagnostics::database)
-        << "Idle storage maintenance failed" << result.storageMaintenanceError;
-    }
-  }
+  runPostValidationWalAndStorageMaintenance(request, result, manualFull, false);
   if (!result.error.has_value())
   {
     qCInfo(diagnostics::database) << "Maintenance cleanup slice completed" << result.checkedPaths
@@ -3089,8 +3094,10 @@ dedup::MaintenanceService::StorageOptimizationResult
     qint64 freeBytes = std::numeric_limits<qint64>::max();
     std::ignore =
       DurableScanState::maintainCleanupStorageReserve(databasePath, 0, &freeBytes, nullptr);
+    const qint64 configuredReserve = DurableScanState::databaseFreeSpaceReserveBytes();
     const bool spacePressure =
-      freeBytes < kDatabaseFreeSpaceReserveBytes + kIdleCleanupGrowthBytes;
+      freeBytes < configuredReserve
+      || freeBytes - configuredReserve < kIdleCleanupGrowthBytes;
     const qint64 vacuumIntervalMs = result.continuation.gcComplete || spacePressure
       ? kSpacePressureVacuumIntervalMs : kNormalVacuumIntervalMs;
     const qint64 sinceVacuumMs = QDateTime::currentMSecsSinceEpoch()

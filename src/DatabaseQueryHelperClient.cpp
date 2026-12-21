@@ -59,6 +59,7 @@ void mergeCacheCleanup(
   if (source.targetGeneration > 0)
     destination.targetGeneration = source.targetGeneration;
   destination.stalePathKeys += source.stalePathKeys;
+  destination.excludedPathKeys += source.excludedPathKeys;
   destination.changedPathKeys += source.changedPathKeys;
   destination.verifiedPathKeys += source.verifiedPathKeys;
   destination.affectedPathKeys += source.affectedPathKeys;
@@ -133,8 +134,10 @@ void mergeCacheCleanup(
       destination.sweepProgress.push_back(incoming);
       continue;
     }
-    existing->cursorPathKey = incoming.cursorPathKey;
-    existing->cursorRowId = incoming.cursorRowId;
+    if (!incoming.cursorPathKey.isEmpty())
+      existing->cursorPathKey = incoming.cursorPathKey;
+    if (incoming.cursorRowId > 0)
+      existing->cursorRowId = incoming.cursorRowId;
     existing->checkedPaths += incoming.checkedPaths;
     existing->removedPaths += incoming.removedPaths;
     existing->changedPaths += incoming.changedPaths;
@@ -411,11 +414,11 @@ Client::Result Client::run(
     result.errorMessage = authorized.error();
     return result;
   }
-  auto requestBytes = encodeDatabaseQueryHelperRequest(*authorized);
-  if (!requestBytes)
+  auto requestFrames = encodeDatabaseQueryHelperRequestFrames(*authorized);
+  if (!requestFrames)
   {
     result.errorCode = ErrorCode::InvalidRequest;
-    result.errorMessage = requestBytes.error();
+    result.errorMessage = requestFrames.error();
     return result;
   }
   const QFileInfo helperInfo(helperPath(m_options));
@@ -493,7 +496,24 @@ Client::Result Client::run(
 #endif
   if (processStartedCallback)
     processStartedCallback(result.helperProcessId);
-  if (process.write(*requestBytes) != requestBytes->size())
+  QByteArray requestPayload;
+  if (requestFrames->size() == 1)
+  {
+    requestPayload = requestFrames->constFirst();
+  }
+  else
+  {
+    qsizetype totalBytes = 0;
+    for (const QByteArray& frame : std::as_const(*requestFrames))
+      totalBytes += frame.size() + 1;
+    requestPayload.reserve(totalBytes);
+    for (const QByteArray& frame : std::as_const(*requestFrames))
+    {
+      requestPayload.append(frame);
+      requestPayload.append('\n');
+    }
+  }
+  if (process.write(requestPayload) != requestPayload.size())
   {
     result.helperFailed = true;
     result.errorCode = ErrorCode::InputWrite;
@@ -730,8 +750,6 @@ Client::Result Client::run(
       return true;
     }
 
-    // shortcut: no test kills the helper right after an unannounced row (it needs
-    // a helper that hangs on cue), add one when the helper gets a hang hook.
     const bool currentAlreadyCompleted =
       currentCacheRowDelivered
       || (result.cacheCleanup.resumeAfterPathKeyBlob == currentCachePathKey

@@ -236,6 +236,7 @@ public:
     qint64 validationRunId = 0;
     qint64 targetGeneration = 0;
     QStringList stalePathKeys;
+    QStringList excludedPathKeys;
     QStringList changedPathKeys;
     QStringList verifiedPathKeys;
     struct ContentRecheckProof
@@ -280,6 +281,7 @@ public:
       Changed = 2,
       CloudPlaceholder = 3,
       Ambiguous = 4,
+      Excluded = 5,
     };
 
     struct Finding

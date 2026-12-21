@@ -1856,7 +1856,12 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
     this,
     &AppController::backgroundCleanupInProgressChanged,
     this,
-    updateStorageMetricsPolling);
+    [this, updateStorageMetricsPolling]() {
+      if (m_backgroundCleanupActiveManualSlice)
+      {
+        updateStorageMetricsPolling();
+      }
+    });
   connect(this, &AppController::databaseStorageChanged, this, [this]() {
     updateDatabaseStorageMetricsTimer();
   });
@@ -3668,11 +3673,7 @@ void AppController::onDatabaseInitializationFinished()
     return;
   }
   maybeStartDeferredStorageDiagnostics();
-  if (!m_scanStartRequestPending && m_pendingBackgroundMaintenance)
-  {
-    startBackgroundMaintenance();
-  }
-  else if (!m_scanStartRequestPending)
+  if (!m_scanStartRequestPending)
   {
     scheduleBackgroundMaintenance();
   }

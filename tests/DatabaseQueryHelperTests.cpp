@@ -4,10 +4,13 @@
 #include "FileIdentityQt.h"
 #include "PathUtils.h"
 
+#include <QtCore/QCoreApplication>
 #include <QtCore/QDateTime>
 #include <QtCore/QDir>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
+#include <QtCore/QFileInfo>
+#include <QtCore/QHash>
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
@@ -23,6 +26,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -31,6 +35,8 @@
 
 #ifdef Q_OS_WIN
 #include <QtCore/qt_windows.h>
+#include <fcntl.h>
+#include <io.h>
 #include <winioctl.h>
 #endif
 
@@ -575,6 +581,153 @@ bool processCpuMilliseconds(const qint64 processId, qint64* milliseconds)
 }
 #endif
 
+int runHangOnCueHelperFixture(int argc, char* argv[])
+{
+  QCoreApplication application(argc, argv);
+#ifdef Q_OS_WIN
+  if (_setmode(_fileno(stdin), _O_BINARY) == -1 || _setmode(_fileno(stdout), _O_BINARY) == -1)
+    return 6;
+#endif
+  QByteArray requestBytes;
+  int ch = 0;
+  while ((ch = std::fgetc(stdin)) != EOF)
+  {
+    if (ch == '\n')
+      break;
+    if (requestBytes.size() >= dedup::kDatabaseQueryHelperMaxRequestBytes)
+      return 2;
+    requestBytes.append(static_cast<char>(ch));
+  }
+  const auto request = dedup::decodeDatabaseQueryHelperRequest(requestBytes.trimmed());
+  if (!request || request->operation != dedup::DatabaseQueryHelperOperation::VerifyCachePage)
+    return 2;
+
+  const auto emitEvent = [](const dedup::DatabaseQueryHelperEvent& event) {
+    auto encoded = dedup::encodeDatabaseQueryHelperEvent(event);
+    if (!encoded)
+      return false;
+    encoded->append('\n');
+    return std::fwrite(encoded->constData(), 1, static_cast<std::size_t>(encoded->size()), stdout)
+             == static_cast<std::size_t>(encoded->size())
+           && std::fflush(stdout) == 0;
+  };
+
+  int sequence = 0;
+  {
+    dedup::DatabaseQueryHelperEvent opening;
+    opening.type = dedup::DatabaseQueryHelperEventType::Progress;
+    opening.operation = request->operation;
+    opening.sequence = sequence++;
+    opening.stage = QStringLiteral("Opening read-only database");
+    if (!emitEvent(opening))
+      return 5;
+  }
+  {
+    dedup::DatabaseQueryHelperEvent seedEvent;
+    seedEvent.type = dedup::DatabaseQueryHelperEventType::Data;
+    seedEvent.operation = request->operation;
+    seedEvent.sequence = sequence++;
+    seedEvent.cacheCleanup.preserveUncertainRows = request->preserveUncertainRows;
+    seedEvent.cacheCleanup.moreRemaining = true;
+    seedEvent.cacheCleanup.sweepSeeds.push_back({
+      request->cacheScopePathKey, request->cacheScope, 1, QByteArray(16, '\x01'), true, {}});
+    if (!emitEvent(seedEvent))
+      return 5;
+  }
+
+  const QString row1Path = QDir(request->cacheScope).filePath(QStringLiteral("a-announced.jpg"));
+  const QByteArray row1Key =
+    dedup::binaryPathKeyForDatabase(QStringView(row1Path)).value_or(QByteArray{});
+  const QString row2Path =
+    QDir(request->cacheScope).filePath(QStringLiteral("b-skipped/hidden.jpg"));
+  const QByteArray row2Key =
+    dedup::binaryPathKeyForDatabase(QStringView(row2Path)).value_or(QByteArray{});
+  if (row1Key.isEmpty() || row2Key.isEmpty())
+    return 3;
+
+  {
+    dedup::DatabaseQueryHelperEvent announceRow1;
+    announceRow1.type = dedup::DatabaseQueryHelperEventType::Progress;
+    announceRow1.operation = request->operation;
+    announceRow1.sequence = sequence++;
+    announceRow1.stage = QStringLiteral("Checking cached file");
+    announceRow1.cacheScope = request->cacheScope;
+    announceRow1.cachePath = row1Path;
+    announceRow1.cachePathKey = row1Key;
+    announceRow1.cacheRowId = 1;
+    announceRow1.cacheLastAttemptMs = 10;
+    announceRow1.cacheLastSuccessfulMs = 20;
+    announceRow1.cacheFirstIndexedMs = 30;
+    if (!emitEvent(announceRow1))
+      return 5;
+  }
+
+  const QString cue = qEnvironmentVariable("FSDC_TEST_HELPER_HANG_CUE");
+  if (cue == QStringLiteral("during-announced-row"))
+  {
+    std::this_thread::sleep_for(std::chrono::hours(1));
+    return 0;
+  }
+
+  {
+    dedup::DatabaseQueryHelperEvent row1Data;
+    row1Data.type = dedup::DatabaseQueryHelperEventType::Data;
+    row1Data.operation = request->operation;
+    row1Data.sequence = sequence++;
+    auto& cleanup = row1Data.cacheCleanup;
+    cleanup.checkedPaths = 1;
+    cleanup.preserveUncertainRows = request->preserveUncertainRows;
+    cleanup.validationRunId = request->cacheRunId;
+    cleanup.targetGeneration = static_cast<qint64>(request->cacheTargetGeneration);
+    cleanup.moreRemaining = true;
+    cleanup.resumeAfterPathKey = row1Path;
+    cleanup.resumeAfterPathKeyBlob = row1Key;
+    cleanup.resumeAfterRowId = 1;
+    cleanup.resumeAfterLastAttemptMs = 10;
+    cleanup.resumeAfterLastSuccessfulMs = 20;
+    cleanup.resumeAfterFirstIndexedMs = 30;
+    cleanup.verifiedPathKeys = {row1Path};
+    cleanup.sweepProgress.push_back({
+      request->cacheScopePathKey, request->cacheScope, row1Key, 1, 1, 0, 0, 0, false, true, {}});
+    if (!emitEvent(row1Data))
+      return 5;
+  }
+
+  // Row 2 mirrors an excluded skipped-folder row: emitted as a Data frame
+  // without a preceding Progress announce, advancing the cursor past Row 1.
+  {
+    dedup::DatabaseQueryHelperEvent row2Data;
+    row2Data.type = dedup::DatabaseQueryHelperEventType::Data;
+    row2Data.operation = request->operation;
+    row2Data.sequence = sequence++;
+    auto& cleanup = row2Data.cacheCleanup;
+    cleanup.checkedPaths = 1;
+    cleanup.preserveUncertainRows = request->preserveUncertainRows;
+    cleanup.validationRunId = request->cacheRunId;
+    cleanup.targetGeneration = static_cast<qint64>(request->cacheTargetGeneration);
+    cleanup.moreRemaining = true;
+    cleanup.resumeAfterPathKey = row2Path;
+    cleanup.resumeAfterPathKeyBlob = row2Key;
+    cleanup.resumeAfterRowId = 2;
+    cleanup.resumeAfterLastAttemptMs = 11;
+    cleanup.resumeAfterLastSuccessfulMs = 21;
+    cleanup.resumeAfterFirstIndexedMs = 31;
+    cleanup.excludedPathKeys = {row2Path};
+    cleanup.affectedPathKeys = {row2Key};
+    cleanup.sweepProgress.push_back({
+      request->cacheScopePathKey, request->cacheScope, row2Key, 2, 1, 1, 0, 0, false, true, {}});
+    if (!emitEvent(row2Data))
+      return 5;
+  }
+
+  if (cue == QStringLiteral("after-unannounced-row"))
+  {
+    std::this_thread::sleep_for(std::chrono::hours(1));
+    return 0;
+  }
+  return 3;
+}
+
 }  // namespace
 
 class DatabaseQueryHelperTests final : public QObject
@@ -1017,6 +1170,14 @@ private slots:
     event.cacheCleanup.removedPaths = 1;
     event.cacheCleanup.validationRunId = 42;
     event.cacheCleanup.targetGeneration = 99;
+    event.cacheCleanup.excludedPathKeys = {QStringLiteral("C:/fixture/skipped/photo.jpg")};
+    event.cacheCleanup.unresolvedFindings.push_back({
+      QByteArrayLiteral("excluded-key"),
+      QStringLiteral("C:/fixture/skipped/photo.jpg"),
+      QByteArrayLiteral("scope-key"),
+      QStringLiteral("C:/fixture"),
+      DatabaseManager::CacheCleanupResult::FindingReason::Excluded,
+      QStringLiteral("The cached path is under a skipped folder.")});
     event.cacheCleanup.affectedPathKeys = {QByteArrayLiteral("canonical-key")};
     event.cacheCleanup.affectedDuplicateGroupKeys = {QStringLiteral("group")};
     event.cacheCleanup.malformedRowsRemoved = 2;
@@ -1028,6 +1189,10 @@ private slots:
     QVERIFY2(encoded.has_value(), encoded ? "" : qPrintable(encoded.error()));
     const auto decoded = dedup::decodeDatabaseQueryHelperEvent(*encoded);
     QVERIFY2(decoded.has_value(), decoded ? "" : qPrintable(decoded.error()));
+    QCOMPARE(decoded->cacheCleanup.excludedPathKeys, event.cacheCleanup.excludedPathKeys);
+    QCOMPARE(decoded->cacheCleanup.unresolvedFindings.size(), 1);
+    QCOMPARE(decoded->cacheCleanup.unresolvedFindings.first().reason,
+             DatabaseManager::CacheCleanupResult::FindingReason::Excluded);
     QCOMPARE(decoded->cacheCleanup.affectedPathKeys,
              event.cacheCleanup.affectedPathKeys);
     QCOMPARE(decoded->cacheCleanup.affectedDuplicateGroupKeys,
@@ -3355,9 +3520,11 @@ private slots:
     // consistent with its target count.
     QCOMPARE(result.cacheCleanup.checkedPaths, 2);
     // The file under the skipped folder exists and matches its cached row. It
-    // is still not verified: it is reported for removal without being opened.
+    // is still not verified: it is reported in excludedPathKeys (not stalePathKeys)
+    // without being opened.
     QCOMPARE(result.cacheCleanup.verifiedPathKeys, QStringList{keptPath});
-    QCOMPARE(result.cacheCleanup.stalePathKeys, QStringList{skippedPath});
+    QVERIFY(result.cacheCleanup.stalePathKeys.isEmpty());
+    QCOMPARE(result.cacheCleanup.excludedPathKeys, QStringList{skippedPath});
     QVERIFY(result.cacheCleanup.unresolvedFindings.isEmpty());
     QVERIFY(result.cacheCleanup.deferredPathKeys.isEmpty());
     QVERIFY(announcedPaths.contains(keptPath));
@@ -3388,7 +3555,8 @@ private slots:
     // Success means "Keep best" is not blocked by the refused row.
     QVERIFY2(groupResult.success, qPrintable(groupResult.errorMessage));
     QCOMPARE(groupResult.cacheCleanup.checkedPaths, 2);
-    QCOMPARE(groupResult.cacheCleanup.stalePathKeys, QStringList{skippedPath});
+    QVERIFY(groupResult.cacheCleanup.stalePathKeys.isEmpty());
+    QCOMPARE(groupResult.cacheCleanup.excludedPathKeys, QStringList{skippedPath});
     QCOMPARE(groupResult.cacheCleanup.verifiedPathKeys, QStringList{keptPath});
     QVERIFY(groupResult.cacheCleanup.contentRechecks.isEmpty());
     QVERIFY(groupAnnouncedPaths.contains(keptPath));
@@ -3780,7 +3948,501 @@ private slots:
     QCOMPARE(canonicalAlreadyHandled.cacheCleanup.checkedPaths, 0);
     QVERIFY(!canonicalAlreadyHandled.cacheCleanup.moreRemaining);
   }
+
+  void protocolAndClientSupportOver512SkippedFoldersViaChunkedFrames()
+  {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString scope = QDir(directory.path()).absolutePath();
+    const QString path = QDir(scope).filePath(QStringLiteral("many-skips.sqlite"));
+    const QString keptPath = QDir(scope).filePath(QStringLiteral("kept.jpg"));
+    const QString targetDir = QDir(scope).filePath(QStringLiteral("skipped-0599"));
+    QVERIFY(QDir().mkpath(targetDir));
+    const QString skippedPath = QDir(targetDir).filePath(QStringLiteral("blocked.jpg"));
+    for (const QString& filePath : {keptPath, skippedPath})
+    {
+      QFile file(filePath);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      QCOMPARE(file.write("duplicate content"), qint64{17});
+      file.close();
+    }
+    const auto keptInfo = dedup::inspectPhysicalFile(dedup::nativePath(keptPath));
+    const auto skippedInfo = dedup::inspectPhysicalFile(dedup::nativePath(skippedPath));
+    QVERIFY(keptInfo.has_value() && skippedInfo.has_value());
+
+    const QString connection = QStringLiteral("many_skips_") + QUuid::createUuid().toString(QUuid::Id128);
+    {
+      QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+      db.setDatabaseName(path);
+      QVERIFY2(db.open(), qPrintable(db.lastError().text()));
+      QString error;
+      QVERIFY2(enableForeignKeys(db, &error), qPrintable(error));
+      QVERIFY2(dedup::ensureDatabaseSchema(db, &error), qPrintable(error));
+      QSqlQuery q(db);
+      QVERIFY(q.exec(QStringLiteral(
+        "INSERT INTO scan_runs(id,started_ms,finished_ms,media_mode) VALUES(1,0,1,0)")));
+      QVERIFY(q.prepare(QStringLiteral(
+        "INSERT INTO files(file_id,dir_id,leaf_name,hash,size_bytes,media_type,width,height,"
+        "volume_serial,physical_file_id,change_time_100ns,link_count,reparse_tag,created_ms,"
+        "modified_ms,accessed_ms,attributes,last_seen_run) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)")));
+      const QList<std::pair<QString, dedup::PhysicalFileIdentity>> rows{
+        {keptPath, keptInfo->identity}, {skippedPath, skippedInfo->identity}};
+      for (qsizetype i = 0; i < rows.size(); ++i)
+      {
+        qint64 dirId = 0;
+        QString leafName;
+        QVERIFY2(dedup::ensureFileDirectoryForPath(db, rows.at(i).first, &dirId, &leafName, &error),
+                 qPrintable(error));
+        const auto& id = rows.at(i).second;
+        q.bindValue(0, static_cast<qint64>(i + 1));
+        q.bindValue(1, dirId);
+        q.bindValue(2, leafName);
+        q.bindValue(3, QByteArray::fromHex(QByteArray(64, 'c')));
+        q.bindValue(4, static_cast<qint64>(id.sizeBytes));
+        q.bindValue(5, 1);
+        q.bindValue(6, -1);
+        q.bindValue(7, -1);
+        q.bindValue(8, dedup::unsignedIdentityValueToSqlInteger(id.volumeSerial));
+        q.bindValue(9, dedup::fileIdBytes(id.fileId));
+        q.bindValue(10, id.changeTime);
+        q.bindValue(11, static_cast<qulonglong>(id.linkCount));
+        q.bindValue(12, static_cast<qulonglong>(id.reparseTag));
+        q.bindValue(13, 0);
+        q.bindValue(14, 0);
+        q.bindValue(15, 0);
+        q.bindValue(16, static_cast<qulonglong>(id.attributes));
+        QVERIFY2(q.exec(), qPrintable(q.lastError().text()));
+      }
+      db.close();
+    }
+    QSqlDatabase::removeDatabase(connection);
+
+    auto request = makeRequest(path);
+    request.operation = dedup::DatabaseQueryHelperOperation::VerifyCachePage;
+    request.group = {};
+    request.cacheScope = scope;
+    request.cacheScopePathKey =
+      dedup::binaryPathKeyForDatabase(QStringView(scope)).value_or(QByteArray{});
+    request.cacheMaxRows = 64;
+    request.cacheMaxElapsedMs = 1500;
+    request.excludedScopes.clear();
+    // 600 distinct skipped folders (exceeding kDatabaseQueryHelperMaxScopes = 512),
+    // with the 600th folder spelled in different letter case than the cached path.
+    for (int index = 0; index < 600; ++index)
+    {
+      request.lexicalExcludedScopes.push_back(
+        QDir(scope).filePath(QStringLiteral("Skipped-%1").arg(index, 4, 10, QLatin1Char('0'))));
+    }
+
+    const auto frames = dedup::encodeDatabaseQueryHelperRequestFrames(request);
+    QVERIFY2(frames.has_value(), frames ? "" : qPrintable(frames.error()));
+    QCOMPARE(frames->size(), 3);  // 1 header + 2 chunks (512 + 88)
+    const auto header = dedup::decodeDatabaseQueryHelperRequest(frames->at(0));
+    QVERIFY2(header.has_value(), header ? "" : qPrintable(header.error()));
+    QCOMPARE(header->lexicalExcludedScopeChunks, 2);
+    QVERIFY(header->lexicalExcludedScopes.isEmpty());
+    const auto chunk0 = dedup::decodeDatabaseQueryHelperLexicalExcludedChunk(frames->at(1));
+    const auto chunk1 = dedup::decodeDatabaseQueryHelperLexicalExcludedChunk(frames->at(2));
+    QVERIFY(chunk0.has_value() && chunk1.has_value());
+    QCOMPARE(chunk0->sequence, 0);
+    QVERIFY(!chunk0->finalChunk);
+    QCOMPARE(chunk0->scopes.size(), dedup::kDatabaseQueryHelperMaxScopes);
+    QCOMPARE(chunk1->sequence, 1);
+    QVERIFY(chunk1->finalChunk);
+    QCOMPARE(chunk1->scopes.size(), 600 - dedup::kDatabaseQueryHelperMaxScopes);
+
+    // Fail-closed checks for malformed chunk frames and ambiguous headers.
+    auto badHeader = *header;
+    badHeader.lexicalExcludedScopes = {QStringLiteral("C:/inline")};
+    QVERIFY(!dedup::encodeDatabaseQueryHelperRequest(badHeader).has_value());
+    dedup::DatabaseQueryHelperLexicalExcludedChunk badChunk = *chunk0;
+    badChunk.scopes.clear();
+    QVERIFY(!dedup::encodeDatabaseQueryHelperLexicalExcludedChunk(badChunk).has_value());
+    QJsonObject unknownField = QJsonDocument::fromJson(frames->at(1)).object();
+    unknownField.insert(QStringLiteral("extra"), true);
+    QVERIFY(!dedup::decodeDatabaseQueryHelperLexicalExcludedChunk(
+      QJsonDocument(unknownField).toJson(QJsonDocument::Compact)).has_value());
+
+    // End-to-end execution through the real disposable query helper.
+    dedup::DatabaseQueryHelperClient client;
+    QStringList announcedPaths;
+    const auto result = client.run(
+      request, nullptr,
+      [&announcedPaths](const dedup::DatabaseQueryHelperEvent& event) {
+        if (!event.cachePath.isEmpty())
+          announcedPaths.push_back(event.cachePath);
+      });
+    QVERIFY2(result.success, qPrintable(result.errorMessage));
+    QCOMPARE(result.cacheCleanup.checkedPaths, 2);
+    QCOMPARE(result.cacheCleanup.verifiedPathKeys, QStringList{keptPath});
+    QVERIFY(result.cacheCleanup.stalePathKeys.isEmpty());
+    QCOMPARE(result.cacheCleanup.excludedPathKeys, QStringList{skippedPath});
+    QVERIFY(announcedPaths.contains(keptPath));
+    QVERIFY(!announcedPaths.contains(skippedPath));
+  }
+
+  void clientPreservesCursorWhenHelperKilledRightAfterUnannouncedRow()
+  {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString scope = QDir(directory.path()).absolutePath();
+    const QString path = QDir(scope).filePath(QStringLiteral("hang-after-unannounced.sqlite"));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QVERIFY(file.write("fixture") > 0);
+    file.close();
+
+    const QString row1Path = QDir(scope).filePath(QStringLiteral("a-announced.jpg"));
+    const QByteArray row1Key =
+      dedup::binaryPathKeyForDatabase(QStringView(row1Path)).value_or(QByteArray{});
+    const QString row2Path = QDir(scope).filePath(QStringLiteral("b-skipped/hidden.jpg"));
+    const QByteArray row2Key =
+      dedup::binaryPathKeyForDatabase(QStringView(row2Path)).value_or(QByteArray{});
+    QVERIFY(!row1Key.isEmpty() && !row2Key.isEmpty());
+
+    dedup::DatabaseQueryHelperClient::Options options;
+    options.helperPath = QCoreApplication::applicationFilePath();
+    options.wallTimeoutMs = 1000;
+    options.cancellationGraceMs = 50;
+    dedup::DatabaseQueryHelperClient client(options);
+
+    const auto restoreCue = qScopeGuard([]() { qunsetenv("FSDC_TEST_HELPER_HANG_CUE"); });
+
+    // Case 1 & 2: helper hangs immediately after delivering Row 2 (unannounced),
+    // while currentCachePath still holds Row 1 (announced earlier). The client
+    // must NOT synthesize a timeout outcome for Row 1 or rewind the cursor.
+    for (const bool preserveUncertain : {false, true})
+    {
+      qputenv("FSDC_TEST_HELPER_HANG_CUE", QByteArrayLiteral("after-unannounced-row"));
+      auto request = makeRequest(path);
+      request.operation = dedup::DatabaseQueryHelperOperation::VerifyCachePage;
+      request.group = {};
+      request.cacheScope = scope;
+      request.cacheScopePathKey =
+        dedup::binaryPathKeyForDatabase(QStringView(scope)).value_or(QByteArray{});
+      request.cacheMaxRows = 64;
+      request.cacheMaxElapsedMs = 1500;
+      request.preserveUncertainRows = preserveUncertain;
+      request.cacheVerificationMode =
+        preserveUncertain ? dedup::DatabaseQueryHelperCacheVerificationMode::AutomaticSlice
+                          : dedup::DatabaseQueryHelperCacheVerificationMode::ManualFull;
+      request.cacheRunId = preserveUncertain ? 0 : 7;
+
+      const auto result = client.run(request);
+      QVERIFY2(result.success, qPrintable(result.errorMessage));
+      QVERIFY(result.helperFailed);
+      QCOMPARE(result.errorCode, dedup::DatabaseQueryHelperClient::ErrorCode::TimedOut);
+      QVERIFY(result.cacheCleanup.moreRemaining);
+      QCOMPARE(result.cacheCleanup.checkedPaths, 2);
+      QCOMPARE(result.cacheCleanup.unresolvedPaths, 0);
+      QVERIFY(result.cacheCleanup.unresolvedFindings.isEmpty());
+      QVERIFY(result.cacheCleanup.deferredPathKeys.isEmpty());
+      QCOMPARE(result.cacheCleanup.verifiedPathKeys, QStringList{row1Path});
+      QCOMPARE(result.cacheCleanup.excludedPathKeys, QStringList{row2Path});
+      QCOMPARE(result.cacheCleanup.resumeAfterPathKey, row2Path);
+      QCOMPARE(result.cacheCleanup.resumeAfterPathKeyBlob, row2Key);
+      QCOMPARE(result.cacheCleanup.resumeAfterRowId, qint64{2});
+      QCOMPARE(result.cacheCleanup.resumeAfterLastAttemptMs, qint64{11});
+      QCOMPARE(result.cacheCleanup.resumeAfterLastSuccessfulMs, qint64{21});
+      QCOMPARE(result.cacheCleanup.resumeAfterFirstIndexedMs, qint64{31});
+      // Seed frame + Row 1 frame + Row 2 frame; no bogus synthesized 4th chunk.
+      QCOMPARE(result.cacheCleanupChunks.size(), 3);
+    }
+
+    // Control: hanging while an announced row has not been delivered yet MUST
+    // synthesize the unresolved outcome and advance the cursor to Row 1.
+    qputenv("FSDC_TEST_HELPER_HANG_CUE", QByteArrayLiteral("during-announced-row"));
+    auto controlRequest = makeRequest(path);
+    controlRequest.operation = dedup::DatabaseQueryHelperOperation::VerifyCachePage;
+    controlRequest.group = {};
+    controlRequest.cacheScope = scope;
+    controlRequest.cacheScopePathKey =
+      dedup::binaryPathKeyForDatabase(QStringView(scope)).value_or(QByteArray{});
+    controlRequest.cacheMaxRows = 64;
+    controlRequest.cacheMaxElapsedMs = 1500;
+    controlRequest.preserveUncertainRows = false;
+    controlRequest.cacheVerificationMode =
+      dedup::DatabaseQueryHelperCacheVerificationMode::ManualFull;
+    controlRequest.cacheRunId = 7;
+
+    const auto control = client.run(controlRequest);
+    QVERIFY2(control.success, qPrintable(control.errorMessage));
+    QVERIFY(control.helperFailed);
+    QCOMPARE(control.errorCode, dedup::DatabaseQueryHelperClient::ErrorCode::TimedOut);
+    QCOMPARE(control.cacheCleanup.checkedPaths, 1);
+    QCOMPARE(control.cacheCleanup.unresolvedPaths, 1);
+    QCOMPARE(control.cacheCleanup.unresolvedFindings.size(), 1);
+    QCOMPARE(control.cacheCleanup.unresolvedFindings.first().path, row1Path);
+    QCOMPARE(control.cacheCleanup.resumeAfterPathKey, row1Path);
+    QCOMPARE(control.cacheCleanup.resumeAfterPathKeyBlob, row1Key);
+    QCOMPARE(control.cacheCleanup.resumeAfterRowId, qint64{1});
+  }
+
+  void verifyCachePageMarksSweepCompleteOnFinalEmptyProbe()
+  {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = QDir(directory.path()).filePath(QStringLiteral("sweep-complete.sqlite"));
+    const QString smallScope = QDir(directory.path()).filePath(QStringLiteral("small-scope"));
+    const QString emptyScope = QDir(directory.path()).filePath(QStringLiteral("empty-scope"));
+    const QString batchScope = QDir(directory.path()).filePath(QStringLiteral("batch-scope"));
+    QVERIFY(QDir().mkpath(smallScope));
+    QVERIFY(QDir().mkpath(emptyScope));
+    QVERIFY(QDir().mkpath(batchScope));
+
+    QVector<std::pair<QString, dedup::PhysicalFileIdentity>> seededFiles;
+    seededFiles.reserve(73);
+    const auto createSeedFile = [&](const QString& filePath) {
+      QFile file(filePath);
+      QVERIFY(file.open(QIODevice::WriteOnly));
+      QCOMPARE(file.write("sweep fixture"), qint64{13});
+      file.close();
+      const auto inspected = dedup::inspectPhysicalFile(dedup::nativePath(filePath));
+      QVERIFY(inspected.has_value());
+      seededFiles.push_back({filePath, inspected->identity});
+    };
+    for (int index = 0; index < 3; ++index)
+    {
+      createSeedFile(QDir(smallScope).filePath(QStringLiteral("small-%1.jpg").arg(index)));
+    }
+    for (int index = 0; index < 70; ++index)
+    {
+      createSeedFile(
+        QDir(batchScope).filePath(QStringLiteral("batch-%1.jpg").arg(index, 3, 10, QLatin1Char('0'))));
+    }
+
+    const QString connection = QStringLiteral("sweep_complete_fixture_%1")
+                                 .arg(QUuid::createUuid().toString(QUuid::Id128));
+    {
+      QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+      database.setDatabaseName(path);
+      QVERIFY2(database.open(), qPrintable(database.lastError().text()));
+      QString error;
+      QVERIFY2(enableForeignKeys(database, &error), qPrintable(error));
+      QVERIFY2(dedup::ensureDatabaseSchema(database, &error), qPrintable(error));
+      QSqlQuery query(database);
+      QVERIFY2(query.exec(QStringLiteral(
+                 "INSERT INTO scan_runs(id,started_ms,finished_ms,media_mode) VALUES(1,0,1,0)")),
+               qPrintable(query.lastError().text()));
+      QVERIFY(database.transaction());
+      QHash<QString, qint64> dirIdByParent;
+      QVERIFY2(query.prepare(QStringLiteral(
+                 "INSERT INTO files(file_id,dir_id,leaf_name,hash,size_bytes,media_type,width,height,"
+                 "volume_serial,physical_file_id,change_time_100ns,link_count,reparse_tag,created_ms,"
+                 "modified_ms,accessed_ms,attributes,last_seen_run) "
+                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)")),
+               qPrintable(query.lastError().text()));
+      for (qsizetype index = 0; index < seededFiles.size(); ++index)
+      {
+        const QString& filePath = seededFiles.at(index).first;
+        const auto& identity = seededFiles.at(index).second;
+        const QFileInfo info(filePath);
+        const QString parentPath = info.absolutePath();
+        qint64 dirId = dirIdByParent.value(parentPath, 0);
+        QString leafName = info.fileName();
+        if (dirId <= 0)
+        {
+          QVERIFY2(
+            dedup::ensureFileDirectoryForPath(database, filePath, &dirId, &leafName, &error),
+            qPrintable(error));
+          dirIdByParent.insert(parentPath, dirId);
+        }
+        QByteArray digest(32, '\0');
+        digest[0] = static_cast<char>((index / 256) & 0xff);
+        digest[1] = static_cast<char>(index & 0xff);
+        query.bindValue(0, static_cast<qint64>(index + 1));
+        query.bindValue(1, dirId);
+        query.bindValue(2, leafName);
+        query.bindValue(3, digest);
+        query.bindValue(4, static_cast<qint64>(identity.sizeBytes));
+        query.bindValue(5, 1);
+        query.bindValue(6, -1);
+        query.bindValue(7, -1);
+        query.bindValue(8, dedup::unsignedIdentityValueToSqlInteger(identity.volumeSerial));
+        query.bindValue(9, dedup::fileIdBytes(identity.fileId));
+        query.bindValue(10, identity.changeTime);
+        query.bindValue(11, static_cast<qulonglong>(identity.linkCount));
+        query.bindValue(12, static_cast<qulonglong>(identity.reparseTag));
+        query.bindValue(13, 0);
+        query.bindValue(14, 0);
+        query.bindValue(15, 0);
+        query.bindValue(16, static_cast<qulonglong>(identity.attributes));
+        QVERIFY2(query.exec(), qPrintable(query.lastError().text()));
+      }
+      QVERIFY2(database.commit(), qPrintable(database.lastError().text()));
+      database.close();
+    }
+    QSqlDatabase::removeDatabase(connection);
+
+    struct SweepRow
+    {
+      int state = -1;
+      QByteArray cursorPathKey;
+      qint64 cursorRowId = -1;
+      qint64 lastStartedMs = -1;
+      qint64 lastCompletedMs = -1;
+      qint64 checkedCount = -1;
+    };
+    const auto applyAndReadSweep = [&](const DatabaseManager::CacheCleanupResult& cleanup,
+                                       const QByteArray& scopeKey) -> SweepRow {
+      SweepRow row;
+      const QString applyConn = QStringLiteral("sweep_apply_%1")
+                                  .arg(QUuid::createUuid().toString(QUuid::Id128));
+      {
+        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), applyConn);
+        db.setDatabaseName(path);
+        if (!db.open())
+          return row;
+        QString error;
+        if (!enableForeignKeys(db, &error))
+          return row;
+        if (!DatabaseManager::applyCacheValidationResultToDatabase(db, cleanup, &error))
+          return row;
+        QSqlQuery q(db);
+        if (q.prepare(QStringLiteral(
+              "SELECT state,cursor_path_key,cursor_rowid,last_started_ms,last_completed_ms,"
+              "checked_count FROM cache_validation_sweeps WHERE scope_path_key=?")))
+        {
+          q.bindValue(0, scopeKey);
+          if (q.exec() && q.next())
+          {
+            row.state = q.value(0).toInt();
+            row.cursorPathKey = q.value(1).toByteArray();
+            row.cursorRowId = q.value(2).toLongLong();
+            row.lastStartedMs = q.value(3).toLongLong();
+            row.lastCompletedMs = q.value(4).toLongLong();
+            row.checkedCount = q.value(5).toLongLong();
+          }
+        }
+        db.close();
+      }
+      QSqlDatabase::removeDatabase(applyConn);
+      return row;
+    };
+
+    const auto makeAutoRequest = [&](const QString& scope, const int maxRows) {
+      auto req = makeRequest(path);
+      req.operation = dedup::DatabaseQueryHelperOperation::VerifyCachePage;
+      req.group = {};
+      req.cacheScope = QDir(scope).absolutePath();
+      req.cacheScopePathKey =
+        dedup::binaryPathKeyForDatabase(QStringView(req.cacheScope)).value_or(QByteArray{});
+      req.cacheVerificationMode = dedup::DatabaseQueryHelperCacheVerificationMode::AutomaticSlice;
+      req.preserveUncertainRows = true;
+      req.cacheMaxRows = maxRows;
+      req.cacheMaxElapsedMs = 1500;
+      req.excludedScopes.clear();
+      return req;
+    };
+
+    dedup::DatabaseQueryHelperClient client;
+
+    // 1. Single-slice completion of 3 rows: batched SQL fetch still streams 1 seed
+    //    frame + 3 per-row Data frames and marks sweep Complete (state=2) immediately.
+    const auto smallReq = makeAutoRequest(smallScope, 512);
+    QVERIFY(!smallReq.cacheScopePathKey.isEmpty());
+    const auto smallResult = client.run(smallReq);
+    QVERIFY2(smallResult.success, qPrintable(smallResult.errorMessage));
+    QVERIFY(!smallResult.cacheCleanup.moreRemaining);
+    QCOMPARE(smallResult.cacheCleanup.checkedPaths, 3);
+    QCOMPARE(smallResult.cacheCleanupChunks.size(), 4);
+    QCOMPARE(smallResult.cacheCleanupChunks.at(0).checkedPaths, 0);
+    for (int i = 1; i <= 3; ++i)
+      QCOMPARE(smallResult.cacheCleanupChunks.at(i).checkedPaths, 1);
+    QCOMPARE(smallResult.cacheCleanup.sweepProgress.size(), 1);
+    QVERIFY(smallResult.cacheCleanup.sweepProgress.constFirst().completed);
+    QVERIFY(!smallResult.cacheCleanup.sweepProgress.constFirst().moreRemaining);
+    QCOMPARE(smallResult.cacheCleanup.sweepProgress.constFirst().checkedPaths, qint64{3});
+    const SweepRow smallRow = applyAndReadSweep(smallResult.cacheCleanup, smallReq.cacheScopePathKey);
+    QCOMPARE(smallRow.state, 2);
+    QVERIFY(smallRow.cursorPathKey.isEmpty());
+    QCOMPARE(smallRow.cursorRowId, qint64{0});
+    QVERIFY(smallRow.lastStartedMs > 0);
+    QVERIFY(smallRow.lastCompletedMs > 0);
+    QCOMPARE(smallRow.checkedCount, qint64{3});
+
+    // 2. Exact-cap boundary (3 files with cap=3) leaves state=Running with cursor,
+    //    then the follow-up empty probe loads that cursor directly and emits the
+    //    zero-delta completion marker to transition state=Complete and clear cursor.
+    const auto capReq = makeAutoRequest(smallScope, 3);
+    const auto capSlice1 = client.run(capReq);
+    QVERIFY2(capSlice1.success, qPrintable(capSlice1.errorMessage));
+    QVERIFY(capSlice1.cacheCleanup.moreRemaining);
+    QCOMPARE(capSlice1.cacheCleanup.checkedPaths, 3);
+    QCOMPARE(capSlice1.cacheCleanup.sweepProgress.size(), 1);
+    QVERIFY(!capSlice1.cacheCleanup.sweepProgress.constFirst().completed);
+    const SweepRow capRow1 = applyAndReadSweep(capSlice1.cacheCleanup, capReq.cacheScopePathKey);
+    QCOMPARE(capRow1.state, 1);
+    QVERIFY(!capRow1.cursorPathKey.isEmpty());
+    QVERIFY(capRow1.cursorRowId > 0);
+    QCOMPARE(capRow1.checkedCount, qint64{6});
+
+    const auto capSlice2 = client.run(smallReq);
+    QVERIFY2(capSlice2.success, qPrintable(capSlice2.errorMessage));
+    QVERIFY(!capSlice2.cacheCleanup.moreRemaining);
+    QCOMPARE(capSlice2.cacheCleanup.checkedPaths, 0);
+    QCOMPARE(capSlice2.cacheCleanup.sweepProgress.size(), 1);
+    QVERIFY(capSlice2.cacheCleanup.sweepProgress.constFirst().completed);
+    QVERIFY(!capSlice2.cacheCleanup.sweepProgress.constFirst().moreRemaining);
+    const SweepRow capRow2 = applyAndReadSweep(capSlice2.cacheCleanup, smallReq.cacheScopePathKey);
+    QCOMPARE(capRow2.state, 2);
+    QVERIFY(capRow2.cursorPathKey.isEmpty());
+    QCOMPARE(capRow2.cursorRowId, qint64{0});
+    QVERIFY(capRow2.lastCompletedMs > 0);
+    QCOMPARE(capRow2.checkedCount, qint64{6});
+
+    // 3. Empty scope (0 indexed rows) transitions to Complete immediately with
+    //    checked_count=0 and empty cursor.
+    const auto emptyReq = makeAutoRequest(emptyScope, 512);
+    QVERIFY(!emptyReq.cacheScopePathKey.isEmpty());
+    const auto emptyResult = client.run(emptyReq);
+    QVERIFY2(emptyResult.success, qPrintable(emptyResult.errorMessage));
+    QVERIFY(!emptyResult.cacheCleanup.moreRemaining);
+    QCOMPARE(emptyResult.cacheCleanup.checkedPaths, 0);
+    QCOMPARE(emptyResult.cacheCleanup.sweepProgress.size(), 1);
+    QVERIFY(emptyResult.cacheCleanup.sweepProgress.constFirst().completed);
+    const SweepRow emptyRow = applyAndReadSweep(emptyResult.cacheCleanup, emptyReq.cacheScopePathKey);
+    QCOMPARE(emptyRow.state, 2);
+    QVERIFY(emptyRow.cursorPathKey.isEmpty());
+    QCOMPARE(emptyRow.cursorRowId, qint64{0});
+    QVERIFY(emptyRow.lastCompletedMs > 0);
+    QCOMPARE(emptyRow.checkedCount, qint64{0});
+
+    // 4. AutomaticSlice > 64 rows (70 rows under 512 cap) completes in one batched
+    //    SQL fetch while still streaming 70 individual per-row Data frames.
+    //    Also verify protocol accepts 512 and rejects 513 for AutomaticSlice.
+    auto overCapReq = makeAutoRequest(batchScope, 513);
+    QVERIFY(!dedup::encodeDatabaseQueryHelperRequest(overCapReq).has_value());
+    const auto batchReq = makeAutoRequest(batchScope, 512);
+    QVERIFY(dedup::encodeDatabaseQueryHelperRequest(batchReq).has_value());
+    QVERIFY(!batchReq.cacheScopePathKey.isEmpty());
+    const auto batchResult = client.run(batchReq);
+    QVERIFY2(batchResult.success, qPrintable(batchResult.errorMessage));
+    QVERIFY(!batchResult.cacheCleanup.moreRemaining);
+    QCOMPARE(batchResult.cacheCleanup.checkedPaths, 70);
+    QCOMPARE(batchResult.cacheCleanup.verifiedPathKeys.size(), 70);
+    QCOMPARE(batchResult.cacheCleanupChunks.size(), 71);
+    QCOMPARE(batchResult.cacheCleanupChunks.at(0).checkedPaths, 0);
+    for (int i = 1; i <= 70; ++i)
+      QCOMPARE(batchResult.cacheCleanupChunks.at(i).checkedPaths, 1);
+    QCOMPARE(batchResult.cacheCleanup.sweepProgress.size(), 1);
+    QVERIFY(batchResult.cacheCleanup.sweepProgress.constFirst().completed);
+    const SweepRow batchRow = applyAndReadSweep(batchResult.cacheCleanup, batchReq.cacheScopePathKey);
+    QCOMPARE(batchRow.state, 2);
+    QVERIFY(batchRow.cursorPathKey.isEmpty());
+    QCOMPARE(batchRow.cursorRowId, qint64{0});
+    QVERIFY(batchRow.lastCompletedMs > 0);
+    QCOMPARE(batchRow.checkedCount, qint64{70});
+  }
+
 };
 
-QTEST_MAIN(DatabaseQueryHelperTests)
+int main(int argc, char* argv[])
+{
+  if (argc == 2 && std::strcmp(argv[1], "--stdio-single-operation") == 0)
+    return runHangOnCueHelperFixture(argc, argv);
+  QCoreApplication app(argc, argv);
+  DatabaseQueryHelperTests tc;
+  return QTest::qExec(&tc, argc, argv);
+}
 #include "DatabaseQueryHelperTests.moc"

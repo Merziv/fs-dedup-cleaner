@@ -36,6 +36,11 @@ inline constexpr int kDatabaseQueryHelperMaxFiles = 10000;
 inline constexpr int kDatabaseQueryHelperMaxBulkProbeFiles =
   kDatabaseQueryHelperMaxFiles + 1;
 inline constexpr int kDatabaseQueryHelperMaxScopes = 512;
+// Skipped-folder lists larger than kDatabaseQueryHelperMaxScopes are split across
+// bounded stdin continuation chunks so each frame stays within kDatabaseQueryHelperMaxRequestBytes.
+inline constexpr int kDatabaseQueryHelperMaxLexicalExcludedScopeChunks = 128;
+inline constexpr int kDatabaseQueryHelperMaxLexicalExcludedScopes =
+  kDatabaseQueryHelperMaxScopes * kDatabaseQueryHelperMaxLexicalExcludedScopeChunks;
 inline constexpr int kDatabaseQueryHelperMaxMarkedPaths = 10000;
 inline constexpr int kDatabaseQueryHelperMaxCacheRows = 4096;
 // Larger change sets fall back to rebuilding the duplicate-group summary.
@@ -129,6 +134,9 @@ struct DatabaseQueryHelperRequest final
   // Never add nested scan locations here: their rows still have to be
   // verified by the outer lane when the key range misses them.
   QStringList lexicalExcludedScopes;
+  // Number of stdin continuation frames carrying lexicalExcludedScopes when the
+  // list does not fit in a single request frame; 0 when sent inline.
+  int lexicalExcludedScopeChunks = 0;
   MediaMode mediaMode = MediaMode::Both;
   int maxGroups = 300;
   int offsetGroups = 0;
@@ -239,10 +247,25 @@ struct DatabaseQueryHelperEvent final
   DatabaseManager::StorageDiagnostics storageDiagnostics;
 };
 
+struct DatabaseQueryHelperLexicalExcludedChunk final
+{
+  QString operationId;
+  int sequence = 0;
+  bool finalChunk = false;
+  QStringList scopes;
+};
+
 [[nodiscard]] std::expected<QByteArray, QString>
   encodeDatabaseQueryHelperRequest(const DatabaseQueryHelperRequest& request);
+[[nodiscard]] std::expected<QVector<QByteArray>, QString>
+  encodeDatabaseQueryHelperRequestFrames(const DatabaseQueryHelperRequest& request);
 [[nodiscard]] std::expected<DatabaseQueryHelperRequest, QString>
   decodeDatabaseQueryHelperRequest(const QByteArray& json);
+[[nodiscard]] std::expected<QByteArray, QString>
+  encodeDatabaseQueryHelperLexicalExcludedChunk(
+    const DatabaseQueryHelperLexicalExcludedChunk& chunk);
+[[nodiscard]] std::expected<DatabaseQueryHelperLexicalExcludedChunk, QString>
+  decodeDatabaseQueryHelperLexicalExcludedChunk(const QByteArray& json);
 [[nodiscard]] std::expected<QByteArray, QString>
   encodeDatabaseQueryHelperEvent(const DatabaseQueryHelperEvent& event);
 [[nodiscard]] std::expected<DatabaseQueryHelperEvent, QString>

@@ -493,6 +493,7 @@ void AppController::onDuplicateReconciliationFinished()
      {QStringLiteral("content_rechecks"), result.cleanup.contentRechecks.size()},
      {QStringLiteral("deferred"), result.cleanup.deferredPathKeys.size()},
      {QStringLiteral("missing"), result.cleanup.stalePathKeys.size()},
+     {QStringLiteral("excluded"), result.cleanup.excludedPathKeys.size()},
      {QStringLiteral("changed"), result.cleanup.changedPathKeys.size()}});
 
   // A committed page remains authoritative even if its originating intent was
@@ -540,6 +541,7 @@ void AppController::onDuplicateReconciliationFinished()
     }
     cursor->changedFilesRemoved += result.cleanup.changedPathKeys.size();
     cursor->missingFilesRemoved += result.cleanup.stalePathKeys.size();
+    cursor->excludedFilesRemoved += result.cleanup.excludedPathKeys.size();
   }
   if (result.unavailable || !result.error.isEmpty())
   {

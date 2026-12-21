@@ -627,14 +627,7 @@ void AppController::settleScanResultsReloadWithoutDispatch(const QString& reason
   }
   resetScanProgressState();
   notifyCanMoveMarkedToTrashDependencyChanged();
-  if (m_pendingBackgroundMaintenance)
-  {
-    startBackgroundMaintenance();
-  }
-  else
-  {
-    scheduleBackgroundMaintenance();
-  }
+  scheduleBackgroundMaintenance();
 }
 
 void AppController::refreshGroupsAfterUserCancellation()
@@ -1024,23 +1017,16 @@ void AppController::onDuplicateGroupsLoadFinished()
     }
     resetScanProgressState();
     notifyCanMoveMarkedToTrashDependencyChanged();
-    if (m_pendingBackgroundMaintenance)
-    {
-      startBackgroundMaintenance();
-    }
-    else
-    {
-      scheduleBackgroundMaintenance();
-    }
+    scheduleBackgroundMaintenance();
   }
   else if (
     !startedPendingLoad && m_pendingBackgroundMaintenance && !m_scanning && !m_scanFinishing
     && !m_partialPersistenceInProgress)
   {
     // A maintenance slice that removed rows reloads the visible groups before
-    // continuing from its saved cursor. Resume only after that foreground
-    // query has released the worker/database resources.
-    startBackgroundMaintenance();
+    // continuing from its saved cursor. Resume after the idle window once
+    // that foreground query has released worker/database resources.
+    scheduleBackgroundMaintenance();
   }
 
   if (!startedPendingLoad)

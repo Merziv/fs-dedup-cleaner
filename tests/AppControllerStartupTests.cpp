@@ -1299,6 +1299,127 @@ bool seedCompletedDuplicateGroups(
   return true;
 }
 
+bool seedVerifiedFilesForIdleCleanup(
+  const QString& databasePath, const QStringList& paths, QString* errorMessage)
+{
+  const QString connectionName =
+    QStringLiteral("startup_seed_verified_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+  QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+  db.setDatabaseName(databasePath);
+
+  auto fail = [&](const QString& message) {
+    if (errorMessage != nullptr)
+    {
+      *errorMessage = message;
+    }
+    db.rollback();
+    db.close();
+    db = QSqlDatabase();
+    QSqlDatabase::removeDatabase(connectionName);
+    return false;
+  };
+
+  if (!db.open())
+  {
+    return fail(db.lastError().text());
+  }
+  if (!db.transaction())
+  {
+    return fail(db.lastError().text());
+  }
+
+  QSqlQuery runQuery(db);
+  if (!runQuery.prepare(QStringLiteral(
+        "INSERT INTO scan_runs(started_ms, finished_ms, media_mode, is_partial) "
+        "VALUES(?, ?, ?, 0)")))
+  {
+    return fail(runQuery.lastError().text());
+  }
+  runQuery.bindValue(0, 1);
+  runQuery.bindValue(1, 2);
+  runQuery.bindValue(2, static_cast<int>(dedup::MediaMode::Both));
+  if (!runQuery.exec())
+  {
+    return fail(runQuery.lastError().text());
+  }
+  const qint64 runId = runQuery.lastInsertId().toLongLong();
+  if (runId <= 0)
+  {
+    return fail(QStringLiteral("Failed to create completed scan run."));
+  }
+
+  QSqlQuery fileQuery(db);
+  if (!fileQuery.prepare(QStringLiteral(
+        "INSERT INTO files(dir_id, leaf_name, hash, size_bytes, media_type, width, height, "
+        "created_ms, modified_ms, accessed_ms, volume_serial, physical_file_id, "
+        "change_time_100ns, link_count, reparse_tag, attributes, last_seen_run) "
+        "VALUES(?, ?, ?, ?, ?, -1, -1, 100, 200, 300, ?, ?, ?, ?, ?, ?, ?)")))
+  {
+    return fail(fileQuery.lastError().text());
+  }
+
+  QHash<QString, qint64> dirIdByParent;
+  for (int index = 0; index < paths.size(); ++index)
+  {
+    const QString& path = paths.at(index);
+    const auto inspected = dedup::inspectPhysicalFile(dedup::nativePath(path));
+    if (!inspected)
+    {
+      return fail(dedup::fileIdentityErrorDescription(inspected.error()));
+    }
+    const QFileInfo info(path);
+    const QString parentKey = info.absolutePath();
+    qint64 dirId = 0;
+    QString leafName;
+    const auto cachedDir = dirIdByParent.constFind(parentKey);
+    if (cachedDir != dirIdByParent.cend())
+    {
+      dirId = cachedDir.value();
+      leafName = info.fileName();
+    }
+    else
+    {
+      QString dirError;
+      if (!dedup::ensureFileDirectoryForPath(db, path, &dirId, &leafName, &dirError))
+      {
+        return fail(dirError.isEmpty() ? QStringLiteral("Failed to encode a directory identity.")
+                                       : dirError);
+      }
+      dirIdByParent.insert(parentKey, dirId);
+    }
+
+    const auto& id = inspected->identity;
+    const QByteArray hash = QCryptographicHash::hash(
+      QByteArrayLiteral("startup-verified-row-") + QByteArray::number(index + 1),
+      QCryptographicHash::Sha256);
+    fileQuery.bindValue(0, dirId);
+    fileQuery.bindValue(1, leafName);
+    fileQuery.bindValue(2, hash);
+    fileQuery.bindValue(3, static_cast<qint64>(id.sizeBytes));
+    fileQuery.bindValue(4, static_cast<int>(dedup::MediaType::Photo));
+    fileQuery.bindValue(5, dedup::unsignedIdentityValueToSqlInteger(id.volumeSerial));
+    fileQuery.bindValue(6, dedup::fileIdBytes(id.fileId));
+    fileQuery.bindValue(7, static_cast<qint64>(id.changeTime));
+    fileQuery.bindValue(8, static_cast<qint64>(id.linkCount));
+    fileQuery.bindValue(9, static_cast<qint64>(id.reparseTag));
+    fileQuery.bindValue(10, static_cast<qint64>(id.attributes));
+    fileQuery.bindValue(11, runId);
+    if (!fileQuery.exec())
+    {
+      return fail(fileQuery.lastError().text());
+    }
+  }
+
+  if (!db.commit())
+  {
+    return fail(db.lastError().text());
+  }
+  db.close();
+  db = QSqlDatabase();
+  QSqlDatabase::removeDatabase(connectionName);
+  return true;
+}
+
 QString seededDuplicateGroupHashHex(const int groupIndex)
 {
   return QString::fromLatin1(
@@ -2252,6 +2373,11 @@ private slots:
   void excludedScopeChangeWaitsForCancellingScan();
   void idleBackgroundMaintenancePrunesStaleEntries();
   void maintenanceProtectedScopesPreserveMissingRows();
+  void automaticHelperCleanupAdvancesIndependentCursorsAcrossMultipleScopes();
+  void automaticCleanupInvalidatesMarksForExcludedDeferredOfflineAndCancelledCommittedRows();
+  void automaticCleanupRespectsSliceBudgetAndWallTimeoutExceedsCooperativeBudget();
+  void intrinsicPruneFrontierRowsDoNotInvalidateSummaryOrForceVerificationCadence();
+  void automaticCleanupReschedulesAfterErrorAndStaleEpochAndThrottlesProgress();
   void mediaFiltersPreserveCompletedMarksAndCancelPendingMarks();
   void groupCheckmarkSurvivesSwitchingAwayAndBack();
   void clearMarksAfterGroupSwitchClearsRetainedCheckmark();
@@ -5069,7 +5195,8 @@ void AppControllerStartupTests::automaticStorageReclamationUsesSeparateCadence()
     QStringList statements{
       QStringLiteral("CREATE TABLE disposable_payload (value BLOB)"),
       QStringLiteral("INSERT INTO disposable_payload VALUES (zeroblob(33554432))"),
-      QStringLiteral("DROP TABLE disposable_payload")};
+      QStringLiteral("DROP TABLE disposable_payload"),
+      QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")};
     if (deletionBacklog)
       statements << QStringLiteral("INSERT INTO scan_discovery_sessions(id,configuration_digest,generation,"
                       "state,media_mode,created_ms,updated_ms,candidate_plan_state,candidate_count_valid) "
@@ -20542,6 +20669,740 @@ void AppControllerStartupTests::maintenanceProtectedScopesPreserveMissingRows()
 
   writeCoordinator->requestStop();
   QVERIFY(writeCoordinator->close(std::chrono::seconds(2)));
+}
+
+void AppControllerStartupTests::
+  automaticHelperCleanupAdvancesIndependentCursorsAcrossMultipleScopes()
+{
+  QTemporaryDir rootDir;
+  QVERIFY(rootDir.isValid());
+  const QDir root(rootDir.path());
+  const QString scopeA = root.filePath(QStringLiteral("scope-a"));
+  const QString scopeB = root.filePath(QStringLiteral("scope-b"));
+  const QString nestedScope = QDir(scopeA).filePath(QStringLiteral("nested"));
+  QVERIFY(QDir().mkpath(scopeA));
+  QVERIFY(QDir().mkpath(scopeB));
+  QVERIFY(QDir().mkpath(nestedScope));
+
+  QStringList allPaths;
+  allPaths.reserve(145);
+  const QByteArray payload(128, 'm');
+  for (int i = 0; i < 70; ++i)
+  {
+    const QString pathA =
+      QDir(scopeA).filePath(QStringLiteral("a-%1.jpg").arg(i, 3, 10, QLatin1Char('0')));
+    const QString pathB =
+      QDir(scopeB).filePath(QStringLiteral("b-%1.jpg").arg(i, 3, 10, QLatin1Char('0')));
+    QVERIFY(writeTestFile(pathA, payload));
+    QVERIFY(writeTestFile(pathB, payload));
+    allPaths.push_back(pathA);
+    allPaths.push_back(pathB);
+  }
+  for (int i = 0; i < 5; ++i)
+  {
+    const QString nestedPath =
+      QDir(nestedScope).filePath(QStringLiteral("n-%1.jpg").arg(i, 3, 10, QLatin1Char('0')));
+    QVERIFY(writeTestFile(nestedPath, payload));
+    allPaths.push_back(nestedPath);
+  }
+
+  const QString dbPath = root.filePath(QStringLiteral("multi-scope-cursors.sqlite"));
+  QString seedError;
+  QVERIFY2(initializeRelocatableDatabase(dbPath, &seedError), qPrintable(seedError));
+  QVERIFY2(seedVerifiedFilesForIdleCleanup(dbPath, allPaths, &seedError), qPrintable(seedError));
+
+  auto writer = std::make_shared<DbWriteCoordinator>(dbPath);
+  QVERIFY2(writer->ready(), qPrintable(writer->initializationError()));
+  const auto closeWriter = qScopeGuard([&]() {
+    writer->requestStop();
+    static_cast<void>(writer->close(std::chrono::seconds(2)));
+  });
+
+  const QByteArray keyA = dedup::binaryPathKeyForDatabase(QStringView(scopeA)).value_or(QByteArray{});
+  const QByteArray keyB = dedup::binaryPathKeyForDatabase(QStringView(scopeB)).value_or(QByteArray{});
+  const QByteArray keyNested =
+    dedup::binaryPathKeyForDatabase(QStringView(nestedScope)).value_or(QByteArray{});
+  QVERIFY(!keyA.isEmpty() && !keyB.isEmpty() && !keyNested.isEmpty());
+
+  const auto findProgress = [](const dedup::MaintenanceService::CleanupResult& res,
+                               const QByteArray& scopeKey)
+    -> std::optional<DatabaseManager::CacheCleanupResult::SweepProgress> {
+    for (const auto& entry : res.sweepProgress)
+    {
+      if (entry.scopePathKey == scopeKey)
+      {
+        return entry;
+      }
+    }
+    return std::nullopt;
+  };
+
+  dedup::MaintenanceService::CleanupRequest request;
+  request.databasePath = dbPath;
+  request.writeCoordinator = writer;
+  request.configuredScopes = {scopeA, scopeB, nestedScope};
+  request.protectedScopes = {scopeA, scopeB, nestedScope};
+  request.useQueryHelper = true;
+  request.verificationMode = dedup::MaintenanceService::CacheVerificationMode::AutomaticSlice;
+  request.maxCheckedPaths = 64;
+  request.maxElapsedMs = 15'000;
+  request.queryHelperWallTimeoutMs = 5'000;
+  request.attachedStorageMaintenanceAllowed = false;
+  request.context.operationId = QStringLiteral("multi-scope-slice-1");
+
+  const auto slice1 = dedup::MaintenanceService::cleanupStaleCache(request);
+  QVERIFY2(slice1.errorMessage.isEmpty(), qPrintable(slice1.errorMessage));
+  QVERIFY(!slice1.error.has_value());
+  QVERIFY(!slice1.cancelled);
+  QVERIFY(slice1.moreRemaining);
+  QVERIFY(!slice1.resumeAfterPathKey.isEmpty());
+
+  const auto p1A = findProgress(slice1, keyA);
+  const auto p1B = findProgress(slice1, keyB);
+  const auto p1Nested = findProgress(slice1, keyNested);
+  QVERIFY(p1A.has_value() && p1B.has_value() && p1Nested.has_value());
+  QCOMPARE(p1A->checkedPaths, qint64{64});
+  QVERIFY(p1A->moreRemaining && !p1A->completed);
+  QCOMPARE(p1B->checkedPaths, qint64{64});
+  QVERIFY(p1B->moreRemaining && !p1B->completed);
+  QCOMPARE(p1Nested->checkedPaths, qint64{5});
+  QVERIFY(!p1Nested->moreRemaining && p1Nested->completed);
+
+  // Mirror AppController passing slice 1's scalar resumeAfterPathKey into slice 2;
+  // AutomaticSlice must resume each scope independently from cache_validation_sweeps.
+  request.resumeAfterPathKey = slice1.resumeAfterPathKey;
+  request.context.operationId = QStringLiteral("multi-scope-slice-2");
+  const auto slice2 = dedup::MaintenanceService::cleanupStaleCache(request);
+  QVERIFY2(slice2.errorMessage.isEmpty(), qPrintable(slice2.errorMessage));
+  QVERIFY(!slice2.error.has_value());
+  QVERIFY(!slice2.cancelled);
+  QVERIFY(!slice2.moreRemaining);
+
+  const auto p2A = findProgress(slice2, keyA);
+  const auto p2B = findProgress(slice2, keyB);
+  const auto p2Nested = findProgress(slice2, keyNested);
+  QVERIFY(p2A.has_value() && p2B.has_value() && p2Nested.has_value());
+  // Outer scopeA checks only its remaining 6 files (never double-checking nestedScope's 5).
+  QCOMPARE(p2A->checkedPaths, qint64{6});
+  QVERIFY(!p2A->moreRemaining && p2A->completed);
+  QCOMPARE(p2B->checkedPaths, qint64{6});
+  QVERIFY(!p2B->moreRemaining && p2B->completed);
+  QCOMPARE(p2Nested->checkedPaths, qint64{5});
+  QVERIFY(!p2Nested->moreRemaining && p2Nested->completed);
+
+  struct SweepRow final
+  {
+    int state = -1;
+    QByteArray cursorPathKey;
+    qint64 lastCompletedMs = 0;
+    qint64 checkedCount = 0;
+  };
+  const auto readSweep = [&](const QByteArray& scopeKey) {
+    return writer->execute([&](QSqlDatabase& database) {
+      SweepRow row;
+      QSqlQuery query(database);
+      if (
+        query.prepare(QStringLiteral(
+          "SELECT state,cursor_path_key,last_completed_ms,checked_count "
+          "FROM cache_validation_sweeps WHERE scope_path_key=?"))
+        && (query.bindValue(0, scopeKey), query.exec()) && query.next())
+      {
+        row.state = query.value(0).toInt();
+        row.cursorPathKey = query.value(1).toByteArray();
+        row.lastCompletedMs = query.value(2).toLongLong();
+        row.checkedCount = query.value(3).toLongLong();
+      }
+      return row;
+    });
+  };
+  const SweepRow sweepA = readSweep(keyA);
+  const SweepRow sweepB = readSweep(keyB);
+  const SweepRow sweepNested = readSweep(keyNested);
+  for (const SweepRow& sweep : {sweepA, sweepB, sweepNested})
+  {
+    QCOMPARE(sweep.state, static_cast<int>(DatabaseManager::CacheValidationSweepState::Complete));
+    QVERIFY(sweep.cursorPathKey.isEmpty());
+    QVERIFY(sweep.lastCompletedMs > 0);
+  }
+  QCOMPARE(sweepA.checkedCount, qint64{70});
+  QCOMPARE(sweepB.checkedCount, qint64{70});
+  QCOMPARE(sweepNested.checkedCount, qint64{10});
+
+  // Verify the aligned 512-row AutomaticSlice cap verifies all 70 rows of scopeA in one slice.
+  QCOMPARE(AppController::kBackgroundCleanupMaxCheckedPathsPerSlice, 512);
+  dedup::MaintenanceService::CleanupRequest capRequest = request;
+  capRequest.configuredScopes = {scopeA};
+  capRequest.protectedScopes = {scopeA};
+  capRequest.resumeAfterPathKey.clear();
+  capRequest.maxCheckedPaths = AppController::kBackgroundCleanupMaxCheckedPathsPerSlice;
+  capRequest.context.operationId = QStringLiteral("multi-scope-cap-512");
+  const auto slice3 = dedup::MaintenanceService::cleanupStaleCache(capRequest);
+  QVERIFY2(slice3.errorMessage.isEmpty(), qPrintable(slice3.errorMessage));
+  QVERIFY(!slice3.error.has_value());
+  QVERIFY(!slice3.cancelled);
+  QCOMPARE(slice3.checkedPaths, 75);
+  QVERIFY(!slice3.moreRemaining);
+}
+
+void AppControllerStartupTests::
+  automaticCleanupInvalidatesMarksForExcludedDeferredOfflineAndCancelledCommittedRows()
+{
+  QTemporaryDir rootDir;
+  QVERIFY(rootDir.isValid());
+  const QDir root(rootDir.path());
+  const QString excludedDir = root.filePath(QStringLiteral("excluded"));
+  QVERIFY(QDir().mkpath(excludedDir));
+  const QString keptFile = root.filePath(QStringLiteral("kept.jpg"));
+  const QString excludedFile = QDir(excludedDir).filePath(QStringLiteral("skip.jpg"));
+  QVERIFY(writeTestFile(keptFile, QByteArray(1024, 'k')));
+  QVERIFY(writeTestFile(excludedFile, QByteArray(1024, 'e')));
+
+  const QString dbPath = root.filePath(QStringLiteral("invalidate-marks.sqlite"));
+  QString seedError;
+  QVERIFY2(initializeRelocatableDatabase(dbPath, &seedError), qPrintable(seedError));
+  QVERIFY2(
+    seedVerifiedFilesForIdleCleanup(dbPath, {keptFile, excludedFile}, &seedError),
+    qPrintable(seedError));
+
+  auto writer = std::make_shared<DbWriteCoordinator>(dbPath);
+  QVERIFY2(writer->ready(), qPrintable(writer->initializationError()));
+  const auto closeWriter = qScopeGuard([&]() {
+    writer->requestStop();
+    static_cast<void>(writer->close(std::chrono::seconds(2)));
+  });
+
+  // Case 1: Real helper AutomaticSlice preserves excludedPathKeys and invalidates marks on it.
+  dedup::MaintenanceService::CleanupRequest request;
+  request.databasePath = dbPath;
+  request.writeCoordinator = writer;
+  request.configuredScopes = {rootDir.path()};
+  request.protectedScopes = {rootDir.path()};
+  request.lexicalExcludedScopes = {excludedDir};
+  request.useQueryHelper = true;
+  request.verificationMode = dedup::MaintenanceService::CacheVerificationMode::AutomaticSlice;
+  request.maxCheckedPaths = 64;
+  request.maxElapsedMs = 15'000;
+  request.queryHelperWallTimeoutMs = 5'000;
+  request.attachedStorageMaintenanceAllowed = false;
+  request.context.operationId = QStringLiteral("auto-cleanup-excluded-mark");
+
+  auto excludedResult = dedup::MaintenanceService::cleanupStaleCache(request);
+  QVERIFY2(excludedResult.errorMessage.isEmpty(), qPrintable(excludedResult.errorMessage));
+  QVERIFY(!excludedResult.error.has_value());
+  QVERIFY(!excludedResult.cancelled);
+  QCOMPARE(excludedResult.removedPaths, 1);
+  QVERIFY2(
+    containsPathEquivalent(excludedResult.excludedPathKeys, excludedFile),
+    qPrintable(excludedResult.excludedPathKeys.join(QStringLiteral(", "))));
+
+  AppController controller;
+  controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+  controller.m_databaseReady = false;
+  controller.m_sessionResultsAvailable = true;
+  controller.m_scopes = {rootDir.path()};
+  controller.m_enabledScopes = {rootDir.path()};
+  controller.m_idleStoragePending = false;
+  QObject::disconnect(&controller.m_backgroundCleanupWatcher, nullptr, &controller, nullptr);
+  const auto stopCleanupAndThreads = qScopeGuard([&]() {
+    controller.m_backgroundMaintenanceIdleTimer.stop();
+    static_cast<void>(QThreadPool::globalInstance()->waitForDone(5000));
+    QCoreApplication::processEvents();
+  });
+
+  const auto deliver = [&](AppController::BackgroundCleanupResult result) {
+    result.dataEpoch = controller.m_dataEpoch;
+    controller.m_backgroundCleanupCompletionHandled = false;
+    controller.m_backgroundCleanupInProgress = true;
+    QPromise<AppController::BackgroundCleanupResult> promise;
+    promise.start();
+    promise.addResult(std::move(result));
+    promise.finish();
+    controller.m_backgroundCleanupWatcher.setFuture(promise.future());
+    controller.m_backgroundCleanupWatcher.waitForFinished();
+    controller.onBackgroundStaleCleanupFinished();
+    controller.m_backgroundMaintenanceIdleTimer.stop();
+  };
+
+  QVERIFY(controller.upsertMarkedForTrash(excludedFile, 1024));
+  QVERIFY(controller.isPathMarkedForTrash(excludedFile));
+  deliver(std::move(excludedResult));
+  QVERIFY(!controller.isPathMarkedForTrash(excludedFile));
+
+  // Case 2: removedPaths == 0 with deferredPathKeys clears mark and records verification error.
+  const dedup::DuplicateGroup deferredGroup =
+    syntheticDuplicateGroup(QStringLiteral("deferred-group"), 2);
+  const QString deferredMarkedPath = QStringLiteral("C:/synthetic/deferred-copy.jpg");
+  controller.m_duplicateGroupData = {deferredGroup};
+  controller.m_selectedGroupKey.clear();
+  controller.m_groupPathsByKey.insert(
+    deferredGroup.key, {deferredGroup.samplePath, deferredMarkedPath});
+  QVERIFY(controller.upsertMarkedForTrash(deferredMarkedPath, deferredGroup.sizeBytes));
+  {
+    AppController::BackgroundCleanupResult deferred;
+    deferred.removedPaths = 0;
+    deferred.checkedPaths = 1;
+    deferred.moreRemaining = true;
+    deferred.deferredPathKeys = {deferredMarkedPath};
+    deferred.deferredReason = QStringLiteral("File metadata changed; recheck required.");
+    DatabaseManager::CacheCleanupResult::DuplicateGroupImpact impact;
+    impact.groupKey = deferredGroup.key;
+    impact.sizeBytes = deferredGroup.sizeBytes;
+    impact.occurrencesBefore = 2;
+    impact.occurrencesAfter = 2;
+    deferred.affectedDuplicateGroups = {impact};
+    deliver(std::move(deferred));
+  }
+  QVERIFY(!controller.isPathMarkedForTrash(deferredMarkedPath));
+  QVERIFY(controller.m_groupVerificationErrors.contains(deferredGroup.key));
+
+  // Case 3: removedPaths == 0 with preserveUncertainRows + unauthorized scope clears all marks.
+  const QString offlineOtherPath = QStringLiteral("D:/other-drive/still-present.jpg");
+  QVERIFY(controller.upsertMarkedForTrash(offlineOtherPath, 2048));
+  QCOMPARE(controller.markedForTrashCount(), 1);
+  {
+    AppController::BackgroundCleanupResult offline;
+    offline.removedPaths = 0;
+    offline.preserveUncertainRows = true;
+    DatabaseManager::CacheCleanupResult::SweepSeed unauthorizedSeed;
+    unauthorizedSeed.scopePathKey = QByteArrayLiteral("offline-scope");
+    unauthorizedSeed.scopeLocator = QStringLiteral("Z:/OfflineDrive");
+    unauthorizedSeed.authorized = false;
+    unauthorizedSeed.lastError = QStringLiteral("Root unavailable.");
+    offline.sweepSeeds = {unauthorizedSeed};
+    deliver(std::move(offline));
+  }
+  QVERIFY(controller.m_markedForTrash.isEmpty());
+  QCOMPARE(controller.markedForTrashCount(), 0);
+
+  // Case 4: cancelled slice with committed prefix invalidates marks and updates group occurrences.
+  const dedup::DuplicateGroup cancelledGroup =
+    syntheticDuplicateGroup(QStringLiteral("cancelled-prefix-group"), 3);
+  const QString cancelledMarkedPath = QStringLiteral("C:/synthetic/cancelled-stale.jpg");
+  controller.m_duplicateGroupData = {cancelledGroup};
+  controller.m_selectedGroupKey.clear();
+  controller.m_groupPathsByKey.insert(
+    cancelledGroup.key, {cancelledGroup.samplePath, cancelledMarkedPath});
+  QVERIFY(controller.upsertMarkedForTrash(cancelledMarkedPath, cancelledGroup.sizeBytes));
+  {
+    AppController::BackgroundCleanupResult cancelled;
+    cancelled.cancelled = true;
+    cancelled.removedPaths = 1;
+    cancelled.streamedRowsCommitted = true;
+    cancelled.stalePathKeys = {cancelledMarkedPath};
+    DatabaseManager::CacheCleanupResult::DuplicateGroupImpact impact;
+    impact.groupKey = cancelledGroup.key;
+    impact.sizeBytes = cancelledGroup.sizeBytes;
+    impact.occurrencesBefore = 3;
+    impact.occurrencesAfter = 2;
+    cancelled.affectedDuplicateGroups = {impact};
+    deliver(std::move(cancelled));
+  }
+  QVERIFY(!controller.isPathMarkedForTrash(cancelledMarkedPath));
+  QCOMPARE(controller.m_duplicateGroupData.size(), 1);
+  QCOMPARE(controller.m_duplicateGroupData.constFirst().occurrences, 2);
+}
+
+void AppControllerStartupTests::
+  automaticCleanupRespectsSliceBudgetAndWallTimeoutExceedsCooperativeBudget()
+{
+  QCOMPARE(AppController::kBackgroundCleanupMaxCheckedPathsPerSlice, 512);
+  QVERIFY(
+    AppController::kBackgroundCleanupQueryHelperWallTimeoutMs
+    >= AppController::kBackgroundCleanupMaxSliceMs + 1000);
+
+  QTemporaryDir rootDir;
+  QVERIFY(rootDir.isValid());
+  const QDir root(rootDir.path());
+  QStringList scopes;
+  QStringList allPaths;
+  const QByteArray payload(256, 't');
+  const auto createScopeFiles = [&](const QString& scopePath) {
+    QVERIFY(QDir().mkpath(scopePath));
+    for (int fileIdx = 0; fileIdx < 8; ++fileIdx)
+    {
+      const QString filePath =
+        QDir(scopePath).filePath(QStringLiteral("item-%1.jpg").arg(fileIdx, 2, 10, QLatin1Char('0')));
+      QVERIFY(writeTestFile(filePath, payload));
+      allPaths.push_back(filePath);
+    }
+  };
+  for (int scopeIdx = 0; scopeIdx < 3; ++scopeIdx)
+  {
+    const QString scopePath = root.filePath(QStringLiteral("budget-scope-%1").arg(scopeIdx));
+    createScopeFiles(scopePath);
+    scopes.push_back(scopePath);
+  }
+  const QString wallScope = root.filePath(QStringLiteral("budget-scope-wall"));
+  createScopeFiles(wallScope);
+
+  const QString dbPath = root.filePath(QStringLiteral("slice-budget.sqlite"));
+  QString seedError;
+  QVERIFY2(initializeRelocatableDatabase(dbPath, &seedError), qPrintable(seedError));
+  QVERIFY2(seedVerifiedFilesForIdleCleanup(dbPath, allPaths, &seedError), qPrintable(seedError));
+
+  auto writer = std::make_shared<DbWriteCoordinator>(dbPath);
+  QVERIFY2(writer->ready(), qPrintable(writer->initializationError()));
+  const auto closeWriter = qScopeGuard([&]() {
+    writer->requestStop();
+    static_cast<void>(writer->close(std::chrono::seconds(2)));
+  });
+
+  dedup::MaintenanceService::CleanupRequest request;
+  request.databasePath = dbPath;
+  request.writeCoordinator = writer;
+  request.configuredScopes = scopes;
+  request.protectedScopes = scopes;
+  request.useQueryHelper = true;
+  request.verificationMode = dedup::MaintenanceService::CacheVerificationMode::AutomaticSlice;
+  request.maxCheckedPaths = 64;
+  request.maxElapsedMs = 1;
+  request.queryHelperWallTimeoutMs = 1000;
+  request.attachedStorageMaintenanceAllowed = false;
+
+  QSet<QByteArray> visitedScopeKeys;
+  for (int turn = 0; turn < 3; ++turn)
+  {
+    request.context.operationId = QStringLiteral("budget-turn-%1").arg(turn);
+    const auto res = dedup::MaintenanceService::cleanupStaleCache(request);
+    QVERIFY2(res.errorMessage.isEmpty(), qPrintable(res.errorMessage));
+    QVERIFY(!res.error.has_value());
+    QVERIFY(!res.cancelled);
+    // Tight 1 ms budget must stop after the first scope instead of running all 3 sequentially.
+    QCOMPARE(res.sweepProgress.size(), 1);
+    QVERIFY(res.moreRemaining);
+    visitedScopeKeys.insert(res.sweepProgress.constFirst().scopePathKey);
+  }
+  // Round-robin rotation ensures every scope gets a fair turn with zero starvation.
+  QCOMPARE(visitedScopeKeys.size(), 3);
+
+  // Even if a caller supplies wallTimeoutMs < maxElapsedMs + 1000, MaintenanceService clamps it
+  // safely above the cooperative budget. Use a fresh scope so prior 1 ms turns do not pre-advance
+  // its durable cursor.
+  request.configuredScopes = {wallScope};
+  request.protectedScopes = {wallScope};
+  request.maxElapsedMs = AppController::kBackgroundCleanupMaxSliceMs;
+  request.queryHelperWallTimeoutMs = 1000;
+  request.context.operationId = QStringLiteral("budget-wall-clamp");
+  const auto clamped = dedup::MaintenanceService::cleanupStaleCache(request);
+  QVERIFY2(clamped.errorMessage.isEmpty(), qPrintable(clamped.errorMessage));
+  QVERIFY(!clamped.error.has_value());
+  QVERIFY(!clamped.cancelled);
+  QCOMPARE(clamped.checkedPaths, 8);
+  QVERIFY(!clamped.moreRemaining);
+}
+
+void AppControllerStartupTests::
+  intrinsicPruneFrontierRowsDoNotInvalidateSummaryOrForceVerificationCadence()
+{
+  QTemporaryDir rootDir;
+  QVERIFY(rootDir.isValid());
+  const QDir root(rootDir.path());
+  const QString scopeDir = root.filePath(QStringLiteral("clean-scope"));
+  QVERIFY(QDir().mkpath(scopeDir));
+  const QString fileA = QDir(scopeDir).filePath(QStringLiteral("a.jpg"));
+  const QString fileB = QDir(scopeDir).filePath(QStringLiteral("b.jpg"));
+  QVERIFY(writeTestFile(fileA, QByteArray(512, 'a')));
+  QVERIFY(writeTestFile(fileB, QByteArray(512, 'b')));
+
+  const QString dbPath = root.filePath(QStringLiteral("intrinsic-frontier.sqlite"));
+  QString seedError;
+  QVERIFY2(initializeRelocatableDatabase(dbPath, &seedError), qPrintable(seedError));
+  QVERIFY2(
+    seedVerifiedFilesForIdleCleanup(dbPath, {fileA, fileB}, &seedError), qPrintable(seedError));
+
+  auto writer = std::make_shared<DbWriteCoordinator>(dbPath);
+  QVERIFY2(writer->ready(), qPrintable(writer->initializationError()));
+  const auto closeWriter = qScopeGuard([&]() {
+    writer->requestStop();
+    static_cast<void>(writer->close(std::chrono::seconds(2)));
+  });
+
+  const QString frontierSeedError = writer->execute([](QSqlDatabase& database) -> QString {
+    if (!database.transaction())
+      return database.lastError().text();
+    QSqlQuery query(database);
+    const QStringList setup{
+      QStringLiteral(
+        "INSERT INTO scan_discovery_sessions(id,configuration_digest,generation,"
+        "state,media_mode,created_ms,updated_ms,candidate_plan_state,candidate_count_valid) "
+        "VALUES(1,zeroblob(32),1,4,0,1,1,0,1)"),
+      QStringLiteral(
+        "INSERT INTO scan_discovery_scopes(session_id,scope_kind,ordinal,locator,path_key,"
+        "root_volume_serial,root_file_id,volume_key,enabled) "
+        "VALUES(1,0,0,'C:/Windows',X'01',zeroblob(8),zeroblob(16),X'01',1),"
+        "(1,0,1,'C:/OrdinaryTemp',X'02',zeroblob(8),zeroblob(16),X'01',1)"),
+      QStringLiteral(
+        "INSERT INTO scan_discovery_dirs(id,session_id,scope_ordinal,generation,"
+        "relative_path,relative_path_key,volume_key,directory_file_id,state) "
+        "VALUES(1,1,0,1,'System32',X'01',X'01',zeroblob(16),0),"
+        "(2,1,1,1,'Batch',X'02',X'01',zeroblob(16),0)"),
+      QStringLiteral(
+        "INSERT INTO scan_discovery_files(session_id,directory_id,relative_path,"
+        "volume_serial,file_id,created_ms,updated_ms) "
+        "VALUES(1,1,'System32/protected.jpg',zeroblob(8),zeroblob(16),1,1)")};
+    for (const QString& sql : setup)
+    {
+      if (!query.exec(sql))
+      {
+        database.rollback();
+        return query.lastError().text();
+      }
+    }
+    if (!query.prepare(QStringLiteral(
+          "INSERT INTO scan_discovery_files(session_id,directory_id,relative_path,"
+          "volume_serial,file_id,created_ms,updated_ms) "
+          "VALUES(1,2,?,zeroblob(8),zeroblob(16),1,1)")))
+    {
+      database.rollback();
+      return query.lastError().text();
+    }
+    for (int i = 0; i < 70; ++i)
+    {
+      query.bindValue(0, QStringLiteral("Batch/item-%1.jpg").arg(i));
+      if (!query.exec())
+      {
+        database.rollback();
+        return query.lastError().text();
+      }
+    }
+    if (!database.commit())
+      return database.lastError().text();
+    return {};
+  });
+  QVERIFY2(frontierSeedError.isEmpty(), qPrintable(frontierSeedError));
+
+  dedup::MaintenanceService::CleanupRequest request;
+  request.databasePath = dbPath;
+  request.writeCoordinator = writer;
+  request.configuredScopes = {scopeDir};
+  request.protectedScopes = {scopeDir};
+  request.useQueryHelper = true;
+  request.verificationMode = dedup::MaintenanceService::CacheVerificationMode::AutomaticSlice;
+  request.maxCheckedPaths = 64;
+  request.deleteChunkSize = 64;
+  request.maxElapsedMs = 15'000;
+  request.queryHelperWallTimeoutMs = 5'000;
+  request.attachedStorageMaintenanceAllowed = false;
+  request.context.operationId = QStringLiteral("intrinsic-frontier-isolation");
+
+  auto result = dedup::MaintenanceService::cleanupStaleCache(request);
+  QVERIFY2(result.errorMessage.isEmpty(), qPrintable(result.errorMessage));
+  QVERIFY(!result.error.has_value());
+  QVERIFY(!result.cancelled);
+  QCOMPARE(result.checkedPaths, 2);
+  QCOMPARE(result.intrinsicProtectedRowsRemoved, 1);
+  QVERIFY(result.intrinsicProtectedRowsMoreRemaining);
+  QCOMPARE(result.removedPaths, 0);
+  QVERIFY(!result.moreRemaining);
+
+  // Deliver to AppController and confirm groups summary stays intact and completed-pass cooldown
+  // (5 minutes) is scheduled rather than a 3-second loop.
+  AppController controller;
+  controller.m_databaseReady = true;
+  controller.m_scopes = {scopeDir};
+  controller.m_idleStoragePending = false;
+  controller.m_cacheHealthSummaryLoaded = true;
+  controller.m_groupsSummaryRevision = 7;
+  controller.m_groupsSummaryInvalidatedRevision = 0;
+  controller.m_groupsSummaryPath = QStringLiteral("groups-summary.bin");
+  QObject::disconnect(&controller.m_backgroundCleanupWatcher, nullptr, &controller, nullptr);
+  const auto stopTimer = qScopeGuard([&]() { controller.m_backgroundMaintenanceIdleTimer.stop(); });
+
+  result.dataEpoch = controller.m_dataEpoch;
+  controller.m_backgroundCleanupCompletionHandled = false;
+  controller.m_backgroundCleanupInProgress = true;
+  QPromise<AppController::BackgroundCleanupResult> promise;
+  promise.start();
+  promise.addResult(std::move(result));
+  promise.finish();
+  controller.m_backgroundCleanupWatcher.setFuture(promise.future());
+  controller.m_backgroundCleanupWatcher.waitForFinished();
+  controller.onBackgroundStaleCleanupFinished();
+
+  QCOMPARE(controller.m_groupsSummaryRevision, quint64{7});
+  QCOMPARE(controller.m_groupsSummaryInvalidatedRevision, quint64{0});
+  QCOMPARE(controller.m_groupsSummaryPath, QStringLiteral("groups-summary.bin"));
+  QVERIFY(controller.m_backgroundMaintenanceIdleTimer.isActive());
+  QCOMPARE(controller.m_backgroundMaintenanceIdleTimer.interval(), 5 * 60 * 1000);
+}
+
+void AppControllerStartupTests::
+  automaticCleanupReschedulesAfterErrorAndStaleEpochAndThrottlesProgress()
+{
+  QTemporaryDir tempDir;
+  QVERIFY(tempDir.isValid());
+  const QString summaryDbPath =
+    QDir(tempDir.path()).filePath(QStringLiteral("summary-skip.sqlite"));
+  QString initError;
+  QVERIFY2(initializeRelocatableDatabase(summaryDbPath, &initError), qPrintable(initError));
+
+  std::atomic_int storageProbeCalls{0};
+  AppController::ServiceOverrides services;
+  services.databaseStorageMetricsResolver = [&storageProbeCalls](const QString&) {
+    storageProbeCalls.fetch_add(1, std::memory_order_relaxed);
+    return AppController::DatabaseStorageMetricsSnapshot{
+      .available = true,
+      .filesystem = QStringLiteral("NTFS"),
+      .freeBytes = qint64{1024} * 1024 * 1024,
+    };
+  };
+  AppController controller(nullptr, std::move(services));
+  controller.m_databaseReady = true;
+  QVERIFY2(controller.m_database.rebindDatabasePath(summaryDbPath, &initError),
+           qPrintable(initError));
+  controller.m_scopes = {QStringLiteral("C:/synthetic")};
+  controller.m_idleStoragePending = false;
+  controller.m_cacheHealthSummaryLoaded = true;
+  controller.m_dataEpoch = 5;
+  QObject::disconnect(&controller.m_backgroundCleanupWatcher, nullptr, &controller, nullptr);
+  const auto cleanupTimers = qScopeGuard([&]() {
+    controller.m_backgroundMaintenanceIdleTimer.stop();
+    controller.m_backgroundCleanupProgressTimer.stop();
+    controller.m_databaseStorageMetricsTimer.stop();
+    if (controller.m_cacheHealthSummaryWatcher.isRunning())
+      controller.m_cacheHealthSummaryWatcher.waitForFinished();
+    if (controller.m_databaseStorageMetricsWatcher.isRunning())
+      controller.m_databaseStorageMetricsWatcher.waitForFinished();
+  });
+
+  const auto deliver = [&](AppController::BackgroundCleanupResult result) {
+    controller.m_backgroundCleanupCompletionHandled = false;
+    controller.m_backgroundCleanupInProgress = true;
+    QPromise<AppController::BackgroundCleanupResult> promise;
+    promise.start();
+    promise.addResult(std::move(result));
+    promise.finish();
+    controller.m_backgroundCleanupWatcher.setFuture(promise.future());
+    controller.m_backgroundCleanupWatcher.waitForFinished();
+    controller.onBackgroundStaleCleanupFinished();
+  };
+
+  // 1. Error shows real errorMessage (not hardcoded "database busy") and reschedules with 5m backoff.
+  {
+    AppController::BackgroundCleanupResult failed;
+    failed.dataEpoch = controller.m_dataEpoch;
+    failed.errorMessage = QStringLiteral("Simulated helper error");
+    failed.moreRemaining = true;
+    deliver(std::move(failed));
+  }
+  QVERIFY2(
+    controller.backgroundCleanupInfo().contains(QStringLiteral("Simulated helper error")),
+    qPrintable(controller.backgroundCleanupInfo()));
+  QVERIFY(
+    !controller.backgroundCleanupInfo().contains(
+      QStringLiteral("database busy"), Qt::CaseInsensitive));
+  QVERIFY(controller.m_backgroundMaintenanceIdleTimer.isActive());
+  QCOMPARE(controller.m_backgroundMaintenanceIdleTimer.interval(), 5 * 60 * 1000);
+  controller.m_backgroundMaintenanceIdleTimer.stop();
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.m_cacheHealthSummaryWatcher.isRunning(), 5000);
+  QCoreApplication::processEvents();
+
+  // 2. Stale-epoch completion reschedules on the normal 3 s idle timer.
+  {
+    AppController::BackgroundCleanupResult staleEpoch;
+    staleEpoch.dataEpoch = controller.m_dataEpoch - 1;
+    staleEpoch.moreRemaining = true;
+    deliver(std::move(staleEpoch));
+  }
+  QVERIFY(controller.m_backgroundMaintenanceIdleTimer.isActive());
+  QCOMPARE(controller.m_backgroundMaintenanceIdleTimer.interval(), 3000);
+  controller.m_backgroundMaintenanceIdleTimer.stop();
+
+  // 3. Empty scopes with no pending idle storage skips arming the timer.
+  controller.m_scopes.clear();
+  controller.m_idleStoragePending = false;
+  controller.scheduleBackgroundMaintenance();
+  QVERIFY(!controller.m_backgroundMaintenanceIdleTimer.isActive());
+
+  // 4. Shared foreground busy guard defers scheduleBackgroundMaintenance on directory issue retry.
+  controller.m_scopes = {QStringLiteral("C:/synthetic")};
+  controller.m_directoryIssueRetryInProgress = true;
+  controller.m_pendingBackgroundMaintenance = false;
+  controller.scheduleBackgroundMaintenance();
+  QVERIFY(!controller.m_backgroundMaintenanceIdleTimer.isActive());
+  QVERIFY(controller.m_pendingBackgroundMaintenance);
+  controller.m_directoryIssueRetryInProgress = false;
+  controller.m_pendingBackgroundMaintenance = false;
+
+  // 5. Quiet automatic slices do not accelerate storage metrics timer to 2 s or trigger probes.
+  storageProbeCalls.store(0, std::memory_order_release);
+  controller.m_databaseStorageMetricsVisible = false;
+  controller.m_backgroundCleanupActiveManualSlice = false;
+  controller.setBackgroundCleanupInProgress(true);
+  QCOMPARE(controller.m_databaseStorageMetricsTimer.interval(), 30000);
+  QCOMPARE(storageProbeCalls.load(std::memory_order_acquire), 0);
+  controller.setBackgroundCleanupInProgress(false);
+  QCOMPARE(controller.m_databaseStorageMetricsTimer.interval(), 30000);
+  QCOMPARE(storageProbeCalls.load(std::memory_order_acquire), 0);
+  controller.m_databaseStorageMetricsTimer.stop();
+
+  // 6. Progress updates coalesce through the 80 ms m_backgroundCleanupProgressTimer without
+  //    duplicate unconditional cacheHealthChanged emissions, and quiet mid-pass completion skips
+  //    redundant RO cache-health summary reloads.
+  QPromise<AppController::BackgroundCleanupResult> runningPromise;
+  runningPromise.start();
+  const auto finishPromise = qScopeGuard([&]() {
+    if (!runningPromise.future().isFinished())
+    {
+      AppController::BackgroundCleanupResult fallback;
+      fallback.dataEpoch = controller.m_dataEpoch;
+      runningPromise.addResult(fallback);
+      runningPromise.finish();
+    }
+  });
+  controller.m_backgroundCleanupGeneration = 42;
+  controller.m_backgroundCleanupInProgress = true;
+  controller.m_backgroundCleanupCompletionHandled = false;
+  controller.m_backgroundCleanupActiveManualSlice = false;
+  controller.m_backgroundCleanupPassCheckedPaths = 0;
+  controller.m_backgroundCleanupPassRemovedPaths = 0;
+  controller.m_backgroundCleanupLastCheckedPaths.store(0, std::memory_order_release);
+  controller.m_backgroundCleanupLastRemovedPaths.store(0, std::memory_order_release);
+  controller.m_cacheHealthVerificationInProgress = true;
+  controller.m_cacheHealthPhase = AppController::CacheHealthPhase::CheckingFiles;
+  controller.m_cacheHealthCurrentScope = QStringLiteral("C:/synthetic");
+  controller.m_cacheHealthWaitReason.clear();
+  controller.m_backgroundCleanupWatcher.setFuture(runningPromise.future());
+  QVERIFY(controller.m_backgroundCleanupWatcher.isRunning());
+
+  QSignalSpy cacheHealthSpy(&controller, &AppController::cacheHealthChanged);
+  dedup::MaintenanceService::ProgressUpdate update1;
+  update1.phase = dedup::MaintenanceService::ProgressPhase::CheckingFiles;
+  update1.scope = QStringLiteral("C:/synthetic");
+  update1.checkedPaths = 10;
+  dedup::MaintenanceService::ProgressUpdate update2 = update1;
+  update2.checkedPaths = 25;
+
+  controller.requestBackgroundCleanupProgress(update1, 42);
+  controller.requestBackgroundCleanupProgress(update2, 42);
+  QVERIFY(controller.m_backgroundCleanupProgressTimer.isActive());
+  QCOMPARE(controller.m_backgroundCleanupProgressTimer.interval(), 80);
+  QCOMPARE(cacheHealthSpy.count(), 0);
+
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.m_backgroundCleanupProgressTimer.isActive(), 1000);
+  QVERIFY2(
+    controller.backgroundCleanupInfo().contains(QStringLiteral("25 entries in this pass")),
+    qPrintable(controller.backgroundCleanupInfo()));
+
+  dedup::MaintenanceService::ProgressUpdate update3 = update1;
+  update3.checkedPaths = 30;
+  controller.requestBackgroundCleanupProgress(update3, 42);
+  QVERIFY(controller.m_backgroundCleanupProgressTimer.isActive());
+
+  const quint64 summaryGenerationBeforeQuietSlice = controller.m_cacheHealthSummaryGeneration;
+  AppController::BackgroundCleanupResult quietMidPass;
+  quietMidPass.dataEpoch = controller.m_dataEpoch;
+  quietMidPass.checkedPaths = 30;
+  quietMidPass.removedPaths = 0;
+  quietMidPass.moreRemaining = true;
+  quietMidPass.resumeAfterPathKey = QStringLiteral("quiet-cursor");
+  runningPromise.addResult(std::move(quietMidPass));
+  runningPromise.finish();
+  controller.m_backgroundCleanupWatcher.waitForFinished();
+  controller.onBackgroundStaleCleanupFinished();
+  QVERIFY(!controller.m_backgroundCleanupProgressTimer.isActive());
+  QCOMPARE(controller.m_cacheHealthSummaryGeneration, summaryGenerationBeforeQuietSlice);
+  controller.m_backgroundMaintenanceIdleTimer.stop();
 }
 
 void AppControllerStartupTests::mediaFiltersPreserveCompletedMarksAndCancelPendingMarks()

@@ -7,6 +7,7 @@
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QSet>
+#include <QtCore/QtGlobal>
 #include <limits>
 
 namespace dedup {
@@ -1185,6 +1186,7 @@ QJsonObject encodeCacheCleanup(const DatabaseManager::CacheCleanupResult& cleanu
           {QStringLiteral("resumeAfterFirstIndexedMs"), integer(cleanup.resumeAfterFirstIndexedMs)},
           {QStringLiteral("errorMessage"), cleanup.errorMessage},
           {QStringLiteral("stalePathKeys"), encodeStrings(cleanup.stalePathKeys)},
+          {QStringLiteral("excludedPathKeys"), encodeStrings(cleanup.excludedPathKeys)},
           {QStringLiteral("changedPathKeys"), encodeStrings(cleanup.changedPathKeys)},
           {QStringLiteral("verifiedPathKeys"), encodeStrings(cleanup.verifiedPathKeys)},
           {QStringLiteral("affectedPathKeys"), affectedPathKeys},
@@ -1237,6 +1239,9 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> decodeCacheCleanup(
   const auto more = object.constFind(QStringLiteral("moreRemaining"));
   const auto cancelled = object.constFind(QStringLiteral("cancelled"));
   const auto stale = decodeStrings(object, QStringLiteral("stalePathKeys"), 64);
+  const auto excludedKeys = object.contains(QStringLiteral("excludedPathKeys"))
+                              ? decodeStrings(object, QStringLiteral("excludedPathKeys"), 64)
+                              : std::expected<QStringList, QString>{QStringList{}};
   const auto changedKeys = decodeStrings(object, QStringLiteral("changedPathKeys"), 64);
   const auto verified = decodeStrings(object, QStringLiteral("verifiedPathKeys"), 64);
   const auto affectedGroupKeys =
@@ -1246,7 +1251,7 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> decodeCacheCleanup(
     parseInteger(object, QStringLiteral("duplicateGroupCountDelta"), true);
   if (!checked || !removed || !changed || !unresolved || !cursorRow || !cursorLastAttempt
       || !cursorLastSuccessful || !cursorFirstIndexed || !cursorText || !cursorBlob
-      || !error || !stale || !changedKeys || !verified || !affectedGroupKeys
+      || !error || !stale || !excludedKeys || !changedKeys || !verified || !affectedGroupKeys
       || !malformedRows || !groupCountDelta || *checked < 0 || *checked > 64
       || *removed < 0 || *changed < 0 || *unresolved < 0 || *cursorRow < 0
       || *cursorLastAttempt < 0 || *cursorLastSuccessful < 0 || *cursorFirstIndexed < 0
@@ -1285,6 +1290,7 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> decodeCacheCleanup(
   result.resumeAfterFirstIndexedMs = *cursorFirstIndexed;
   result.errorMessage = *error;
   result.stalePathKeys = *stale;
+  result.excludedPathKeys = *excludedKeys;
   result.changedPathKeys = *changedKeys;
   result.verifiedPathKeys = *verified;
   result.affectedDuplicateGroupKeys = *affectedGroupKeys;
@@ -1340,7 +1346,8 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> decodeCacheCleanup(
     const auto scope = parseString(item, QStringLiteral("scopeLocator"), false);
     const auto reason = parseInteger(item, QStringLiteral("reason"), true);
     const auto detail = parseString(item, QStringLiteral("detail"), true);
-    if (!pathKey || !path || !scopeKey || !scope || !reason || !detail || *reason < 0 || *reason > 4)
+    if (!pathKey || !path || !scopeKey || !scope || !reason || !detail || *reason < 0
+        || *reason > static_cast<qint64>(DatabaseManager::CacheCleanupResult::FindingReason::Excluded))
       return std::unexpected(QStringLiteral("A cache finding has invalid fields."));
     result.unresolvedFindings.push_back({QByteArray::fromBase64(pathKey->toLatin1()), *path,
                                          QByteArray::fromBase64(scopeKey->toLatin1()), *scope,
@@ -1418,6 +1425,12 @@ std::expected<QByteArray, QString> encodeDatabaseQueryHelperRequest(
       || request.lexicalExcludedScopes.size() > kDatabaseQueryHelperMaxScopes
       || request.markedPaths.size() > kDatabaseQueryHelperMaxMarkedPaths)
     return std::unexpected(QStringLiteral("The query helper request contains too many paths."));
+  if (request.lexicalExcludedScopeChunks < 0
+      || request.lexicalExcludedScopeChunks > kDatabaseQueryHelperMaxLexicalExcludedScopeChunks
+      || (request.lexicalExcludedScopeChunks > 0
+          && (!request.lexicalExcludedScopes.isEmpty()
+              || !isCacheVerificationOperation(request.operation))))
+    return std::unexpected(QStringLiteral("The query helper skipped-folder chunk count is invalid."));
   if (request.maxGroups < -1 || request.maxGroups > kDatabaseQueryHelperMaxGroups
       || request.maxFiles < -1 || request.maxFiles > maxFilesForOperation(request.operation)
       || request.offsetGroups < 0 || request.groupSort < 0 || request.groupSort > 7
@@ -1453,7 +1466,7 @@ std::expected<QByteArray, QString> encodeDatabaseQueryHelperRequest(
           || request.cacheMaxElapsedMs < 1 || request.cacheMaxElapsedMs > 10'000
           || (request.cacheVerificationMode
                 == DatabaseQueryHelperCacheVerificationMode::AutomaticSlice
-              && (request.cacheMaxRows > 64 || request.cacheMaxElapsedMs > 1500))
+              && (request.cacheMaxRows > 512 || request.cacheMaxElapsedMs > 1500))
           || request.cacheRunId < 0
           || request.cacheCursorLastAttemptMs < 0
           || request.cacheCursorLastSuccessfulMs < 0
@@ -1527,6 +1540,11 @@ std::expected<QByteArray, QString> encodeDatabaseQueryHelperRequest(
                     {QStringLiteral("dataEpoch"), integer(static_cast<qint64>(request.dataEpoch))},
                     {QStringLiteral("sourceDatabaseIdentity"), encodeIdentity(*request.sourceDatabaseIdentity)},
                     {QStringLiteral("sourceParentIdentity"), encodeIdentity(*request.sourceParentIdentity)}};
+  if (request.lexicalExcludedScopeChunks > 0)
+  {
+    object.insert(QStringLiteral("lexicalExcludedScopeChunks"),
+                  integer(request.lexicalExcludedScopeChunks));
+  }
   if (!request.groupsSummaryPath.isEmpty())
   {
     object.insert(QStringLiteral("groupsSummaryPath"), request.groupsSummaryPath);
@@ -1621,7 +1639,8 @@ std::expected<DatabaseQueryHelperRequest, QString> decodeDatabaseQueryHelperRequ
         *parsed,
         {QStringLiteral("version"), QStringLiteral("operation"), QStringLiteral("databasePath"),
          QStringLiteral("scopes"), QStringLiteral("excludedScopes"),
-         QStringLiteral("lexicalExcludedScopes"), QStringLiteral("mediaMode"),
+         QStringLiteral("lexicalExcludedScopes"), QStringLiteral("lexicalExcludedScopeChunks"),
+         QStringLiteral("mediaMode"),
          QStringLiteral("maxGroups"), QStringLiteral("offsetGroups"), QStringLiteral("groupSort"),
          QStringLiteral("minimumCopies"),
          QStringLiteral("includeTotalGroupCount"), QStringLiteral("groupsSummaryPath"),
@@ -1665,6 +1684,8 @@ std::expected<DatabaseQueryHelperRequest, QString> decodeDatabaseQueryHelperRequ
   const auto excluded = decodeStrings(*parsed, QStringLiteral("excludedScopes"), kDatabaseQueryHelperMaxScopes);
   const auto lexicalExcluded = decodeStrings(
     *parsed, QStringLiteral("lexicalExcludedScopes"), kDatabaseQueryHelperMaxScopes);
+  const auto lexicalExcludedChunks = parseInteger(
+    *parsed, QStringLiteral("lexicalExcludedScopeChunks"), false);
   const auto maxGroups = parseInteger(*parsed, QStringLiteral("maxGroups"), true);
   const auto offset = parseInteger(*parsed, QStringLiteral("offsetGroups"), true);
   const auto sort = parseInteger(*parsed, QStringLiteral("groupSort"), true);
@@ -1676,11 +1697,15 @@ std::expected<DatabaseQueryHelperRequest, QString> decodeDatabaseQueryHelperRequ
   const auto source = decodeIdentity(parsed->value(QStringLiteral("sourceDatabaseIdentity")), QStringLiteral("source database"));
   const auto parent = decodeIdentity(parsed->value(QStringLiteral("sourceParentIdentity")), QStringLiteral("source parent"));
   if (!operation || !path || !operationId || !scopes || !excluded || !lexicalExcluded
-      || !maxGroups || !offset || !sort
+      || !lexicalExcludedChunks || !maxGroups || !offset || !sort
       || !minimumCopies || !maxFiles || !epoch || !media || include == parsed->constEnd() || !include->isBool()
       || !source || !parent || *maxGroups < -1 || *maxGroups > kDatabaseQueryHelperMaxGroups
       || *maxFiles < -1 || *maxFiles > maxFilesForOperation(*operation) || *offset < 0 || *sort < 0
       || *sort > 7 || *media < 0 || *media > 2 || *epoch < 0
+      || *lexicalExcludedChunks < 0
+      || *lexicalExcludedChunks > kDatabaseQueryHelperMaxLexicalExcludedScopeChunks
+      || (*lexicalExcludedChunks > 0
+          && (!lexicalExcluded->isEmpty() || !isCacheVerificationOperation(*operation)))
       || *minimumCopies < 2 || *minimumCopies > std::numeric_limits<int>::max())
     return std::unexpected(QStringLiteral("The query helper request contains invalid fields."));
   const QFileInfo databaseInfo(*path);
@@ -1708,6 +1733,7 @@ std::expected<DatabaseQueryHelperRequest, QString> decodeDatabaseQueryHelperRequ
   result.scopes = *scopes;
   result.excludedScopes = *excluded;
   result.lexicalExcludedScopes = *lexicalExcluded;
+  result.lexicalExcludedScopeChunks = static_cast<int>(*lexicalExcludedChunks);
   result.mediaMode = static_cast<MediaMode>(*media);
   result.maxGroups = static_cast<int>(*maxGroups);
   result.offsetGroups = static_cast<int>(*offset);
@@ -1822,7 +1848,7 @@ std::expected<DatabaseQueryHelperRequest, QString> decodeDatabaseQueryHelperRequ
         || recheck == parsed->constEnd() || !recheck->isBool()
         || preserve == parsed->constEnd() || !preserve->isBool()
         || (*verificationMode == static_cast<qint64>(DatabaseQueryHelperCacheVerificationMode::AutomaticSlice)
-            && (*maxRows > 64 || *maxElapsed > 1500)))
+            && (*maxRows > 512 || *maxElapsed > 1500)))
       return std::unexpected(QStringLiteral("The cache-verification helper request has invalid fields."));
     result.cacheScope = *scope;
     if (result.discoverGroupScopes
@@ -1920,6 +1946,131 @@ std::expected<DatabaseQueryHelperRequest, QString> decodeDatabaseQueryHelperRequ
     }
   }
   return result;
+}
+
+std::expected<QByteArray, QString> encodeDatabaseQueryHelperLexicalExcludedChunk(
+  const DatabaseQueryHelperLexicalExcludedChunk& chunk)
+{
+  if (chunk.operationId.isEmpty() || chunk.sequence < 0
+      || chunk.sequence >= kDatabaseQueryHelperMaxLexicalExcludedScopeChunks
+      || chunk.scopes.isEmpty() || chunk.scopes.size() > kDatabaseQueryHelperMaxScopes)
+    return std::unexpected(QStringLiteral("The skipped-folder continuation chunk is invalid."));
+  const QJsonObject object{
+    {QStringLiteral("version"), kDatabaseQueryHelperProtocolVersion},
+    {QStringLiteral("type"), QStringLiteral("lexical-excluded-scopes-chunk")},
+    {QStringLiteral("operationId"), chunk.operationId},
+    {QStringLiteral("sequence"), integer(chunk.sequence)},
+    {QStringLiteral("finalChunk"), chunk.finalChunk},
+    {QStringLiteral("scopes"), encodeStrings(chunk.scopes)}};
+  return documentBytes(object, kDatabaseQueryHelperMaxRequestBytes);
+}
+
+std::expected<DatabaseQueryHelperLexicalExcludedChunk, QString>
+decodeDatabaseQueryHelperLexicalExcludedChunk(const QByteArray& json)
+{
+  auto parsed = parseObject(json, kDatabaseQueryHelperMaxRequestBytes);
+  if (!parsed)
+    return std::unexpected(parsed.error());
+  if (auto fields = rejectUnknown(
+        *parsed,
+        {QStringLiteral("version"), QStringLiteral("type"), QStringLiteral("operationId"),
+         QStringLiteral("sequence"), QStringLiteral("finalChunk"), QStringLiteral("scopes")});
+      !fields)
+    return std::unexpected(fields.error());
+  const auto version = parsed->constFind(QStringLiteral("version"));
+  if (version == parsed->constEnd() || !version->isDouble()
+      || version->toInt() != kDatabaseQueryHelperProtocolVersion)
+    return std::unexpected(QStringLiteral("Unsupported database query helper protocol version."));
+  const auto type = parseString(*parsed, QStringLiteral("type"), false);
+  const auto operationId = parseString(*parsed, QStringLiteral("operationId"), false);
+  const auto sequence = parseInteger(*parsed, QStringLiteral("sequence"), true);
+  const auto finalChunk = parsed->constFind(QStringLiteral("finalChunk"));
+  const auto scopes = decodeStrings(*parsed, QStringLiteral("scopes"), kDatabaseQueryHelperMaxScopes);
+  if (!type || *type != QStringLiteral("lexical-excluded-scopes-chunk") || !operationId
+      || !sequence || *sequence < 0
+      || *sequence >= kDatabaseQueryHelperMaxLexicalExcludedScopeChunks
+      || finalChunk == parsed->constEnd() || !finalChunk->isBool()
+      || !scopes || scopes->isEmpty())
+    return std::unexpected(QStringLiteral("The skipped-folder continuation chunk has invalid fields."));
+  DatabaseQueryHelperLexicalExcludedChunk chunk;
+  chunk.operationId = *operationId;
+  chunk.sequence = static_cast<int>(*sequence);
+  chunk.finalChunk = finalChunk->toBool();
+  chunk.scopes = *scopes;
+  return chunk;
+}
+
+std::expected<QVector<QByteArray>, QString> encodeDatabaseQueryHelperRequestFrames(
+  const DatabaseQueryHelperRequest& request)
+{
+  if (request.lexicalExcludedScopeChunks != 0)
+    return std::unexpected(QStringLiteral("The query helper request has pre-populated chunk metadata."));
+  if (request.lexicalExcludedScopes.size() > kDatabaseQueryHelperMaxLexicalExcludedScopes)
+    return std::unexpected(QStringLiteral("The query helper request contains too many skipped folders."));
+  if (request.lexicalExcludedScopes.size() <= kDatabaseQueryHelperMaxScopes)
+  {
+    auto single = encodeDatabaseQueryHelperRequest(request);
+    if (single)
+      return QVector<QByteArray>{std::move(*single)};
+    if (!isCacheVerificationOperation(request.operation) || request.lexicalExcludedScopes.isEmpty()
+        || single.error() != QStringLiteral("The database query helper frame is oversized."))
+      return std::unexpected(single.error());
+  }
+  if (!isCacheVerificationOperation(request.operation))
+    return std::unexpected(QStringLiteral("The query helper request contains too many paths."));
+
+  QVector<QStringList> chunkLists;
+  qsizetype offset = 0;
+  const qsizetype total = request.lexicalExcludedScopes.size();
+  while (offset < total)
+  {
+    if (chunkLists.size() >= kDatabaseQueryHelperMaxLexicalExcludedScopeChunks)
+      return std::unexpected(QStringLiteral("The query helper request requires too many skipped-folder chunks."));
+    qsizetype count = qMin<qsizetype>(kDatabaseQueryHelperMaxScopes, total - offset);
+    while (count > 0)
+    {
+      DatabaseQueryHelperLexicalExcludedChunk probe;
+      probe.operationId = request.operationId;
+      probe.sequence = static_cast<int>(chunkLists.size());
+      probe.finalChunk = (offset + count >= total);
+      probe.scopes = request.lexicalExcludedScopes.mid(offset, count);
+      const auto encodedProbe = encodeDatabaseQueryHelperLexicalExcludedChunk(probe);
+      if (encodedProbe)
+      {
+        chunkLists.push_back(std::move(probe.scopes));
+        offset += count;
+        break;
+      }
+      if (encodedProbe.error() != QStringLiteral("The database query helper frame is oversized."))
+        return std::unexpected(encodedProbe.error());
+      if (count == 1)
+        return std::unexpected(QStringLiteral("A skipped-folder entry exceeds the query helper frame limit."));
+      count /= 2;
+    }
+  }
+
+  QVector<QByteArray> frames;
+  frames.reserve(chunkLists.size() + 1);
+  DatabaseQueryHelperRequest header = request;
+  header.lexicalExcludedScopes.clear();
+  header.lexicalExcludedScopeChunks = static_cast<int>(chunkLists.size());
+  auto headerFrame = encodeDatabaseQueryHelperRequest(header);
+  if (!headerFrame)
+    return std::unexpected(headerFrame.error());
+  frames.push_back(std::move(*headerFrame));
+  for (qsizetype index = 0; index < chunkLists.size(); ++index)
+  {
+    DatabaseQueryHelperLexicalExcludedChunk chunk;
+    chunk.operationId = request.operationId;
+    chunk.sequence = static_cast<int>(index);
+    chunk.finalChunk = (index + 1 == chunkLists.size());
+    chunk.scopes = std::move(chunkLists[index]);
+    auto encodedChunk = encodeDatabaseQueryHelperLexicalExcludedChunk(chunk);
+    if (!encodedChunk)
+      return std::unexpected(encodedChunk.error());
+    frames.push_back(std::move(*encodedChunk));
+  }
+  return frames;
 }
 
 std::expected<QByteArray, QString> encodeDatabaseQueryHelperEvent(

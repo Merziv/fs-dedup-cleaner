@@ -1240,7 +1240,8 @@ void AppController::startDatabaseStorageMetricsProbe()
   const quint64 generation = ++m_databaseStorageMetricsGeneration;
   const quint64 dataEpoch = m_dataEpoch;
   m_databaseStorageMetricsLastProbeClock.restart();
-  const bool active = m_scanning || m_backgroundCleanupInProgress
+  const bool active = m_scanning
+                      || (m_backgroundCleanupInProgress && m_backgroundCleanupActiveManualSlice)
                       || databaseStorageOperationInProgress()
                       || m_databaseStorageMetricsVisible;
   m_databaseStorageMetricsStaleTimer.start(active ? 3000 : 35000);
@@ -1351,7 +1352,8 @@ void AppController::updateDatabaseStorageMetricsTimer()
   }
   constexpr int kActiveRefreshMs = 2000;
   constexpr int kIdleRefreshMs = 30000;
-  const bool active = m_scanning || m_backgroundCleanupInProgress
+  const bool active = m_scanning
+                      || (m_backgroundCleanupInProgress && m_backgroundCleanupActiveManualSlice)
                       || databaseStorageOperationInProgress()
                       || m_databaseStorageMetricsVisible;
   m_databaseStorageMetricsTimer.start(active ? kActiveRefreshMs : kIdleRefreshMs);

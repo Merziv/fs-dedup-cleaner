@@ -2013,6 +2013,11 @@ private:
   void clearGroupMarkStateCache(bool releaseMemory = false);
   void updateTrashMoveProgress(int processed, int total, const QString& stage);
   void resetTrashMoveProgress();
+  static constexpr int kBackgroundCleanupMaxCheckedPathsPerSlice = 512;
+  static constexpr qint64 kBackgroundCleanupMaxSliceMs = 1500;
+  static constexpr qint64 kBackgroundCleanupQueryHelperWallTimeoutMs =
+    kBackgroundCleanupMaxSliceMs + 1000;
+  [[nodiscard]] bool backgroundMaintenanceForegroundBusy() const;
   enum class BackgroundMaintenanceDispatch : std::uint8_t
   {
     Started,
@@ -2037,6 +2042,7 @@ private:
     quint64 refreshLoadGeneration = 0;
     qint64 changedFilesRemoved = 0;
     qint64 missingFilesRemoved = 0;
+    qint64 excludedFilesRemoved = 0;
     quint64 generation = 0;
     QString operationId;
     QString blockedReason;

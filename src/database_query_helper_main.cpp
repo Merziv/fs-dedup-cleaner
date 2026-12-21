@@ -17,9 +17,12 @@
 #include <QtSql/QSqlDatabase>
 #include <QtSql/QSqlError>
 #include <QtSql/QSqlQuery>
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <iterator>
 #include <utility>
 
 #ifdef Q_OS_WIN
@@ -60,29 +63,110 @@ bool writeEvent(const DatabaseQueryHelperEvent& event)
          && std::fflush(stdout) == 0;
 }
 
-QByteArray readBoundedRequest()
+enum class StdinLineStatus : std::uint8_t
 {
-  QByteArray bytes;
-  bytes.reserve(4096);
-  char buffer[4096];
-  while (true)
+  Line,
+  EndOfFile,
+  Error,
+};
+
+StdinLineStatus readBoundedStdinLine(QByteArray* out)
+{
+  out->clear();
+  int ch = 0;
+  while ((ch = std::fgetc(stdin)) != EOF)
   {
-    const std::size_t count = std::fread(buffer, 1, sizeof(buffer), stdin);
-    if (count > 0)
-    {
-      if (bytes.size() + static_cast<qsizetype>(count)
-          > dedup::kDatabaseQueryHelperMaxRequestBytes)
-        return {};
-      bytes.append(buffer, static_cast<qsizetype>(count));
-    }
-    if (count < sizeof(buffer))
-    {
-      if (std::ferror(stdin) != 0)
-        return {};
-      break;
-    }
+    if (ch == '\n')
+      return StdinLineStatus::Line;
+    if (out->size() >= dedup::kDatabaseQueryHelperMaxRequestBytes)
+      return StdinLineStatus::Error;
+    out->append(static_cast<char>(ch));
   }
-  return bytes.trimmed();
+  if (std::ferror(stdin) != 0)
+    return StdinLineStatus::Error;
+  return out->isEmpty() ? StdinLineStatus::EndOfFile : StdinLineStatus::Line;
+}
+
+std::expected<dedup::DatabaseQueryHelperRequest, QString> readBoundedRequestFrames()
+{
+  QByteArray firstLine;
+  if (readBoundedStdinLine(&firstLine) != StdinLineStatus::Line)
+    return std::unexpected(QStringLiteral("The query helper request is empty or oversized."));
+  auto request = dedup::decodeDatabaseQueryHelperRequest(firstLine.trimmed());
+  if (!request)
+    return std::unexpected(request.error());
+  const int expectedChunks = request->lexicalExcludedScopeChunks;
+  if (expectedChunks > 0)
+  {
+    request->lexicalExcludedScopes.reserve(
+      qMin(expectedChunks * dedup::kDatabaseQueryHelperMaxScopes,
+           dedup::kDatabaseQueryHelperMaxLexicalExcludedScopes));
+    for (int chunkIndex = 0; chunkIndex < expectedChunks; ++chunkIndex)
+    {
+      QByteArray chunkLine;
+      if (readBoundedStdinLine(&chunkLine) != StdinLineStatus::Line)
+        return std::unexpected(QStringLiteral("A skipped-folder continuation chunk is missing or oversized."));
+      auto chunk = dedup::decodeDatabaseQueryHelperLexicalExcludedChunk(chunkLine.trimmed());
+      if (!chunk)
+        return std::unexpected(chunk.error());
+      const bool expectFinal = (chunkIndex + 1 == expectedChunks);
+      if (chunk->operationId != request->operationId || chunk->sequence != chunkIndex
+          || chunk->finalChunk != expectFinal)
+        return std::unexpected(QStringLiteral("A skipped-folder continuation chunk failed validation."));
+      if (request->lexicalExcludedScopes.size() + chunk->scopes.size()
+          > dedup::kDatabaseQueryHelperMaxLexicalExcludedScopes)
+        return std::unexpected(QStringLiteral("The skipped-folder continuation exceeded its limit."));
+      request->lexicalExcludedScopes += chunk->scopes;
+    }
+    request->lexicalExcludedScopeChunks = 0;
+  }
+  int extra = 0;
+  while ((extra = std::fgetc(stdin)) != EOF)
+  {
+    if (extra != ' ' && extra != '\t' && extra != '\r' && extra != '\n')
+      return std::unexpected(QStringLiteral("Unexpected trailing data after the query helper request."));
+  }
+  if (std::ferror(stdin) != 0)
+    return std::unexpected(QStringLiteral("Failed while reading the query helper request."));
+  return request;
+}
+
+QStringList precomputeLexicalExcludedPrefixes(const QStringList& scopes)
+{
+  QStringList prefixes;
+  prefixes.reserve(scopes.size());
+  for (const QString& scope : scopes)
+  {
+    const QString normalized = dedup::normalizeScopePrefixForCompare(scope);
+    if (!normalized.isEmpty())
+      prefixes.push_back(normalized);
+  }
+  if (prefixes.isEmpty())
+    return prefixes;
+  std::sort(prefixes.begin(), prefixes.end());
+  QStringList minimal;
+  minimal.reserve(prefixes.size());
+  for (const QString& prefix : std::as_const(prefixes))
+  {
+    if (minimal.isEmpty() || !prefix.startsWith(minimal.constLast(), Qt::CaseSensitive))
+      minimal.push_back(prefix);
+  }
+  return minimal;
+}
+
+bool isPathUnderLexicalExcludedPrefixes(
+  const QStringList& sortedPrefixFreeExcluded, const QString& path)
+{
+  if (sortedPrefixFreeExcluded.isEmpty())
+    return false;
+  const QString child = dedup::normalizeScopePrefixForCompare(path);
+  if (child.isEmpty())
+    return false;
+  const auto it = std::upper_bound(
+    sortedPrefixFreeExcluded.cbegin(), sortedPrefixFreeExcluded.cend(), child);
+  if (it == sortedPrefixFreeExcluded.cbegin())
+    return false;
+  return child.startsWith(*std::prev(it), Qt::CaseSensitive);
 }
 
 std::expected<void, QString> authorizeSource(
@@ -514,12 +598,12 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
   }
 
   DatabaseManager::CacheCleanupOptions options;
-  const int maximumRows = manualFull ? dedup::kDatabaseQueryHelperMaxCacheRows : 64;
+  const int maximumRows = manualFull ? dedup::kDatabaseQueryHelperMaxCacheRows : 512;
   const qint64 maximumElapsed = manualFull ? qint64{2'000} : qint64{1'500};
   options.maxCheckedPaths = qBound(1, request.cacheMaxRows, maximumRows);
-  options.maxElapsedMs =
-    qBound<qint64>(qint64{1}, request.cacheMaxElapsedMs, maximumElapsed)
-      - scopeDiscoveryElapsedMs;
+  options.maxElapsedMs = qMax<qint64>(
+    qint64{1},
+    qBound<qint64>(qint64{1}, request.cacheMaxElapsedMs, maximumElapsed) - scopeDiscoveryElapsedMs);
   options.resumeAfterPathKeyBlob = request.cacheCursorPathKey;
   options.resumeAfterRowId = request.cacheCursorRowId;
   options.resumeAfterLastAttemptMs = request.cacheCursorLastAttemptMs;
@@ -535,15 +619,16 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
   // AutomaticSlice requests, which do not have a run-local cursor.
   if (!targeted && !manualFull && options.resumeAfterPathKeyBlob.isEmpty() && options.resumeAfterRowId == 0)
   {
-    const auto summaries = DatabaseManager::loadCacheValidationScopeSummariesFromDatabase(
-      database, context.cancellationToken.get());
-    for (const auto& summary : summaries.scopes)
+    QSqlQuery sweepCursor(database);
+    if (sweepCursor.prepare(QStringLiteral(
+          "SELECT cursor_path_key,cursor_rowid FROM cache_validation_sweeps "
+          "WHERE scope_path_key=? LIMIT 1")))
     {
-      if (summary.scopePathKey == request.cacheScopePathKey)
+      sweepCursor.bindValue(0, request.cacheScopePathKey);
+      if (sweepCursor.exec() && sweepCursor.next())
       {
-        options.resumeAfterPathKeyBlob = summary.cursorPathKey;
-        options.resumeAfterRowId = summary.cursorRowId;
-        break;
+        options.resumeAfterPathKeyBlob = sweepCursor.value(0).toByteArray();
+        options.resumeAfterRowId = qMax<qint64>(0, sweepCursor.value(1).toLongLong());
       }
     }
   }
@@ -594,12 +679,15 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
   // the same eligible set counted during reservation.
   options.volumeSerial = seed.rootVolumeSerial;
 
+  const QStringList lexicalExcludedPrefixes =
+    precomputeLexicalExcludedPrefixes(request.lexicalExcludedScopes);
   QByteArray contentBuffer;
   std::optional<DatabaseManager::CacheCleanupResult::ContentRecheckProof> contentProof;
   QString contentError;
   const auto probe = [snapshot, authorizedIndex, scope = request.cacheScope,
                        scopeKey = request.cacheScopePathKey, operation = request.operation, sequence,
-                       &request, &context, &contentBuffer, &contentProof, &contentError, targeted](
+                       &request, &context, &lexicalExcludedPrefixes, &contentBuffer, &contentProof,
+                       &contentError, targeted](
                        const DatabaseManager::CacheValidationRow& row) {
     DatabaseManager::CacheValidationObservation observation;
     observation.scopeLocator = scope;
@@ -616,20 +704,15 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
     }
     // A cached row under a skipped folder can get this far: the group check's
     // key ranges are exact-case, and cache cleanup sends no key range for
-    // skipped folders. Refuse it by path text before it is announced or
-    // opened. Reporting it as missing makes the parent delete the cached row,
-    // as the exclusion prune would have.
-    // shortcut: pathContains normalizes each skipped folder again for every row, precompute the prefixes once when a profile holds hundreds of skipped folders.
-    // shortcut: the row carries the Missing reason, so status texts can say "went missing" for it, add a reason of its own when a caller must tell the two apart.
-    for (const QString& excluded : request.lexicalExcludedScopes)
+    // skipped folders. Refuse it by precomputed normalized prefix before it is
+    // announced or opened, with its own Excluded reason so callers can delete
+    // the cached row without reporting it as "went missing".
+    if (isPathUnderLexicalExcludedPrefixes(lexicalExcludedPrefixes, row.path))
     {
-      if (dedup::pathContains(excluded, row.path))
-      {
-        observation.state = dedup::LocalFileState::MissingOrNotRegularFile;
-        observation.reason = DatabaseManager::CacheCleanupResult::FindingReason::Missing;
-        observation.detail = QStringLiteral("The cached path is under a skipped folder.");
-        return observation;
-      }
+      observation.state = dedup::LocalFileState::MissingOrNotRegularFile;
+      observation.reason = DatabaseManager::CacheCleanupResult::FindingReason::Excluded;
+      observation.detail = QStringLiteral("The cached path is under a skipped folder.");
+      return observation;
     }
     if (!writeCachePathProgress(scope, row, sequence, operation))
     {
@@ -737,54 +820,112 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
     return std::unexpected(QStringLiteral("The helper could not publish scope authorization."));
 
   DatabaseManager::CacheCleanupResult terminal;
+  terminal.groupVerification = targeted;
   terminal.preserveUncertainRows = request.preserveUncertainRows;
+  terminal.validationRunId = request.cacheRunId;
+  terminal.targetGeneration = static_cast<qint64>(request.cacheTargetGeneration);
   terminal.moreRemaining = true;
-  QElapsedTimer pageElapsed;
-  pageElapsed.start();
-  int remainingRows = options.maxCheckedPaths;
-  while (remainingRows > 0 && !context.cancellationRequested())
-  {
+
+  // Fetch the bounded SQL page once inside verifyStaleCacheRowsFromDatabase
+  // while still probing, root-revalidating, and streaming each completed row
+  // immediately as its own Data frame so crash/timeout/cancel semantics stay
+  // row-granular without issuing per-row SQL queries.
+  const bool timestampedLane = options.prioritizeOldest
+                               && options.orderingLane
+                                    == DatabaseManager::CacheValidationOrderingLane::Timestamped;
+  std::atomic_bool stopVerification{context.cancellationRequested()};
+  QString fatalError;
+  const auto streamingProbe = [&](const DatabaseManager::CacheValidationRow& row) {
     contentProof.reset();
     contentError.clear();
-    DatabaseManager::CacheCleanupOptions rowOptions = options;
-    // Keep each native proof individually streamable.  Manual mode may run
-    // through thousands of rows, but it must never retain a whole page in the
-    // helper process: every completed row is sent as a Data frame below.
-    rowOptions.maxCheckedPaths = 1;
-    rowOptions.resumeAfterPathKeyBlob = options.resumeAfterPathKeyBlob;
-    rowOptions.resumeAfterRowId = options.resumeAfterRowId;
-    rowOptions.resumeAfterLastAttemptMs = options.resumeAfterLastAttemptMs;
-    rowOptions.resumeAfterLastSuccessfulMs = options.resumeAfterLastSuccessfulMs;
-    rowOptions.resumeAfterFirstIndexedMs = options.resumeAfterFirstIndexedMs;
-    rowOptions.maxElapsedMs = qMax<qint64>(1, options.maxElapsedMs - pageElapsed.elapsed());
-    auto rowResult = DatabaseManager::verifyStaleCacheRowsFromDatabase(
-      database, context.cancellationToken.get(), probe, {}, rowOptions);
+    const DatabaseManager::CacheValidationObservation observation = probe(row);
+    if (context.cancellationRequested())
+    {
+      stopVerification.store(true, std::memory_order_release);
+      return observation;
+    }
+
+    DatabaseManager::CacheCleanupResult rowResult;
     rowResult.groupVerification = targeted;
     rowResult.preserveUncertainRows = request.preserveUncertainRows;
-    if (rowResult.cancelled)
+    rowResult.validationRunId = options.validationRunId;
+    rowResult.targetGeneration = options.targetGeneration;
+    rowResult.checkedPaths = 1;
+    rowResult.moreRemaining = true;
+    rowResult.resumeAfterPathKey = row.path;
+    rowResult.resumeAfterPathKeyBlob = row.pathKey;
+    rowResult.resumeAfterRowId = row.rowId;
+    if (timestampedLane)
     {
-      // The row query is deliberately one-row-at-a-time so a cancellation
-      // can arrive while opening the current path.  The seed and every
-      // completed row have already been emitted as Data frames; returning
-      // the raw one-row cancellation result here would replace the streamed
-      // cursor with its default (empty) cursor and, more importantly, make
-      // the lane look exhausted.  Keep the last streamed cursor and make the
-      // unfinished suffix explicit so the durable coordinator can resume it.
-      terminal.cancelled = true;
-      terminal.moreRemaining = true;
-      terminal.errorMessage = rowResult.errorMessage;
-      break;
+      rowResult.resumeAfterLastAttemptMs = row.lastAttemptMs;
+      rowResult.resumeAfterLastSuccessfulMs = row.lastSuccessfulMs;
+      rowResult.resumeAfterFirstIndexedMs = row.firstIndexedMs;
     }
-    if (!rowResult.errorMessage.isEmpty())
-      return rowResult;
+
+    DatabaseManager::CacheCleanupResult::SweepProgress* sweepProgress = nullptr;
+    if (!observation.scopePathKey.isEmpty() && !observation.scopeLocator.isEmpty())
+    {
+      DatabaseManager::CacheCleanupResult::SweepProgress progress;
+      progress.scopePathKey = observation.scopePathKey;
+      progress.scopeLocator = observation.scopeLocator;
+      progress.cursorPathKey = row.pathKey;
+      progress.cursorRowId = row.rowId;
+      progress.checkedPaths = 1;
+      progress.moreRemaining = true;
+      progress.completed = false;
+      rowResult.sweepProgress.push_back(std::move(progress));
+      sweepProgress = &rowResult.sweepProgress.back();
+    }
+
+    if (observation.state == dedup::LocalFileState::MissingOrNotRegularFile)
+    {
+      if (observation.reason == DatabaseManager::CacheCleanupResult::FindingReason::Excluded)
+        rowResult.excludedPathKeys.push_back(row.path);
+      else
+        rowResult.stalePathKeys.push_back(row.path);
+      rowResult.affectedPathKeys.push_back(row.pathKey);
+      if (sweepProgress != nullptr)
+        sweepProgress->removedPaths += 1;
+    }
+    else if (observation.state == dedup::LocalFileState::RegularFile && observation.metadataMatches)
+    {
+      rowResult.verifiedPathKeys.push_back(row.path);
+    }
+    else if (observation.state == dedup::LocalFileState::RegularFile)
+    {
+      rowResult.changedPathKeys.push_back(row.path);
+      rowResult.affectedPathKeys.push_back(row.pathKey);
+      rowResult.changedPaths += 1;
+      if (sweepProgress != nullptr)
+        sweepProgress->changedPaths += 1;
+    }
+    else
+    {
+      DatabaseManager::CacheCleanupResult::Finding finding;
+      finding.pathKey = row.pathKey;
+      finding.path = row.path;
+      finding.scopePathKey = observation.scopePathKey;
+      finding.scopeLocator = observation.scopeLocator;
+      finding.reason = observation.reason;
+      finding.detail = observation.detail;
+      rowResult.unresolvedFindings.push_back(std::move(finding));
+      rowResult.unresolvedPaths += 1;
+      if (sweepProgress != nullptr)
+        sweepProgress->unresolvedPaths += 1;
+    }
+
     if ((targeted || request.preserveUncertainRows)
         && (!contentError.isEmpty() || !rowResult.unresolvedFindings.isEmpty()))
     {
       if (request.recheckChangedContent)
-        return std::unexpected(contentError.isEmpty()
+      {
+        fatalError = contentError.isEmpty()
           ? QStringLiteral("A duplicate file is unavailable or could not be verified. Retry Keep best when it is available.")
-          : contentError);
-      for (const auto& finding : rowResult.unresolvedFindings)
+          : contentError;
+        stopVerification.store(true, std::memory_order_release);
+        return observation;
+      }
+      for (const auto& finding : std::as_const(rowResult.unresolvedFindings))
         rowResult.deferredPathKeys.push_back(finding.path);
       rowResult.deferredReason = !rowResult.unresolvedFindings.isEmpty()
           && rowResult.unresolvedFindings.first().reason
@@ -794,20 +935,14 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
       // Uncertainty must not become an active SQL exclusion while browsing.
       rowResult.unresolvedFindings.clear();
       rowResult.unresolvedPaths = 0;
-      if (targeted) rowResult.sweepProgress.clear();
-      else for (auto& progress : rowResult.sweepProgress) progress.unresolvedPaths = 0;
+      if (targeted)
+        rowResult.sweepProgress.clear();
+      else
+        for (auto& progress : rowResult.sweepProgress)
+          progress.unresolvedPaths = 0;
     }
-    if (contentProof) rowResult.contentRechecks.push_back(std::move(*contentProof));
-    if (rowResult.checkedPaths <= 0)
-    {
-      terminal = std::move(rowResult);
-      // An authorized scope with no eligible rows is complete for this
-      // pass.  Leaving the sentinel `moreRemaining=true` here makes every
-      // manual slice reopen the same empty scope forever, requiring the user
-      // to press Verify again while healthy scopes never advance.
-      terminal.moreRemaining = false;
-      break;
-    }
+    if (contentProof)
+      rowResult.contentRechecks.push_back(std::move(*contentProof));
 
     // A result is not published until the exact authorized root still has the
     // identity that justified the filesystem classification.
@@ -822,41 +957,76 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
     }
     if (!rootStillValid)
     {
-      return std::unexpected(QStringLiteral(
-        "The scope root changed or could not be revalidated after a verification row."));
+      fatalError = QStringLiteral(
+        "The scope root changed or could not be revalidated after a verification row.");
+      stopVerification.store(true, std::memory_order_release);
+      return observation;
     }
 
     if (!writeCacheCleanupChunk(rowResult, sequence, request.operation))
-      return std::unexpected(QStringLiteral("The helper could not publish a completed verification row."));
-    options.resumeAfterPathKeyBlob = rowResult.resumeAfterPathKeyBlob;
-    options.resumeAfterRowId = rowResult.resumeAfterRowId;
-    options.resumeAfterLastAttemptMs = rowResult.resumeAfterLastAttemptMs;
-    options.resumeAfterLastSuccessfulMs = rowResult.resumeAfterLastSuccessfulMs;
-    options.resumeAfterFirstIndexedMs = rowResult.resumeAfterFirstIndexedMs;
-    terminal.moreRemaining = rowResult.moreRemaining;
+    {
+      fatalError = QStringLiteral("The helper could not publish a completed verification row.");
+      stopVerification.store(true, std::memory_order_release);
+      return observation;
+    }
+
     terminal.resumeAfterPathKey = rowResult.resumeAfterPathKey;
     terminal.resumeAfterPathKeyBlob = rowResult.resumeAfterPathKeyBlob;
     terminal.resumeAfterRowId = rowResult.resumeAfterRowId;
     terminal.resumeAfterLastAttemptMs = rowResult.resumeAfterLastAttemptMs;
     terminal.resumeAfterLastSuccessfulMs = rowResult.resumeAfterLastSuccessfulMs;
     terminal.resumeAfterFirstIndexedMs = rowResult.resumeAfterFirstIndexedMs;
-    --remainingRows;
-    if (!rowResult.moreRemaining)
-      break;
-    if (pageElapsed.elapsed() >= options.maxElapsedMs)
-    {
-      terminal.moreRemaining = true;
-      break;
-    }
-  }
+    return observation;
+  };
 
-  if (context.cancellationRequested())
+  const auto pageResult = DatabaseManager::verifyStaleCacheRowsFromDatabase(
+    database, &stopVerification, streamingProbe, {}, options);
+
+  if (!fatalError.isEmpty())
+    return std::unexpected(fatalError);
+
+  if (pageResult.cancelled || context.cancellationRequested())
   {
     terminal.cancelled = true;
     // Cancellation is never proof that the current lane is exhausted.  Keep
     // the cursor at the last streamed row, if any, and force the caller to
     // retain the run as resumable even when no row was completed.
     terminal.moreRemaining = true;
+    terminal.errorMessage = pageResult.errorMessage;
+    return terminal;
+  }
+
+  if (!pageResult.errorMessage.isEmpty())
+  {
+    terminal.errorMessage = pageResult.errorMessage;
+    return terminal;
+  }
+
+  // An authorized AutomaticSlice scope with no remaining eligible rows is
+  // complete for this pass.  Emit a zero-delta completion marker so
+  // mergeCacheCleanup flips completed=true and applyCacheValidationResultToDatabase
+  // marks cache_validation_sweeps.state = Complete (2) and clears the cursor.
+  terminal.moreRemaining = pageResult.moreRemaining;
+  if (!targeted && !manualFull && !terminal.moreRemaining)
+  {
+    const QByteArray finalCursorKey = terminal.resumeAfterPathKeyBlob.isEmpty()
+                                        ? options.resumeAfterPathKeyBlob
+                                        : terminal.resumeAfterPathKeyBlob;
+    const qint64 finalCursorRowId = terminal.resumeAfterRowId > 0
+                                      ? terminal.resumeAfterRowId
+                                      : options.resumeAfterRowId;
+    terminal.sweepProgress.push_back(DatabaseManager::CacheCleanupResult::SweepProgress{
+      request.cacheScopePathKey,
+      request.cacheScope,
+      finalCursorKey,
+      finalCursorRowId,
+      0,
+      0,
+      0,
+      0,
+      true,
+      false,
+      {}});
   }
   return terminal;
 }
@@ -1137,8 +1307,7 @@ int main(int argc, char* argv[])
   if (_setmode(_fileno(stdin), _O_BINARY) == -1 || _setmode(_fileno(stdout), _O_BINARY) == -1)
     return 6;
 #endif
-  const QByteArray bytes = readBoundedRequest();
-  auto request = dedup::decodeDatabaseQueryHelperRequest(bytes);
+  auto request = readBoundedRequestFrames();
   if (!request)
   {
     DatabaseQueryHelperEvent result;

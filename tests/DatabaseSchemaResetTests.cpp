@@ -1417,6 +1417,7 @@ private slots:
   void cacheValidationUnknownVolumeUsesLegacyLaneOncePerRun();
   void cacheValidationManualVolumeMismatchUsesSameEligibleSet();
   void cacheValidationUsesCanonicalCursorAndAtomicOutcomes();
+  void cacheValidationExcludedReasonRoutesToExcludedPathKeysAndDeletesRow();
   void invalidCacheCleanupUsesPartialIndexAndRemainsBounded();
   void intrinsicProtectedSqlFilterUsesExactRootComponent();
   void intrinsicProtectedSqlFilterLegacyFallbackPreservesDuplicateGroupAggregate();
@@ -1464,6 +1465,9 @@ private slots:
   void legacyV1CacheWithRetiredIndexesUpgradesInBothOrientations();
   void schemaV1MigratesAtomicallyToV2InAllVariants();
   void schemaV1MigrationRollsBackAtomicallyOnFailureAndCancellation();
+  void initializeEmptyDatabaseSchemaCreatesIntrinsicProtectedPruneState();
+  void loadCacheValidationScopeSummariesReadsFindingDetailFallback();
+  void applyCacheValidationPreservesCompleteStateOnTransientOfflineAndAdvancesLastStartedOnNewPass();
 };
 
 void DatabaseSchemaResetTests::storageManifestRoutesCleanAndExistingInstalls()
@@ -2806,6 +2810,43 @@ void DatabaseSchemaResetTests::startupMissingRunPreflightSeeksDistinctRuns()
   // The anti-join shows what that assertion rules out.
   const QString oraclePlan = planOf(prefix + oracleSql);
   QVERIFY2(oraclePlan.contains(QStringLiteral("SCAN files")), qPrintable(oraclePlan));
+  QVERIFY2(!preflightPlan.contains(QStringLiteral("TEMP B-TREE")), qPrintable(preflightPlan));
+
+  // Dense contiguous run ids (e.g. per-file sequential runs) must skip the entire
+  // contiguous range in one jump rather than seeking once per distinct run id.
+  QVERIFY2(executeSchemaQuery(database.database, QStringLiteral("DELETE FROM files"), &error),
+           qPrintable(error));
+  QVERIFY2(executeSchemaQuery(database.database, QStringLiteral("DELETE FROM scan_runs"), &error),
+           qPrintable(error));
+  QVERIFY2(executeSchemaQuery(
+             database.database,
+             QStringLiteral(
+               "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 256) "
+               "INSERT INTO scan_runs(id,started_ms,finished_ms,media_mode,is_partial) "
+               "SELECT n,1,2,0,0 FROM seq"),
+             &error),
+           qPrintable(error));
+  QVERIFY2(seedProductionQueryRows(database.database, true, 256, &error), qPrintable(error));
+  QVERIFY2(
+    executeSchemaQuery(database.database, QStringLiteral("UPDATE files SET last_seen_run=file_id"), &error),
+    qPrintable(error));
+  QCOMPARE(hasRows(oracleSql), 0);
+  QCOMPARE(hasRows(preflightSql), 0);
+  const QString countPrefix =
+    QStringLiteral("SELECT 1 FROM seen WHERE run IS NOT NULL "
+                   "AND NOT EXISTS (SELECT 1 FROM scan_runs WHERE scan_runs.id = seen.run) LIMIT 1");
+  QVERIFY(preflightSql.endsWith(countPrefix));
+  const QString seenStepsSql =
+    preflightSql.left(preflightSql.size() - countPrefix.size()) + QStringLiteral("SELECT COUNT(*) FROM seen");
+  QCOMPARE(scalarInt(database.database, seenStepsSql), 2);
+
+  // Removing one run in the middle creates two islands and must be caught in 2 steps.
+  QVERIFY2(
+    executeSchemaQuery(database.database, QStringLiteral("DELETE FROM scan_runs WHERE id=128"), &error),
+    qPrintable(error));
+  QCOMPARE(hasRows(oracleSql), 1);
+  QCOMPARE(hasRows(preflightSql), 1);
+  QCOMPARE(scalarInt(database.database, seenStepsSql), 2);
 }
 
 void DatabaseSchemaResetTests::schemaV9EnablesIncrementalVacuumAndDropsUnusedValidationIndexes()
@@ -3813,6 +3854,99 @@ void DatabaseSchemaResetTests::cacheValidationUsesCanonicalCursorAndAtomicOutcom
   QVERIFY(summary.scopes.first().available);
   QVERIFY(summary.scopes.first().cursorPathKey.isEmpty());
   QCOMPARE(summary.scopes.first().cursorRowId, qint64{0});
+}
+
+void DatabaseSchemaResetTests::cacheValidationExcludedReasonRoutesToExcludedPathKeysAndDeletesRow()
+{
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  ScopedDatabase database(directory.filePath(QStringLiteral("excluded-reason-cache.sqlite")));
+  QVERIFY(database.database.open());
+  QString error;
+  QVERIFY2(dedup::initializeEmptyDatabaseSchema(database.database, &error), qPrintable(error));
+
+  QSqlQuery seed(database.database);
+  QVERIFY2(seed.exec(QStringLiteral(
+             "INSERT INTO scan_runs(id,started_ms,finished_ms,media_mode,is_partial) "
+             "VALUES(1,1,2,0,0)")),
+           qPrintable(seed.lastError().text()));
+  const QString scope = QDir(directory.path()).absolutePath();
+  const auto scopeKey = dedup::binaryPathKeyForDatabase(QStringView(scope));
+  QVERIFY(scopeKey.has_value());
+  const QString keptPath = QDir(scope).filePath(QStringLiteral("kept.jpg"));
+  const QString skippedPath = QDir(scope).filePath(QStringLiteral("skip/hidden.jpg"));
+  const QByteArray digest = QByteArray::fromHex(QByteArray(64, 'b'));
+  const auto insertFile = [&](const QString& path, const qint64 fileId) {
+    qint64 dirId = 0;
+    QString leafName;
+    QVERIFY2(dedup::ensureFileDirectoryForPath(database.database, path, &dirId, &leafName, &error),
+             qPrintable(error));
+    QSqlQuery insert(database.database);
+    QVERIFY(insert.prepare(QStringLiteral(
+      "INSERT INTO files(file_id,dir_id,leaf_name,hash,size_bytes,media_type,width,height,"
+      "volume_serial,physical_file_id,change_time_100ns,link_count,reparse_tag,last_seen_run) "
+      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1)")));
+    insert.bindValue(0, fileId);
+    insert.bindValue(1, dirId);
+    insert.bindValue(2, leafName);
+    insert.bindValue(3, digest);
+    insert.bindValue(4, 128);
+    insert.bindValue(5, 1);
+    insert.bindValue(6, -1);
+    insert.bindValue(7, -1);
+    insert.bindValue(8, 7);
+    insert.bindValue(9, QByteArray(16, '\x01'));
+    insert.bindValue(10, 11);
+    insert.bindValue(11, 1);
+    insert.bindValue(12, 0);
+    QVERIFY2(insert.exec(), qPrintable(insert.lastError().text()));
+  };
+  insertFile(keptPath, 1);
+  insertFile(skippedPath, 2);
+
+  DatabaseManager::CacheCleanupOptions options;
+  options.maxCheckedPaths = 8;
+  options.sweepSeeds.push_back(DatabaseManager::CacheCleanupResult::SweepSeed{
+    *scopeKey, scope, 7, QByteArray(16, '\x01'), true, {}});
+  const auto probe = [scope, scopeKey](const DatabaseManager::CacheValidationRow& row) {
+    DatabaseManager::CacheValidationObservation observation;
+    observation.scopeLocator = scope;
+    observation.scopePathKey = *scopeKey;
+    if (row.path.endsWith(QStringLiteral("hidden.jpg"), Qt::CaseInsensitive))
+    {
+      observation.state = dedup::LocalFileState::MissingOrNotRegularFile;
+      observation.reason = DatabaseManager::CacheCleanupResult::FindingReason::Excluded;
+      observation.detail = QStringLiteral("The cached path is under a skipped folder.");
+    }
+    else
+    {
+      observation.state = dedup::LocalFileState::RegularFile;
+      observation.metadataMatches = true;
+    }
+    return observation;
+  };
+  const auto verified = DatabaseManager::verifyStaleCacheRowsFromDatabase(
+    database.database, nullptr, probe, {}, options);
+  QCOMPARE(verified.checkedPaths, 2);
+  QCOMPARE(verified.verifiedPathKeys.size(), 1);
+  QCOMPARE(dedup::normalizePathForCompare(verified.verifiedPathKeys.first()),
+           dedup::normalizePathForCompare(keptPath));
+  QVERIFY(verified.stalePathKeys.isEmpty());
+  QCOMPARE(verified.excludedPathKeys.size(), 1);
+  QCOMPARE(dedup::normalizePathForCompare(verified.excludedPathKeys.first()),
+           dedup::normalizePathForCompare(skippedPath));
+  QVERIFY(verified.unresolvedFindings.isEmpty());
+  QCOMPARE(verified.sweepProgress.size(), 1);
+  QCOMPARE(verified.sweepProgress.first().removedPaths, qint64{1});
+
+  DatabaseManager::CacheCleanupResult publication;
+  QVERIFY2(DatabaseManager::applyCacheValidationResultToDatabase(
+             database.database, verified, &error, nullptr, &publication),
+           qPrintable(error));
+  QCOMPARE(scalarInt(database.database, QStringLiteral("SELECT COUNT(*) FROM files")), 1);
+  QCOMPARE(publication.affectedDuplicateGroups.size(), 1);
+  QCOMPARE(publication.affectedDuplicateGroups.first().occurrencesBefore, qint64{2});
+  QCOMPARE(publication.affectedDuplicateGroups.first().occurrencesAfter, qint64{1});
 }
 
 void DatabaseSchemaResetTests::invalidCacheCleanupUsesPartialIndexAndRemainsBounded()
@@ -8345,6 +8479,271 @@ void DatabaseSchemaResetTests::schemaV1MigrationRollsBackAtomicallyOnFailureAndC
     }
     QCOMPARE(fileHash(dbPath), bytesBefore);
   }
+}
+
+void DatabaseSchemaResetTests::initializeEmptyDatabaseSchemaCreatesIntrinsicProtectedPruneState()
+{
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  ScopedDatabase database(directory.filePath(QStringLiteral("intrinsic-state-schema.sqlite")));
+  QVERIFY(database.database.open());
+  QString error;
+  QVERIFY2(dedup::initializeEmptyDatabaseSchema(database.database, &error), qPrintable(error));
+
+  QCOMPARE(
+    scalarInt(
+      database.database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' "
+        "AND name='intrinsic_protected_prune_state'")),
+    1);
+
+  // An initialized database must execute zero DDL during idle intrinsic pruning.
+  const qint64 schemaVersionBefore =
+    scalarInt(database.database, QStringLiteral("PRAGMA schema_version"));
+  const auto firstPrune = DatabaseManager::pruneIntrinsicProtectedRowsFromDatabase(
+    database.database, 64, &error);
+  QVERIFY2(error.isEmpty(), qPrintable(error));
+  QVERIFY2(firstPrune.errorMessage.isEmpty(), qPrintable(firstPrune.errorMessage));
+  QVERIFY(!firstPrune.moreRemaining);
+  QCOMPARE(
+    scalarInt(database.database, QStringLiteral("PRAGMA schema_version")), schemaVersionBefore);
+
+  // Legacy databases that predate intrinsic_protected_prune_state must still
+  // self-heal cleanly when pruned.
+  QVERIFY2(
+    executeSchemaQuery(
+      database.database, QStringLiteral("DROP TABLE intrinsic_protected_prune_state"), &error),
+    qPrintable(error));
+  QCOMPARE(
+    scalarInt(
+      database.database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' "
+        "AND name='intrinsic_protected_prune_state'")),
+    0);
+  const auto legacyPrune = DatabaseManager::pruneIntrinsicProtectedRowsFromDatabase(
+    database.database, 64, &error);
+  QVERIFY2(error.isEmpty(), qPrintable(error));
+  QVERIFY2(legacyPrune.errorMessage.isEmpty(), qPrintable(legacyPrune.errorMessage));
+  QVERIFY(!legacyPrune.moreRemaining);
+  QCOMPARE(
+    scalarInt(
+      database.database,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' "
+        "AND name='intrinsic_protected_prune_state'")),
+    1);
+}
+
+void DatabaseSchemaResetTests::loadCacheValidationScopeSummariesReadsFindingDetailFallback()
+{
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  ScopedDatabase database(directory.filePath(QStringLiteral("summary-finding-fallback.sqlite")));
+  QVERIFY(database.database.open());
+  QString error;
+  QVERIFY2(dedup::initializeEmptyDatabaseSchema(database.database, &error), qPrintable(error));
+
+  const QString scope = QStringLiteral("C:/summary-fallback");
+  const auto scopeKey = dedup::binaryPathKeyForDatabase(QStringView(scope));
+  const QString filePath = scope + QStringLiteral("/locked.jpg");
+  const auto fileKey = dedup::binaryPathKeyForDatabase(QStringView(filePath));
+  QVERIFY(scopeKey.has_value() && fileKey.has_value());
+
+  QSqlQuery insertSweep(database.database);
+  QVERIFY(insertSweep.prepare(QStringLiteral(
+    "INSERT INTO cache_validation_sweeps("
+    "scope_path_key,scope_locator,root_volume_serial,root_file_id,state,availability,last_error) "
+    "VALUES(?,?,7,?,2,1,'')")));
+  insertSweep.bindValue(0, *scopeKey);
+  insertSweep.bindValue(1, scope);
+  insertSweep.bindValue(2, QByteArray(16, '\x01'));
+  QVERIFY2(insertSweep.exec(), qPrintable(insertSweep.lastError().text()));
+
+  QSqlQuery insertFinding(database.database);
+  QVERIFY(insertFinding.prepare(QStringLiteral(
+    "INSERT INTO cache_validation_findings("
+    "path_key,path,scope_path_key,scope_locator,reason,detail,first_seen_ms,last_seen_ms,"
+    "occurrence_count,resolved_ms) VALUES(?,?,?,?,1,'Access denied to file',10,20,1,NULL)")));
+  insertFinding.bindValue(0, *fileKey);
+  insertFinding.bindValue(1, filePath);
+  insertFinding.bindValue(2, *scopeKey);
+  insertFinding.bindValue(3, scope);
+  QVERIFY2(insertFinding.exec(), qPrintable(insertFinding.lastError().text()));
+
+  const auto fallbackSummary =
+    DatabaseManager::loadCacheValidationScopeSummariesFromDatabase(database.database, nullptr);
+  QVERIFY2(fallbackSummary.errorMessage.isEmpty(), qPrintable(fallbackSummary.errorMessage));
+  QVERIFY(fallbackSummary.schemaAvailable);
+  QCOMPARE(fallbackSummary.scopes.size(), 1);
+  QCOMPARE(fallbackSummary.scopes.constFirst().activeFindingCount, qint64{1});
+  QCOMPARE(
+    fallbackSummary.scopes.constFirst().lastError, QStringLiteral("Access denied to file"));
+
+  // Explicit sweep.last_error still takes precedence over active finding detail.
+  QSqlQuery setError(database.database);
+  QVERIFY(setError.prepare(QStringLiteral(
+    "UPDATE cache_validation_sweeps SET last_error='Root changed' WHERE scope_path_key=?")));
+  setError.bindValue(0, *scopeKey);
+  QVERIFY2(setError.exec(), qPrintable(setError.lastError().text()));
+
+  const auto explicitSummary =
+    DatabaseManager::loadCacheValidationScopeSummariesFromDatabase(database.database, nullptr);
+  QVERIFY2(explicitSummary.errorMessage.isEmpty(), qPrintable(explicitSummary.errorMessage));
+  QCOMPARE(explicitSummary.scopes.size(), 1);
+  QCOMPARE(explicitSummary.scopes.constFirst().lastError, QStringLiteral("Root changed"));
+  QCOMPARE(explicitSummary.scopes.constFirst().activeFindingCount, qint64{1});
+}
+
+void DatabaseSchemaResetTests::
+  applyCacheValidationPreservesCompleteStateOnTransientOfflineAndAdvancesLastStartedOnNewPass()
+{
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  ScopedDatabase database(directory.filePath(QStringLiteral("sweep-state-transitions.sqlite")));
+  QVERIFY(database.database.open());
+  QString error;
+  QVERIFY2(dedup::initializeEmptyDatabaseSchema(database.database, &error), qPrintable(error));
+
+  const QString scope = QStringLiteral("C:/sweep-transitions");
+  const QString cursorPath = scope + QStringLiteral("/photo-1.jpg");
+  const auto scopeKey = dedup::binaryPathKeyForDatabase(QStringView(scope));
+  const auto cursorKey = dedup::binaryPathKeyForDatabase(QStringView(cursorPath));
+  QVERIFY(scopeKey.has_value() && cursorKey.has_value());
+
+  struct SweepSnapshot
+  {
+    int state = -1;
+    int availability = -1;
+    qint64 lastStartedMs = -1;
+    qint64 lastCompletedMs = -1;
+    QByteArray cursorPathKey;
+    qint64 cursorRowId = -1;
+    QString lastError;
+  };
+  const auto readSweep = [&]() {
+    SweepSnapshot snapshot;
+    QSqlQuery query(database.database);
+    if (query.prepare(QStringLiteral(
+          "SELECT state,availability,last_started_ms,last_completed_ms,cursor_path_key,"
+          "cursor_rowid,last_error FROM cache_validation_sweeps WHERE scope_path_key=?")))
+    {
+      query.bindValue(0, *scopeKey);
+      if (query.exec() && query.next())
+      {
+        snapshot.state = query.value(0).toInt();
+        snapshot.availability = query.value(1).toInt();
+        snapshot.lastStartedMs = query.value(2).toLongLong();
+        snapshot.lastCompletedMs = query.value(3).toLongLong();
+        snapshot.cursorPathKey = query.value(4).toByteArray();
+        snapshot.cursorRowId = query.value(5).toLongLong();
+        snapshot.lastError = query.value(6).toString();
+      }
+    }
+    return snapshot;
+  };
+
+  // 1. Complete initial pass.
+  DatabaseManager::CacheCleanupResult initialComplete;
+  initialComplete.preserveUncertainRows = true;
+  initialComplete.moreRemaining = false;
+  initialComplete.sweepSeeds.push_back(
+    {*scopeKey, scope, 7, QByteArray(16, '\x01'), true, {}});
+  initialComplete.sweepProgress.push_back(
+    {*scopeKey, scope, *cursorKey, 1, 1, 0, 0, 0, true, false, {}});
+  QVERIFY2(
+    DatabaseManager::applyCacheValidationResultToDatabase(
+      database.database, initialComplete, &error),
+    qPrintable(error));
+  auto snap = readSweep();
+  QCOMPARE(snap.state, static_cast<int>(DatabaseManager::CacheValidationSweepState::Complete));
+  QCOMPARE(snap.availability, 1);
+  QVERIFY(snap.lastStartedMs > 0);
+  QVERIFY(snap.lastCompletedMs > 0);
+  QVERIFY(snap.cursorPathKey.isEmpty());
+
+  // Pin deterministic past timestamps to avoid wall-clock sleeps.
+  QVERIFY2(
+    executeSchemaQuery(
+      database.database,
+      QStringLiteral("UPDATE cache_validation_sweeps SET last_started_ms=1000,last_completed_ms=2000"),
+      &error),
+    qPrintable(error));
+
+  // 2. Transient offline probe under preserveUncertainRows keeps Complete state
+  //    and prior availability/timestamps intact.
+  DatabaseManager::CacheCleanupResult transientOffline;
+  transientOffline.preserveUncertainRows = true;
+  transientOffline.sweepSeeds.push_back(
+    {*scopeKey, scope, 0, {}, false, QStringLiteral("Drive temporarily offline")});
+  QVERIFY2(
+    DatabaseManager::applyCacheValidationResultToDatabase(
+      database.database, transientOffline, &error),
+    qPrintable(error));
+  snap = readSweep();
+  QCOMPARE(snap.state, static_cast<int>(DatabaseManager::CacheValidationSweepState::Complete));
+  QCOMPARE(snap.availability, 1);
+  QCOMPARE(snap.lastStartedMs, qint64{1000});
+  QCOMPARE(snap.lastCompletedMs, qint64{2000});
+  QCOMPARE(snap.lastError, QStringLiteral("Drive temporarily offline"));
+
+  // 3. Starting a new pass after Complete updates last_started_ms and sets Running.
+  DatabaseManager::CacheCleanupResult pass2Start;
+  pass2Start.preserveUncertainRows = true;
+  pass2Start.moreRemaining = true;
+  pass2Start.sweepSeeds.push_back(
+    {*scopeKey, scope, 7, QByteArray(16, '\x01'), true, {}});
+  pass2Start.sweepProgress.push_back(
+    {*scopeKey, scope, *cursorKey, 1, 1, 0, 0, 0, false, true, {}});
+  QVERIFY2(
+    DatabaseManager::applyCacheValidationResultToDatabase(database.database, pass2Start, &error),
+    qPrintable(error));
+  snap = readSweep();
+  QCOMPARE(snap.state, static_cast<int>(DatabaseManager::CacheValidationSweepState::Running));
+  QVERIFY(snap.lastStartedMs > 1000);
+  QCOMPARE(snap.lastCompletedMs, qint64{2000});
+  QCOMPARE(snap.cursorPathKey, *cursorKey);
+  QCOMPARE(snap.cursorRowId, qint64{1});
+
+  // 4. Mid-pass slice while Running preserves last_started_ms.
+  QVERIFY2(
+    executeSchemaQuery(
+      database.database, QStringLiteral("UPDATE cache_validation_sweeps SET last_started_ms=5000"),
+      &error),
+    qPrintable(error));
+  QVERIFY2(
+    DatabaseManager::applyCacheValidationResultToDatabase(database.database, pass2Start, &error),
+    qPrintable(error));
+  snap = readSweep();
+  QCOMPARE(snap.state, static_cast<int>(DatabaseManager::CacheValidationSweepState::Running));
+  QCOMPARE(snap.lastStartedMs, qint64{5000});
+
+  // 5. Completing pass 2 clears cursor and advances last_completed_ms while
+  //    preserving last_started_ms.
+  QVERIFY2(
+    DatabaseManager::applyCacheValidationResultToDatabase(
+      database.database, initialComplete, &error),
+    qPrintable(error));
+  snap = readSweep();
+  QCOMPARE(snap.state, static_cast<int>(DatabaseManager::CacheValidationSweepState::Complete));
+  QCOMPARE(snap.lastStartedMs, qint64{5000});
+  QVERIFY(snap.lastCompletedMs > 2000);
+  QVERIFY(snap.cursorPathKey.isEmpty());
+  QCOMPARE(snap.cursorRowId, qint64{0});
+
+  // 6. Non-preserve offline (manual verification) still transitions to Idle + unavailable.
+  DatabaseManager::CacheCleanupResult manualOffline;
+  manualOffline.preserveUncertainRows = false;
+  manualOffline.sweepSeeds.push_back(
+    {*scopeKey, scope, 0, {}, false, QStringLiteral("Scope unavailable")});
+  QVERIFY2(
+    DatabaseManager::applyCacheValidationResultToDatabase(
+      database.database, manualOffline, &error),
+    qPrintable(error));
+  snap = readSweep();
+  QCOMPARE(snap.state, static_cast<int>(DatabaseManager::CacheValidationSweepState::Idle));
+  QCOMPARE(snap.availability, 2);
 }
 
 QTEST_GUILESS_MAIN(DatabaseSchemaResetTests)

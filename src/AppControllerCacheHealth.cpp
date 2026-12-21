@@ -19,6 +19,7 @@
 #include <QtCore/QMetaObject>
 #include <QtCore/QPointer>
 #include <QtCore/QSettings>
+#include <QtCore/QStandardPaths>
 #include <QtCore/QThread>
 #include <QtCore/QTimeZone>
 #include <QtCore/QUuid>
@@ -30,6 +31,13 @@
 #include <limits>
 #include <utility>
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 using app_controller_internal::kBackgroundMaintenanceIdleDelayMs;
 using app_controller_internal::kBackgroundMaintenanceCompletedPassDelayMs;
 using app_controller_internal::acquireDatabaseQueryReadLease;
@@ -37,10 +45,6 @@ using app_controller_internal::acquireDatabaseQueryReadLease;
 namespace {
 
 constexpr int kManualVerificationReaderRetryMs = 250;
-
-constexpr int kBackgroundCleanupMaxCheckedPathsPerSlice = 4096;
-
-constexpr qint64 kBackgroundCleanupMaxSliceMs = 1500;
 
 bool isRoutineBackgroundCleanupPresentation(const QString& message)
 {
@@ -2451,11 +2455,11 @@ bool AppController::startBackgroundStaleCleanup()
   cleanupRequest.storageMaintenanceOnly = storageOnly;
   cleanupRequest.attachedStorageMaintenanceAllowed = maintenanceNow >= m_idleStorageRetryAfterMs;
   cleanupRequest.storageContinuation = m_idleStorageContinuation;
-  // A manual slice is bounded to two seconds of database/filesystem work,
-  // but helper startup and the cooperative cancellation grace period are
-  // outside that budget.  Do not kill every manual page at the one-second
-  // automatic-cleanup deadline.
-  cleanupRequest.queryHelperWallTimeoutMs = manualSlice ? 3500 : 1000;
+  // Helper startup and cooperative cancellation grace sit outside the slice
+  // budget, so always give the helper wall timeout at least 1 s of headroom
+  // beyond its cooperative slice budget.
+  cleanupRequest.queryHelperWallTimeoutMs =
+    manualSlice ? 3500 : kBackgroundCleanupQueryHelperWallTimeoutMs;
   cleanupRequest.context = dedup::OperationContext{
     dedup::diagnostics::createOperationId(QStringLiteral("maintenance-cleanup")),
     m_dataEpoch,
@@ -2540,6 +2544,7 @@ void AppController::requestBackgroundCleanupProgress(
   bool manualVerificationScopeChanged = false;
   if (m_cacheHealthVerificationInProgress)
   {
+    const QString previousScope = m_cacheHealthCurrentScope;
     if (!update.scope.isEmpty())
     {
       m_cacheHealthCurrentScope = update.scope;
@@ -2560,6 +2565,8 @@ void AppController::requestBackgroundCleanupProgress(
         manualVerificationScopeChanged = true;
       }
     }
+    const CacheHealthPhase previousPhase = m_cacheHealthPhase;
+    const QString previousWaitReason = m_cacheHealthWaitReason;
     switch (update.phase)
     {
       case dedup::MaintenanceService::ProgressPhase::OpeningDatabase:
@@ -2582,27 +2589,22 @@ void AppController::requestBackgroundCleanupProgress(
         break;
     }
     m_cacheHealthProgressClock.restart();
-    emit cacheHealthChanged();
+    if (m_cacheHealthCurrentScope != previousScope
+        && m_cacheHealthPhase == previousPhase
+        && m_cacheHealthWaitReason == previousWaitReason)
+    {
+      emit cacheHealthChanged();
+    }
   }
   if (manualVerificationScopeChanged)
   {
     emit cacheVerificationChanged();
   }
 
-  const bool wasQueued = m_backgroundCleanupProgressUpdateQueued.exchange(true);
-  if (!wasQueued)
+  m_backgroundCleanupProgressUpdateQueued.store(true, std::memory_order_release);
+  if (!m_backgroundCleanupProgressTimer.isActive())
   {
-    QPointer<AppController> controller(this);
-    auto callbackGate = m_asyncCallbackGate;
-    QMetaObject::invokeMethod(
-      this,
-      [controller, callbackGate, generation]() {
-        if (controller && !callbackGate->closed.load(std::memory_order_acquire))
-        {
-          controller->flushBackgroundCleanupProgress(generation);
-        }
-      },
-      Qt::QueuedConnection);
+    m_backgroundCleanupProgressTimer.start();
   }
 }
 
@@ -2612,7 +2614,7 @@ void AppController::flushBackgroundCleanupProgress(const quint64 generation)
   {
     return;
   }
-  m_backgroundCleanupProgressUpdateQueued.store(false);
+  m_backgroundCleanupProgressUpdateQueued.store(false, std::memory_order_release);
 
   if (m_asyncCallbackGate->closed.load(std::memory_order_acquire))
   {
@@ -2688,21 +2690,11 @@ void AppController::flushBackgroundCleanupProgress(const quint64 generation)
   const int queuedRemoved = m_backgroundCleanupLastRemovedPaths.load(std::memory_order_acquire);
   if (queuedChecked > 0 || queuedRemoved > 0)
   {
-    if (m_backgroundCleanupProgressUpdateQueued.exchange(true, std::memory_order_acq_rel))
+    m_backgroundCleanupProgressUpdateQueued.store(true, std::memory_order_release);
+    if (!m_backgroundCleanupProgressTimer.isActive())
     {
-      return;
+      m_backgroundCleanupProgressTimer.start();
     }
-    QPointer<AppController> controller(this);
-    auto callbackGate = m_asyncCallbackGate;
-    QMetaObject::invokeMethod(
-      this,
-      [controller, callbackGate, generation]() {
-        if (controller && !callbackGate->closed.load(std::memory_order_acquire))
-        {
-          controller->flushBackgroundCleanupProgress(generation);
-        }
-      },
-      Qt::QueuedConnection);
   }
 }
 
@@ -2743,6 +2735,8 @@ void AppController::onBackgroundStaleCleanupFinished()
   setBackgroundCleanupInProgress(false);
   m_backgroundCleanupActiveStorageOnly = false;
   stopCacheHealthProgressWatchdog();
+  m_backgroundCleanupProgressTimer.stop();
+  m_backgroundCleanupProgressUpdateQueued.store(false, std::memory_order_release);
   // Classify the operation that actually completed, not the controller's
   // current desired state. A user may request ManualFull while an older
   // AutomaticSlice is still settling; treating that automatic result as a
@@ -2787,13 +2781,20 @@ void AppController::onBackgroundStaleCleanupFinished()
         dispatchStorageOptimizationSlice();
     });
   }
+  const bool hasUnauthorizedScope = std::any_of(
+    cleanupResult.sweepSeeds.cbegin(),
+    cleanupResult.sweepSeeds.cend(),
+    [](const auto& seed) { return !seed.authorized; });
+  const bool hasError =
+    !cleanupResult.errorMessage.isEmpty()
+    || (!cleanupResult.cancelled && cleanupResult.error.has_value());
   if (!cleanupResult.storageMaintenanceOnly)
   {
     if (cleanupResult.cancelled)
     {
       updateCacheHealthPhase(CacheHealthPhase::Interrupted);
     }
-    else if (!cleanupResult.errorMessage.isEmpty() || cleanupResult.error.has_value())
+    else if (hasError)
     {
       updateCacheHealthPhase(
         CacheHealthPhase::Error,
@@ -2810,7 +2811,12 @@ void AppController::onBackgroundStaleCleanupFinished()
       // Only a completed pass advances the displayed verification timestamp.
       m_cacheHealthLastRun = QDateTime::currentDateTime().toString(Qt::ISODateWithMs);
     }
-    if (!storageHandoff)
+    const bool needsSummaryRefresh =
+      !m_cacheHealthSummaryLoaded || !cleanupResult.moreRemaining
+      || cleanupResult.removedPaths > 0 || cleanupResult.changedPaths > 0
+      || !cleanupResult.deferredPathKeys.isEmpty() || hasError
+      || hasUnauthorizedScope;
+    if (!storageHandoff && needsSummaryRefresh)
       requestCacheHealthSummary();
     refreshCacheHealthPresentation();
   }
@@ -2981,10 +2987,10 @@ void AppController::onBackgroundStaleCleanupFinished()
     return;
   }
 
-  auto launchPendingScan = [&]() {
+  auto launchPendingScan = [&]() -> bool {
     if (!m_scanStartPendingAfterCleanup || m_scanning || m_trashOperationInProgress)
     {
-      return;
+      return false;
     }
 
     m_scanStartPendingAfterCleanup = false;
@@ -3000,12 +3006,19 @@ void AppController::onBackgroundStaleCleanupFinished()
         }
       },
       Qt::QueuedConnection);
+    return true;
   };
 
   if (cleanupResult.dataEpoch != m_dataEpoch)
   {
     clearRoutineBackgroundCleanupPresentation();
-    launchPendingScan();
+    const bool launchedScan = launchPendingScan();
+    if (
+      !launchedScan && !m_shuttingDown && !m_scanning
+      && !m_scanStartPendingAfterCleanup && !m_trashOperationInProgress)
+    {
+      scheduleBackgroundMaintenance();
+    }
     return;
   }
 
@@ -3040,10 +3053,12 @@ void AppController::onBackgroundStaleCleanupFinished()
   }
   if (!cleanupResult.cancelled)
   {
-    m_nextAutomaticVerificationMs = maintenanceNow + (cleanupResult.moreRemaining
-      ? kBackgroundMaintenanceIdleDelayMs : kBackgroundMaintenanceCompletedPassDelayMs);
+    m_nextAutomaticVerificationMs = maintenanceNow
+      + (!hasError && cleanupResult.moreRemaining
+           ? kBackgroundMaintenanceIdleDelayMs
+           : kBackgroundMaintenanceCompletedPassDelayMs);
     // A cancelled or failed slice yielded or stopped; the next completed slice reloads instead.
-    if (cleanupResult.errorMessage.isEmpty() && !cleanupResult.error.has_value())
+    if (!hasError)
       reloadGroupsForPendingSummaryPatches();
   }
 
@@ -3078,35 +3093,79 @@ void AppController::onBackgroundStaleCleanupFinished()
     emit databaseStorageChanged();
   }
 
-  if (!cleanupResult.errorMessage.isEmpty())
-  {
+  const auto formatStoppedStatus = [&](const QString& nonScanPrefix,
+                                       const QString& reason) -> QString {
     if (m_scanning)
     {
-      if (cleanupResult.removedPaths > 0)
-      {
-        setBackgroundCleanupInfo(
-          QStringLiteral("Cache cleanup paused during active scan (removed %1 stale entries).")
-            .arg(cleanupResult.removedPaths));
-      }
-      else
-      {
-        setBackgroundCleanupInfo(QStringLiteral("Cache cleanup paused during active scan."));
-      }
+      return cleanupResult.removedPaths > 0
+               ? QStringLiteral(
+                   "Cache cleanup paused during active scan (removed %1 stale entries).")
+                   .arg(cleanupResult.removedPaths)
+               : QStringLiteral("Cache cleanup paused during active scan.");
     }
-    else
+    if (!reason.isEmpty())
     {
-      if (cleanupResult.removedPaths > 0)
-      {
-        setBackgroundCleanupInfo(
-          QStringLiteral("Cache cleanup paused (database busy, removed %1 stale entries).")
-            .arg(cleanupResult.removedPaths));
-      }
-      else
-      {
-        setBackgroundCleanupInfo(QStringLiteral("Cache cleanup paused (database busy)."));
-      }
+      return cleanupResult.removedPaths > 0
+               ? QStringLiteral("%1 (%2, removed %3 stale entries).")
+                   .arg(nonScanPrefix, reason)
+                   .arg(cleanupResult.removedPaths)
+               : QStringLiteral("%1 (%2).").arg(nonScanPrefix, reason);
     }
-    launchPendingScan();
+    return cleanupResult.removedPaths > 0
+             ? QStringLiteral("%1 (removed %2 stale entries).")
+                 .arg(nonScanPrefix)
+                 .arg(cleanupResult.removedPaths)
+             : QStringLiteral("%1.").arg(nonScanPrefix);
+  };
+
+  const auto applyCommittedGroupChangesIfNeeded = [&]() {
+    if (m_scanning || m_trashOperationInProgress)
+    {
+      return;
+    }
+    if (
+      cleanupResult.removedPaths > 0 || cleanupResult.changedPaths > 0
+      || !cleanupResult.deferredPathKeys.isEmpty()
+      || !cleanupResult.affectedDuplicateGroups.isEmpty()
+      || !cleanupResult.affectedDuplicateGroupKeys.isEmpty()
+      || (cleanupResult.preserveUncertainRows && hasUnauthorizedScope))
+    {
+      applyCacheValidationGroupChanges(cleanupResult, false);
+    }
+  };
+
+  const bool hasCommittedPrefix =
+    cleanupResult.removedPaths > 0 || cleanupResult.streamedRowsCommitted
+    || !cleanupResult.affectedDuplicateGroups.isEmpty();
+
+  const auto scheduleNextAutomaticSlice = [&](const int delayMs) {
+    if (
+      !m_shuttingDown && !m_scanning && !m_trashOperationInProgress
+      && !m_scanStartPendingAfterCleanup)
+    {
+      scheduleBackgroundMaintenance(delayMs);
+    }
+  };
+
+  if (hasError)
+  {
+    const QString errorDetail =
+      !cleanupResult.errorMessage.isEmpty()
+        ? cleanupResult.errorMessage
+        : (cleanupResult.error.has_value() && !cleanupResult.error->message.isEmpty()
+             ? cleanupResult.error->message
+             : QStringLiteral("Cache verification failed."));
+    setBackgroundCleanupInfo(
+      formatStoppedStatus(QStringLiteral("Cache cleanup paused"), errorDetail));
+    if (hasCommittedPrefix)
+    {
+      applyCommittedGroupChangesIfNeeded();
+    }
+    const bool launchedScan = launchPendingScan();
+    if (!launchedScan)
+    {
+      scheduleNextAutomaticSlice(kBackgroundMaintenanceCompletedPassDelayMs);
+    }
     return;
   }
 
@@ -3123,30 +3182,11 @@ void AppController::onBackgroundStaleCleanupFinished()
 
   if (cleanupResult.cancelled)
   {
-    if (m_scanning)
+    setBackgroundCleanupInfo(
+      formatStoppedStatus(QStringLiteral("Cache cleanup stopped"), {}));
+    if (hasCommittedPrefix)
     {
-      if (cleanupResult.removedPaths > 0)
-      {
-        setBackgroundCleanupInfo(
-          QStringLiteral("Cache cleanup paused during active scan (removed %1 stale entries).")
-            .arg(cleanupResult.removedPaths));
-      }
-      else
-      {
-        setBackgroundCleanupInfo(QStringLiteral("Cache cleanup paused during active scan."));
-      }
-    }
-    else
-    {
-      if (cleanupResult.removedPaths > 0)
-      {
-        setBackgroundCleanupInfo(QStringLiteral("Cache cleanup stopped (removed %1 stale entries).")
-                                   .arg(cleanupResult.removedPaths));
-      }
-      else
-      {
-        setBackgroundCleanupInfo(QStringLiteral("Cache cleanup stopped."));
-      }
+      applyCommittedGroupChangesIfNeeded();
     }
     launchPendingScan();
     return;
@@ -3184,42 +3224,21 @@ void AppController::onBackgroundStaleCleanupFinished()
     m_backgroundCleanupPassActive = false;
   }
 
-  if (cleanupResult.removedPaths <= 0)
-  {
-    launchPendingScan();
-    if (
-      (cleanupResult.moreRemaining || !m_scopes.isEmpty() || m_idleStoragePending) && !m_scanning
-      && !m_trashOperationInProgress && !m_scanStartPendingAfterCleanup)
-    {
-      // A completed sweep is one pass, not the end of verification.  Start a
-      // fresh low-priority pass.  Continuations stay on the short cadence,
-      // while an exhausted pass gets a longer cooldown so an empty cache does
-      // not churn the UI every few seconds.
-      scheduleBackgroundMaintenance(
-        m_idleStoragePending && m_idleStorageRetryAfterMs <= maintenanceNow ? storageContinuationDelayMs
-        : cleanupResult.moreRemaining ? kBackgroundMaintenanceIdleDelayMs
-                                    : kBackgroundMaintenanceCompletedPassDelayMs);
-    }
-    return;
-  }
+  applyCommittedGroupChangesIfNeeded();
 
-  if (m_scanning || m_trashOperationInProgress)
+  const bool launchedScan = launchPendingScan();
+  if (!launchedScan && (cleanupResult.moreRemaining || !m_scopes.isEmpty() || m_idleStoragePending))
   {
-    launchPendingScan();
-    return;
-  }
-
-  applyCacheValidationGroupChanges(cleanupResult, false);
-
-  launchPendingScan();
-  if (
-    (cleanupResult.moreRemaining || !m_scopes.isEmpty() || m_idleStoragePending) && !m_scanning
-    && !m_trashOperationInProgress && !m_scanStartPendingAfterCleanup)
-  {
-    scheduleBackgroundMaintenance(
-      m_idleStoragePending && m_idleStorageRetryAfterMs <= maintenanceNow ? storageContinuationDelayMs
-      : cleanupResult.moreRemaining ? kBackgroundMaintenanceIdleDelayMs
-                                  : kBackgroundMaintenanceCompletedPassDelayMs);
+    // A completed sweep is one pass, not the end of verification.  Start a
+    // fresh low-priority pass.  Continuations stay on the short cadence,
+    // while an exhausted pass gets a longer cooldown so an empty cache does
+    // not churn the UI every few seconds.
+    const int nextDelayMs =
+      m_idleStoragePending && m_idleStorageRetryAfterMs <= maintenanceNow
+        ? storageContinuationDelayMs
+        : (cleanupResult.moreRemaining ? kBackgroundMaintenanceIdleDelayMs
+                                       : kBackgroundMaintenanceCompletedPassDelayMs);
+    scheduleNextAutomaticSlice(nextDelayMs);
   }
 }
 
@@ -3267,6 +3286,7 @@ void AppController::applyCacheValidationGroupChanges(
   // stale full-group path cache cannot keep an obsolete destructive action
   // enabled after the selected group is refreshed.
   removeInvalidatedMarks(cleanupResult.stalePathKeys);
+  removeInvalidatedMarks(cleanupResult.excludedPathKeys);
   removeInvalidatedMarks(cleanupResult.changedPathKeys);
   removeInvalidatedMarks(cleanupResult.deferredPathKeys);
   for (const auto& impact : cleanupResult.affectedDuplicateGroups)
@@ -3919,6 +3939,20 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
   scheduleBackgroundMaintenance();
 }
 
+bool AppController::backgroundMaintenanceForegroundBusy() const
+{
+  return m_scanning || m_scanWatcher.isRunning() || m_scanFinishing
+         || m_scanResultsReloadPending || m_partialPersistenceInProgress
+         || m_duplicateGroupsLoadWatcher.isRunning() || m_pendingDuplicateGroupsLoad.valid
+         || m_scanStartPendingAfterCleanup || m_trashOperationInProgress
+         || m_selectedGroupDetailsLoading || m_selectedFilesLoadCompletionPending
+         || m_selectedGroupLocationsLoading || m_selectedLocationIndexCompletionPending
+         || m_selectedLocationPageCompletionPending || m_bulkMarkWatcher.isRunning()
+         || m_duplicateReconciliationCompletionPending || groupVerificationInProgress()
+         || bulkMarkInProgress() || m_excludedWorkRepairWatcher.isRunning()
+         || m_excludedScopePruneWatcher.isRunning() || m_directoryIssueRetryInProgress;
+}
+
 AppController::BackgroundMaintenanceDispatch AppController::dispatchBackgroundMaintenance()
 {
   if (
@@ -3969,16 +4003,7 @@ AppController::BackgroundMaintenanceDispatch AppController::dispatchBackgroundMa
     return BackgroundMaintenanceDispatch::Queued;
   }
 
-  if (
-    m_scanning || m_scanWatcher.isRunning() || m_scanFinishing
-    || m_scanResultsReloadPending || m_partialPersistenceInProgress
-    || m_duplicateGroupsLoadWatcher.isRunning() || m_pendingDuplicateGroupsLoad.valid
-    || m_scanStartPendingAfterCleanup || m_trashOperationInProgress
-    || m_selectedGroupDetailsLoading || m_selectedFilesLoadCompletionPending
-    || m_selectedGroupLocationsLoading || m_selectedLocationIndexCompletionPending
-    || m_selectedLocationPageCompletionPending || m_bulkMarkWatcher.isRunning()
-    || m_duplicateReconciliationCompletionPending || groupVerificationInProgress()
-    || bulkMarkInProgress())
+  if (backgroundMaintenanceForegroundBusy())
   {
     m_pendingBackgroundMaintenance = true;
     setBackgroundCleanupInfo(
@@ -3986,6 +4011,28 @@ AppController::BackgroundMaintenanceDispatch AppController::dispatchBackgroundMa
     updateCacheHealthPhase(CacheHealthPhase::Queued);
     return BackgroundMaintenanceDispatch::Queued;
   }
+
+#ifdef Q_OS_WIN
+  if (!m_manualCacheVerification && !QStandardPaths::isTestModeEnabled()
+      && !m_backgroundCleanupWatcher.isRunning() && !m_backgroundCleanupInProgress)
+  {
+    LASTINPUTINFO inputInfo{};
+    inputInfo.cbSize = sizeof(LASTINPUTINFO);
+    if (GetLastInputInfo(&inputInfo) != 0)
+    {
+      const DWORD idleMs = static_cast<DWORD>(GetTickCount() - inputInfo.dwTime);
+      if (idleMs < static_cast<DWORD>(kBackgroundMaintenanceIdleDelayMs))
+      {
+        const int remainingMs = qBound(
+          100,
+          kBackgroundMaintenanceIdleDelayMs - static_cast<int>(idleMs),
+          kBackgroundMaintenanceIdleDelayMs);
+        m_backgroundMaintenanceIdleTimer.start(remainingMs);
+        return BackgroundMaintenanceDispatch::Queued;
+      }
+    }
+  }
+#endif
 
   if (m_backgroundCleanupRequested)
   {
@@ -4047,7 +4094,8 @@ void AppController::scheduleBackgroundMaintenance(const int delayMs)
     || manualVerificationOwnsMaintenance || m_manualCacheVerificationRunWatcher.isRunning()
     || m_scanIndexResetRequired || m_scanIndexResetInProgress || m_scanCacheResetRequested
     || m_scanCacheResetDrainActive
-    || storageMaintenanceInProgress())
+    || storageMaintenanceInProgress()
+    || (m_scopes.isEmpty() && !m_idleStoragePending))
   {
     return;
   }
@@ -4058,15 +4106,7 @@ void AppController::scheduleBackgroundMaintenance(const int delayMs)
     return;
   }
 
-  if (
-    m_scanning || m_scanWatcher.isRunning() || m_scanFinishing
-    || m_scanResultsReloadPending || m_partialPersistenceInProgress
-    || m_duplicateGroupsLoadWatcher.isRunning() || m_pendingDuplicateGroupsLoad.valid
-    || m_scanStartPendingAfterCleanup || m_trashOperationInProgress
-    || m_selectedGroupDetailsLoading || m_selectedFilesLoadCompletionPending
-    || m_selectedGroupLocationsLoading || m_selectedLocationIndexCompletionPending
-    || m_selectedLocationPageCompletionPending || m_bulkMarkWatcher.isRunning()
-    || bulkMarkInProgress())
+  if (backgroundMaintenanceForegroundBusy())
   {
     m_pendingBackgroundMaintenance = true;
     return;
