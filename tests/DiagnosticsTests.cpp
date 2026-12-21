@@ -3,6 +3,7 @@
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
+#include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QTemporaryDir>
@@ -126,11 +127,129 @@ private slots:
     QVERIFY(QFileInfo(historyPath).size() <= dedup::diagnostics::MaxScanHistoryFileBytes);
     QFile history(historyPath);
     QVERIFY(history.open(QIODevice::ReadOnly));
-    // The redacted value loses its quotes, so the lines are not parsed as JSON here.
-    const QByteArray historyText = history.readAll();
-    QVERIFY(historyText.contains("\"index\":299"));
-    QVERIFY(historyText.contains("<path:redacted>"));
-    QVERIFY(!historyText.contains("private"));
+    const QList<QByteArray> lines = history.readAll().split('\n');
+    bool sawLast = false;
+    for (const QByteArray& rawLine : lines)
+    {
+      if (rawLine.isEmpty())
+      {
+        continue;
+      }
+      QJsonParseError parseError{};
+      const QJsonDocument document = QJsonDocument::fromJson(rawLine, &parseError);
+      QVERIFY2(parseError.error == QJsonParseError::NoError && document.isObject(),
+               qPrintable(parseError.errorString()));
+      const QJsonObject object = document.object();
+      QCOMPARE(object.value(QStringLiteral("sample")).toString(), QStringLiteral("<path:redacted>"));
+      QVERIFY(!rawLine.contains("private"));
+      if (object.value(QStringLiteral("index")).toInt() == 299)
+      {
+        sawLast = true;
+      }
+    }
+    QVERIFY(sawLast);
+  }
+
+  void scanHistoryRedactsNestedFieldsWhilePreservingValidJson()
+  {
+    MessageHandlerScope handlers;
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    dedup::diagnostics::Options options;
+    options.directory = directory.path();
+    QString error;
+    QVERIFY2(dedup::diagnostics::initialize(options, &error), qPrintable(error));
+
+    dedup::diagnostics::appendScanHistory(QJsonObject{
+      {QStringLiteral("win_path"), QStringLiteral("C:\\private\\user\\photo.jpg")},
+      {QStringLiteral("unc_path"), QStringLiteral("\\\\fileserver\\secret\\clip.mp4")},
+      {QStringLiteral("unix_path"), QStringLiteral("/home/secret/archive.png")},
+      {QStringLiteral("quoted_msg"),
+       QStringLiteral("Failed to read \"D:/secret/folder/image.png\" on retry")},
+      {QStringLiteral("C:/secret/key"), QStringLiteral("value")},
+      {QStringLiteral("nested"),
+       QJsonObject{{QStringLiteral("target"), QStringLiteral("E:/confidential/item.jpg")},
+                   {QStringLiteral("count"), 7}}},
+      {QStringLiteral("items"),
+       QJsonArray{QStringLiteral("F:\\hidden\\a.jpg"), QStringLiteral("ok"), 42}}});
+    dedup::diagnostics::shutdown();
+
+    QFile history(QDir(directory.path()).filePath(QStringLiteral("scan-history.jsonl")));
+    QVERIFY(history.open(QIODevice::ReadOnly));
+    const QByteArray rawLine = history.readLine().trimmed();
+    QVERIFY(!rawLine.isEmpty());
+    QVERIFY(!rawLine.contains("private"));
+    QVERIFY(!rawLine.contains("secret"));
+    QVERIFY(!rawLine.contains("confidential"));
+    QVERIFY(!rawLine.contains("hidden"));
+    QJsonParseError parseError{};
+    const QJsonDocument document = QJsonDocument::fromJson(rawLine, &parseError);
+    QVERIFY2(parseError.error == QJsonParseError::NoError && document.isObject(),
+             qPrintable(parseError.errorString()));
+    const QJsonObject object = document.object();
+    QCOMPARE(object.value(QStringLiteral("win_path")).toString(), QStringLiteral("<path:redacted>"));
+    QCOMPARE(object.value(QStringLiteral("unc_path")).toString(), QStringLiteral("<path:redacted>"));
+    QCOMPARE(object.value(QStringLiteral("unix_path")).toString(), QStringLiteral("<path:redacted>"));
+    QCOMPARE(object.value(QStringLiteral("quoted_msg")).toString(),
+             QStringLiteral("Failed to read <path:redacted> on retry"));
+    QCOMPARE(object.value(QStringLiteral("<path:redacted>")).toString(), QStringLiteral("value"));
+    const QJsonObject nested = object.value(QStringLiteral("nested")).toObject();
+    QCOMPARE(nested.value(QStringLiteral("target")).toString(), QStringLiteral("<path:redacted>"));
+    QCOMPARE(nested.value(QStringLiteral("count")).toInt(), 7);
+    const QJsonArray items = object.value(QStringLiteral("items")).toArray();
+    QCOMPARE(items.size(), 3);
+    QCOMPARE(items.at(0).toString(), QStringLiteral("<path:redacted>"));
+    QCOMPARE(items.at(1).toString(), QStringLiteral("ok"));
+    QCOMPARE(items.at(2).toInt(), 42);
+    QVERIFY(!object.value(QStringLiteral("timestamp_utc")).toString().isEmpty());
+  }
+
+  void scanHistoryRotatesAcrossMultipleBoundedArchives()
+  {
+    MessageHandlerScope handlers;
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    dedup::diagnostics::Options options;
+    options.directory = directory.path();
+    QString error;
+    QVERIFY2(dedup::diagnostics::initialize(options, &error), qPrintable(error));
+
+    // Each record is ~64 KiB (~16 per 1 MiB file). Writing across ScanHistoryFileCount + 2
+    // rotations exercises archive shifting and oldest-archive eviction cleanly.
+    const QString filler(64 * 1024, QLatin1Char('y'));
+    const int totalRecords = (dedup::diagnostics::ScanHistoryFileCount + 2) * 16;
+    for (int index = 0; index < totalRecords; ++index)
+    {
+      dedup::diagnostics::appendScanHistory(QJsonObject{
+        {QStringLiteral("index"), index},
+        {QStringLiteral("filler"), filler},
+        {QStringLiteral("sample"), QStringLiteral("C:/private/rot/%1.png").arg(index)}});
+    }
+    dedup::diagnostics::shutdown();
+
+    const QString historyPath =
+      QDir(directory.path()).filePath(QStringLiteral("scan-history.jsonl"));
+    QVERIFY(QFileInfo::exists(historyPath));
+    QVERIFY(QFileInfo(historyPath).size() <= dedup::diagnostics::MaxScanHistoryFileBytes);
+    for (int archiveIndex = 1; archiveIndex < dedup::diagnostics::ScanHistoryFileCount;
+         ++archiveIndex)
+    {
+      const QString archivePath = historyPath + QStringLiteral(".%1").arg(archiveIndex);
+      QVERIFY2(QFileInfo::exists(archivePath), qPrintable(archivePath));
+      QVERIFY(QFileInfo(archivePath).size() <= dedup::diagnostics::MaxScanHistoryFileBytes);
+    }
+    QVERIFY(!QFileInfo::exists(
+      historyPath + QStringLiteral(".%1").arg(dedup::diagnostics::ScanHistoryFileCount)));
+
+    QFile newest(historyPath);
+    QVERIFY(newest.open(QIODevice::ReadOnly));
+    const QByteArray firstLine = newest.readLine().trimmed();
+    QJsonParseError parseError{};
+    const QJsonDocument parsed = QJsonDocument::fromJson(firstLine, &parseError);
+    QVERIFY2(parseError.error == QJsonParseError::NoError && parsed.isObject(),
+             qPrintable(parseError.errorString()));
+    QCOMPARE(parsed.object().value(QStringLiteral("sample")).toString(),
+             QStringLiteral("<path:redacted>"));
   }
 
   void rejectsNetworkOrUrlDestination()

@@ -63,9 +63,12 @@ private:
 [[nodiscard]] QString pathForLog(QStringView path);
 [[nodiscard]] QString sanitizeMessage(QStringView message);
 
+// 8 x 1 MiB keeps several thousand finished-scan records across bounded archives.
+inline constexpr int ScanHistoryFileCount = 8;
 inline constexpr qint64 MaxScanHistoryFileBytes = 1LL * 1024LL * 1024LL;
-// One line per finished scan in <log directory>/scan-history.jsonl. Outlives
-// diagnostics.jsonl rotation. Pass counts and names only, never a path.
+// One line per finished scan in <log directory>/scan-history.jsonl (rotated across
+// up to ScanHistoryFileCount files). Outlives diagnostics.jsonl rotation. String
+// fields are redacted per field before JSON encoding so every line stays valid JSON.
 void appendScanHistory(const QJsonObject& record);
 
 }  // namespace dedup::diagnostics

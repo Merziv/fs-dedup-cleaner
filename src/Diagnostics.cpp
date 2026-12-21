@@ -8,8 +8,10 @@
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QIODevice>
+#include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
+#include <QtCore/QJsonValue>
 #include <QtCore/QMutex>
 #include <QtCore/QMutexLocker>
 #include <QtCore/QRegularExpression>
@@ -168,6 +170,80 @@ QString sanitizeMessageInternal(QStringView message, bool redactPaths)
   sanitized.replace(uncPathPattern(), replacement);
   sanitized.replace(unixPathPattern(), replacement);
   return sanitized;
+}
+
+QJsonObject sanitizeJsonObject(const QJsonObject& object, bool redactPaths);
+QJsonArray sanitizeJsonArray(const QJsonArray& array, bool redactPaths);
+
+QJsonValue sanitizeJsonValue(const QJsonValue& value, bool redactPaths)
+{
+  if (!redactPaths)
+  {
+    return value;
+  }
+  if (value.isString())
+  {
+    return sanitizeMessageInternal(value.toString(), true);
+  }
+  if (value.isObject())
+  {
+    return sanitizeJsonObject(value.toObject(), true);
+  }
+  if (value.isArray())
+  {
+    return sanitizeJsonArray(value.toArray(), true);
+  }
+  return value;
+}
+
+QJsonObject sanitizeJsonObject(const QJsonObject& object, bool redactPaths)
+{
+  if (!redactPaths)
+  {
+    return object;
+  }
+  QJsonObject sanitized;
+  for (auto it = object.constBegin(); it != object.constEnd(); ++it)
+  {
+    sanitized.insert(
+      sanitizeMessageInternal(it.key(), true), sanitizeJsonValue(it.value(), true));
+  }
+  return sanitized;
+}
+
+QJsonArray sanitizeJsonArray(const QJsonArray& array, bool redactPaths)
+{
+  if (!redactPaths)
+  {
+    return array;
+  }
+  QJsonArray sanitized;
+  for (const QJsonValue& element : array)
+  {
+    sanitized.append(sanitizeJsonValue(element, true));
+  }
+  return sanitized;
+}
+
+bool rotateScanHistoryFile(const QString& path)
+{
+  const auto archiveFor = [&path](int index) {
+    return path + QStringLiteral(".%1").arg(index);
+  };
+  for (int index = ScanHistoryFileCount - 1; index >= 1; --index)
+  {
+    const QString destination = archiveFor(index);
+    const QString source = index == 1 ? path : archiveFor(index - 1);
+    if (QFile::exists(destination) && !QFile::remove(destination))
+    {
+      return false;
+    }
+    if (QFile::exists(source) && !QFile::rename(source, destination))
+    {
+      return false;
+    }
+  }
+  return true;
 }
 
 QString pathTokenLocked(QStringView path, const DiagnosticsState& diagnosticsState)
@@ -586,16 +662,12 @@ void appendScanHistory(const QJsonObject& record)
     return;
   }
 
-  QJsonObject stamped = record;
+  // Redact string fields (and keys, recursively) before JSON encoding so path-valued
+  // fields never corrupt the JSON syntax of the line.
+  QJsonObject stamped = sanitizeJsonObject(record, diagnosticsState.redactPaths);
   stamped.insert(
     QStringLiteral("timestamp_utc"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
-  // shortcut: redaction runs on the encoded line, so a path-valued field
-  // leaves that line non-JSON; redact per field if a caller ever needs one.
-  QByteArray line =
-    sanitizeMessageInternal(
-      QString::fromUtf8(QJsonDocument(stamped).toJson(QJsonDocument::Compact)),
-      diagnosticsState.redactPaths)
-      .toUtf8();
+  QByteArray line = QJsonDocument(stamped).toJson(QJsonDocument::Compact);
   line.append('\n');
   if (line.size() > MaxScanHistoryFileBytes)
   {
@@ -605,17 +677,10 @@ void appendScanHistory(const QJsonObject& record)
   const QString path =
     QDir(diagnosticsState.directory).filePath(QStringLiteral("scan-history.jsonl"));
   QFile file(path);
-  // shortcut: one archive of 1 MiB (several hundred scans in total), raise the
-  // cap if a profile outgrows it.
-  if (file.size() + line.size() > MaxScanHistoryFileBytes)
+  if (file.size() + line.size() > MaxScanHistoryFileBytes && !rotateScanHistoryFile(path))
   {
-    const QString archive = path + QStringLiteral(".1");
-    static_cast<void>(QFile::remove(archive));
     // Stay bounded: without the rotation this record is dropped.
-    if (!QFile::rename(path, archive))
-    {
-      return;
-    }
+    return;
   }
   if (file.open(QIODevice::WriteOnly | QIODevice::Append))
   {
