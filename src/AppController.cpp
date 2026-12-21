@@ -48,6 +48,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <time.h>
 #endif
 
 using app_controller_internal::kBackgroundMaintenanceIdleDelayMs;
@@ -461,6 +463,8 @@ constexpr int kGuiStallProbeIntervalMs = 250;
 
 constexpr qint64 kGuiStallWarningGapMs = 1'000;
 
+constexpr qint64 kGuiStallDebuggerPauseCpuThresholdMs = 100;
+
 constexpr qint64 kGuiHandlerSlowMs = 100;
 
 // Milliseconds the machine has been awake. QElapsedTimer keeps counting through sleep and
@@ -475,6 +479,45 @@ qint64 awakeUptimeMs()
   return std::chrono::duration_cast<std::chrono::milliseconds>(
            std::chrono::steady_clock::now().time_since_epoch())
     .count();
+#endif
+}
+
+// Cumulative user+kernel CPU time of the calling thread in milliseconds, or -1 if unavailable.
+qint64 currentThreadCpuMs()
+{
+#ifdef Q_OS_WIN
+  FILETIME creationTime{};
+  FILETIME exitTime{};
+  FILETIME kernelTime{};
+  FILETIME userTime{};
+  if (::GetThreadTimes(::GetCurrentThread(), &creationTime, &exitTime, &kernelTime, &userTime)
+      == FALSE)
+  {
+    return -1;
+  }
+  ULARGE_INTEGER kernel{};
+  kernel.LowPart = kernelTime.dwLowDateTime;
+  kernel.HighPart = kernelTime.dwHighDateTime;
+  ULARGE_INTEGER user{};
+  user.LowPart = userTime.dwLowDateTime;
+  user.HighPart = userTime.dwHighDateTime;
+  return static_cast<qint64>((kernel.QuadPart + user.QuadPart) / 10'000ULL);
+#else
+  struct timespec ts{};
+  if (::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
+  {
+    return -1;
+  }
+  return static_cast<qint64>(ts.tv_sec) * 1'000 + static_cast<qint64>(ts.tv_nsec) / 1'000'000;
+#endif
+}
+
+bool isDebuggerAttached()
+{
+#ifdef Q_OS_WIN
+  return ::IsDebuggerPresent() != FALSE;
+#else
+  return false;
 #endif
 }
 
@@ -1513,6 +1556,8 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
     &QFutureWatcher<SelectedLocationPageResult>::finished,
     this,
     &AppController::onSelectedLocationPageFinished);
+  m_shellOpenThreadPool.setMaxThreadCount(2);
+  m_shellOpenThreadPool.setExpiryTimeout(30 * 1000);
   connect(
     &m_duplicateGroupsLoadWatcher,
     &QFutureWatcher<DuplicateGroupsLoadResult>::finished,
@@ -1565,25 +1610,14 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
       emit scanPlateauDiagnosticsChanged();
     });
   // GUI-thread stall probe. A healthy event loop runs this tick every 250 ms; a gap above one
-  // second means the loop was blocked or starved, and one warning records how long. Qt emits
-  // a single timeout after an overrun, so one stall is one line. The first tick only arms the
-  // probe: time before the event loop starts (QML load) is startup, not a stall.
-  // shortcut: a paused process (debugger break, suspended process) still reads as a stall,
-  // compare GUI-thread CPU time with the gap if such lines ever mislead.
+  // second means the loop was blocked or starved, and one warning records how long along with
+  // GUI-thread CPU time so CPU-bound stalls are distinguishable from blocked/suspended gaps and
+  // debugger breaks are ignored. Qt emits a single timeout after an overrun, so one stall is one
+  // line. The first tick only arms the probe: time before the event loop starts (QML load) is
+  // startup, not a stall.
   m_guiStallProbeTimer.setInterval(kGuiStallProbeIntervalMs);
   connect(&m_guiStallProbeTimer, &QTimer::timeout, this, [this]() {
-    const qint64 nowMs = awakeUptimeMs();
-    const qint64 gapMs = m_guiStallProbeLastTickMs < 0 ? 0 : nowMs - m_guiStallProbeLastTickMs;
-    m_guiStallProbeLastTickMs = nowMs;
-    if (gapMs <= kGuiStallWarningGapMs)
-    {
-      return;
-    }
-    QJsonObject fields;
-    fields.insert(QStringLiteral("event"), QStringLiteral("gui_thread_stall"));
-    fields.insert(QStringLiteral("gap_ms"), gapMs);
-    qCWarning(dedup::diagnostics::startup).noquote()
-      << QString::fromUtf8(QJsonDocument(fields).toJson(QJsonDocument::Compact));
+    recordGuiStallProbeSample(awakeUptimeMs(), currentThreadCpuMs(), isDebuggerAttached());
   });
   m_guiStallProbeTimer.start();
   connect(
@@ -2484,6 +2518,7 @@ AppController::~AppController()
   {
     m_partialResultsRefreshWatcher.waitForFinished();
   }
+  m_shellOpenThreadPool.clear();
   if (m_excludedScopePruneWatcher.isRunning())
   {
     m_excludedScopePruneWatcher.waitForFinished();
@@ -3582,6 +3617,8 @@ void AppController::onDatabaseInitializationFinished()
   else
   {
     m_hasDurableScanSession = false;
+    m_durableSessionFallbackTraversal = false;
+    m_durableSessionFallbackDigest.clear();
     m_deferredScanVolumeCount = 0;
     m_deferredScanSummary.clear();
     m_retryDeferredVolumeKeys.clear();
@@ -3776,6 +3813,43 @@ bool AppController::databaseReadersIdle(const QString& allowedOperationId) const
          && !m_directoryIssueRetryWatcher.isRunning()
          && !m_selectedLocationIndexWatcher.isRunning()
          && !m_selectedLocationPageWatcher.isRunning();
+}
+
+void AppController::recordGuiStallProbeSample(
+  const qint64 nowAwakeMs, const qint64 nowCpuMs, const bool debuggerAttached)
+{
+  const qint64 gapMs = m_guiStallProbeLastTickMs < 0 ? 0 : nowAwakeMs - m_guiStallProbeLastTickMs;
+  const qint64 cpuMs = (m_guiStallProbeLastTickMs >= 0 && m_guiStallProbeLastCpuMs >= 0
+                        && nowCpuMs >= m_guiStallProbeLastCpuMs)
+                         ? nowCpuMs - m_guiStallProbeLastCpuMs
+                         : qint64{-1};
+  m_guiStallProbeLastTickMs = nowAwakeMs;
+  m_guiStallProbeLastCpuMs = nowCpuMs;
+  if (gapMs <= kGuiStallWarningGapMs)
+  {
+    return;
+  }
+  // A debugger break freezes the process with near-zero GUI-thread CPU time;
+  // do not log that paused gap as a UI stall. Real CPU-bound stalls under a
+  // debugger still report normally.
+  if (debuggerAttached && cpuMs >= 0 && cpuMs < kGuiStallDebuggerPauseCpuThresholdMs
+      && cpuMs * 4 < gapMs)
+  {
+    return;
+  }
+  QJsonObject fields;
+  fields.insert(QStringLiteral("event"), QStringLiteral("gui_thread_stall"));
+  fields.insert(QStringLiteral("gap_ms"), gapMs);
+  if (cpuMs >= 0)
+  {
+    fields.insert(QStringLiteral("cpu_ms"), cpuMs);
+    fields.insert(
+      QStringLiteral("kind"),
+      cpuMs * 2 >= gapMs ? QStringLiteral("cpu_bound")
+                         : QStringLiteral("blocked_or_suspended"));
+  }
+  qCWarning(dedup::diagnostics::startup).noquote()
+    << QString::fromUtf8(QJsonDocument(fields).toJson(QJsonDocument::Compact));
 }
 
 void AppController::copyTextToClipboard(const QString& text) const

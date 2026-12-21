@@ -2526,6 +2526,7 @@ private slots:
   void trashServiceRecyclesOnLocalFixedLegacyIdVolume();
   void trashServiceLocksSurvivorAndHashesItOncePerGroup();
   void trashServiceReportsSubStagesInOrderAndLogsEachStage();
+  void trashServiceMoveStageShortFileReadDoesNotFlashVerifyingStage();
   void trashServiceReportsStrictBytesWhileAHashIsRunning();
   void trashServicePreservesRecycleNameAndRestoreLocation();
   void trashRecoveryMissingFilesRequireNoReparseMatchingVolumeParent();
@@ -2537,6 +2538,7 @@ private slots:
   void trashRecoveryStagedMissingIdentityRemainsManualAcrossRestarts();
   void trashRecoveryScanOnlyCapabilityNeverOpensFilesystem();
   void trashRecoveryUnansweredCapabilityProbeStaysRetryable();
+  void trashRecoveryHonoursCancellationDuringCapabilityAdmissionWait();
   void trashRecoveryPendingPlannedStagingPathRollsBack();
   void preCancelledTrashRecoveryLeavesJournalStateUnchanged();
   void trashRecoveryCancellationDuringHashLeavesJournalStateUnchanged();
@@ -2545,6 +2547,7 @@ private slots:
   void cloudPlaceholderHelperReturnsFalseForNormalFile();
   void scanGroupsDuplicatesAcrossIncludedScopes();
   void scanReportsLiveProgressInsideCurrentDirectory();
+  void rollingOperationCoordinatorEtaUsesValidationEventsWhileTrackerFull();
   void scanClosedPlanEtaWarmsAndSuspendsDuringPause();
   void scanReplacementGenerationKeepsEtaWhileRecheckingCountedFiles();
   void scanRestartGenerationReportsGrowingAndExactOperationPlan();
@@ -28873,6 +28876,31 @@ void CoreLogicTests::scanReportsLiveProgressInsideCurrentDirectory()
   QCOMPARE(result.uniqueChecked.provisionalCount, qint64{0});
 }
 
+void CoreLogicTests::rollingOperationCoordinatorEtaUsesValidationEventsWhileTrackerFull()
+{
+  scan_internal::RollingOperationCoordinator coordinator;
+  coordinator.appendProgressSample(1, 1, 1'000, 10);
+  coordinator.appendProgressSample(1, 1, 6'000, 60);
+  coordinator.appendProgressSample(1, 1, 11'000, 110);
+  static_cast<void>(coordinator.appendRateSample({1'000, 10, 0, 10, 1'000}));
+  static_cast<void>(coordinator.appendRateSample({11'000, 110, 0, 110, 11'000}));
+
+  // Tracker full: progressSamples freezes at 11s, but validation events keep
+  // advancing -> ETA stays stable past 15s.
+  static_cast<void>(coordinator.appendRateSample({20'000, 200, 0, 200, 20'000}));
+  const auto active = coordinator.progressEta(30'000, 110, 1'000, true);
+  QVERIFY(active.stable);
+  QVERIFY(active.estimatedRemainingMs > 0);
+
+  // Idle heartbeats without validation progress must still blank ETA after 15s
+  // (last validation event was at 20s).
+  static_cast<void>(coordinator.appendRateSample({34'000, 200, 0, 200, 20'000}));
+  static_cast<void>(coordinator.appendRateSample({35'000, 200, 0, 200, 20'000}));
+  const auto stalled = coordinator.progressEta(35'000, 110, 1'000, true);
+  QVERIFY(!stalled.stable);
+  QCOMPARE(stalled.estimatedRemainingMs, qint64{-1});
+}
+
 void CoreLogicTests::scanClosedPlanEtaWarmsAndSuspendsDuringPause()
 {
 #ifdef Q_OS_WIN
@@ -51187,6 +51215,78 @@ void CoreLogicTests::trashServiceReportsSubStagesInOrderAndLogsEachStage()
 #endif
 }
 
+void CoreLogicTests::trashServiceMoveStageShortFileReadDoesNotFlashVerifyingStage()
+{
+#ifdef Q_OS_WIN
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+  const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
+  const QString candidate = QDir(scopePath).filePath(QStringLiteral("candidate.jpg"));
+  const QString survivor = QDir(scopePath).filePath(QStringLiteral("survivor.jpg"));
+  const QByteArray bytes(64 * 1024, 's');
+  QVERIFY(writeTestFile(candidate, bytes));
+  QVERIFY(writeTestFile(survivor, bytes));
+  const QString databasePath = QDir(root.path()).filePath(QStringLiteral("trash.sqlite"));
+  QString fixtureError;
+  QVERIFY2(
+    createTrashCacheRows(databasePath, {{candidate, bytes}, {survivor, bytes}}, &fixtureError),
+    qPrintable(fixtureError));
+
+  QMutex eventsMutex;
+  QStringList stages;
+  std::atomic_bool moveStageEntered{false};
+  std::atomic_bool sleptBeforeSurvivorRead{false};
+  TrashService::Request request;
+  request.databasePath = databasePath;
+  request.candidatePaths = {candidate};
+  request.includedScopes = {scopePath};
+  request.context.operationId = QStringLiteral("trash-move-short-read-no-flash");
+  request.context.dataEpoch = 1;
+  request.progressCallback = [&](const int, const int, const QString& stage) {
+    if (stage == QLatin1String("Moving files to recycle bin"))
+    {
+      moveStageEntered.store(true, std::memory_order_release);
+    }
+    QMutexLocker locker(&eventsMutex);
+    stages.push_back(stage);
+  };
+  // Outlast the 250 ms progress-forward interval right before opening the
+  // locked survivor in the move loop. The survivor itself is tiny (< 1 ms to
+  // read), so timing from this file's read start must not flash the MiB label.
+  request.filesystemOpenObserver = [&](const QString& path) {
+    if (
+      moveStageEntered.load(std::memory_order_acquire)
+      && path.compare(survivor, Qt::CaseInsensitive) == 0
+      && !sleptBeforeSurvivorRead.exchange(true, std::memory_order_acq_rel))
+    {
+      QThread::msleep(350);
+    }
+  };
+  request.recycleOverrideForTesting = [](const QString&, QString* errorMessage) {
+    *errorMessage = QStringLiteral("Keep candidate in short-read fixture.");
+    return false;
+  };
+
+  const TrashService::Result result = TrashService::execute(request);
+  QVERIFY(result.movedPaths.isEmpty());
+  QVERIFY(result.journalComplete);
+  QVERIFY(sleptBeforeSurvivorRead.load(std::memory_order_acquire));
+
+  const qsizetype preparingIndex = stages.indexOf(QStringLiteral("Preparing the move"));
+  const qsizetype movingIndex = stages.indexOf(QStringLiteral("Moving files to recycle bin"));
+  QVERIFY(preparingIndex >= 0);
+  QVERIFY(movingIndex > preparingIndex);
+  for (qsizetype index = preparingIndex; index < stages.size(); ++index)
+  {
+    QVERIFY2(
+      stages.at(index) != QLatin1String("Verifying file contents (MiB)"),
+      "Short move-stage file read flashed the verifying MiB label.");
+  }
+#else
+  QSKIP("Trash progress staging is Windows-only.");
+#endif
+}
+
 void CoreLogicTests::trashServiceReportsStrictBytesWhileAHashIsRunning()
 {
 #ifdef Q_OS_WIN
@@ -51830,6 +51930,121 @@ void CoreLogicTests::trashRecoveryUnansweredCapabilityProbeStaysRetryable()
   QCOMPARE(retried.rolledBackItems, qint64{1});
   QCOMPARE(retried.failedItems, qint64{0});
   QVERIFY(QFileInfo::exists(originalPath));
+#else
+  QSKIP("Trash recovery capability probing is Windows-only.");
+#endif
+}
+
+void CoreLogicTests::trashRecoveryHonoursCancellationDuringCapabilityAdmissionWait()
+{
+#ifdef Q_OS_WIN
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const QString databasePath = QDir(directory.path()).filePath(QStringLiteral("recovery.sqlite"));
+  const QString originalPath = QDir(directory.path()).filePath(QStringLiteral("candidate.jpg"));
+  const QByteArray bytes("pending bytes behind occupied probe worker");
+  QVERIFY(writeTestFile(originalPath, bytes));
+
+  auto inspected = dedup::inspectPhysicalFile(dedup::nativePath(originalPath));
+  QVERIFY(inspected.has_value());
+  const dedup::PhysicalFileIdentity identity = inspected->identity;
+  inspected->handle.reset();
+
+  QString journalError;
+  const auto fixture = createTrashRecoveryFixture(
+    databasePath,
+    originalPath,
+    identity,
+    QCryptographicHash::hash(bytes, QCryptographicHash::Sha256),
+    TrashJournal::ItemState::Pending,
+    QString(),
+    &journalError);
+  QVERIFY2(fixture.has_value(), qPrintable(journalError));
+  const TrashRecoveryFixture fixtureValue = fixture.value_or(TrashRecoveryFixture{});
+
+  auto coordinator = std::make_shared<DbWriteCoordinator>(databasePath);
+  QVERIFY2(coordinator->ready(), qPrintable(coordinator->initializationError()));
+  const auto stopCoordinator = qScopeGuard([coordinator]() {
+    static_cast<void>(coordinator->stopAndJoin());
+  });
+  Q_UNUSED(stopCoordinator);
+
+  auto probeEntered = std::make_shared<std::atomic_bool>(false);
+  auto releaseProbe = std::make_shared<std::atomic_bool>(false);
+  auto blockingProbe = std::async(std::launch::async, [probeEntered, releaseProbe]() {
+    dedup::BoundedTrashCapabilityOptions options;
+    options.planTimeout = dedup::BoundedTrashCapabilityOptions::MaximumPlanTimeout;
+    return dedup::boundedTrashCapabilityForLocator(
+      options,
+      QStringLiteral("C:\\recovery-cancel-occupied"),
+      [probeEntered, releaseProbe](const QString&) {
+        probeEntered->store(true, std::memory_order_release);
+        const auto safetyDeadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds{600};
+        while (
+          !releaseProbe->load(std::memory_order_acquire)
+          && std::chrono::steady_clock::now() < safetyDeadline)
+        {
+          QThread::msleep(1);
+        }
+        return dedup::TrashCapability::RecycleBin;
+      });
+  });
+  auto releaseAndReap = qScopeGuard([releaseProbe, &blockingProbe]() {
+    releaseProbe->store(true, std::memory_order_release);
+    if (blockingProbe.valid())
+    {
+      static_cast<void>(blockingProbe.get());
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    while (
+      !dedup::boundedTrashCapabilityForLocator(
+          QStringLiteral("C:\\recovery-cancel-cleanup"),
+          [](const QString&) { return dedup::TrashCapability::ScanOnly; })
+         .completed()
+      && std::chrono::steady_clock::now() < deadline)
+    {
+      QThread::msleep(2);
+    }
+  });
+  Q_UNUSED(releaseAndReap);
+  QTRY_VERIFY_WITH_TIMEOUT(probeEntered->load(std::memory_order_acquire), 1000);
+
+  std::atomic_bool cancellationToken{false};
+  std::jthread cancelTrigger([&cancellationToken]() {
+    QThread::msleep(50);
+    cancellationToken.store(true, std::memory_order_release);
+  });
+
+  const auto localVolume = [](const QString&) { return dedup::TrashCapability::RecycleBin; };
+  std::atomic_int filesystemOpens{0};
+  QElapsedTimer timer;
+  timer.start();
+  const TrashService::RecoveryResult recovery = TrashService::recoverIncompleteOperations(
+    databasePath,
+    &cancellationToken,
+    coordinator,
+    localVolume,
+    [&](const QString&) { filesystemOpens.fetch_add(1, std::memory_order_relaxed); });
+  const qint64 elapsedMs = timer.elapsed();
+
+  releaseProbe->store(true, std::memory_order_release);
+  const dedup::BoundedTrashCapabilityResult probeResult = blockingProbe.get();
+  QCOMPARE(probeResult.completion, dedup::BoundedTrashCapabilityCompletion::Completed);
+  QVERIFY(coordinator->stopAndJoin());
+
+  QVERIFY(recovery.cancelled);
+  QVERIFY2(
+    elapsedMs < 350,
+    qPrintable(
+      QStringLiteral("Recovery admission wait took %1 ms after cancellation.").arg(elapsedMs)));
+  QCOMPARE(filesystemOpens.load(std::memory_order_relaxed), 0);
+  const auto snapshot = readTrashJournalSnapshot(
+    databasePath, fixtureValue.itemId, fixtureValue.operationId, &journalError);
+  QVERIFY2(snapshot.has_value(), qPrintable(journalError));
+  const TrashJournalSnapshot snapshotValue = snapshot.value_or(TrashJournalSnapshot{});
+  QCOMPARE(snapshotValue.itemState, QStringLiteral("pending"));
+  QVERIFY(!snapshotValue.operationFinished);
 #else
   QSKIP("Trash recovery capability probing is Windows-only.");
 #endif

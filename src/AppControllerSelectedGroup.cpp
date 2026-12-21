@@ -3,6 +3,7 @@
 
 #include "AppVariantListModel.h"
 #include "DatabaseQueryHelperClient.h"
+#include "DatabaseQueryHelperProtocol.h"
 #include "Diagnostics.h"
 #include "DuplicateQueryService.h"
 #include "DuplicateSelection.h"
@@ -14,11 +15,17 @@
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
+#include <QtCore/QHash>
 #include <QtCore/QJsonObject>
 #include <QtCore/QMetaObject>
+#include <QtCore/QSet>
 #include <QtCore/QSettings>
+#include <QtCore/QUuid>
 #include <QtCore/QVariantMap>
 #include <QtGui/QDesktopServices>
+#include <QtSql/QSqlDatabase>
+#include <QtSql/QSqlError>
+#include <QtSql/QSqlQuery>
 #include <algorithm>
 #include <limits>
 #include <tuple>
@@ -75,6 +82,113 @@ DuplicateQueryService::LocationIndexResult buildLocationIndexWithDatabaseQueryHe
     result.error = databaseQueryHelperError(request.context, helper.errorMessage);
   }
   return result;
+}
+
+bool applyOverflowMarksToLocationIndex(
+  DuplicateQueryService::LocationIndexResult& index,
+  const QStringList& overflowMarks,
+  const dedup::OperationContext& context)
+{
+  const auto abortManifest = [&index](
+                               const bool cancelled,
+                               const QString& errorMessage,
+                               const dedup::OperationContext& ctx) {
+    DuplicateQueryService::removeLocationManifest(index.manifestPath);
+    index.manifestPath.clear();
+    index.locations.clear();
+    if (cancelled)
+    {
+      index.cancelled = true;
+    }
+    else
+    {
+      index.error = databaseQueryHelperError(ctx, errorMessage);
+    }
+    return false;
+  };
+  if (context.cancellationRequested())
+  {
+    return abortManifest(true, {}, context);
+  }
+  QSet<QByteArray> markedPathKeys;
+  markedPathKeys.reserve(overflowMarks.size());
+  for (qsizetype i = 0; i < overflowMarks.size(); ++i)
+  {
+    if ((i & 1023) == 0 && context.cancellationRequested())
+    {
+      return abortManifest(true, {}, context);
+    }
+    const auto key = dedup::binaryPathKeyForDatabase(QStringView(overflowMarks.at(i)));
+    if (key && !key->isEmpty())
+    {
+      markedPathKeys.insert(*key);
+    }
+  }
+  if (markedPathKeys.isEmpty() || index.locations.isEmpty())
+  {
+    return true;
+  }
+
+  QHash<QByteArray, qint64> markedByLocation;
+  markedByLocation.reserve(index.locations.size());
+  QString failure;
+  bool cancelled = false;
+  const QString connectionName =
+    QStringLiteral("selected_location_overflow_marks_%1")
+      .arg(QUuid::createUuid().toString(QUuid::Id128));
+  {
+    QSqlDatabase manifest = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+    manifest.setDatabaseName(index.manifestPath);
+    manifest.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
+    if (!manifest.open())
+    {
+      failure = manifest.lastError().text();
+    }
+    else
+    {
+      QSqlQuery query(manifest);
+      query.setForwardOnly(true);
+      if (!query.exec(QStringLiteral("SELECT location_key, path_key FROM location_files")))
+      {
+        failure = query.lastError().text();
+      }
+      else
+      {
+        qint64 rowsRead = 0;
+        while (query.next())
+        {
+          if ((rowsRead++ & 255) == 0 && context.cancellationRequested())
+          {
+            cancelled = true;
+            break;
+          }
+          if (markedPathKeys.contains(query.value(1).toByteArray()))
+          {
+            markedByLocation[query.value(0).toByteArray()] += 1;
+          }
+        }
+        if (!cancelled && query.lastError().isValid())
+        {
+          failure = query.lastError().text();
+        }
+      }
+      manifest.close();
+    }
+  }
+  QSqlDatabase::removeDatabase(connectionName);
+  if (cancelled)
+  {
+    return abortManifest(true, {}, context);
+  }
+  if (!failure.isEmpty())
+  {
+    return abortManifest(false, failure, context);
+  }
+  for (DuplicateQueryService::LocationSummary& summary : index.locations)
+  {
+    summary.markedCount = markedByLocation.value(summary.locationKey, 0);
+  }
+  return true;
 }
 
 QVector<QByteArray> selectedFileModelRoles()
@@ -493,16 +607,17 @@ void AppController::openFile(const QString& path) const
   }
 
   // Stat and shell calls can block for seconds on slow or offline volumes.
-  // shortcut: shares the global pool, a saturated pool delays the open; use a thread if seen.
-  static_cast<void>(QtConcurrent::run([path, shellOpenForTesting = m_shellOpenForTesting]() {
-    const QFileInfo fileInfo(path);
-    if (!fileInfo.exists() || !fileInfo.isFile())
-    {
-      return;
-    }
+  // Run on a dedicated shell-open pool so a saturated global pool cannot delay opens.
+  static_cast<void>(
+    QtConcurrent::run(&m_shellOpenThreadPool, [path, shellOpenForTesting = m_shellOpenForTesting]() {
+      const QFileInfo fileInfo(path);
+      if (!fileInfo.exists() || !fileInfo.isFile())
+      {
+        return;
+      }
 
-    shellOpenPath(fileInfo.absoluteFilePath(), shellOpenForTesting);
-  }));
+      shellOpenPath(fileInfo.absoluteFilePath(), shellOpenForTesting);
+    }));
 }
 
 void AppController::openContainingFolder(const QString& path) const
@@ -514,29 +629,30 @@ void AppController::openContainingFolder(const QString& path) const
   }
 
   // Stat and shell calls can block for seconds on slow or offline volumes.
-  static_cast<void>(QtConcurrent::run([path, shellOpenForTesting = m_shellOpenForTesting]() {
-    const QFileInfo fileInfo(path);
-    if (!fileInfo.exists())
-    {
-      return;
-    }
+  static_cast<void>(
+    QtConcurrent::run(&m_shellOpenThreadPool, [path, shellOpenForTesting = m_shellOpenForTesting]() {
+      const QFileInfo fileInfo(path);
+      if (!fileInfo.exists())
+      {
+        return;
+      }
 
-    const QString absoluteFilePath = QDir::cleanPath(fileInfo.absoluteFilePath());
-    const QString absoluteFolderPath =
-      fileInfo.isDir() ? absoluteFilePath : QDir::cleanPath(fileInfo.absolutePath());
+      const QString absoluteFilePath = QDir::cleanPath(fileInfo.absoluteFilePath());
+      const QString absoluteFolderPath =
+        fileInfo.isDir() ? absoluteFilePath : QDir::cleanPath(fileInfo.absolutePath());
 
 #ifdef Q_OS_WIN
-    if (fileInfo.isFile() && !absoluteFilePath.isEmpty() && revealFileInExplorer(absoluteFilePath))
-    {
-      return;
-    }
+      if (fileInfo.isFile() && !absoluteFilePath.isEmpty() && revealFileInExplorer(absoluteFilePath))
+      {
+        return;
+      }
 #endif
 
-    if (!absoluteFolderPath.isEmpty() && QFileInfo(absoluteFolderPath).isDir())
-    {
-      shellOpenPath(absoluteFolderPath, shellOpenForTesting);
-    }
-  }));
+      if (!absoluteFolderPath.isEmpty() && QFileInfo(absoluteFolderPath).isDir())
+      {
+        shellOpenPath(absoluteFolderPath, shellOpenForTesting);
+      }
+    }));
 }
 
 void AppController::setFileSort(int sortMode)
@@ -1207,16 +1323,32 @@ void AppController::startSelectedLocationIndex(
   // The helper only flags this group's files and they all have the group's
   // size, so a mark recorded with another size cannot match.  A size <= 0
   // means "not recorded" (path-only marking) and must stay.
-  // shortcut: marks of one size above kDatabaseQueryHelperMaxMarkedPaths still
-  // fail the request, upgrade to a marks file if a user ever hits it.
+  // When same-size marks exceed the helper wire count or byte budget, leave
+  // markedPaths empty on the wire and count exact matches against the returned
+  // manifest's covering (location_key, path_key) index on this worker thread.
+  constexpr qsizetype kInlineMarkedPathsWireBudgetBytes =
+    dedup::kDatabaseQueryHelperMaxRequestBytes / 2;
   QStringList groupMarks;
+  qsizetype estimatedMarkWireBytes = 0;
   for (auto mark = m_markedForTrash.cbegin(); mark != m_markedForTrash.cend(); ++mark)
   {
     const qint64 recordedSize = m_markedForTrashBytesByKey.value(mark.key());
     if (recordedSize <= 0 || recordedSize == group.sizeBytes)
     {
-      groupMarks.push_back(mark.value());
+      const QString& path = mark.value();
+      groupMarks.push_back(path);
+      if (estimatedMarkWireBytes <= kInlineMarkedPathsWireBudgetBytes)
+      {
+        estimatedMarkWireBytes += path.size() * 4 + 4;
+      }
     }
+  }
+  QStringList overflowMarks;
+  if (groupMarks.size() > dedup::kDatabaseQueryHelperMaxMarkedPaths
+      || estimatedMarkWireBytes > kInlineMarkedPathsWireBudgetBytes)
+  {
+    overflowMarks = std::move(groupMarks);
+    groupMarks.clear();
   }
   const DuplicateQueryService::LocationIndexRequest request{
     m_database.databasePath(),
@@ -1230,7 +1362,7 @@ void AppController::startSelectedLocationIndex(
       cancelToken}};
   const std::shared_ptr<DatabaseReadCoordinator> readCoordinator = m_databaseReadCoordinator;
   QFuture<SelectedLocationIndexResult> future = QtConcurrent::run(
-    [request, generation, dataEpoch, readCoordinator,
+    [request, overflowMarks = std::move(overflowMarks), generation, dataEpoch, readCoordinator,
      trashMarksResetGeneration = m_trashMarksResetGeneration]() mutable {
       SelectedLocationIndexResult result;
       result.groupKey = request.group.key;
@@ -1238,6 +1370,12 @@ void AppController::startSelectedLocationIndex(
       result.dataEpoch = dataEpoch;
       result.trashMarksResetGeneration = trashMarksResetGeneration;
       result.index = buildLocationIndexWithDatabaseQueryHelper(request, readCoordinator);
+      if (!overflowMarks.isEmpty() && !result.index.cancelled
+          && !result.index.error.has_value() && !result.index.manifestPath.isEmpty())
+      {
+        static_cast<void>(
+          applyOverflowMarksToLocationIndex(result.index, overflowMarks, request.context));
+      }
       return result;
     });
   m_selectedLocationIndexWatcher.setFuture(future);

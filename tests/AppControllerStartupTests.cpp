@@ -2301,9 +2301,12 @@ private slots:
   void terminalRetiredPlanDoesNotResurrectFinalSnapshot();
   void scanPlanGenerationSupersedesPriorFinalLatch();
   void replacementPlanGenerationIsReportedAsRecheckPass();
+  void recheckPassPersistsAcrossNewOperationsFromDurableFallbackAndScanProgress();
+  void locationIndexHandlesSameSizeMarksAboveHelperLimit();
   void partialResultsFlagRefreshesOffGuiThreadWhenNoGroupsLoadFollows();
   void startupExcludedWorkRepairCompletesAcrossBatchesWithProgressStatus();
   void queuedGroupsLoadRepointsAwayFromRetiredSummaryPath();
+  void guiThreadStallProbeComparesCpuTimeAndIgnoresDebuggerPause();
   void staleScanPlanPacketDoesNotOverwriteCurrentEta();
   void sameGenerationMailboxChoosesEtaWithWinningPlan();
   void scanPlanProgressIsMonotonicAndEtaSettlesTruthfully();
@@ -2417,6 +2420,7 @@ private slots:
   void markedForTrashTotalSaturatesAndTracksDirectLifecycle();
   void openFileIgnoresInvalidPathsAndOpensRegularFile();
   void openContainingFolderUsesExistingDirectoryFallback();
+  void openFileAndFolderDoNotWaitOnSaturatedGlobalThreadPool();
   void destroyingControllerDuringServiceStartupDoesNotHang();
   void shutdownHelperPropagatesAppDataResetFailure();
   void databaseInitControlStopsWriterPublishedAfterShutdown();
@@ -7665,6 +7669,77 @@ void AppControllerStartupTests::locationIndexSendsOnlyMarksThatCanBelongToTheGro
   QCOMPARE(marked, qint64{2});
 }
 
+void AppControllerStartupTests::locationIndexHandlesSameSizeMarksAboveHelperLimit()
+{
+  resetAppDataDirectoryOrFail();
+  QTemporaryDir scopeDirectory;
+  QVERIFY(scopeDirectory.isValid());
+  QDir scope(scopeDirectory.path());
+  QVERIFY(scope.mkpath(QStringLiteral("one")));
+  QVERIFY(scope.mkpath(QStringLiteral("two")));
+  const QStringList group{
+    scope.filePath(QStringLiteral("one/a.jpg")),
+    scope.filePath(QStringLiteral("two/a.jpg")),
+    scope.filePath(QStringLiteral("two/b.jpg"))};
+
+  DatabaseManager manager;
+  QString errorMessage;
+  QVERIFY2(manager.initialize(&errorMessage), qPrintable(errorMessage));
+  QVERIFY2(
+    saveProfileScopesForTest({scopeDirectory.path()}, &errorMessage), qPrintable(errorMessage));
+  const QString databasePath = manager.databasePath();
+  manager.close();
+  // Seeded group 0 has size 1024.
+  QVERIFY2(
+    seedCompletedDuplicateGroups(databasePath, {group}, &errorMessage), qPrintable(errorMessage));
+
+  AppController controller(nullptr, [](const QString&) { return dedup::TrashCapability::RecycleBin; });
+  controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+  controller.startApplicationServices();
+  QTRY_COMPARE_WITH_TIMEOUT(controller.duplicateGroups().size(), 1, 10000);
+  controller.selectGroup(
+    controller.duplicateGroups().at(0).toMap().value(QStringLiteral("key")).toString());
+  QTRY_COMPARE_WITH_TIMEOUT(controller.selectedGroupLocationCount(), qint64{2}, 10000);
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.m_selectedLocationIndexCompletionPending, 10000);
+  QTRY_VERIFY_WITH_TIMEOUT(controller.canEditTrashMarks(), 10000);
+
+  // More marks of the group's own size than the helper wire limit allows.
+  for (int index = 0; index < dedup::kDatabaseQueryHelperMaxMarkedPaths + 25; ++index)
+  {
+    QVERIFY(controller.upsertMarkedForTrash(
+      scope.filePath(QStringLiteral("other/same-size-%1.jpg").arg(index)), 1024));
+  }
+  QVERIFY(controller.upsertMarkedForTrash(group.at(1), 1024));
+  QVERIFY(controller.upsertMarkedForTrash(group.at(2), 0));
+
+  controller.requestSelectedLocationIndex();
+  QVERIFY(controller.m_selectedLocationIndexCompletionPending);
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.m_selectedGroupLocationsLoading, 15000);
+  QVERIFY2(
+    controller.m_selectedGroupLocationsError.isEmpty(),
+    qPrintable(controller.m_selectedGroupLocationsError));
+  qint64 marked = 0;
+  qint64 oneMarked = -1;
+  qint64 twoMarked = -1;
+  for (const auto& [key, bucket] : controller.m_selectedLocationBuckets)
+  {
+    Q_UNUSED(key);
+    marked += bucket->summary.markedCount;
+    const QString folderName = QFileInfo(bucket->summary.displayPath).fileName();
+    if (folderName == QStringLiteral("one"))
+    {
+      oneMarked = bucket->summary.markedCount;
+    }
+    else if (folderName == QStringLiteral("two"))
+    {
+      twoMarked = bucket->summary.markedCount;
+    }
+  }
+  QCOMPARE(marked, qint64{2});
+  QCOMPARE(oneMarked, qint64{0});
+  QCOMPARE(twoMarked, qint64{2});
+}
+
 void AppControllerStartupTests::includedScopeTogglePersistsKeepsGroupsAndPreservesCache()
 {
   resetAppDataDirectoryOrFail();
@@ -7710,8 +7785,12 @@ void AppControllerStartupTests::includedScopeTogglePersistsKeepsGroupsAndPreserv
       }
     });
     // Establish the durable scan configuration before pausing either root.
+    QSignalSpy scanningSpy(&controller, &AppController::scanningChanged);
     controller.startScan();
-    QTRY_VERIFY_WITH_TIMEOUT(controller.scanning(), 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(controller.scanning() || scanningSpy.count() > 0, 10000);
+    QVERIFY2(
+      !controller.statusMessage().startsWith(QStringLiteral("Couldn't start the scan")),
+      qPrintable(controller.statusMessage()));
     QTRY_VERIFY_WITH_TIMEOUT(!controller.scanning(), 200000);
     QTRY_VERIFY_WITH_TIMEOUT(!controller.m_scanFinishing, 10000);
     QVERIFY2(
@@ -7777,8 +7856,12 @@ void AppControllerStartupTests::includedScopeTogglePersistsKeepsGroupsAndPreserv
       QDir(firstScope.path()).filePath(QStringLiteral("paused-new.jpg"));
     QVERIFY(writeTestFile(pausedNew, QByteArray("first")));
     completedStatus.clear();
+    QSignalSpy scanningSpy(&controller, &AppController::scanningChanged);
     controller.startScan();
-    QTRY_VERIFY_WITH_TIMEOUT(controller.scanning(), 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(controller.scanning() || scanningSpy.count() > 0, 10000);
+    QVERIFY2(
+      !controller.statusMessage().startsWith(QStringLiteral("Couldn't start the scan")),
+      qPrintable(controller.statusMessage()));
     QTRY_VERIFY_WITH_TIMEOUT(!controller.scanning(), 200000);
     QTRY_VERIFY_WITH_TIMEOUT(!controller.m_scanFinishing, 10000);
     QVERIFY2(
@@ -14169,6 +14252,52 @@ void AppControllerStartupTests::guiThreadStallIsLoggedOncePerStall()
   QCOMPARE(stalls().size(), 1);
 }
 
+void AppControllerStartupTests::guiThreadStallProbeComparesCpuTimeAndIgnoresDebuggerPause()
+{
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  dedup::diagnostics::shutdown();
+  dedup::diagnostics::Options options;
+  options.directory = directory.path();
+  QString error;
+  QVERIFY2(dedup::diagnostics::initialize(options, &error), qPrintable(error));
+  const auto stopDiagnostics = qScopeGuard([]() { dedup::diagnostics::shutdown(); });
+  const QString logPath = dedup::diagnostics::activeLogFilePath();
+  const auto stalls = [&logPath]() {
+    return diagnosticEvents(logPath, QStringLiteral("gui_thread_stall"));
+  };
+
+  AppController controller;
+  controller.m_guiStallProbeTimer.stop();
+  controller.m_guiStallProbeLastTickMs = -1;
+  controller.m_guiStallProbeLastCpuMs = -1;
+
+  // First sample only arms the probe.
+  controller.recordGuiStallProbeSample(10'000, 1'000, false);
+  QCOMPARE(stalls().size(), 0);
+
+  // Debugger pause: long wall gap with near-zero GUI-thread CPU is suppressed.
+  controller.recordGuiStallProbeSample(15'000, 1'005, true);
+  QCOMPARE(stalls().size(), 0);
+
+  // CPU-bound stall even with a debugger attached still logs as cpu_bound.
+  controller.recordGuiStallProbeSample(16'500, 2'305, true);
+  QCOMPARE(stalls().size(), 1);
+  QCOMPARE(stalls().at(0).payload.value(QStringLiteral("gap_ms")).toInteger(), qint64{1'500});
+  QCOMPARE(stalls().at(0).payload.value(QStringLiteral("cpu_ms")).toInteger(), qint64{1'300});
+  QCOMPARE(
+    stalls().at(0).payload.value(QStringLiteral("kind")).toString(), QStringLiteral("cpu_bound"));
+
+  // Low-CPU wall gap without a debugger logs with cpu_ms and blocked_or_suspended classification.
+  controller.recordGuiStallProbeSample(18'000, 2'315, false);
+  QCOMPARE(stalls().size(), 2);
+  QCOMPARE(stalls().at(1).payload.value(QStringLiteral("gap_ms")).toInteger(), qint64{1'500});
+  QCOMPARE(stalls().at(1).payload.value(QStringLiteral("cpu_ms")).toInteger(), qint64{10});
+  QCOMPARE(
+    stalls().at(1).payload.value(QStringLiteral("kind")).toString(),
+    QStringLiteral("blocked_or_suspended"));
+}
+
 void AppControllerStartupTests::rollingCommitTelemetryMailboxPreservesPendingHeadAuthority()
 {
   AppController controller;
@@ -16078,6 +16207,74 @@ void AppControllerStartupTests::replacementPlanGenerationIsReportedAsRecheckPass
   stale.telemetryRevision = 3;
   controller.handleScanProgress(stale, controller.m_scanGeneration);
   QVERIFY(controller.property("scanRecheckPass").toBool());
+}
+
+void AppControllerStartupTests::
+  recheckPassPersistsAcrossNewOperationsFromDurableFallbackAndScanProgress()
+{
+  // Durable FallbackTraversal state (after cancel, relaunch, or consistency prompt) is retained
+  // across idle contract refreshes and cleared on configuration changes or ordinary states.
+  AppController durableController;
+  const QByteArray digest(32, '\x2a');
+  dedup::DiscoveryConfigurationStatus fallbackStatus;
+  fallbackStatus.compatibility = dedup::DiscoveryConfigurationCompatibility::RestartAffected;
+  fallbackStatus.session = dedup::DiscoverySession{
+    .id = 9,
+    .configurationDigest = digest,
+    .generation = 4,
+    .state = dedup::DiscoverySessionState::FallbackTraversal,
+  };
+  durableController.applyDurableConfigurationStatus(fallbackStatus);
+  QVERIFY(durableController.m_durableSessionFallbackTraversal);
+  QCOMPARE(durableController.m_durableSessionFallbackDigest, digest);
+  durableController.noteScanConfigurationChanged(false);
+  QVERIFY(!durableController.m_durableSessionFallbackTraversal);
+  QVERIFY(durableController.m_durableSessionFallbackDigest.isEmpty());
+
+  // A new operation whose first ScanProgress carries a restarted volume (state == 1) is titled
+  // as a re-check even without a second generation inside the same operation.
+  AppController volumeRestartController;
+  volumeRestartController.m_scanning = true;
+  volumeRestartController.m_scanGeneration = 186;
+  ScanProgress restartedVolumePacket;
+  restartedVolumePacket.processed = 10;
+  restartedVolumePacket.total = 100;
+  restartedVolumePacket.discoveredCandidates = 100;
+  restartedVolumePacket.plannedTotal = 100;
+  restartedVolumePacket.candidatePlanCountSessionWide = true;
+  restartedVolumePacket.candidatePlanGeneration = 7;
+  restartedVolumePacket.kind = dedup::ScanKind::ResumeBaseline;
+  restartedVolumePacket.phase = dedup::ScanPhase::BaselineDiscovery;
+  restartedVolumePacket.telemetryRevision = 1;
+  ScanVolumeProgress restartedVolume;
+  restartedVolume.volumeKey = QByteArray(8, '\x11');
+  restartedVolume.state = 1;
+  restartedVolumePacket.volumeProgress.push_back(restartedVolume);
+  volumeRestartController.handleScanProgress(
+    restartedVolumePacket, volumeRestartController.m_scanGeneration);
+  QVERIFY(volumeRestartController.property("scanRecheckPass").toBool());
+
+  // A new operation whose first ScanProgress reports FallbackTraversal is titled as a re-check.
+  AppController fallbackPacketController;
+  fallbackPacketController.m_scanning = true;
+  fallbackPacketController.m_scanGeneration = 187;
+  ScanProgress fallbackPacket = restartedVolumePacket;
+  fallbackPacket.volumeProgress.clear();
+  fallbackPacket.kind = dedup::ScanKind::FallbackTraversal;
+  fallbackPacket.phase = dedup::ScanPhase::FallbackTraversal;
+  fallbackPacketController.handleScanProgress(
+    fallbackPacket, fallbackPacketController.m_scanGeneration);
+  QVERIFY(fallbackPacketController.property("scanRecheckPass").toBool());
+
+  // An ordinary resumed baseline (volume.state == 0, ResumeBaseline) is not titled as a re-check.
+  AppController ordinaryResumeController;
+  ordinaryResumeController.m_scanning = true;
+  ordinaryResumeController.m_scanGeneration = 188;
+  ScanProgress ordinaryPacket = restartedVolumePacket;
+  ordinaryPacket.volumeProgress[0].state = 0;
+  ordinaryResumeController.handleScanProgress(
+    ordinaryPacket, ordinaryResumeController.m_scanGeneration);
+  QVERIFY(!ordinaryResumeController.property("scanRecheckPass").toBool());
 }
 
 void AppControllerStartupTests::staleScanPlanPacketDoesNotOverwriteCurrentEta()
@@ -23896,7 +24093,7 @@ void AppControllerStartupTests::openFileIgnoresInvalidPathsAndOpensRegularFile()
   controller.openFile(tempDir.path());
   controller.openFile(filePath);
   QTRY_COMPARE_WITH_TIMEOUT(recorder->snapshot().size(), 1, 5000);
-  static_cast<void>(QThreadPool::globalInstance()->waitForDone(1000)); // Let rejections settle.
+  static_cast<void>(controller.m_shellOpenThreadPool.waitForDone(1000)); // Let rejections settle.
   QCOMPARE(recorder->snapshot(), QStringList{QFileInfo(filePath).absoluteFilePath()});
 }
 
@@ -23915,8 +24112,55 @@ void AppControllerStartupTests::openContainingFolderUsesExistingDirectoryFallbac
   controller.openContainingFolder(missingPath);
   controller.openContainingFolder(tempDir.path());
   QTRY_COMPARE_WITH_TIMEOUT(recorder->snapshot().size(), 1, 5000);
-  static_cast<void>(QThreadPool::globalInstance()->waitForDone(1000)); // Let rejections settle.
+  static_cast<void>(controller.m_shellOpenThreadPool.waitForDone(1000)); // Let rejections settle.
   QCOMPARE(recorder->snapshot(), QStringList{QFileInfo(tempDir.path()).absoluteFilePath()});
+}
+
+void AppControllerStartupTests::openFileAndFolderDoNotWaitOnSaturatedGlobalThreadPool()
+{
+  QTemporaryDir tempDir;
+  QVERIFY(tempDir.isValid());
+  const QString filePath = QDir(tempDir.path()).filePath(QStringLiteral("saturated-open.txt"));
+  QVERIFY(writeTestFile(filePath, QByteArray("dedicated shell-open pool")));
+
+  const auto recorder = std::make_shared<ShellOpenRecorder>();
+  AppController controller;
+  controller.m_shellOpenForTesting = [recorder](const QString& path) { recorder->record(path); };
+
+  QThreadPool* globalPool = QThreadPool::globalInstance();
+  QVERIFY(globalPool != nullptr);
+  const int threadCount = qMax(1, globalPool->maxThreadCount());
+  const auto entered = std::make_shared<std::atomic_int>(0);
+  const auto release = std::make_shared<std::atomic_bool>(false);
+  QVector<QFuture<void>> blockers;
+  blockers.reserve(threadCount);
+  const auto releaseGlobalPool = qScopeGuard([&]() {
+    release->store(true, std::memory_order_release);
+    for (QFuture<void>& blocker : blockers)
+    {
+      blocker.waitForFinished();
+    }
+  });
+  for (int i = 0; i < threadCount; ++i)
+  {
+    blockers.push_back(QtConcurrent::run(globalPool, [entered, release]() {
+      entered->fetch_add(1, std::memory_order_acq_rel);
+      while (!release->load(std::memory_order_acquire))
+      {
+        QThread::msleep(5);
+      }
+    }));
+  }
+  QTRY_COMPARE_WITH_TIMEOUT(entered->load(std::memory_order_acquire), threadCount, 5000);
+
+  // Global pool is completely blocked; dedicated shell-open pool must still run promptly.
+  controller.openFile(filePath);
+  controller.openContainingFolder(tempDir.path());
+  QTRY_COMPARE_WITH_TIMEOUT(recorder->snapshot().size(), 2, 5000);
+  QVERIFY(controller.m_shellOpenThreadPool.waitForDone(5000));
+  const QStringList opened = recorder->snapshot();
+  QVERIFY(opened.contains(QFileInfo(filePath).absoluteFilePath()));
+  QVERIFY(opened.contains(QFileInfo(tempDir.path()).absoluteFilePath()));
 }
 
 void AppControllerStartupTests::destroyingControllerDuringServiceStartupDoesNotHang()

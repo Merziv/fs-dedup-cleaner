@@ -26,6 +26,7 @@
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QSet>
 #include <QtCore/QStringList>
+#include <QtCore/QThreadPool>
 #include <QtCore/QTimer>
 #include <QtCore/QUrl>
 #include <QtCore/QVariantList>
@@ -2142,6 +2143,7 @@ private:
   void onDuplicateGroupsLoadFinished();
   void refreshPartialResultsFlagIfPending();
   void onPartialResultsRefreshFinished();
+  void recordGuiStallProbeSample(qint64 nowAwakeMs, qint64 nowCpuMs, bool debuggerAttached);
   void settleScanResultsReloadWithoutDispatch(const QString& reason);
   void refreshGroupsAfterUserCancellation();
   void setDuplicateGroupsLoadState(DuplicateGroupsLoadPhase phase, const QString& status = {});
@@ -2257,6 +2259,9 @@ private:
   std::function<void(const QString& absolutePath)> m_shellOpenForTesting;
   // Overrides startup excluded-work repair batch size for deterministic multi-batch tests.
   int m_startupExcludedWorkRepairBatchSizeForTesting = 0;
+  // Dedicated worker pool for openFile/openContainingFolder so a saturated global pool
+  // cannot delay user-initiated opens.
+  mutable QThreadPool m_shellOpenThreadPool;
   DatabaseManager m_database;
   std::shared_ptr<DbWriteCoordinator> m_dbWriteCoordinator;
   std::shared_ptr<dedup::ResourceGovernor> m_resourceGovernor;
@@ -2353,6 +2358,8 @@ private:
   bool m_scanPlannedTotalProvisional = false;
   int m_scanCandidatePlanGeneration = 0;
   bool m_scanRecheckPass = false;
+  bool m_durableSessionFallbackTraversal = false;
+  QByteArray m_durableSessionFallbackDigest;
   // Candidate-plan invalidation is a hard boundary even when the durable
   // session reuses its generation number.  Keep the barrier until a strictly
   // newer generation is observed so late Prepared packets cannot resurrect
@@ -2450,6 +2457,7 @@ private:
   // GUI event-loop stall probe (always on). -1 until the first tick arms it.
   QTimer m_guiStallProbeTimer;
   qint64 m_guiStallProbeLastTickMs = -1;
+  qint64 m_guiStallProbeLastCpuMs = -1;
   bool m_scanStartDeferredForDatabaseReader = false;
   quint64 m_latestCommittedResultsGenerationObserved = 0;
   QHash<QString, qint64> m_volumeLastProgressAtMs;

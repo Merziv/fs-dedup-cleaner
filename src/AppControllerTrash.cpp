@@ -146,6 +146,21 @@ QString AppController::trashActionBlockReason() const
   }
   if (!m_scopeAuthorizationHealthy)
   {
+    if (m_quarantinedScopes.size() == 1)
+    {
+      return QStringLiteral(
+               "You can mark eligible files, but moving them is blocked until configured location "
+               "or exclusion %1 can be safely authorized.")
+        .arg(m_quarantinedScopes.constFirst());
+    }
+    if (m_quarantinedScopes.size() > 1)
+    {
+      return QStringLiteral(
+               "You can mark eligible files, but moving them is blocked until %1 configured "
+               "locations or exclusions (including %2) can be safely authorized.")
+        .arg(m_quarantinedScopes.size())
+        .arg(m_quarantinedScopes.constFirst());
+    }
     return QStringLiteral(
       "You can mark eligible files, but moving them is blocked until every configured location "
       "and exclusion can be safely authorized.");
@@ -821,7 +836,11 @@ void AppController::moveMarkedToTrash()
   if (!m_scopeAuthorizationHealthy)
   {
     logPreflight();
-    setStatus(QStringLiteral("Some folders need attention before files can be moved."));
+    setStatus(
+      m_quarantinedScopes.size() == 1
+        ? QStringLiteral("Some folders need attention before files can be moved (%1).")
+            .arg(m_quarantinedScopes.constFirst())
+        : QStringLiteral("Some folders need attention before files can be moved."));
     return;
   }
 
@@ -2241,12 +2260,24 @@ void AppController::onBulkMarkLoadFinished()
     }
     const auto cursor = m_duplicateReconciliationCursors.constFind(result.groupKey);
     if (failure.isEmpty() && cursor != m_duplicateReconciliationCursors.cend()
-        && (cursor->changedFilesRemoved > 0 || cursor->missingFilesRemoved > 0))
-      setStatus(QStringLiteral("Some files changed or went missing. Marked %1 of %2.")
+        && (cursor->changedFilesRemoved > 0 || cursor->missingFilesRemoved > 0
+            || cursor->excludedFilesRemoved > 0))
+    {
+      const bool hadChangedOrMissing =
+        cursor->changedFilesRemoved > 0 || cursor->missingFilesRemoved > 0;
+      const QString prefix =
+        hadChangedOrMissing && cursor->excludedFilesRemoved > 0
+          ? QStringLiteral("Some files changed, went missing, or were in a skipped folder.")
+          : (hadChangedOrMissing
+               ? QStringLiteral("Some files changed or went missing.")
+               : QStringLiteral("Some files were in a skipped folder."));
+      setStatus(QStringLiteral("%1 Marked %2 of %3.")
+        .arg(prefix)
         .arg(std::count_if(result.files.cbegin(), result.files.cend(),
           [this](const auto& file) { return isPathMarkedForTrash(file.path); }))
         .arg(countPhraseForStatus(result.files.size(), QStringLiteral("file"),
                                   QStringLiteral("files"))));
+    }
     finishReconciledMarks(result.groupKey, result.reconciliationGeneration, failure);
   }
 }

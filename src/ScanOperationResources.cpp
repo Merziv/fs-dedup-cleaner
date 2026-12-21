@@ -874,13 +874,39 @@ RollingOperationCoordinator::ProgressEtaSnapshot RollingOperationCoordinator::pr
     return snapshot;
   }
   // Heartbeats and routine pipeline wait labels must not keep an old rate
-  // alive through a stalled native call or writer. Only a strictly advancing
-  // candidate count appends a sample, so idle publications cannot refresh it.
-  // shortcut: the checked count moves only at a commit while the live tracker
-  // is full (8,192 keys with tombstones), so a slot slower than 15 s blanks
-  // the ETA until that commit; upgrade by judging staleness from validation
-  // events.
-  if (elapsedMs - progressSamples.constLast().elapsedMs >= 15'000)
+  // alive through a stalled native call or writer. Judge freshness from both
+  // strictly advancing unique-checked samples and strictly advancing
+  // validation/hashing counters so a slow slot whose 8,192-key live tracker
+  // is full keeps its ETA while real validation events are still arriving,
+  // yet still blanks after 15 s of genuine inactivity.
+  qint64 lastActivityMs = progressSamples.constLast().elapsedMs;
+  if (!rateSamples.isEmpty())
+  {
+    const RollingRateWindowPoint& latestRate = rateSamples.constLast();
+    if (latestRate.validatedCandidates > 0 || latestRate.reusedHashes > 0
+        || latestRate.contentHashedFiles > 0 || latestRate.contentHashedBytes > 0)
+    {
+      qsizetype earliestMatching = rateSamples.size() - 1;
+      while (earliestMatching > 0)
+      {
+        const RollingRateWindowPoint& previous = rateSamples.at(earliestMatching - 1);
+        if (previous.validatedCandidates != latestRate.validatedCandidates
+            || previous.reusedHashes != latestRate.reusedHashes
+            || previous.contentHashedFiles != latestRate.contentHashedFiles
+            || previous.contentHashedBytes != latestRate.contentHashedBytes)
+        {
+          break;
+        }
+        --earliestMatching;
+      }
+      const qint64 validationActivityMs = rateSamples.at(earliestMatching).elapsedMs;
+      if (validationActivityMs <= elapsedMs)
+      {
+        lastActivityMs = qMax(lastActivityMs, validationActivityMs);
+      }
+    }
+  }
+  if (elapsedMs - lastActivityMs >= 15'000)
   {
     return snapshot;
   }

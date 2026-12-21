@@ -3646,12 +3646,17 @@ TrashService::Result TrashService::execute(const Request& request)
   }
   const int plannedMoveMiB = qMax(1, wholeMiB(plannedMoveBytes + kProgressMiB - 1));
   qint64 moveBytesRead = 0;
+  QElapsedTimer currentMoveReadTimer;
+  const auto beginMoveRead = [&]() { currentMoveReadTimer.restart(); };
+  const auto endMoveRead = [&]() { currentMoveReadTimer.invalidate(); };
   const std::function<void(qint64)> reportMoveBytes = [&](const qint64 chunkBytes) {
     moveBytesRead += chunkBytes;
-    // Unlocked timer read is safe: strict workers are joined and the move loop runs on one thread.
-    // shortcut: timed from the last forward, so a short file can still flash the MiB
-    // label up to 4x/s; time from this file's first chunk if users report flicker.
-    if (sinceProgressForward.hasExpired(kProgressForwardIntervalMs))
+    // Time each move-stage re-read from its own start on this single thread so
+    // short files never flash the MiB label; reportProgress() throttles later
+    // updates of the same bar through sinceProgressForward.
+    if (
+      currentMoveReadTimer.isValid()
+      && currentMoveReadTimer.hasExpired(kProgressForwardIntervalMs))
     {
       reportProgress(wholeMiB(moveBytesRead), plannedMoveMiB, verifyingStage);
     }
@@ -3856,6 +3861,7 @@ TrashService::Result TrashService::execute(const Request& request)
         }
         continue;
       }
+      beginMoveRead();
       if (request.movementContentHashObserverForTesting)
       {
         request.movementContentHashObserverForTesting(
@@ -3863,6 +3869,7 @@ TrashService::Result TrashService::execute(const Request& request)
       }
       const QByteArray lockedPeerDigest =
         sha256ForAuthorizedHandle(*peerAuthorized, request.context, reportMoveBytes);
+      endMoveRead();
       const auto lockedPeerIdentity = peerAuthorized->queryOpenedFileIdentity();
       if (
         lockedPeerDigest.isEmpty() || lockedPeerDigest != candidate.digest
@@ -4109,12 +4116,14 @@ TrashService::Result TrashService::execute(const Request& request)
     QString recycledPath;
     dedup::PhysicalFileIdentity recycledIdentity;
     const std::function<void()> destinationHashObserver =
-      request.movementContentHashObserverForTesting
-        ? std::function<void()>([&request, &candidate]() {
-            request.movementContentHashObserverForTesting(
-              MovementContentHash::RecycleDestination, candidate.persisted.path);
-          })
-        : std::function<void()>{};
+      [&beginMoveRead, &request, &candidate]() {
+        beginMoveRead();
+        if (request.movementContentHashObserverForTesting)
+        {
+          request.movementContentHashObserverForTesting(
+            MovementContentHash::RecycleDestination, candidate.persisted.path);
+        }
+      };
 #ifdef Q_OS_WIN
     if (!request.recycleOverrideForTesting && !movementApartment) movementApartment.emplace();
 #endif
@@ -4134,6 +4143,7 @@ TrashService::Result TrashService::execute(const Request& request)
                                 &recycledPath,
                                 &recycledIdentity,
                                 &recycleError);
+    endMoveRead();
     if (recycleHandleBudgetExceeded)
     {
       handleBudgetExceeded.store(true, std::memory_order_release);
@@ -4533,42 +4543,65 @@ TrashService::RecoveryResult TrashService::recoverIncompleteOperations(
       dedup::binaryPathKeyForDatabase(QStringView(item.originalPath)).value_or(QByteArray{});
     return deletePersistedCacheRow(database, pathKey);
   };
-  // The Failed decision that keeps recovery away from this locator, or nullopt once a completed
-  // probe says Recycle Bin. WorkerOccupied only means another caller (the GUI) holds the single
-  // probe worker for a moment, so wait for it as execute() does. A probe that still has no answer
-  // says nothing about the volume: that item stays retryable, never [manual].
-  // shortcut: the 0.8 s admission wait ignores cancellation, upgrade if cancel must be prompt
-  // while the GUI probes.
-  const auto locatorBlock =
-    [&](const QString& locator) -> std::optional<TrashJournal::ReconcileDecision> {
+  using Decision = TrashJournal::Result<TrashJournal::ReconcileDecision>;
+  // Returns nullopt once a completed probe says Recycle Bin; otherwise returns
+  // either Cancelled (leaving the journal row untouched) or a Failed decision
+  // that keeps recovery away from this locator. WorkerOccupied only means
+  // another caller (the GUI) holds the single probe worker for a moment, so
+  // wait for it as execute() does while honouring cancellation promptly. A
+  // probe that still has no answer says nothing about the volume: that item
+  // stays retryable, never [manual].
+  const auto locatorBlock = [&](const QString& locator) -> std::optional<Decision> {
+    const auto cancelledDecision = [&]() -> Decision {
+      result.cancelled = true;
+      return std::unexpected(
+        TrashJournal::Error{
+          TrashJournal::ErrorCode::Cancelled, QStringLiteral("Recovery cancelled.")});
+    };
+    if (recoveryCancellationRequested(cancellationToken))
+    {
+      return cancelledDecision();
+    }
     const auto admissionDeadline =
       std::chrono::steady_clock::now()
       + (dedup::BoundedTrashCapabilityOptions::MaximumPlanTimeout * 2);
     dedup::BoundedTrashCapabilityResult capability;
     do
     {
+      if (recoveryCancellationRequested(cancellationToken))
+      {
+        return cancelledDecision();
+      }
       capability = dedup::boundedTrashCapabilityForLocator(locator, capabilityResolver);
+      if (recoveryCancellationRequested(cancellationToken))
+      {
+        return cancelledDecision();
+      }
       if (capability.completion != dedup::BoundedTrashCapabilityCompletion::WorkerOccupied)
       {
         break;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds{5});
     } while (std::chrono::steady_clock::now() < admissionDeadline);
+    if (recoveryCancellationRequested(cancellationToken))
+    {
+      return cancelledDecision();
+    }
     if (!capability.completed())
     {
-      return TrashJournal::ReconcileDecision{
+      return Decision(TrashJournal::ReconcileDecision{
         TrashJournal::ItemState::Failed,
         std::nullopt,
-        QStringLiteral("Recovery locator could not be classified; recovery will retry.")};
+        QStringLiteral("Recovery locator could not be classified; recovery will retry.")});
     }
     if (capability.capability != dedup::TrashCapability::RecycleBin)
     {
-      return TrashJournal::ReconcileDecision{
+      return Decision(TrashJournal::ReconcileDecision{
         TrashJournal::ItemState::Failed,
         std::nullopt,
         manualRecoveryError(QStringLiteral(
           "Recovery locator is no longer on a local "
-          "fixed-volume scope."))};
+          "fixed-volume scope."))});
     }
     return std::nullopt;
   };
@@ -4576,7 +4609,6 @@ TrashService::RecoveryResult TrashService::recoverIncompleteOperations(
 
   // Step 2 runs on the calling thread: probes, opens, hashing and the staged rollback rename
   // never hold the writer FIFO. Every filesystem step still precedes its journal write.
-  using Decision = TrashJournal::Result<TrashJournal::ReconcileDecision>;
   const TrashJournal::ReconcileCallback decide =
     [&](const TrashJournal::ItemRecord& item) -> Decision {
     if (cancellationToken != nullptr && cancellationToken->load(std::memory_order_acquire))

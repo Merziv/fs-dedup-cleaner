@@ -64,6 +64,30 @@ static_assert(
 
 constexpr int kDeferredScanReaderRetryMs = 50;
 
+bool scanProgressReportsRestartedPlan(const ScanProgress& progress) noexcept
+{
+  if (progress.kind == dedup::ScanKind::FallbackTraversal
+      || progress.phase == dedup::ScanPhase::FallbackTraversal)
+  {
+    return true;
+  }
+  for (const ScanVolumeProgress& volume : progress.volumeProgress)
+  {
+    if (volume.state == 1)
+    {
+      return true;
+    }
+  }
+  for (const ScanScopeProgress& scope : progress.scopeProgress)
+  {
+    if (scope.enabled && scope.volumeState == 1)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
 constexpr qsizetype kMaxFinalSchedulerTelemetryDevices = 64;
 
 bool uniqueCheckedSnapshotIsKnown(const ScanUniqueCheckedSnapshot& snapshot) noexcept
@@ -1742,7 +1766,10 @@ void AppController::requestScanStart(const bool requestedRestart)
   m_scanPlannedTotalFinal = false;
   m_scanPlannedTotalProvisional = false;
   m_scanCandidatePlanGeneration = 0;
-  m_scanRecheckPass = false;
+  m_scanRecheckPass =
+    !restartFromBeginning && m_durableSessionFallbackTraversal
+    && !m_durableSessionFallbackDigest.isEmpty()
+    && m_durableSessionFallbackDigest == m_scanStartExpectedConfigurationDigest;
   m_scanCandidatePlanInvalidated = false;
   m_scanInvalidatedPlanGeneration = 0;
   m_scanRemainingKnown = 0;
@@ -3293,6 +3320,8 @@ void AppController::applyScanProgressBreakdown(
 
 void AppController::noteScanConfigurationChanged(const bool includedScopesOnly)
 {
+  m_durableSessionFallbackTraversal = false;
+  m_durableSessionFallbackDigest.clear();
   if (!m_hasDurableScanSession)
   {
     applyScanState(ScanPhase::Idle, ScanKind::NewBaseline, false, 0, 0, 0, 0);
@@ -3388,6 +3417,11 @@ void AppController::applyDurableConfigurationStatus(
   m_discardSingleMediaScan =
     status.session.has_value() && status.session->mediaMode != dedup::MediaMode::Both;
   m_hasDurableScanSession = status.session.has_value();
+  m_durableSessionFallbackTraversal =
+    status.session.has_value()
+    && status.session->state == dedup::DiscoverySessionState::FallbackTraversal;
+  m_durableSessionFallbackDigest =
+    m_durableSessionFallbackTraversal ? status.session->configurationDigest : QByteArray{};
   setDirectoryIssueSessionId(
     status.session.has_value()
         && status.session->state != dedup::DiscoverySessionState::Failed
@@ -5081,7 +5115,16 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
     }
   }
 
-  if (candidateCountMoved || planCountersChanged || uniqueCheckedChanged)
+  const bool restartedPlanReported =
+    telemetryRevisionIsCurrent && !stalePlanGeneration && !sameGenerationRetiredPlan
+    && scanProgressReportsRestartedPlan(progressPacket);
+  const bool nextRecheckPass =
+    m_scanRecheckPass
+    || (startsNewPlanGeneration && m_scanCandidatePlanGeneration > 0)
+    || restartedPlanReported;
+  const bool recheckPassChanged = nextRecheckPass != m_scanRecheckPass;
+
+  if (candidateCountMoved || planCountersChanged || uniqueCheckedChanged || recheckPassChanged)
   {
     if (applyMutablePacket)
     {
@@ -5094,15 +5137,11 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
     m_scanPlannedTotal = newPlanned;
     m_scanPlannedTotalFinal = newPlannedFinal;
     m_scanPlannedTotalProvisional = newPlannedProvisional;
+    // A later generation inside one operation or a restarted plan reported by
+    // the worker/durable session checks files already counted, so title it as a re-check.
+    m_scanRecheckPass = nextRecheckPass;
     if (startsNewPlanGeneration)
     {
-      // A later generation inside one operation checks again the files this
-      // operation already counted, so the UI titles it as a re-check.
-      // shortcut: per operation only, a re-check that starts in a new
-      // operation (after cancel, relaunch or the final-check prompt) is
-      // titled as a normal scan; upgrade when ScanProgress reports a
-      // restarted plan.
-      m_scanRecheckPass = m_scanRecheckPass || m_scanCandidatePlanGeneration > 0;
       m_scanCandidatePlanGeneration = packetPlanGeneration;
     }
     m_scanRemainingKnown = newRemaining;
