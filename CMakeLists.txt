@@ -351,6 +351,11 @@ add_dependencies(
 
 set(FS_DEDUP_QML_FILES
     qml/Main.qml
+    qml/AppTitleBar.qml
+    qml/NavigationRail.qml
+    qml/OverviewPage.qml
+    qml/LocationsPage.qml
+    qml/HealthPage.qml
     qml/FluentTheme.qml
     qml/FluentSurface.qml
     qml/FluentButton.qml
@@ -365,9 +370,10 @@ set(FS_DEDUP_QML_FILES
     qml/CacheHealthDialog.qml
     qml/ThumbnailPreview.qml
     qml/ScanIssuesDialog.qml
-    qml/ScopeSidebar.qml
-    qml/DuplicateGroupsPane.qml
-    qml/SelectedFilesPane.qml
+    qml/ReviewPage.qml
+    qml/GroupInspectorPane.qml
+    qml/QuickLookOverlay.qml
+    qml/StagingDock.qml
     qml/SettingsDialog.qml
     qml/DatabaseLocationRecoveryDialog.qml
     qml/DatabaseDecisionDialog.qml

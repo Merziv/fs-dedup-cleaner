@@ -7,7 +7,6 @@ import QtQuick.Controls
 import QtQuick.Controls.FluentWinUI3
 import QtQuick.Layouts
 import QtQuick.Dialogs as NativeDialogs
-import QtCore
 
 ApplicationWindow {
     id: root
@@ -15,102 +14,56 @@ ApplicationWindow {
     objectName: "appWindow"
     width: 1440
     height: 900
-    minimumWidth: 1100
-    minimumHeight: 700
+    minimumWidth: 1024
+    minimumHeight: 640
     visible: true
     title: qsTr("FS Dedup Cleaner")
-    color: FluentTheme.canvas
+    color: root.chrome && root.chrome.micaActive ? "transparent" : FluentTheme.canvas
     font.family: FluentTheme.fontFamily
 
     // Context properties are supplied by the composition root and the QML UI test fixture.
     // qmllint disable unqualified
     readonly property var controller: appController
     readonly property var tray: trayController
+    readonly property var chrome: typeof windowChrome !== "undefined" ? windowChrome : null
     // qmllint enable unqualified
 
+    // Active navigation page: 0=Overview, 1=Review, 2=Locations, 3=Health.
+    // Launches on Overview (0) by default.
+    property int activePageIndex: 0
+
+    function navigateToPage(index) {
+        const clamped = Math.max(0, Math.min(3, Number(index) || 0))
+        if (root.activePageIndex !== clamped)
+            root.activePageIndex = clamped
+        if ((clamped === 0 || clamped === 2)
+                && typeof root.controller.refreshScopeStorageInfo === "function")
+            root.controller.refreshScopeStorageInfo()
+    }
+
     readonly property bool canEditTrashMarks: controller.canEditTrashMarks
-    readonly property real workspaceHandleSize: 8
-    readonly property real minimumResultsWidth: 760
-    readonly property real sidebarMaximumWidth:
-        Math.max(250, Math.min(420, workspace.width
-                              - root.minimumResultsWidth
-                              - root.workspaceHandleSize))
     readonly property bool discoveringFiles: controller.scanning
                                                && controller.scanPhase === 1
+    readonly property bool anyModalDialogOpen:
+        databaseLocationRecoveryDialog.visible
+        || databaseDecisionDialog.visible
+        || settingsDialog.visible
+        || scanIssuesDialog.visible
+        || cacheHealthDialog.visible
+        || scanDetailsDialog.visible
+        || applicationExitGuardDialog.visible
+        || controlledShutdownDialog.visible
+        || forceApplicationExitDialog.visible
+        || restartScanConfirmDialog.visible
+        || scanIndexResetDialog.visible
+        || resetScanCacheDialog.visible
+        || trashConfirmDialog.visible
+        || unresolvedTrashHistoryDialog.visible
     property bool databaseCandidateSelectionPending: false
     readonly property string databaseCandidatePathForUi:
         controller.candidateDatabasePath
     readonly property string databaseCandidateWarningForUi:
         controller.candidateDatabaseWarning
-
-    Settings {
-        id: workspaceLayoutSettings
-        category: "WorkspaceLayoutV1"
-        property real sidebarWidth: 300
-        property real resultsTopRatio: 0.42
-    }
-
-    function clampSidebarWidth(value) {
-        return Math.max(250, Math.min(root.sidebarMaximumWidth, value))
-    }
-
-    function clampResultsRatio(value) {
-        return Math.max(0.24, Math.min(0.72, value))
-    }
-
-    function adjustSidebarWidth(delta) {
-        const nextWidth = root.clampSidebarWidth(scopeSidebar.width + delta)
-        scopeSidebar.SplitView.preferredWidth = nextWidth
-        workspaceLayoutSettings.sidebarWidth = nextWidth
-    }
-
-    function resetSidebarWidth() {
-        const defaultWidth = root.clampSidebarWidth(300)
-        scopeSidebar.SplitView.preferredWidth = defaultWidth
-        workspaceLayoutSettings.sidebarWidth = defaultWidth
-    }
-
-    function availableResultsSplitHeight() {
-        return Math.max(1, resultsSplit.height - root.workspaceHandleSize)
-    }
-
-    function applyResultsRatio() {
-        if (resultsSplit.height <= 0)
-            return
-        const available = root.availableResultsSplitHeight()
-        const minimumTop = groupsPane.SplitView.minimumHeight
-        const maximumTop = Math.max(minimumTop,
-                                    available - selectedFilesPane.SplitView.minimumHeight)
-        groupsPane.SplitView.preferredHeight =
-            Math.max(minimumTop,
-                     Math.min(maximumTop,
-                              available * root.clampResultsRatio(
-                                  workspaceLayoutSettings.resultsTopRatio)))
-    }
-
-    function saveResultsRatio() {
-        if (resultsSplit.height <= 0)
-            return
-        workspaceLayoutSettings.resultsTopRatio =
-            root.clampResultsRatio(groupsPane.height / root.availableResultsSplitHeight())
-    }
-
-    function adjustResultsSplit(delta) {
-        const available = root.availableResultsSplitHeight()
-        const minimumTop = groupsPane.SplitView.minimumHeight
-        const maximumTop = Math.max(minimumTop,
-                                    available - selectedFilesPane.SplitView.minimumHeight)
-        const nextHeight =
-            Math.max(minimumTop, Math.min(maximumTop, groupsPane.height + delta))
-        groupsPane.SplitView.preferredHeight = nextHeight
-        workspaceLayoutSettings.resultsTopRatio =
-            root.clampResultsRatio(nextHeight / available)
-    }
-
-    function resetResultsSplit() {
-        workspaceLayoutSettings.resultsTopRatio = 0.42
-        root.applyResultsRatio()
-    }
 
     function handleApplicationExitRequest() {
         if (controller.shutdownPhase !== 0) {
@@ -653,6 +606,30 @@ ApplicationWindow {
         && controller.statusMessage !== "Ready"
         ? controller.statusMessage : ""
 
+    readonly property bool lowDiskSpaceBlockingScan:
+        Boolean(root.controllerValue("databaseFreeSpaceBelowMinimum", false))
+        && ((!controller.scanning && controller.scanPhase === 0)
+            || (controller.scanning
+                && (controller.scanPauseState === 1 || controller.scanPauseState === 2)))
+
+    readonly property string lowDiskSpaceDetailText: {
+        if (controller.scanning
+                && (controller.scanPauseState === 1 || controller.scanPauseState === 2)
+                && String(root.controllerValue("resumePausedScanBlockReason", "")).length > 0)
+            return String(root.controllerValue("resumePausedScanBlockReason", ""))
+        if (controller.scanStartBlockReason !== undefined
+                && controller.scanStartBlockReason.indexOf("Not enough free disk space") === 0)
+            return controller.scanStartBlockReason
+        if (Boolean(root.controllerValue("databaseFreeBytesValid", false)))
+            return qsTr("Not enough free disk space on the database drive (%1 free; at least %2 required). Free up space or lower the limit in Settings.")
+                    .arg(controller.formatBytesForUi(controller.databaseFreeBytes))
+                    .arg(controller.formatBytesForUi(
+                             root.controllerValue(
+                                 "minimumFreeDiskSpaceBytes",
+                                 5 * 1024 * 1024 * 1024)))
+        return qsTr("Free up space or lower the limit in Settings.")
+    }
+
     readonly property string operationTitle: {
         // A running Recycle Bin move is the current work; show its live stage.
         if (controller.trashOperationInProgress && controller.trashMoveStage.length > 0)
@@ -713,6 +690,8 @@ ApplicationWindow {
             return qsTr("Checking saved results")
         if (root.automaticMaintenanceNeedsAttention)
             return qsTr("Updating saved results")
+        if (root.lowDiskSpaceBlockingScan)
+            return qsTr("Not enough free disk space")
         if (controller.partialResultsAvailable)
             return controller.statusMessage.length > 0
                     && controller.statusMessage !== "Ready"
@@ -855,6 +834,8 @@ ApplicationWindow {
             return root.manualCacheVerificationDiagnosticSummary()
         if (root.automaticMaintenanceNeedsAttention)
             return root.controllerValue("backgroundCleanupInfo", qsTr("Saved results need attention"))
+        if (root.lowDiskSpaceBlockingScan)
+            return root.lowDiskSpaceDetailText
         if (controller.partialResultsAvailable)
             return controller.lastScanCommitSummary.length > 0
                     ? qsTr("Incomplete coverage. %1 Displayed matches are rechecked before recycling.")
@@ -897,6 +878,10 @@ ApplicationWindow {
         if (root.manualCacheVerificationActive)
             return root.manualCacheVerificationSummary()
         if (controller.scanning || controller.scanPhase !== 0) {
+            if (controller.scanning
+                    && (controller.scanPauseState === 1 || controller.scanPauseState === 2)
+                    && String(root.controllerValue("resumePausedScanBlockReason", "")).length > 0)
+                return String(root.controllerValue("resumePausedScanBlockReason", ""))
             if (controller.scanPhase === 1 || controller.scanPhase === 5) {
                 // Show file progress once it exists; otherwise a plain
                 // folder count.  Pending counts stay in Scan Details.
@@ -919,6 +904,8 @@ ApplicationWindow {
                 userParts.push(waitSummary)
             return userParts.join(qsTr(" · "))
         }
+        if (root.lowDiskSpaceBlockingScan)
+            return root.lowDiskSpaceDetailText
         if (controller.partialResultsAvailable)
             return controller.lastScanCommitSummary.length > 0
                     ? qsTr("Some files weren't checked yet. %1 Matches are rechecked before removal.")
@@ -1538,25 +1525,36 @@ ApplicationWindow {
         }
         return ""
     }
-    readonly property bool operationVisible: controller.scanning
-                                                 || controller.scanPhase !== 0
-                                                 || (controller.scanStartPhase !== undefined
-                                                     && controller.scanStartPhase !== 0)
-                                                 || controller.scanIndexResetRequired
-                                                 || controller.scanIndexResetInProgress
-                                                 || root.automaticMaintenanceNeedsAttention
-                                                 || root.manualCacheVerificationActive
-                                                 || controller.trashOperationInProgress
-                                                || controller.hasDeferredScanVolumes
-                                                || controller.partialResultsAvailable
-                                                || controller.showingPreviousResults
-                                                || root.retainedScanDiagnostics.length > 0
-                                                || root.retainedScanFailureText.length > 0
-                                                || (controller.statusMessage.length > 0
-                                                    && controller.statusMessage !== "Ready"
-                                                    && controller.statusMessage.indexOf("Ready.") !== 0)
+    readonly property bool hasActionableStatusMessage: {
+        const msg = String(controller.statusMessage || "").trim()
+        if (msg.length === 0)
+            return false
+        // Routine idle, completion, and preference confirmations stay out of the
+        // top OperationStrip banner (the status pill / Review subtitle carry them).
+        if (/^(Ready(\.|$)|Results ready\.|Saved results|Showing results from your last scan|Partial results ready|Scan completed\.|Cleanup mode:|Deduplicate mode:|Files will be checked while the scan is still finding them|The scan will find all files first, then check them|Done\.|Folder (added|removed|will )|Skipped folder removed|Files loaded\.|Marked |Unmarked |Saved scan data already uses)/i.test(msg))
+            return false
+        return /(fail|error|couldn't|can't|cannot|unable|blocked|wait|not enough|cancel|stopped|paused|attention|unavailable|needs checking|confirm|must stay|too large|protected|no longer|stopping|clearing|retrying|loading|checking|preparing|starting|resuming|initializing)/i.test(msg)
+    }
+    readonly property bool operationVisible: controller.databaseInitializing
+                                             || controller.scanning
+                                             || controller.scanPhase !== 0
+                                             || (controller.scanStartPhase !== undefined
+                                                 && controller.scanStartPhase !== 0)
+                                             || controller.scanIndexResetRequired
+                                             || controller.scanIndexResetInProgress
+                                             || root.automaticMaintenanceNeedsAttention
+                                             || root.manualCacheVerificationActive
+                                             || controller.trashOperationInProgress
+                                             || controller.hasDeferredScanVolumes
+                                             || root.terminalScanFailureAction.length > 0
+                                             || root.terminalScanAction.length > 0
+                                             || root.retainedScanFailureText.length > 0
+                                             || root.lowDiskSpaceBlockingScan
+                                             || root.hasActionableStatusMessage
 
     onClosing: function(close) {
+        if (settingsDialog.visible)
+            settingsDialog.flushPendingEdits()
         close.accepted = false
         if (root.controller.shutdownReady) {
             close.accepted = true
@@ -1572,24 +1570,34 @@ ApplicationWindow {
     }
 
     Shortcut {
+        sequence: "Ctrl+F"
+        enabled: !root.anyModalDialogOpen && !quickLookOverlay.visible
+        onActivated: appTitleBar.focusSearchField()
+    }
+
+    Shortcut {
         sequence: "F5"
-        enabled: root.controller.canRequestScanStart !== undefined
-                 ? root.controller.canRequestScanStart
-                 : !root.controller.scanning
-                   && root.controller.scanPhase === 0
-                   && !root.controller.trashOperationInProgress
-                   && !root.controller.scanIndexResetRequired
-                   && !root.controller.scanIndexResetInProgress
-                   && root.controller.enabledScopes.length > 0
+        enabled: !root.anyModalDialogOpen
+                 && (root.controller.canRequestScanStart !== undefined
+                     ? root.controller.canRequestScanStart
+                     : !root.controller.scanning
+                       && root.controller.scanPhase === 0
+                       && !root.controller.trashOperationInProgress
+                       && !root.controller.scanIndexResetRequired
+                       && !root.controller.scanIndexResetInProgress
+                       && root.controller.enabledScopes.length > 0)
         onActivated: root.controller.startScan()
     }
 
     Shortcut {
         sequence: "Ctrl+P"
-        enabled: root.controller.scanning
+        enabled: !root.anyModalDialogOpen
+                 && root.controller.scanning
                  && (root.controller.scanPauseState === 0
-                     || root.controller.scanPauseState === 1
-                     || root.controller.scanPauseState === 2)
+                     || ((root.controller.scanPauseState === 1
+                          || root.controller.scanPauseState === 2)
+                         && (root.controller.canResumePausedScan === undefined
+                             || root.controller.canResumePausedScan)))
         onActivated: {
             if (root.controller.scanPauseState === 1
                     || root.controller.scanPauseState === 2)
@@ -1662,6 +1670,17 @@ ApplicationWindow {
     CacheHealthDialog {
         id: cacheHealthDialog
         controller: root.controller
+    }
+
+    QuickLookOverlay {
+        id: quickLookOverlay
+        controller: root.controller
+        canEditTrashMarks: root.canEditTrashMarks
+        anyModalDialogOpen: root.anyModalDialogOpen
+        onNavigateGroupRequested: function(delta) {
+            reviewPage.selectAdjacentGroup(delta)
+        }
+        onPreserveGroupScrollRequested: reviewPage.preserveScrollPosition()
     }
 
     ScanDetailsDialog {
@@ -2275,437 +2294,253 @@ ApplicationWindow {
         anchors.fill: parent
         spacing: 0
 
-        // Command bar: scan commands on the left, destinations on the right.
-        // The window title already names the app, so the bar carries no title.
-        Rectangle {
-            id: titleCommandBar
-            objectName: "titleCommandBar"
-            // Below this width the labelled secondary commands overflow the
-            // window; they collapse to icons (text stays name and tooltip).
-            readonly property bool compactSecondaryCommands: width < 1400
+        AppTitleBar {
+            id: appTitleBar
             Layout.fillWidth: true
-            Layout.preferredHeight: FluentTheme.commandBarHeight
-            color: FluentTheme.canvas
-
-            RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: FluentTheme.space12
-                anchors.rightMargin: FluentTheme.space12
-                spacing: FluentTheme.space4
-
-                FluentButton {
-                    id: startScanButton
-                    objectName: "startScanButton"
-                    visible: !root.controller.scanning
-                    iconGlyph: FluentTheme.glyphPlay
-                    text: root.controller.scanStartPhase !== undefined
-                          && root.controller.scanStartPhase > 0
-                          && root.controller.scanStartPhase < 6
-                          ? qsTr("Preparing scan...")
-                          : root.controller.scanKind === 1
-                          ? qsTr("Resume scan")
-                          : root.controller.scanKind === 2
-                            ? qsTr("Scan changes")
-                            : root.controller.scanKind === 3
-                              ? qsTr("Rescan folders")
-                              : qsTr("Start scan")
-                    kind: "primary"
-                    enabled: root.controller.canRequestScanStart !== undefined
-                             ? root.controller.canRequestScanStart
-                             : !root.controller.trashOperationInProgress
-                               && root.controller.scanPhase === 0
-                               && !root.controller.scanIndexResetRequired
-                               && !root.controller.scanIndexResetInProgress
-                               && root.controller.enabledScopes.length > 0
-                    accessibleDescription: root.controller.scanStartBlockReason !== undefined
-                                           && root.controller.scanStartBlockReason.length > 0
-                                           ? root.controller.scanStartBlockReason
-                                           : root.controller.enabledScopes.length === 0
-                                           ? qsTr("Add a folder to scan first")
-                                           : root.controller.scanIndexResetRequired
-                                             ? qsTr("Clear saved scan data first")
-                                             : root.controller.scanKind === 1
-                                               ? qsTr("Continue where the last scan stopped")
-                                               : root.controller.scanKind === 2
-                                                 ? qsTr("Check only what changed since the last scan")
-                                                 : root.controller.scanKind === 3
-                                                   ? qsTr("Scan the affected folders again")
-                                                   : qsTr("Scan all your folders for duplicates")
-                    onClicked: root.controller.startScan()
-                }
-
-                FluentButton {
-                    objectName: "restartScanButton"
-                    visible: !root.controller.scanning && root.controller.scanKind === 1
-                    iconGlyph: FluentTheme.glyphRefresh
-                    text: qsTr("Restart scan")
-                    kind: "standard"
-                    enabled: startScanButton.enabled
-                    accessibleDescription: root.controller.scanStartBlockReason !== undefined
-                                           && root.controller.scanStartBlockReason.length > 0
-                                           ? root.controller.scanStartBlockReason
-                                           : qsTr("Start over and scan all your folders again")
-                    onClicked: restartScanConfirmDialog.open()
-                }
-
-                FluentButton {
-                    objectName: "pauseResumeButton"
-                    visible: root.controller.scanning
-                    iconGlyph: root.controller.scanPauseState === 0
-                               ? FluentTheme.glyphPause : FluentTheme.glyphPlay
-                    text: root.controller.scanPauseState === 1
-                          ? qsTr("Resume")
-                          : root.controller.scanPauseState === 2
-                            ? qsTr("Resume")
-                            : root.controller.scanPauseState === 3
-                              ? qsTr("Resuming...")
-                              : qsTr("Pause")
-                    kind: "standard"
-                    enabled: root.controller.scanPauseState === 0
-                             || root.controller.scanPauseState === 1
-                             || root.controller.scanPauseState === 2
-                    accessibleDescription: root.controller.scanPauseState === 1
-                                           ? qsTr("Keep scanning")
-                                           : root.controller.scanPauseState === 2
-                                             ? qsTr("Continue scanning")
-                                             : root.controller.scanPauseState === 3
-                                               ? qsTr("Resuming the scan")
-                                               : qsTr("Pause the scan")
-                    onClicked: {
-                        if (root.controller.scanPauseState === 1
-                                || root.controller.scanPauseState === 2)
-                            root.controller.resumeScan()
-                        else if (root.controller.scanPauseState === 0)
-                            root.controller.pauseScan()
-                    }
-                }
-
-                FluentButton {
-                    objectName: "cancelScanButton"
-                    visible: root.controller.scanning
-                    iconGlyph: FluentTheme.glyphCancel
-                    text: qsTr("Cancel")
-                    kind: "standard"
-                    enabled: !root.controller.trashOperationInProgress
-                    accessibleDescription: qsTr("Stop the scan. Results found so far are kept.")
-                    onClicked: root.controller.cancelScan()
-                }
-
-                Item {
-                    Layout.fillWidth: true
-                }
-
-                FluentButton {
-                    objectName: "resetScanIndexButton"
-                    visible: root.controller.scanIndexResetRequired
-                    text: qsTr("Clear saved scan data")
-                    kind: "primary"
-                    enabled: !root.controller.scanIndexResetInProgress
-                             && !root.controller.databaseInitializing
-                    accessibleDescription: qsTr("Clear saved scan data so you can keep scanning")
-                    onClicked: {
-                        scanIndexResetDialog.automaticPromptSuppressed = false
-                        scanIndexResetDialog.open()
-                    }
-                }
-
-                FluentButton {
-                    objectName: "unmarkAllButton"
-                    text: qsTr("Unmark all")
-                    kind: "subtle"
-                    enabled: root.controller.canEditTrashMarks
-                             && (root.controller.markedForTrashCount > 0
-                                 || root.controller.bulkMarkInProgress
-                                 || root.controller.groupVerificationInProgress)
-                    accessibleDescription: qsTr("Unmark all files in every group")
-                    onClicked: {
-                        groupsPane.preserveScrollPosition()
-                        root.controller.clearMarkedForTrashEverywhere()
-                    }
-                }
-
-                FluentButton {
-                    objectName: "scanIssuesButton"
-                    iconGlyph: FluentTheme.glyphWarning
-                    iconOnly: titleCommandBar.compactSecondaryCommands
-                    text: root.controller.directoryIssueActiveCount > 0
-                          ? qsTr("Problems (%1)")
-                            .arg(root.controller.formatCountForUi(root.controller.directoryIssueActiveCount))
-                          : qsTr("Problems")
-                    kind: root.controller.directoryIssueActiveCount > 0
-                          ? "standard" : "subtle"
-                    accessibleDescription: root.controller.directoryIssueActiveCount > 0
-                        ? qsTr("See files and folders that couldn't be checked")
-                        : qsTr("No problems found")
-                    onClicked: scanIssuesDialog.open()
-                }
-
-                FluentButton {
-                    objectName: "cacheHealthButton"
-                    iconGlyph: FluentTheme.glyphHealth
-                    iconOnly: titleCommandBar.compactSecondaryCommands
-                    text: qsTr("Check saved results")
-                    kind: root.controller.cacheHealthUnavailableCount > 0
-                          || root.controller.cacheHealthUnresolvedCount > 0
-                          ? "standard" : "subtle"
-                    accessibleDescription:
-                        root.controller.cacheHealthUnavailableCount > 0
-                        || root.controller.cacheHealthUnresolvedCount > 0
-                        ? qsTr("Some saved results need a check")
-                        : qsTr("Make sure saved results are still up to date")
-                    onClicked: cacheHealthDialog.open()
-                }
-
-                FluentButton {
-                    objectName: "settingsButton"
-                    iconGlyph: FluentTheme.glyphSettings
-                    iconOnly: titleCommandBar.compactSecondaryCommands
-                    text: qsTr("Settings")
-                    kind: "subtle"
-                    accessibleDescription: qsTr("Open settings")
-                    onClicked: settingsDialog.open()
-                }
+            Layout.preferredHeight: FluentTheme.titleBarHeight
+            controller: root.controller
+            chrome: root.chrome
+            windowMaximized: root.visibility === Window.Maximized
+            onStartScanRequested: root.controller.startScan()
+            onRestartScanRequested: restartScanConfirmDialog.open()
+            onPauseScanRequested: root.controller.pauseScan()
+            onResumeScanRequested: root.controller.resumeScan()
+            onCancelScanRequested: root.controller.cancelScan()
+            onResetScanIndexRequested: {
+                scanIndexResetDialog.automaticPromptSuppressed = false
+                scanIndexResetDialog.open()
             }
+            onSettingsRequested: settingsDialog.open()
+            onSearchSubmitted: function(query) {
+                if (query.trim().length > 0 && root.activePageIndex !== 1)
+                    root.navigateToPage(1)
+            }
+            onStatusPillClicked: {
+                if (Number(root.controller.directoryIssueActiveCount || 0) > 0)
+                    scanIssuesDialog.open()
+                else if (Number(root.controller.unresolvedTrashHistoryCount || 0) > 0)
+                    unresolvedTrashHistoryDialog.open()
+                else if (Number(root.controller.cacheHealthUnavailableCount || 0) > 0
+                         || Number(root.controller.cacheHealthUnresolvedCount || 0) > 0)
+                    cacheHealthDialog.open()
+                else
+                    scanDetailsDialog.open()
+            }
+            onMinimizeRequested: root.showMinimized()
+            onMaximizeToggleRequested: {
+                if (root.visibility === Window.Maximized)
+                    root.showNormal()
+                else
+                    root.showMaximized()
+            }
+            onCloseRequested: root.close()
         }
 
-        OperationStrip {
-            id: operationStrip
-            objectName: "operationStrip"
-            Layout.fillWidth: true
-            visible: root.operationVisible
-            title: root.operationTitle
-            detail: root.operationDetail
-            wrapDetail: root.terminalScanAction.length > 0
-            secondaryDetail: root.operationStripSummary
-            scopeSummaries: root.operationStripScopeSummaries
-            conciseAlert: root.operationStripConciseAlert
-            tone: root.terminalScanFailureAction.length > 0
-                  || root.controller.partialResultsAvailable
-                  || root.controller.hasDeferredScanVolumes
-                  || root.controller.scanIndexResetRequired
-                  || root.controller.showingPreviousResults
-                  ? "warning" : root.controller.databaseInitializing
-                                || root.controller.scanning
-                                || root.controller.scanPhase !== 0
-                                || root.automaticMaintenanceNeedsAttention
-                                ? "accent" : "info"
-            busy: root.controller.databaseInitializing
-                  || root.controller.scanIndexResetInProgress
-                  || root.controller.scanning
-                  || root.controller.scanPhase !== 0
-                  || root.automaticMaintenanceNeedsAttention
-                  || root.manualCacheVerificationActive
-                  || root.controller.trashOperationInProgress
-            progressVisible: busy
-                             && !(root.controller.scanning
-                                  && Number(root.controller.scanPauseState || 0) === 2)
-            indeterminate: root.controller.databaseInitializing
-                           || root.controller.scanIndexResetInProgress
-                           || root.automaticMaintenanceNeedsAttention
-                           // The selected-files pane carries the exact Recycle Bin count.
-                           || root.controller.trashOperationInProgress
-                           || (root.manualCacheVerificationActive
-                               && Number(root.controllerValue(
-                                             "cacheVerificationTotal", -1)) < 0)
-                           || (root.controller.scanPhase === 6
-                               && !root.scanPlannedTotalUsable)
-                           // A closed membership fence is determinate even
-                           // if the worker still reports its discovery phase.
-                           || (root.controller.scanning
-                               && (!root.scanPlannedTotalUsable
-                                   || (!root.hasExtendedScanProgress
-                                       && root.controller.scanTotal === 0)))
-            progress: root.manualCacheVerificationActive
-                      ? (Number(root.controllerValue("cacheVerificationTotal", -1)) > 0
-                         ? Math.max(0, Math.min(1,
-                             Number(root.controllerValue("cacheVerificationChecked", 0))
-                             / Number(root.controllerValue("cacheVerificationTotal", 1))))
-                         : 0)
-                      : root.scanProgressValue
-            actionVisible: !root.controller.scanning
-                           && root.controller.scanPhase === 0
-                           && root.firstDeferredVolumeKey.length > 0
-            actionEnabled: !root.controller.databaseInitializing
-                           && !root.automaticMaintenanceNeedsAttention
-                           && !root.controller.trashOperationInProgress
-            actionText: qsTr("Retry slow folder")
-            onActionTriggered: root.controller.retrySlowScope(root.firstDeferredVolumeKey)
-            detailsVisible: root.scanOperationActive
-                            || root.manualCacheVerificationActive
-                            || root.retainedScanDiagnostics.length > 0
-                            || root.scanDetailsFailureText.length > 0
-            detailsEnabled: detailsVisible
-            detailsText: qsTr("Details")
-            onDetailsTriggered: scanDetailsDialog.open()
-        }
-
-        SplitView {
-            id: workspace
-            objectName: "workspaceSplitView"
+        RowLayout {
+            id: workspaceBody
+            objectName: "workspaceBody"
             Layout.fillWidth: true
             Layout.fillHeight: true
-            orientation: Qt.Horizontal
-            handle: Rectangle {
-                id: workspaceHandle
-                objectName: "workspaceSidebarSplitterHandle"
-                implicitWidth: root.workspaceHandleSize
-                color: "transparent"
-                activeFocusOnTab: true
-                Accessible.role: Accessible.Splitter
-                Accessible.name: qsTr("Resize scan locations sidebar")
-                Accessible.description: qsTr("Use Left and Right arrows to resize. Hold Shift for larger steps. Press Home or double-click to reset.")
+            spacing: 0
 
-                HoverHandler {
-                    cursorShape: Qt.SplitHCursor
-                }
-
-                TapHandler {
-                    acceptedButtons: Qt.LeftButton
-                    onDoubleTapped: root.resetSidebarWidth()
-                }
-
-                Keys.onPressed: function(event) {
-                    const step = event.modifiers & Qt.ShiftModifier ? 40 : 10
-                    if (event.key === Qt.Key_Left) {
-                        root.adjustSidebarWidth(-step)
-                        event.accepted = true
-                    } else if (event.key === Qt.Key_Right) {
-                        root.adjustSidebarWidth(step)
-                        event.accepted = true
-                    } else if (event.key === Qt.Key_Home) {
-                        root.resetSidebarWidth()
-                        event.accepted = true
-                    }
-                }
-
-                // The results layer edge already separates the panes; the
-                // handle only shows itself while it is being used.
-                Rectangle {
-                    anchors.centerIn: parent
-                    width: workspaceHandle.activeFocus || workspaceHandle.SplitHandle.pressed ? 2 : 1
-                    height: parent.height
-                    visible: workspaceHandle.activeFocus
-                             || workspaceHandle.SplitHandle.hovered
-                             || workspaceHandle.SplitHandle.pressed
-                    color: workspaceHandle.activeFocus || workspaceHandle.SplitHandle.pressed
-                           ? FluentTheme.accent : FluentTheme.strokeStrong
-                }
-            }
-
-            onResizingChanged: {
-                if (!resizing)
-                    workspaceLayoutSettings.sidebarWidth =
-                        root.clampSidebarWidth(scopeSidebar.width)
-            }
-
-            ScopeSidebar {
-                id: scopeSidebar
+            NavigationRail {
+                id: navigationRail
+                Layout.fillHeight: true
+                Layout.preferredWidth: FluentTheme.navRailWidth
                 controller: root.controller
-                SplitView.preferredWidth:
-                    root.clampSidebarWidth(workspaceLayoutSettings.sidebarWidth)
-                SplitView.minimumWidth: 250
-                SplitView.maximumWidth: root.sidebarMaximumWidth
-                onAddScopeRequested: addScopeDialog.open()
-                onAddExcludedScopeRequested: addExcludedScopeDialog.open()
+                activePageIndex: root.activePageIndex
+                micaActive: Boolean(root.chrome && root.chrome.micaActive)
+                hasScanFailure: root.scanDetailsFailureText.length > 0
+                onPageSelected: function(index) {
+                    root.navigateToPage(index)
+                }
             }
 
-            SplitView {
-                id: resultsSplit
-                objectName: "resultsVerticalSplitView"
-                SplitView.fillWidth: true
-                orientation: Qt.Vertical
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.minimumWidth: 0
+                spacing: 0
+
+                OperationStrip {
+                    id: operationStrip
+                    objectName: "operationStrip"
+                    Layout.fillWidth: true
+                    visible: root.operationVisible
+                    title: root.operationTitle
+                    detail: root.operationDetail
+                    wrapDetail: root.terminalScanAction.length > 0 || root.lowDiskSpaceBlockingScan
+                    secondaryDetail: root.operationStripSummary
+                    scopeSummaries: root.operationStripScopeSummaries
+                    conciseAlert: root.operationStripConciseAlert
+                    tone: root.terminalScanFailureAction.length > 0
+                          || root.controller.hasDeferredScanVolumes
+                          || root.controller.scanIndexResetRequired
+                          || root.lowDiskSpaceBlockingScan
+                          ? "warning" : root.controller.databaseInitializing
+                                        || root.controller.scanning
+                                        || root.controller.scanPhase !== 0
+                                        || root.automaticMaintenanceNeedsAttention
+                                        ? "accent" : "info"
+                    busy: root.controller.databaseInitializing
+                          || root.controller.scanIndexResetInProgress
+                          || root.controller.scanning
+                          || root.controller.scanPhase !== 0
+                          || root.automaticMaintenanceNeedsAttention
+                          || root.manualCacheVerificationActive
+                          || root.controller.trashOperationInProgress
+                    progressVisible: busy
+                                     && !(root.controller.scanning
+                                          && Number(root.controller.scanPauseState || 0) === 2)
+                    indeterminate: root.controller.databaseInitializing
+                                   || root.controller.scanIndexResetInProgress
+                                   || root.automaticMaintenanceNeedsAttention
+                                   // The staging dock carries the exact Recycle Bin count.
+                                   || root.controller.trashOperationInProgress
+                                   || (root.manualCacheVerificationActive
+                                       && Number(root.controllerValue(
+                                                     "cacheVerificationTotal", -1)) < 0)
+                                   || (root.controller.scanPhase === 6
+                                       && !root.scanPlannedTotalUsable)
+                                   // A closed membership fence is determinate even
+                                   // if the worker still reports its discovery phase.
+                                   || (root.controller.scanning
+                                       && (!root.scanPlannedTotalUsable
+                                           || (!root.hasExtendedScanProgress
+                                               && root.controller.scanTotal === 0)))
+                    progress: root.manualCacheVerificationActive
+                              ? (Number(root.controllerValue("cacheVerificationTotal", -1)) > 0
+                                 ? Math.max(0, Math.min(1,
+                                     Number(root.controllerValue("cacheVerificationChecked", 0))
+                                     / Number(root.controllerValue("cacheVerificationTotal", 1))))
+                                 : 0)
+                              : root.scanProgressValue
+                    actionVisible: !root.controller.scanning
+                                   && root.controller.scanPhase === 0
+                                   && root.firstDeferredVolumeKey.length > 0
+                    actionEnabled: !root.controller.databaseInitializing
+                                   && !root.automaticMaintenanceNeedsAttention
+                                   && !root.controller.trashOperationInProgress
+                    actionText: qsTr("Retry slow folder")
+                    onActionTriggered: root.controller.retrySlowScope(root.firstDeferredVolumeKey)
+                    detailsVisible: root.scanOperationActive
+                                    || root.manualCacheVerificationActive
+                                    || root.retainedScanDiagnostics.length > 0
+                                    || root.scanDetailsFailureText.length > 0
+                    detailsEnabled: detailsVisible
+                    detailsText: qsTr("Details")
+                    onDetailsTriggered: scanDetailsDialog.open()
+                }
 
                 // The raised content layer of a WinUI window: rounded where it
-                // meets the command bar and sidebar, flush with the window edge.
-                background: Rectangle {
-                    width: resultsSplit.width + 1
-                    height: resultsSplit.height
+                // meets the title bar and navigation rail, flush with the window edge.
+                Rectangle {
+                    id: workspaceContentLayer
+                    readonly property real workspaceStagingDockClearance:
+                        stagingDock.visible ? stagingDock.height + FluentTheme.space16 * 2 : 0
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Layout.minimumWidth: 0
                     color: FluentTheme.layer
                     topLeftRadius: FluentTheme.surfaceRadius
                     border.width: 1
                     border.color: FluentTheme.stroke
-                }
+                    clip: true
 
-                handle: Rectangle {
-                    id: resultsSplitterHandle
-                    objectName: "resultsPaneSplitterHandle"
-                    implicitHeight: root.workspaceHandleSize
-                    color: "transparent"
-                    activeFocusOnTab: true
-                    Accessible.role: Accessible.Splitter
-                    Accessible.name: qsTr("Resize duplicate groups and selected files")
-                    Accessible.description: qsTr("Use Up and Down arrows to resize. Hold Shift for larger steps. Press Home or double-click to reset.")
+                    StackLayout {
+                        id: mainPageStack
+                        objectName: "mainPageStack"
+                        anchors.fill: parent
+                        currentIndex: root.activePageIndex
 
-                    HoverHandler {
-                        cursorShape: Qt.SplitVCursor
-                    }
+                        // Slot 0: OverviewPage (reclaimable hero, donut, quick-start cards, drive health).
+                        OverviewPage {
+                            id: overviewPage
+                            controller: root.controller
+                            bottomClearance: workspaceContentLayer.workspaceStagingDockClearance
+                            onNavigateToReviewRequested: root.navigateToPage(1)
+                            onNavigateToLocationsRequested: root.navigateToPage(2)
+                            onStartScanRequested: root.controller.startScan()
+                            onOpenScanDetailsRequested: scanDetailsDialog.open()
+                        }
 
-                    TapHandler {
-                        acceptedButtons: Qt.LeftButton
-                        onDoubleTapped: root.resetResultsSplit()
-                    }
+                        // Slot 1: ReviewPage (master List/Grid + right GroupInspectorPane).
+                        ReviewPage {
+                            id: reviewPage
+                            controller: root.controller
+                            canEditTrashMarks: root.canEditTrashMarks
+                            discoveringFiles: root.discoveringFiles
+                            anyModalDialogOpen: root.anyModalDialogOpen
+                            quickLookOpen: quickLookOverlay.visible
+                            stagingDockClearance: stagingDock.visible
+                                                  ? workspaceContentLayer.workspaceStagingDockClearance
+                                                  : FluentTheme.space16
+                            inspectorBottomClearance: workspaceContentLayer.workspaceStagingDockClearance
+                            onQuickLookToggleRequested: {
+                                if (quickLookOverlay.visible)
+                                    quickLookOverlay.close()
+                                else
+                                    quickLookOverlay.openForCurrentGroup()
+                            }
 
-                    Keys.onPressed: function(event) {
-                        const step = event.modifiers & Qt.ShiftModifier ? 40 : 10
-                        if (event.key === Qt.Key_Up) {
-                            root.adjustResultsSplit(-step)
-                            event.accepted = true
-                        } else if (event.key === Qt.Key_Down) {
-                            root.adjustResultsSplit(step)
-                            event.accepted = true
-                        } else if (event.key === Qt.Key_Home) {
-                            root.resetResultsSplit()
-                            event.accepted = true
+                            GroupInspectorPane {
+                                id: groupInspectorPane
+                                anchors.fill: parent
+                                controller: root.controller
+                                canEditTrashMarks: root.canEditTrashMarks
+                                availableWidth: width
+                                onPreserveGroupScrollRequested: reviewPage.preserveScrollPosition()
+                                onQuickLookRequested: quickLookOverlay.openForCurrentGroup()
+                            }
+                        }
+
+                        // Slot 2: LocationsPage
+                        LocationsPage {
+                            id: locationsPage
+                            controller: root.controller
+                            bottomClearance: workspaceContentLayer.workspaceStagingDockClearance
+                            onAddScopeRequested: addScopeDialog.open()
+                            onAddExcludedScopeRequested: addExcludedScopeDialog.open()
+                        }
+
+                        // Slot 3: HealthPage Hub
+                        HealthPage {
+                            id: healthPage
+                            controller: root.controller
+                            bottomClearance: workspaceContentLayer.workspaceStagingDockClearance
+                            lastScanTitle: root.scanOperationActive
+                                           ? root.operationTitle : root.retainedScanTitle
+                            lastScanSummary: root.scanOperationActive
+                                             ? root.operationDetail
+                                             : (root.retainedScanLatestCommitSummary.length > 0
+                                                ? root.retainedScanLatestCommitSummary
+                                                : root.controller.lastScanCommitSummary)
+                            lastScanFailure: root.scanDetailsFailureText
+                            scanDetailsAvailable: root.scanOperationActive
+                                                  || root.retainedScanDiagnostics.length > 0
+                                                  || root.scanDetailsFailureText.length > 0
+                            onOpenScanIssuesRequested: scanIssuesDialog.open()
+                            onOpenCacheHealthRequested: cacheHealthDialog.open()
+                            onOpenScanDetailsRequested: scanDetailsDialog.open()
+                            onOpenTrashRecoveryRequested: unresolvedTrashHistoryDialog.open()
                         }
                     }
 
-                    Rectangle {
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: parent.width
-                        height: resultsSplitterHandle.activeFocus
-                                || resultsSplitterHandle.SplitHandle.pressed ? 2 : 1
-                        color: resultsSplitterHandle.activeFocus
-                               || resultsSplitterHandle.SplitHandle.pressed
-                               ? FluentTheme.accent
-                               : resultsSplitterHandle.SplitHandle.hovered
-                                 ? FluentTheme.strokeStrong : FluentTheme.stroke
+                    StagingDock {
+                        id: stagingDock
+                        z: 10
+                        anchors.bottom: parent.bottom
+                        anchors.bottomMargin: FluentTheme.space16
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        controller: root.controller
+                        canEditTrashMarks: root.canEditTrashMarks
+                        onConfirmTrashRequested: trashConfirmDialog.open()
+                        onResolveTrashHistoryRequested: unresolvedTrashHistoryDialog.open()
+                        onUnmarkAllRequested: {
+                            reviewPage.preserveScrollPosition()
+                            root.controller.clearMarkedForTrashEverywhere()
+                        }
                     }
-                }
-
-                onHeightChanged: {
-                    if (!resizing)
-                        Qt.callLater(root.applyResultsRatio)
-                }
-                onResizingChanged: {
-                    if (!resizing)
-                        root.saveResultsRatio()
-                }
-
-                DuplicateGroupsPane {
-                    id: groupsPane
-                    controller: root.controller
-                    canEditTrashMarks: root.canEditTrashMarks
-                    discoveringFiles: root.discoveringFiles
-                    SplitView.fillWidth: true
-                    SplitView.preferredHeight:
-                        root.availableResultsSplitHeight()
-                        * root.clampResultsRatio(workspaceLayoutSettings.resultsTopRatio)
-                    SplitView.minimumHeight: 190
-                }
-
-                SelectedFilesPane {
-                    id: selectedFilesPane
-                    controller: root.controller
-                    canEditTrashMarks: root.canEditTrashMarks
-                    availableWidth: Math.max(0, root.width - scopeSidebar.width
-                                             - root.workspaceHandleSize)
-                    SplitView.fillWidth: true
-                    SplitView.fillHeight: true
-                    SplitView.minimumHeight:
-                        root.controller.selectedGroupKey.length === 0 ? 150 : 240
-                    onConfirmTrashRequested: trashConfirmDialog.open()
-                    onResolveTrashHistoryRequested: unresolvedTrashHistoryDialog.open()
-                    onPreserveGroupScrollRequested: groupsPane.preserveScrollPosition()
                 }
             }
         }
@@ -2716,11 +2551,11 @@ ApplicationWindow {
             objectName: "appStatusBar"
             Layout.fillWidth: true
             Layout.preferredHeight: FluentTheme.statusBarHeight
-            color: FluentTheme.canvas
+            color: root.chrome && root.chrome.micaActive ? FluentTheme.micaChromeTint : FluentTheme.canvas
 
             RowLayout {
                 anchors.fill: parent
-                anchors.leftMargin: FluentTheme.space16
+                anchors.leftMargin: FluentTheme.space12
                 anchors.rightMargin: FluentTheme.space16
                 spacing: FluentTheme.space16
 

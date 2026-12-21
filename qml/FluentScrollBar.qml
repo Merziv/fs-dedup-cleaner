@@ -5,6 +5,8 @@ Basic.ScrollBar {
     id: control
 
     policy: Basic.ScrollBar.AsNeeded
+    visible: control.policy === Basic.ScrollBar.AlwaysOn
+             || (control.policy !== Basic.ScrollBar.AlwaysOff && control.size < 1.0)
     hoverEnabled: true
     padding: 2
     implicitWidth: 12

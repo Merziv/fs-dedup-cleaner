@@ -16,7 +16,7 @@ Button {
 
     readonly property bool accented: kind === "primary" || kind === "danger"
 
-    highlighted: accented
+    highlighted: accented && enabled
     flat: kind === "subtle"
 
     // Danger reuses the style's accent rendering in red.  Other kinds keep the
@@ -75,7 +75,8 @@ Button {
             font: control.font
             color: {
                 if (!control.enabled)
-                    return FluentTheme.textDisabled
+                    return control.accented ? FluentTheme.accentTextDisabled
+                                            : FluentTheme.textDisabled
                 if (control.kind === "danger")
                     return FluentTheme.dangerText
                 if (control.kind === "primary")

@@ -2,8 +2,11 @@
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDateTime>
 #include <QtCore/QDir>
+#include <QtCore/QFile>
+#include <QtCore/QFileInfo>
 #include <QtCore/QLocale>
 #include <QtCore/QPointer>
+#include <QtCore/QRegularExpression>
 #include <QtCore/QSettings>
 #include <QtCore/QScopeGuard>
 #include <QtCore/QSize>
@@ -12,8 +15,11 @@
 #include <QtCore/QUrl>
 #include <QtCore/QVariantMap>
 #include <QtGui/QAccessible>
+#include <QtGui/QColor>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QImage>
+#include <QtGui/QPalette>
+#include <QtGui/QStyleHints>
 #include <QtQml/QQmlApplicationEngine>
 #include <QtQml/QQmlContext>
 #include <QtQml/QQmlError>
@@ -23,6 +29,8 @@
 #include <QtQuickControls2/QQuickStyle>
 #include <QtQml/QQmlComponent>
 #include <QtTest/QTest>
+#include <algorithm>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -186,6 +194,9 @@ class MockAppController final : public QObject
   Q_PROPERTY(
     QStringList enabledExcludedScopes READ enabledExcludedScopes NOTIFY
       enabledExcludedScopesChanged)
+  Q_PROPERTY(
+    QStringList quarantinedScopes READ quarantinedScopes NOTIFY quarantinedScopesChanged)
+  Q_PROPERTY(QVariantMap scopeStorageInfo READ scopeStorageInfo NOTIFY scopeStorageInfoChanged)
   Q_PROPERTY(bool scanning READ scanning NOTIFY scanningChanged)
   Q_PROPERTY(bool databaseInitializing READ databaseInitializing NOTIFY databaseInitializingChanged)
   Q_PROPERTY(bool closeGuardRequired READ closeGuardRequired NOTIFY shutdownStateChanged)
@@ -361,12 +372,16 @@ class MockAppController final : public QObject
   Q_PROPERTY(
     bool trashHistoryAcknowledgementInProgress READ trashHistoryAcknowledgementInProgress NOTIFY
       trashRecoveryStateChanged)
+  Q_PROPERTY(QVariantList duplicateGroups READ duplicateGroups NOTIFY duplicateGroupsChanged)
   Q_PROPERTY(QAbstractItemModel* duplicateGroupModel READ duplicateGroupModel CONSTANT)
   Q_PROPERTY(int duplicateGroupCount READ duplicateGroupCount NOTIFY duplicateGroupsChanged)
   Q_PROPERTY(
     qint64 duplicateGroupTotalCount READ duplicateGroupTotalCount NOTIFY duplicateGroupsChanged)
   Q_PROPERTY(int minimumDuplicateCopies READ minimumDuplicateCopies WRITE setMinimumDuplicateCopies
                NOTIFY minimumDuplicateCopiesChanged)
+  Q_PROPERTY(QVariantMap overviewMetrics READ overviewMetrics NOTIFY overviewMetricsChanged)
+  Q_PROPERTY(QString groupSearchQuery READ groupSearchQuery WRITE setGroupSearchQuery
+               NOTIFY groupSearchQueryChanged)
   Q_PROPERTY(qint64 matchingDuplicateGroupTotalCount READ matchingDuplicateGroupTotalCount
                NOTIFY duplicateGroupsChanged)
   Q_PROPERTY(bool matchingDuplicateGroupTotalCountKnown READ matchingDuplicateGroupTotalCountKnown
@@ -392,6 +407,7 @@ class MockAppController final : public QObject
   Q_PROPERTY(
     QString duplicateGroupsLoadStatus READ duplicateGroupsLoadStatus NOTIFY
       duplicateGroupsLoadStateChanged)
+  Q_PROPERTY(QVariantList selectedFiles READ selectedFiles NOTIFY selectedFilesChanged)
   Q_PROPERTY(QAbstractItemModel* selectedFileModel READ selectedFileModel CONSTANT)
   Q_PROPERTY(int selectedFileCount READ selectedFileCount NOTIFY selectedFilesChanged)
   Q_PROPERTY(int selectedGroupFileCount READ selectedGroupFileCount NOTIFY selectedGroupChanged)
@@ -437,6 +453,10 @@ class MockAppController final : public QObject
     QString bulkMarkPendingGroupKey READ bulkMarkPendingGroupKey NOTIFY bulkMarkStateChanged)
   Q_PROPERTY(bool scanPaused READ scanPaused NOTIFY scanPausedChanged)
   Q_PROPERTY(int scanPauseState READ scanPauseState NOTIFY scanPauseStateChanged)
+  Q_PROPERTY(bool canResumePausedScan READ canResumePausedScan NOTIFY scanPauseStateChanged)
+  Q_PROPERTY(
+    QString resumePausedScanBlockReason READ resumePausedScanBlockReason NOTIFY
+      scanPauseStateChanged)
   Q_PROPERTY(int markedForTrashCount READ markedForTrashCount NOTIFY markedForTrashCountChanged)
   Q_PROPERTY(bool groupVerificationInProgress READ groupVerificationInProgress NOTIFY groupVerificationStateChanged)
   Q_PROPERTY(QString groupVerificationStatus READ groupVerificationStatus NOTIFY groupVerificationStateChanged)
@@ -480,6 +500,7 @@ class MockAppController final : public QObject
   Q_PROPERTY(int cacheVerificationOrder READ cacheVerificationOrder WRITE setCacheVerificationOrder NOTIFY cacheHealthChanged)
   Q_PROPERTY(bool cacheVerificationPrioritizeOldest READ cacheVerificationPrioritizeOldest WRITE setCacheVerificationPrioritizeOldest NOTIFY cacheHealthChanged)
   Q_PROPERTY(bool recycleCompletionSoundEnabled READ recycleCompletionSoundEnabled WRITE setRecycleCompletionSoundEnabled NOTIFY recycleCompletionSoundEnabledChanged)
+  Q_PROPERTY(QString themeMode READ themeMode WRITE setThemeMode NOTIFY themeModeChanged)
   Q_PROPERTY(bool hashDuringDiscoveryEnabled READ hashDuringDiscoveryEnabled WRITE setHashDuringDiscoveryEnabled NOTIFY hashDuringDiscoveryEnabledChanged)
   Q_PROPERTY(qint64 cacheVerificationTotal READ cacheVerificationTotal NOTIFY cacheHealthChanged)
   Q_PROPERTY(qint64 cacheVerificationChecked READ cacheVerificationChecked NOTIFY cacheHealthChanged)
@@ -527,6 +548,19 @@ class MockAppController final : public QObject
   Q_PROPERTY(QString databaseFilesystem READ databaseFilesystem NOTIFY databaseStorageStateChanged)
   Q_PROPERTY(qint64 databaseFreeBytes READ databaseFreeBytes NOTIFY databaseStorageStateChanged)
   Q_PROPERTY(bool databaseFreeBytesValid READ databaseFreeBytesValid NOTIFY databaseStorageStateChanged)
+  Q_PROPERTY(
+    qint64 minimumFreeDiskSpaceBytes READ minimumFreeDiskSpaceBytes NOTIFY
+      minimumFreeDiskSpaceChanged)
+  Q_PROPERTY(
+    double minimumFreeDiskSpaceGiB READ minimumFreeDiskSpaceGiB WRITE setMinimumFreeDiskSpaceGiB
+      NOTIFY minimumFreeDiskSpaceChanged)
+  Q_PROPERTY(double minimumFreeDiskSpaceMinGiB READ minimumFreeDiskSpaceMinGiB CONSTANT)
+  Q_PROPERTY(double minimumFreeDiskSpaceMaxGiB READ minimumFreeDiskSpaceMaxGiB CONSTANT)
+  Q_PROPERTY(double minimumFreeDiskSpaceSliderMinGiB READ minimumFreeDiskSpaceSliderMinGiB CONSTANT)
+  Q_PROPERTY(double minimumFreeDiskSpaceSliderMaxGiB READ minimumFreeDiskSpaceSliderMaxGiB CONSTANT)
+  Q_PROPERTY(
+    bool databaseFreeSpaceBelowMinimum READ databaseFreeSpaceBelowMinimum NOTIFY
+      databaseStorageStateChanged)
   Q_PROPERTY(
     QString inactiveDatabaseBackupPath READ inactiveDatabaseBackupPath NOTIFY
       databaseStorageStateChanged)
@@ -615,6 +649,14 @@ public:
   {
     return m_enabledExcludedScopes;
   }
+  QStringList quarantinedScopes() const
+  {
+    return m_quarantinedScopes;
+  }
+  QVariantMap scopeStorageInfo() const
+  {
+    return m_scopeStorageInfo;
+  }
   bool scanning() const
   {
     return m_scanning;
@@ -665,6 +707,63 @@ public:
   bool databaseFreeBytesValid() const
   {
     return m_databaseFreeBytesValid;
+  }
+  qint64 minimumFreeDiskSpaceBytes() const
+  {
+    return m_minimumFreeDiskSpaceBytes;
+  }
+  double minimumFreeDiskSpaceGiB() const
+  {
+    constexpr double kBytesPerGiB = 1024.0 * 1024.0 * 1024.0;
+    return static_cast<double>(m_minimumFreeDiskSpaceBytes) / kBytesPerGiB;
+  }
+  double minimumFreeDiskSpaceMinGiB() const
+  {
+    return 0.5;
+  }
+  double minimumFreeDiskSpaceMaxGiB() const
+  {
+    return 1000.0;
+  }
+  double minimumFreeDiskSpaceSliderMinGiB() const
+  {
+    return 1.0;
+  }
+  double minimumFreeDiskSpaceSliderMaxGiB() const
+  {
+    return 50.0;
+  }
+  bool databaseFreeSpaceBelowMinimum() const
+  {
+    return m_databaseFreeBytesValid && m_databaseFreeBytes < m_minimumFreeDiskSpaceBytes;
+  }
+  QString lowFreeDiskSpaceBlockReason() const
+  {
+    if (!databaseFreeSpaceBelowMinimum())
+      return {};
+    return QStringLiteral(
+             "Not enough free disk space on the database drive (%1 free; at least %2 required). "
+             "Free up space or lower the limit in Settings.")
+      .arg(formatBytesForUi(m_databaseFreeBytes), formatBytesForUi(m_minimumFreeDiskSpaceBytes));
+  }
+  void setMinimumFreeDiskSpaceGiB(const double gib)
+  {
+    if (!std::isfinite(gib))
+      return;
+    constexpr qint64 kBytesPerMiB = 1024LL * 1024LL;
+    constexpr qint64 kMinBytes = 512LL * kBytesPerMiB;
+    constexpr qint64 kMaxBytes = 1000LL * 1024LL * kBytesPerMiB;
+    const double bounded = std::clamp(gib, 0.5, 1000.0);
+    const qint64 mebibytes = static_cast<qint64>(std::llround(bounded * 1024.0));
+    const qint64 bytes = std::clamp(mebibytes * kBytesPerMiB, kMinBytes, kMaxBytes);
+    if (bytes == m_minimumFreeDiskSpaceBytes)
+      return;
+    m_minimumFreeDiskSpaceBytes = bytes;
+    emit minimumFreeDiskSpaceChanged();
+    emit databaseStorageStateChanged();
+    emit scanStartStateChanged();
+    emit scanPauseStateChanged();
+    emit storageMaintenanceChanged();
   }
   QString inactiveDatabaseBackupPath() const
   {
@@ -806,7 +905,8 @@ public:
     return m_canRequestScanStart && !m_scanning && m_scanPhase == 0
            && !m_scanIndexResetRequired && !m_scanIndexResetInProgress
            && !m_scanCacheResetReviewRequired
-           && !m_enabledScopes.isEmpty();
+           && !m_enabledScopes.isEmpty()
+           && !databaseFreeSpaceBelowMinimum();
   }
   int scanStartPhase() const
   {
@@ -814,7 +914,23 @@ public:
   }
   QString scanStartBlockReason() const
   {
-    return m_scanStartBlockReason;
+    if (!m_scanStartBlockReason.isEmpty())
+      return m_scanStartBlockReason;
+    if (databaseFreeSpaceBelowMinimum())
+      return lowFreeDiskSpaceBlockReason();
+    return {};
+  }
+  bool canResumePausedScan() const
+  {
+    return m_scanning && (m_scanPauseState == 1 || m_scanPauseState == 2)
+           && !databaseFreeSpaceBelowMinimum();
+  }
+  QString resumePausedScanBlockReason() const
+  {
+    if (m_scanning && (m_scanPauseState == 1 || m_scanPauseState == 2)
+        && databaseFreeSpaceBelowMinimum())
+      return lowFreeDiskSpaceBlockReason();
+    return {};
   }
   bool baselineCoverageComplete() const
   {
@@ -1087,6 +1203,10 @@ public:
   {
     return m_trashHistoryAcknowledgementInProgress;
   }
+  QVariantList duplicateGroups() const
+  {
+    return m_duplicateGroups.rows();
+  }
   QAbstractItemModel* duplicateGroupModel()
   {
     return &m_duplicateGroups;
@@ -1107,6 +1227,28 @@ public:
     m_matchingDuplicateGroupTotalCountKnown = false;
     emit minimumDuplicateCopiesChanged();
     emit duplicateGroupsChanged();
+  }
+  QVariantMap overviewMetrics() const { return m_overviewMetrics; }
+  void setOverviewMetrics(const QVariantMap& metrics)
+  {
+    if (m_overviewMetrics == metrics)
+      return;
+    m_overviewMetrics = metrics;
+    emit overviewMetricsChanged();
+  }
+  QString groupSearchQuery() const { return m_groupSearchQuery; }
+  void setGroupSearchQuery(const QString& query)
+  {
+    QString normalized = query.trimmed();
+    if (normalized.size() > 1024)
+    {
+      normalized.truncate(1024);
+      normalized = normalized.trimmed();
+    }
+    if (normalized == m_groupSearchQuery)
+      return;
+    m_groupSearchQuery = normalized;
+    emit groupSearchQueryChanged();
   }
   qint64 matchingDuplicateGroupTotalCount() const
   {
@@ -1148,6 +1290,10 @@ public:
   QString duplicateGroupsLoadStatus() const
   {
     return m_duplicateGroupsLoadStatus;
+  }
+  QVariantList selectedFiles() const
+  {
+    return m_selectedFiles.rows();
   }
   QAbstractItemModel* selectedFileModel()
   {
@@ -1247,7 +1393,7 @@ public:
   }
   bool canMoveMarkedToTrash() const
   {
-    return false;
+    return m_canMoveMarkedToTrash;
   }
   bool trashOperationInProgress() const
   {
@@ -1329,6 +1475,21 @@ public:
     m_recycleCompletionSoundEnabled = enabled;
     emit recycleCompletionSoundEnabledChanged();
   }
+  QString themeMode() const { return m_themeMode; }
+  Q_INVOKABLE void setThemeMode(const QString& mode)
+  {
+    const QString cleaned = mode.trimmed().toLower();
+    const QString normalized =
+      (cleaned == QStringLiteral("light") || cleaned == QStringLiteral("dark"))
+        ? cleaned
+        : QStringLiteral("system");
+    if (m_themeMode == normalized)
+    {
+      return;
+    }
+    m_themeMode = normalized;
+    emit themeModeChanged();
+  }
   bool hashDuringDiscoveryEnabled() const { return m_hashDuringDiscoveryEnabled; }
   void setHashDuringDiscoveryEnabled(const bool enabled)
   {
@@ -1360,8 +1521,32 @@ public:
                || m_cacheVerificationState == 7 || m_cacheVerificationState == 8
                || m_cacheVerificationState == 9);
   }
-  qint64 directoryIssueActiveCount() const { return 1; }
-  qint64 directoryIssueHistoryCount() const { return 1; }
+  qint64 directoryIssueActiveCount() const { return m_directoryIssueActiveCount; }
+  qint64 directoryIssueHistoryCount() const { return m_directoryIssueHistoryCount; }
+  void setDirectoryIssueCounts(const qint64 activeCount, const qint64 historyCount)
+  {
+    m_directoryIssueActiveCount = activeCount;
+    m_directoryIssueHistoryCount = historyCount;
+    emit directoryIssuesChanged();
+  }
+  void setCacheHealthCounts(
+    const qint64 confirmedStale,
+    const qint64 changed,
+    const qint64 unavailable,
+    const qint64 unresolved)
+  {
+    m_cacheHealthConfirmedStaleCount = confirmedStale;
+    m_cacheHealthChangedCount = changed;
+    m_cacheHealthUnavailableCount = unavailable;
+    m_cacheHealthUnresolvedCount = unresolved;
+    emit cacheHealthChanged();
+  }
+  void setUnresolvedTrashHistoryState(const qint64 count, const bool inProgress)
+  {
+    m_unresolvedTrashHistoryCount = count;
+    m_trashHistoryAcknowledgementInProgress = inProgress;
+    emit trashRecoveryStateChanged();
+  }
   qint64 directoryIssueMatchingCount() const { return m_directoryIssues.rowCount(); }
   int directoryIssuePageStart() const { return 0; }
   int directoryIssuePageEnd() const { return m_directoryIssues.rowCount(); }
@@ -1802,6 +1987,18 @@ public:
       return;
     m_databaseFreeBytesValid = valid;
     emit databaseStorageStateChanged();
+    emit scanStartStateChanged();
+    emit scanPauseStateChanged();
+  }
+  void setDatabaseFreeBytes(const qint64 bytes)
+  {
+    if (m_databaseFreeBytes == bytes && m_databaseFreeBytesValid)
+      return;
+    m_databaseFreeBytes = bytes;
+    m_databaseFreeBytesValid = bytes >= 0;
+    emit databaseStorageStateChanged();
+    emit scanStartStateChanged();
+    emit scanPauseStateChanged();
   }
 
   void setDatabaseLocationAvailable(const bool available)
@@ -1895,6 +2092,24 @@ public:
       {QStringLiteral("hasMore"), false},
       {QStringLiteral("filePageModel"), QVariant::fromValue<QObject*>(&m_locationFiles)},
     }});
+    emit duplicateGroupsChanged();
+    emit selectedGroupChanged();
+    emit selectedFilesChanged();
+    emit selectedGroupLocationsChanged();
+  }
+
+  void clearModels()
+  {
+    m_selectedGroupKey.clear();
+    m_duplicateGroups.setRows({});
+    m_selectedFiles.setRows({});
+    m_selectedGroupFileCount = 0;
+    m_selectedGroupLocationCount = 0;
+    m_locationFiles.setRows({});
+    m_selectedLocationBuckets.setRows({});
+    emit duplicateGroupsChanged();
+    emit selectedGroupChanged();
+    emit selectedFilesChanged();
     emit selectedGroupLocationsChanged();
   }
 
@@ -2030,6 +2245,15 @@ public:
     m_trashMoveStage = stage;
     emit trashMoveProgressChanged();
   }
+  void setCanMoveMarkedToTrash(const bool enabled)
+  {
+    if (m_canMoveMarkedToTrash == enabled)
+    {
+      return;
+    }
+    m_canMoveMarkedToTrash = enabled;
+    emit canMoveMarkedToTrashChanged();
+  }
   void setTrashActionBlockReason(const QString& reason)
   {
     if (m_trashActionBlockReason == reason)
@@ -2038,6 +2262,40 @@ public:
     }
     m_trashActionBlockReason = reason;
     emit canMoveMarkedToTrashChanged();
+  }
+  void setQuarantinedScopes(const QStringList& scopes)
+  {
+    if (m_quarantinedScopes == scopes)
+    {
+      return;
+    }
+    m_quarantinedScopes = scopes;
+    emit quarantinedScopesChanged();
+  }
+  void setScopes(const QStringList& scopes, const QStringList& enabledScopes)
+  {
+    m_scopes = scopes;
+    m_enabledScopes = enabledScopes;
+    emit scopesChanged();
+    emit enabledScopesChanged();
+    emit scanStartStateChanged();
+  }
+  void setScopeStorageInfo(const QVariantMap& info)
+  {
+    if (m_scopeStorageInfo == info)
+    {
+      return;
+    }
+    m_scopeStorageInfo = info;
+    emit scopeStorageInfoChanged();
+  }
+  Q_INVOKABLE void refreshScopeStorageInfo()
+  {
+    ++m_refreshScopeStorageInfoRequests;
+  }
+  int refreshScopeStorageInfoRequests() const
+  {
+    return m_refreshScopeStorageInfoRequests;
   }
   Q_INVOKABLE void startScan()
   {
@@ -2220,8 +2478,44 @@ public:
     m_duplicateGroups.setRows(std::move(rows));
     emit duplicateGroupsChanged();
   }
-  Q_INVOKABLE void openFile(const QString&) const
-  {}
+  void setFirstDuplicateGroupMediaLabel(const QString& mediaLabel)
+  {
+    QVariantList rows = m_duplicateGroups.rows();
+    if (rows.isEmpty()) return;
+    QVariantMap first = rows.front().toMap();
+    first.insert(QStringLiteral("mediaLabel"), mediaLabel);
+    rows[0] = first;
+    m_duplicateGroups.setRows(std::move(rows));
+    emit duplicateGroupsChanged();
+  }
+  Q_INVOKABLE void setVisibleDuplicateGroupKeys(const QStringList& keys, bool visible)
+  {
+    m_lastVisibleDuplicateGroupKeys = keys;
+    m_lastVisibleDuplicateGroupsShown = visible;
+    ++m_visibleDuplicateGroupReports;
+  }
+  QStringList lastVisibleDuplicateGroupKeys() const { return m_lastVisibleDuplicateGroupKeys; }
+  bool lastVisibleDuplicateGroupsShown() const { return m_lastVisibleDuplicateGroupsShown; }
+  int visibleDuplicateGroupReports() const { return m_visibleDuplicateGroupReports; }
+  void setDuplicateGroupsRows(QVariantList rows)
+  {
+    m_duplicateGroups.setRows(std::move(rows));
+    emit duplicateGroupsChanged();
+  }
+  void setSelectedFilesRows(QVariantList rows)
+  {
+    m_selectedGroupFileCount = rows.size();
+    m_selectedFiles.setRows(std::move(rows));
+    m_locationFiles.setRows(m_selectedFiles.rows());
+    emit selectedGroupChanged();
+    emit selectedFilesChanged();
+  }
+  Q_INVOKABLE void openFile(const QString& path) const
+  {
+    m_openedFiles.push_back(path);
+  }
+  QStringList openedFiles() const { return m_openedFiles; }
+  void clearOpenedFiles() { m_openedFiles.clear(); }
   Q_INVOKABLE void openContainingFolder(const QString&) const
   {}
   Q_INVOKABLE void setFileMarkedForTrash(const QString&, bool)
@@ -2243,7 +2537,10 @@ public:
     setGroupVerificationInProgress(false);
   }
   Q_INVOKABLE void autoMarkTrashCandidatesForSelectedGroup()
-  {}
+  {
+    ++m_autoMarkRequests;
+  }
+  int autoMarkRequests() const { return m_autoMarkRequests; }
   Q_INVOKABLE void markAllFilesInSelectedGroup()
   {}
   Q_INVOKABLE void moveMarkedToTrash()
@@ -2681,6 +2978,8 @@ signals:
   void excludedScopesChanged();
   void enabledScopesChanged();
   void enabledExcludedScopesChanged();
+  void quarantinedScopesChanged();
+  void scopeStorageInfoChanged();
   void scanningChanged();
   void canEditTrashMarksChanged();
   void databaseInitializingChanged();
@@ -2699,6 +2998,8 @@ signals:
   void partialResultsAvailableChanged();
   void duplicateGroupsChanged();
   void minimumDuplicateCopiesChanged();
+  void overviewMetricsChanged();
+  void groupSearchQueryChanged();
   void scanCommitSummaryChanged();
   void duplicateGroupPaginationChanged();
   void duplicateGroupsLoadStateChanged();
@@ -2724,12 +3025,14 @@ signals:
   void backgroundCleanupInProgressChanged();
   void cacheHealthChanged();
   void recycleCompletionSoundEnabledChanged();
+  void themeModeChanged();
   void hashDuringDiscoveryEnabledChanged();
   void directoryIssuesChanged();
   void directoryIssueActionsAllowedChanged();
   void directoryIssueExclusionPreviewChanged();
   void directoryIssueExclusionPreviewReady();
   void databaseStorageStateChanged();
+  void minimumFreeDiskSpaceChanged();
   void databaseStorageNoticeChanged();
   void storageDiagnosticsChanged();
   void storageMaintenanceChanged();
@@ -2743,6 +3046,9 @@ private:
   QStringList m_excludedScopes{QStringLiteral("C:/fixture/excluded")};
   QStringList m_enabledScopes{QStringLiteral("C:/fixture")};
   QStringList m_enabledExcludedScopes{QStringLiteral("C:/fixture/excluded")};
+  QStringList m_quarantinedScopes;
+  QVariantMap m_scopeStorageInfo;
+  int m_refreshScopeStorageInfoRequests = 0;
   bool m_scanning = false;
   bool m_databaseInitializing = false;
   QStringList m_closeGuardReasons;
@@ -2846,7 +3152,11 @@ private:
   bool m_showingPreviousResults = false;
   bool m_partialResultsAvailable = false;
   QString m_trashActionBlockReason;
+  bool m_canMoveMarkedToTrash = false;
   bool m_trashOperationInProgress = false;
+  QStringList m_lastVisibleDuplicateGroupKeys;
+  bool m_lastVisibleDuplicateGroupsShown = false;
+  int m_visibleDuplicateGroupReports = 0;
   int m_trashMoveProcessed = 0;
   int m_trashMoveTotal = 0;
   QString m_trashMoveStage;
@@ -2855,6 +3165,18 @@ private:
   int m_trashAcknowledgementRequests = 0;
   VariantListModel m_duplicateGroups;
   int m_minimumDuplicateCopies = 0;
+  QVariantMap m_overviewMetrics{
+    {QStringLiteral("totalGroupCount"), qint64{0}},
+    {QStringLiteral("totalReclaimableBytes"), qint64{0}},
+    {QStringLiteral("photoGroupCount"), qint64{0}},
+    {QStringLiteral("photoReclaimableBytes"), qint64{0}},
+    {QStringLiteral("videoGroupCount"), qint64{0}},
+    {QStringLiteral("videoReclaimableBytes"), qint64{0}},
+    {QStringLiteral("highCopyGroupCount"), qint64{0}},
+    {QStringLiteral("highCopyReclaimableBytes"), qint64{0}},
+    {QStringLiteral("valid"), false},
+  };
+  QString m_groupSearchQuery;
   qint64 m_matchingDuplicateGroupTotalCount = -1;
   bool m_matchingDuplicateGroupTotalCountKnown = true;
   bool m_duplicateGroupsCanLoadMore = false;
@@ -2879,7 +3201,7 @@ private:
   bool m_lastExpandedLocationValue = false;
   QString m_lastLocationPageRequest;
   int m_locationRetryRequests = 0;
-  int m_mediaMode = 2;
+  int m_mediaMode = 0;
   bool m_cleanupModeEnabled = false;
   int m_groupSort = 0;
   int m_fileSort = 0;
@@ -2895,6 +3217,8 @@ private:
   bool m_lastBulkMarkValue = false;
   int m_clearSelectionRequests = 0;
   int m_clearGlobalRequests = 0;
+  int m_autoMarkRequests = 0;
+  mutable QStringList m_openedFiles;
   bool m_groupVerificationInProgress = false;
   bool m_databaseLocationIsDefault = false;
   QString m_capturedClipboardText;
@@ -2926,6 +3250,7 @@ private:
   int m_cacheVerificationOrder = 1;
   bool m_cacheVerificationPrioritizeOldest = true;
   bool m_recycleCompletionSoundEnabled = true;
+  QString m_themeMode = QStringLiteral("system");
   bool m_hashDuringDiscoveryEnabled = false;
   qint64 m_cacheVerificationTotal = -1;
   qint64 m_cacheVerificationChecked = 0;
@@ -2934,6 +3259,8 @@ private:
   qint64 m_cacheVerificationChanged = 0;
   qint64 m_cacheVerificationUnresolved = 0;
   qint64 m_cacheVerificationElapsedMs = 0;
+  qint64 m_directoryIssueActiveCount = 1;
+  qint64 m_directoryIssueHistoryCount = 1;
   QString m_cacheVerificationCurrentScope;
   QString m_cacheVerificationWaitReason;
   bool m_cacheVerificationSavedRunCompatible = false;
@@ -2964,6 +3291,7 @@ private:
   QString m_databaseFilesystem{QStringLiteral("NTFS")};
   qint64 m_databaseFreeBytes = 64LL * 1024 * 1024 * 1024;
   bool m_databaseFreeBytesValid = true;
+  qint64 m_minimumFreeDiskSpaceBytes = 5LL * 1024 * 1024 * 1024;
   bool m_databaseStorageMetricsVisible = false;
   QString m_inactiveDatabaseBackupPath;
   QString m_databaseStorageNotice;
@@ -3260,8 +3588,22 @@ private slots:
       "restartScanConfirmDialog",
       "keepScanProgressButton",
       "confirmRestartScanButton",
-      "scanIssuesButton",
-      "cacheHealthButton",
+      "navigationRail",
+      "navOverviewButton",
+      "navReviewButton",
+      "navLocationsButton",
+      "navHealthButton",
+      "locationsPage",
+      "healthPage",
+      "healthIssuesCard",
+      "healthCacheCard",
+      "healthScanDetailsCard",
+      "healthTrashRecoveryCard",
+      "healthOpenIssuesButton",
+      "healthOpenCacheButton",
+      "healthOpenScanDetailsButton",
+      "healthOpenTrashRecoveryButton",
+      "statusPillButton",
       "cacheHealthDialog",
       "verifyCacheHealthButton",
       "refreshCacheHealthButton",
@@ -3277,9 +3619,15 @@ private slots:
       "resetScanIndexButton",
       "settingsButton",
       "settingsDialog",
+      "settingsNavAppearance",
+      "settingsNavGeneral",
+      "settingsNavScanning",
+      "settingsNavStorage",
       "minimizeToTrayCheckBox",
       "recycleCompletionSoundCheckBox",
       "hashDuringDiscoveryCheckBox",
+      "minimumFreeDiskSpaceSlider",
+      "minimumFreeDiskSpaceField",
       "profileConfigurationSectionHeader",
       "profileConfigurationCard",
       "settingsProfileStatePathText",
@@ -3317,16 +3665,19 @@ private slots:
       "migrateDatabaseButton",
       "createFreshDatabaseButton",
       "useExistingDatabaseButton",
-      "scopeSidebar",
-      "workspaceSidebarSplitterHandle",
-      "scopeVerticalSplitView",
-      "scopePaneSplitterHandle",
-      "resultsVerticalSplitView",
+      "reviewPage",
+      "reviewHorizontalSplitView",
+      "stagingDock",
+      "reviewViewModeToggle",
       "resultsPaneSplitterHandle",
       "includedScopesList",
       "excludedScopesList",
       "includedScopeToggle_0",
       "excludedScopeToggle_0",
+      "prioritizeLargestFilesCard",
+      "locationsCleanupModeToggle",
+      "skippedFoldersToggleButton",
+      "skippedFoldersCountBadge",
       "duplicateGroupsSectionHeader",
       "minimumDuplicateCopiesField",
       "clearMinimumDuplicateCopiesButton",
@@ -3336,7 +3687,8 @@ private slots:
       "duplicateGroupsLoadBanner",
       "duplicateGroupsLoadStatusText",
       "retryDuplicateGroupsLoadButton",
-      "duplicateGroupsList",
+      "groupsListView",
+      "groupsGridView",
       "loadPreviousDuplicateGroupsButton",
       "loadMoreDuplicateGroupsButton",
       "selectedFilesSafetyText",
@@ -3344,9 +3696,10 @@ private slots:
       "selectedGroupDetailsStatusText",
       "retrySelectedGroupDetailsButton",
       "selectedFilesView",
+      "groupInspectorPane",
+      "quickLookOverlay",
       "startScanButton",
       "restartScanButton",
-      "cleanupModeToggle",
       "pauseResumeButton",
       "cancelScanButton",
       "trashButton",
@@ -3361,18 +3714,24 @@ private slots:
     constexpr const char* accessibleControls[] = {
       "startScanButton",
       "restartScanButton",
-      "cleanupModeToggle",
       "pauseResumeButton",
       "cancelScanButton",
       "trashButton",
       "settingsButton",
-      "scanIssuesButton",
-      "cacheHealthButton",
-      "workspaceSidebarSplitterHandle",
-      "scopePaneSplitterHandle",
+      "statusPillButton",
+      "navOverviewButton",
+      "navReviewButton",
+      "navLocationsButton",
+      "navHealthButton",
+      "healthOpenIssuesButton",
+      "healthOpenCacheButton",
+      "healthOpenScanDetailsButton",
+      "healthOpenTrashRecoveryButton",
       "resultsPaneSplitterHandle",
       "includedScopeToggle_0",
-      "excludedScopeToggle_0"};
+      "excludedScopeToggle_0",
+      "locationsCleanupModeToggle",
+      "skippedFoldersToggleButton"};
     for (const char* name : accessibleControls)
     {
       QObject* control = findRequired(window, name);
@@ -3389,15 +3748,29 @@ private slots:
         qPrintable(QStringLiteral("Missing accessible role: %1").arg(QString::fromLatin1(name))));
     }
 
-    QObject* scanIssuesButton = findRequired(window, "scanIssuesButton");
-    QVERIFY(scanIssuesButton != nullptr);
-    QCOMPARE(scanIssuesButton->property("text").toString(), QStringLiteral("Problems (1)"));
-    QAccessibleInterface* scanIssuesAccessible =
-      QAccessible::queryAccessibleInterface(scanIssuesButton);
-    QVERIFY(scanIssuesAccessible != nullptr);
-    QCOMPARE(scanIssuesAccessible->text(QAccessible::Name), QStringLiteral("Problems (1)"));
+    QObject* statusPillButton = findRequired(window, "statusPillButton");
+    QVERIFY(statusPillButton != nullptr);
+    QCOMPARE(statusPillButton->property("text").toString(), QStringLiteral("1 issue"));
+    QAccessibleInterface* statusPillAccessible =
+      QAccessible::queryAccessibleInterface(statusPillButton);
+    QVERIFY(statusPillAccessible != nullptr);
+    QCOMPARE(statusPillAccessible->text(QAccessible::Name), QStringLiteral("1 issue"));
     QCOMPARE(
-      scanIssuesAccessible->text(QAccessible::Description),
+      statusPillAccessible->text(QAccessible::Description),
+      QStringLiteral("Open scan problems"));
+
+    fixture.controller.setDirectoryIssueCounts(2, 2);
+    QTRY_COMPARE(statusPillButton->property("text").toString(), QStringLiteral("2 issues"));
+    fixture.controller.setDirectoryIssueCounts(1, 1);
+    QTRY_COMPARE(statusPillButton->property("text").toString(), QStringLiteral("1 issue"));
+
+    QObject* healthOpenIssuesButton = findRequired(window, "healthOpenIssuesButton");
+    QVERIFY(healthOpenIssuesButton != nullptr);
+    QAccessibleInterface* healthIssuesAccessible =
+      QAccessible::queryAccessibleInterface(healthOpenIssuesButton);
+    QVERIFY(healthIssuesAccessible != nullptr);
+    QCOMPARE(
+      healthIssuesAccessible->text(QAccessible::Description),
       QStringLiteral("See files and folders that couldn't be checked"));
   }
 
@@ -3418,6 +3791,8 @@ private slots:
 
     QVERIFY(QMetaObject::invokeMethod(settingsButton, "click"));
     QTRY_VERIFY(settingsDialog->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(findRequired(window, "settingsNavGeneral"), "click"));
+    QTRY_COMPARE(settingsDialog->property("activeCategoryIndex").toInt(), 1);
     QVERIFY(fixture.controller.recycleCompletionSoundEnabled());
     QVERIFY(checkBox->property("checked").toBool());
 
@@ -3450,6 +3825,8 @@ private slots:
 
     QVERIFY(QMetaObject::invokeMethod(settingsButton, "click"));
     QTRY_VERIFY(settingsDialog->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(findRequired(window, "settingsNavScanning"), "click"));
+    QTRY_COMPARE(settingsDialog->property("activeCategoryIndex").toInt(), 2);
     // Default: find every file first, then check.
     QVERIFY(!fixture.controller.hashDuringDiscoveryEnabled());
     QVERIFY(!checkBox->property("checked").toBool());
@@ -3473,6 +3850,189 @@ private slots:
 
     fixture.controller.setHashDuringDiscoveryEnabled(false);
     QTRY_VERIFY(!checkBox->property("checked").toBool());
+  }
+
+  void minimumFreeDiskSpaceSliderAndInputSynchronizeAndGateStartResume()
+  {
+    UiFixture fixture;
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QTest::qWait(100);
+
+    QObject* settingsButton = findRequired(window, "settingsButton");
+    QObject* settingsDialog = findRequired(window, "settingsDialog");
+    QObject* startScanButton = findRequired(window, "startScanButton");
+    QObject* restartScanButton = findRequired(window, "restartScanButton");
+    QObject* pauseResumeButton = findRequired(window, "pauseResumeButton");
+    QObject* operationStrip = findRequired(window, "operationStrip");
+    QVERIFY(settingsButton != nullptr);
+    QVERIFY(settingsDialog != nullptr);
+    QVERIFY(startScanButton != nullptr);
+    QVERIFY(restartScanButton != nullptr);
+    QVERIFY(pauseResumeButton != nullptr);
+    QVERIFY(operationStrip != nullptr);
+
+    QVERIFY(QMetaObject::invokeMethod(settingsButton, "click"));
+    QTRY_VERIFY(settingsDialog->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(findRequired(window, "settingsNavStorage"), "click"));
+    QTRY_COMPARE(settingsDialog->property("activeCategoryIndex").toInt(), 3);
+
+    QObject* slider = findRequired(window, "minimumFreeDiskSpaceSlider");
+    QObject* field = findRequired(window, "minimumFreeDiskSpaceField");
+    QObject* unitText = findRequired(window, "minimumFreeDiskSpaceUnitText");
+    QObject* settingsContent = findRequired(window, "settingsContent");
+    QObject* errorText = findRequired(window, "minimumFreeDiskSpaceErrorText");
+    QObject* lowWarningText = findRequired(window, "minimumFreeDiskSpaceLowWarningText");
+    QObject* freeSpaceToolTip = settingsDialog->findChild<QObject*>(
+      QStringLiteral("settingsFreeSpaceToolTip"));
+    QVERIFY(slider != nullptr);
+    QVERIFY(field != nullptr);
+    QVERIFY(unitText != nullptr);
+    QVERIFY(settingsContent != nullptr);
+    QVERIFY(errorText != nullptr);
+    QVERIFY(lowWarningText != nullptr);
+    QVERIFY(freeSpaceToolTip != nullptr);
+
+    // Layout contract: slider + manual field + "GB" unit must fit cleanly inside
+    // settingsFlickable with full clearance from the vertical scrollbar.
+    QObject* settingsFlickable = findRequired(window, "settingsFlickable");
+    QObject* verticalScrollBar = findRequired(window, "settingsVerticalScrollBar");
+    auto* flickableItem = qobject_cast<QQuickItem*>(settingsFlickable);
+    auto* unitItem = qobject_cast<QQuickItem*>(unitText);
+    auto* fieldItem = qobject_cast<QQuickItem*>(field);
+    auto* scrollBarItem = qobject_cast<QQuickItem*>(verticalScrollBar);
+    QVERIFY(flickableItem != nullptr);
+    QVERIFY(unitItem != nullptr);
+    QVERIFY(fieldItem != nullptr);
+    QVERIFY(scrollBarItem != nullptr);
+    const QRectF unitRect = itemRectIn(unitItem, flickableItem);
+    const double availableRight = flickableItem->width() - scrollBarItem->implicitWidth();
+    QVERIFY2(
+      unitRect.right() <= availableRight,
+      qPrintable(QStringLiteral(
+                   "Minimum free disk space row collides with scrollbar: unitRight=%1, availableRight=%2")
+                   .arg(unitRect.right())
+                   .arg(availableRight)));
+    QVERIFY(fieldItem->width() >= 70.0);
+
+    // Accessibility interfaces on slider and manual input.
+    for (QObject* control : {slider, field})
+    {
+      QAccessibleInterface* iface = QAccessible::queryAccessibleInterface(control);
+      QVERIFY(iface != nullptr);
+      QVERIFY(!iface->text(QAccessible::Name).isEmpty());
+      QVERIFY(!iface->text(QAccessible::Description).isEmpty());
+    }
+
+    // Initial state: default 5 GB, no error or low-space warning, dynamic tooltip.
+    QCOMPARE(slider->property("value").toDouble(), 5.0);
+    QCOMPARE(field->property("text").toString(), QStringLiteral("5"));
+    QVERIFY(qFuzzyCompare(fixture.controller.minimumFreeDiskSpaceGiB(), 5.0));
+    QVERIFY(!errorText->property("visible").toBool());
+    QVERIFY(!lowWarningText->property("visible").toBool());
+    QVERIFY(freeSpaceToolTip->property("text").toString().contains(
+      fixture.controller.formatBytesForUi(fixture.controller.minimumFreeDiskSpaceBytes())));
+    QVERIFY(!freeSpaceToolTip->property("text").toString().contains(QStringLiteral("5 GiB")));
+
+    // Moving the slider updates field and controller immediately.
+    slider->setProperty("value", 12.0);
+    QVERIFY(QMetaObject::invokeMethod(slider, "moved"));
+    QCOMPARE(field->property("text").toString(), QStringLiteral("12"));
+    QVERIFY(qFuzzyCompare(fixture.controller.minimumFreeDiskSpaceGiB(), 12.0));
+
+    // Manual text input with European comma decimal moves slider live and commits after debounce.
+    field->setProperty("text", QStringLiteral("1,5"));
+    QVERIFY(QMetaObject::invokeMethod(field, "textEdited"));
+    QCOMPARE(slider->property("value").toDouble(), 1.5);
+    QVERIFY(!errorText->property("visible").toBool());
+    QTRY_COMPARE_WITH_TIMEOUT(fixture.controller.minimumFreeDiskSpaceGiB(), 1.5, 1000);
+
+    // Manual values outside the 1-50 GB slider clamp the slider visually without overwriting the saved value.
+    field->setProperty("text", QStringLiteral("120"));
+    QVERIFY(QMetaObject::invokeMethod(field, "textEdited"));
+    QCOMPARE(slider->property("value").toDouble(), 50.0);
+    QVERIFY(QMetaObject::invokeMethod(field, "accepted"));
+    QVERIFY(qFuzzyCompare(fixture.controller.minimumFreeDiskSpaceGiB(), 120.0));
+    QCOMPARE(slider->property("value").toDouble(), 50.0);
+    QCOMPARE(field->property("text").toString(), QStringLiteral("120"));
+
+    field->setProperty("text", QStringLiteral("0.5"));
+    QVERIFY(QMetaObject::invokeMethod(field, "textEdited"));
+    QCOMPARE(slider->property("value").toDouble(), 1.0);
+    QVERIFY(QMetaObject::invokeMethod(field, "accepted"));
+    QVERIFY(qFuzzyCompare(fixture.controller.minimumFreeDiskSpaceGiB(), 0.5));
+    QCOMPARE(slider->property("value").toDouble(), 1.0);
+    QCOMPARE(field->property("text").toString(), QStringLiteral("0.5"));
+
+    // Invalid input shows inline error and preserves previous saved threshold.
+    field->setProperty("text", QStringLiteral("0.1"));
+    QVERIFY(QMetaObject::invokeMethod(field, "textEdited"));
+    QVERIFY(errorText->property("visible").toBool());
+    QVERIFY(qFuzzyCompare(fixture.controller.minimumFreeDiskSpaceGiB(), 0.5));
+
+    field->setProperty("text", QStringLiteral("abc"));
+    QVERIFY(QMetaObject::invokeMethod(field, "textEdited"));
+    QVERIFY(errorText->property("visible").toBool());
+    QVERIFY(qFuzzyCompare(fixture.controller.minimumFreeDiskSpaceGiB(), 0.5));
+
+    // Closing Settings within < 300ms flushes pending debounced edit synchronously
+    // (before FluentWinUI3's 167 ms exit transition finishes).
+    field->setProperty("text", QStringLiteral("25"));
+    QVERIFY(QMetaObject::invokeMethod(field, "textEdited"));
+    QVERIFY(!errorText->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(settingsDialog, "close"));
+    QVERIFY(qFuzzyCompare(fixture.controller.minimumFreeDiskSpaceGiB(), 25.0));
+    QTRY_VERIFY(!settingsDialog->property("visible").toBool());
+
+    // With Settings closed and free space below limit, OperationStrip surfaces the low-space
+    // warning visibly in the main window alongside disabled Start/Restart buttons.
+    constexpr qint64 kGiB = 1024LL * 1024LL * 1024LL;
+    fixture.controller.setDatabaseFreeBytes(10 * kGiB);
+    QTRY_VERIFY(operationStrip->property("visible").toBool());
+    QCOMPARE(operationStrip->property("tone").toString(), QStringLiteral("warning"));
+    QVERIFY(operationStrip->property("detail")
+              .toString()
+              .contains(QStringLiteral("Not enough free disk space")));
+    QTRY_VERIFY(!startScanButton->property("enabled").toBool());
+    QTRY_VERIFY(!restartScanButton->property("enabled").toBool());
+
+    // Reopen and verify live inline warning and immediate recovery.
+    QVERIFY(QMetaObject::invokeMethod(settingsButton, "click"));
+    QTRY_VERIFY(settingsDialog->property("visible").toBool());
+    QCOMPARE(field->property("text").toString(), QStringLiteral("25"));
+    QCOMPARE(slider->property("value").toDouble(), 25.0);
+    QTRY_VERIFY(lowWarningText->property("visible").toBool());
+
+    // Lowering slider below free space immediately clears warning and re-enables start/restart.
+    slider->setProperty("value", 8.0);
+    QVERIFY(QMetaObject::invokeMethod(slider, "moved"));
+    QTRY_VERIFY(!lowWarningText->property("visible").toBool());
+    QTRY_VERIFY(!operationStrip->property("visible").toBool());
+    QTRY_VERIFY(startScanButton->property("enabled").toBool());
+    QTRY_VERIFY(restartScanButton->property("enabled").toBool());
+
+    // Paused scan resume button disables/enables immediately and OperationStrip explains why.
+    fixture.controller.setScanning(true);
+    fixture.controller.setScanPauseStateForTesting(2);
+    QTRY_VERIFY(pauseResumeButton->property("enabled").toBool());
+
+    slider->setProperty("value", 15.0);
+    QVERIFY(QMetaObject::invokeMethod(slider, "moved"));
+    QTRY_VERIFY(!pauseResumeButton->property("enabled").toBool());
+    QVERIFY(pauseResumeButton->property("accessibleDescription")
+              .toString()
+              .contains(QStringLiteral("Not enough free disk space")));
+    QTRY_COMPARE(operationStrip->property("tone").toString(), QStringLiteral("warning"));
+    QTRY_VERIFY(operationStrip->property("detail")
+                  .toString()
+                  .contains(QStringLiteral("Not enough free disk space")));
+
+    slider->setProperty("value", 5.0);
+    QVERIFY(QMetaObject::invokeMethod(slider, "moved"));
+    QTRY_VERIFY(pauseResumeButton->property("enabled").toBool());
+
+    QVERIFY(QMetaObject::invokeMethod(settingsDialog, "close"));
   }
 
   void settingsDialogIsCenteredAccessibleAndViewableWhileStorageChangesAreBlocked()
@@ -3527,6 +4087,8 @@ private slots:
 
     QVERIFY(QMetaObject::invokeMethod(settingsButton, "click"));
     QTRY_VERIFY(settingsDialog->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(findRequired(window, "settingsNavStorage"), "click"));
+    QTRY_COMPARE(settingsDialog->property("activeCategoryIndex").toInt(), 3);
     QVERIFY(fixture.controller.databaseStorageMetricsVisible());
     QVERIFY(popupIsCenteredAndClamped(settingsDialog));
     QVERIFY(pathText->property("text").toString().contains(QStringLiteral("dedup_cache_safe")));
@@ -3773,6 +4335,8 @@ private slots:
     QVERIFY(reasonText != nullptr);
     QVERIFY(QMetaObject::invokeMethod(settingsButton, "click"));
     QTRY_VERIFY(settingsDialog->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(findRequired(window, "settingsNavStorage"), "click"));
+    QTRY_COMPARE(settingsDialog->property("activeCategoryIndex").toInt(), 3);
 
     const QString activeScanReason =
       QStringLiteral("Wait for the active scan or scan preparation to finish.");
@@ -3796,16 +4360,20 @@ private slots:
     QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
     window->show();
 
-    QObject* cacheButton = findRequired(window, "cacheHealthButton");
+    QObject* navHealth = findRequired(window, "navHealthButton");
+    QObject* cacheButton = findRequired(window, "healthOpenCacheButton");
     QObject* dialog = findRequired(window, "cacheHealthDialog");
     QObject* refreshButton = dialog
       ? dialog->findChild<QObject*>(QStringLiteral("refreshStorageDiagnosticsButton")) : nullptr;
     QObject* availability = findRequired(window, "storageDiagnosticsAvailabilityText");
+    QVERIFY(navHealth != nullptr);
     QVERIFY(cacheButton != nullptr);
     QVERIFY(dialog != nullptr);
     QVERIFY(refreshButton != nullptr);
     QVERIFY(availability != nullptr);
 
+    QVERIFY(QMetaObject::invokeMethod(navHealth, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 3);
     QVERIFY(QMetaObject::invokeMethod(cacheButton, "click"));
     QTRY_VERIFY(dialog->property("visible").toBool());
     QTRY_VERIFY(!refreshButton->property("enabled").toBool());
@@ -3871,6 +4439,11 @@ private slots:
     QVERIFY(progress != nullptr);
     QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
     QTRY_VERIFY(dialog->property("visible").toBool());
+    if (!cacheHealth)
+    {
+      QVERIFY(QMetaObject::invokeMethod(findRequired(window, "settingsNavStorage"), "click"));
+      QTRY_COMPARE(dialog->property("activeCategoryIndex").toInt(), 3);
+    }
     QVERIFY(!cancel->property("visible").toBool());
     QVERIFY(!progress->property("visible").toBool());
     QVERIFY(QMetaObject::invokeMethod(optimize, "click"));
@@ -3956,6 +4529,11 @@ private slots:
     QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
     QTRY_VERIFY(dialog->property("visible").toBool());
     QTRY_VERIFY(dialog->property("opened").toBool());
+    if (!cacheHealth)
+    {
+      QVERIFY(QMetaObject::invokeMethod(findRequired(window, "settingsNavStorage"), "click"));
+      QTRY_COMPARE(dialog->property("activeCategoryIndex").toInt(), 3);
+    }
 
     for (const int width : {360, 520, 820})
     {
@@ -4035,6 +4613,8 @@ private slots:
               ->setProperty("checked", true));
     QVERIFY(QMetaObject::invokeMethod(dialog, "open"));
     QTRY_VERIFY(dialog->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(findRequired(window, "settingsNavStorage"), "click"));
+    QTRY_COMPARE(dialog->property("activeCategoryIndex").toInt(), 3);
     QVERIFY(dialog->setProperty("width", width));
     QTRY_COMPARE(dialog->property("width").toInt(), width);
     auto* panel = qobject_cast<QQuickItem*>(findRequired(window, "storageMaintenanceCard"));
@@ -4186,6 +4766,8 @@ private slots:
     QVERIFY(refreshButton != nullptr);
     QVERIFY(QMetaObject::invokeMethod(settingsButton, "click"));
     QTRY_VERIFY(dialog->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(findRequired(window, "settingsNavStorage"), "click"));
+    QTRY_COMPARE(dialog->property("activeCategoryIndex").toInt(), 3);
     QTRY_VERIFY(refreshButton->property("enabled").toBool());
     const int admitted = fixture.controller.storageDiagnosticsRefreshRequests();
 
@@ -4219,8 +4801,12 @@ private slots:
     window->show();
     QTest::qWait(100);
 
-    QObject* cacheButton = findRequired(window, "cacheHealthButton");
+    QObject* navHealth = findRequired(window, "navHealthButton");
+    QObject* cacheButton = findRequired(window, "healthOpenCacheButton");
     QObject* dialog = findRequired(window, "cacheHealthDialog");
+    QVERIFY(navHealth != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(navHealth, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 3);
     QObject* verifyButton = findRequired(window, "verifyCacheHealthButton");
     QObject* refreshButton = findRequired(window, "refreshCacheHealthButton");
     QObject* copyButton = findRequired(window, "copyCacheHealthButton");
@@ -4347,8 +4933,12 @@ private slots:
     window->show();
     QTest::qWait(100);
 
-    QObject* cacheButton = findRequired(window, "cacheHealthButton");
+    QObject* navHealth = findRequired(window, "navHealthButton");
+    QObject* cacheButton = findRequired(window, "healthOpenCacheButton");
     QObject* dialog = findRequired(window, "cacheHealthDialog");
+    QVERIFY(navHealth != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(navHealth, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 3);
     QVERIFY(QMetaObject::invokeMethod(cacheButton, "click"));
     QTRY_VERIFY(dialog->property("visible").toBool());
 
@@ -4422,8 +5012,12 @@ private slots:
     window->show();
     QTest::qWait(100);
 
-    QObject* cacheButton = findRequired(window, "cacheHealthButton");
+    QObject* navHealth = findRequired(window, "navHealthButton");
+    QObject* cacheButton = findRequired(window, "healthOpenCacheButton");
     QObject* dialog = findRequired(window, "cacheHealthDialog");
+    QVERIFY(navHealth != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(navHealth, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 3);
     QVERIFY(QMetaObject::invokeMethod(cacheButton, "click"));
     QTRY_VERIFY(dialog->property("visible").toBool());
 
@@ -4460,8 +5054,12 @@ private slots:
     window->show();
     QTest::qWait(100);
 
-    QObject* cacheButton = findRequired(window, "cacheHealthButton");
+    QObject* navHealth = findRequired(window, "navHealthButton");
+    QObject* cacheButton = findRequired(window, "healthOpenCacheButton");
     QObject* dialog = findRequired(window, "cacheHealthDialog");
+    QVERIFY(navHealth != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(navHealth, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 3);
     auto* actionPanel = qobject_cast<QQuickItem*>(
       findRequired(window, "cacheVerificationActionPanel"));
     auto* actionControls = qobject_cast<QQuickItem*>(
@@ -4754,7 +5352,7 @@ private slots:
 
   void workspaceSplittersSupportKeyboardBoundsAndPersistence()
   {
-    qreal persistedSidebarWidth = 0;
+    qreal persistedMasterWidth = 0;
 
     {
       UiFixture fixture;
@@ -4762,105 +5360,54 @@ private slots:
       QQuickWindow* window = fixture.load();
       QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
       window->show();
+      QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+      QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
       QTest::qWait(100);
 
-      auto* sidebar = qobject_cast<QQuickItem*>(findRequired(window, "scopeSidebar"));
-      auto* workspace = qobject_cast<QQuickItem*>(findRequired(window, "workspaceSplitView"));
-      auto* workspaceHandle =
-        qobject_cast<QQuickItem*>(findRequired(window, "workspaceSidebarSplitterHandle"));
-      auto* scopeHandle =
-        qobject_cast<QQuickItem*>(findRequired(window, "scopePaneSplitterHandle"));
       auto* resultsHandle =
         qobject_cast<QQuickItem*>(findRequired(window, "resultsPaneSplitterHandle"));
-      auto* includedSection =
-        qobject_cast<QQuickItem*>(findRequired(window, "includedScopesSection"));
-      auto* groupsPane = qobject_cast<QQuickItem*>(findRequired(window, "duplicateGroupsPane"));
-      QVERIFY(sidebar != nullptr);
-      QVERIFY(workspace != nullptr);
-      QVERIFY(workspaceHandle != nullptr);
-      QVERIFY(scopeHandle != nullptr);
+      auto* masterPane = qobject_cast<QQuickItem*>(findRequired(window, "reviewMasterPane"));
       QVERIFY(resultsHandle != nullptr);
-      QVERIFY(includedSection != nullptr);
-      QVERIFY(groupsPane != nullptr);
+      QVERIFY(masterPane != nullptr);
 
-      const qreal initialSidebarWidth = sidebar->width();
-      workspaceHandle->forceActiveFocus();
-      QTRY_VERIFY(workspaceHandle->hasActiveFocus());
-      QTest::keyClick(window, Qt::Key_Right, Qt::ShiftModifier);
-      QTRY_VERIFY(sidebar->width() > initialSidebarWidth);
-      QVERIFY(sidebar->width() >= 250);
-      QVERIFY(sidebar->width() <= 420);
-      persistedSidebarWidth = sidebar->width();
-
-      window->setWidth(window->minimumWidth());
-      QTRY_VERIFY(
-        sidebar->width()
-        <= qMax(250.0, workspace->width() - 760.0 - 8.0) + 2.0);
-      window->setWidth(1440);
-      QTRY_VERIFY(qAbs(sidebar->width() - persistedSidebarWidth) <= 2);
-
-      const qreal initialIncludedHeight = includedSection->height();
-      scopeHandle->forceActiveFocus();
-      QTRY_VERIFY(scopeHandle->hasActiveFocus());
-      QTest::keyClick(window, Qt::Key_Down);
-      QTRY_VERIFY(includedSection->height() > initialIncludedHeight);
-
-      const qreal initialGroupsHeight = groupsPane->height();
+      const qreal initialMasterWidth = masterPane->width();
       resultsHandle->forceActiveFocus();
       QTRY_VERIFY(resultsHandle->hasActiveFocus());
-      QTest::keyClick(window, Qt::Key_Down);
-      QTRY_VERIFY(groupsPane->height() > initialGroupsHeight);
+      QTest::keyClick(window, Qt::Key_Right, Qt::ShiftModifier);
+      QTRY_VERIFY(masterPane->width() > initialMasterWidth);
+      persistedMasterWidth = masterPane->width();
 
-      QAccessibleInterface* workspaceAccessible =
-        QAccessible::queryAccessibleInterface(workspaceHandle);
-      QAccessibleInterface* scopeAccessible =
-        QAccessible::queryAccessibleInterface(scopeHandle);
       QAccessibleInterface* resultsAccessible =
         QAccessible::queryAccessibleInterface(resultsHandle);
-      QVERIFY(workspaceAccessible != nullptr);
-      QVERIFY(scopeAccessible != nullptr);
       QVERIFY(resultsAccessible != nullptr);
-      QCOMPARE(workspaceAccessible->role(), QAccessible::Splitter);
-      QCOMPARE(scopeAccessible->role(), QAccessible::Splitter);
       QCOMPARE(resultsAccessible->role(), QAccessible::Splitter);
-      QVERIFY(!workspaceAccessible->text(QAccessible::Description).isEmpty());
-      QVERIFY(!scopeAccessible->text(QAccessible::Description).isEmpty());
       QVERIFY(!resultsAccessible->text(QAccessible::Description).isEmpty());
     }
 
     QSettings persistedSettings;
     persistedSettings.sync();
-    QVERIFY(persistedSettings.contains(QStringLiteral("WorkspaceLayoutV1/sidebarWidth")));
-    QVERIFY(persistedSettings.contains(QStringLiteral("WorkspaceLayoutV1/includedRatio")));
-    QVERIFY(persistedSettings.contains(QStringLiteral("WorkspaceLayoutV1/resultsTopRatio")));
+    QVERIFY(persistedSettings.contains(QStringLiteral("WorkspaceLayoutV1/reviewSplitRatio")));
 
     {
       UiFixture restartedFixture;
+      restartedFixture.controller.populateModels();
       QQuickWindow* restartedWindow = restartedFixture.load();
       QVERIFY2(
         restartedWindow != nullptr,
         qPrintable(warningReport(restartedFixture.warnings)));
       restartedWindow->show();
+      QVERIFY(QMetaObject::invokeMethod(restartedWindow, "navigateToPage", Q_ARG(QVariant, 1)));
+      QTRY_COMPARE(restartedWindow->property("activePageIndex").toInt(), 1);
       QTest::qWait(100);
 
-      auto* restartedSidebar =
-        qobject_cast<QQuickItem*>(findRequired(restartedWindow, "scopeSidebar"));
-      auto* workspaceHandle =
-        qobject_cast<QQuickItem*>(findRequired(restartedWindow, "workspaceSidebarSplitterHandle"));
-      auto* scopeHandle =
-        qobject_cast<QQuickItem*>(findRequired(restartedWindow, "scopePaneSplitterHandle"));
+      auto* restartedMasterPane =
+        qobject_cast<QQuickItem*>(findRequired(restartedWindow, "reviewMasterPane"));
       auto* resultsHandle =
         qobject_cast<QQuickItem*>(findRequired(restartedWindow, "resultsPaneSplitterHandle"));
-      QVERIFY(restartedSidebar != nullptr);
-      QVERIFY(workspaceHandle != nullptr);
-      QVERIFY(scopeHandle != nullptr);
+      QVERIFY(restartedMasterPane != nullptr);
       QVERIFY(resultsHandle != nullptr);
-      QTRY_VERIFY(qAbs(restartedSidebar->width() - persistedSidebarWidth) <= 2);
+      QTRY_VERIFY(qAbs(restartedMasterPane->width() - persistedMasterWidth) <= 4);
 
-      workspaceHandle->forceActiveFocus();
-      QTest::keyClick(restartedWindow, Qt::Key_Home);
-      scopeHandle->forceActiveFocus();
-      QTest::keyClick(restartedWindow, Qt::Key_Home);
       resultsHandle->forceActiveFocus();
       QTest::keyClick(restartedWindow, Qt::Key_Home);
     }
@@ -5498,23 +6045,38 @@ private slots:
     QQuickWindow* window = fixture.load();
     QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
     window->show();
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
     QTest::qWait(100);
 
+    auto* reviewPage =
+      qobject_cast<QQuickItem*>(findRequired(window, "reviewPage"));
     auto* paginationBar =
       qobject_cast<QQuickItem*>(findRequired(window, "duplicateGroupPaginationBar"));
     auto* paginationSummary =
       qobject_cast<QQuickItem*>(findRequired(window, "duplicateGroupPaginationSummary"));
-    auto* groupsList = qobject_cast<QQuickItem*>(findRequired(window, "duplicateGroupsList"));
+    auto* groupsList = qobject_cast<QQuickItem*>(findRequired(window, "groupsListView"));
+    QObject* listButton = findRequired(window, "viewModeListButton");
+    QObject* gridButton = findRequired(window, "viewModeGridButton");
     QObject* previousButton = findRequired(window, "loadPreviousDuplicateGroupsButton");
     QObject* nextButton = findRequired(window, "loadMoreDuplicateGroupsButton");
+    QVERIFY(reviewPage != nullptr);
     QVERIFY(paginationBar != nullptr);
     QVERIFY(paginationSummary != nullptr);
     QVERIFY(groupsList != nullptr);
+    QVERIFY(listButton != nullptr);
+    QVERIFY(gridButton != nullptr);
     QVERIFY(previousButton != nullptr);
     QVERIFY(nextButton != nullptr);
 
+    QVERIFY(QMetaObject::invokeMethod(listButton, "click"));
+    const auto restoreGrid = qScopeGuard([gridButton]() {
+      QMetaObject::invokeMethod(gridButton, "click");
+    });
+    QTRY_VERIFY(groupsList->isVisible());
     QTRY_VERIFY(paginationBar->isVisible());
-    QVERIFY(paginationBar->y() < groupsList->y());
+    QVERIFY(itemRectIn(paginationBar, reviewPage).bottom()
+            <= itemRectIn(groupsList, reviewPage).top() + 1.0);
     QVERIFY(paginationSummary->property("text")
               .toString()
               .contains(QStringLiteral(" duplicate groups")));
@@ -5618,6 +6180,7 @@ private slots:
       QTRY_COMPARE(groupsList->property("preservedContentY").toReal(), qreal(500));
       QTRY_COMPARE(groupsList->property("contentY").toReal(), qreal(500));
     }
+    QVERIFY(QMetaObject::invokeMethod(gridButton, "click"));
     QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
   }
 
@@ -5628,6 +6191,8 @@ private slots:
     QQuickWindow* window = fixture.load();
     QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
     window->show();
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
     QObject* emptyState = findRequired(window, "duplicateGroupsEmptyState");
     QObject* loadBanner = findRequired(window, "duplicateGroupsLoadBanner");
     QObject* loadStatus = findRequired(window, "duplicateGroupsLoadStatusText");
@@ -5688,6 +6253,8 @@ private slots:
     QQuickWindow* window = fixture.load();
     QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
     window->show();
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
     QTest::qWait(100);
 
     QObject* groupsBanner = findRequired(window, "duplicateGroupsLoadBanner");
@@ -5695,7 +6262,7 @@ private slots:
     QObject* groupsBusy = findRequired(window, "duplicateGroupsLoadBusyIndicator");
     QObject* groupsRetry = findRequired(window, "retryDuplicateGroupsLoadButton");
     QObject* groupsDeferredLoad = findRequired(window, "loadDeferredDuplicateGroupsButton");
-    QObject* groupDelegate = findRequired(window, "duplicateGroupDelegate");
+    QObject* groupDelegate = findRequired(window, "duplicateGroupGridCard");
     QObject* groupMarkCheck = findRequired(window, "groupMarkCheck");
     QObject* selectedBanner = findRequired(window, "selectedGroupDetailsStateBanner");
     QObject* selectedStatus = findRequired(window, "selectedGroupDetailsStatusText");
@@ -5774,6 +6341,8 @@ private slots:
     QQuickWindow* window = fixture.load();
     QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
     window->show();
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
     QTest::qWait(100);
 
     QObject* groupsBanner = findRequired(window, "duplicateGroupsLoadBanner");
@@ -5865,12 +6434,24 @@ private slots:
     window->show();
     QTest::qWait(100);
 
+    QObject* navLocations = findRequired(window, "navLocationsButton");
+    QVERIFY(navLocations != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(navLocations, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 2);
+
+    QObject* skippedToggle = findRequired(window, "skippedFoldersToggleButton");
+    QVERIFY(skippedToggle != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(skippedToggle, "click"));
+    QTRY_VERIFY(findRequired(window, "skippedFoldersContent")->property("visible").toBool());
+
     auto* includedToggle = qobject_cast<QQuickItem*>(findRequired(window, "includedScopeToggle_0"));
     auto* excludedToggle = qobject_cast<QQuickItem*>(findRequired(window, "excludedScopeToggle_0"));
     auto* startScanButton = qobject_cast<QQuickItem*>(findRequired(window, "startScanButton"));
     QVERIFY(includedToggle != nullptr);
     QVERIFY(excludedToggle != nullptr);
     QVERIFY(startScanButton != nullptr);
+    QTRY_VERIFY(includedToggle->width() > 0 && includedToggle->height() > 0);
+    QTRY_VERIFY(excludedToggle->width() > 0 && excludedToggle->height() > 0);
     QVERIFY(includedToggle->property("checked").toBool());
     QVERIFY(excludedToggle->property("checked").toBool());
 
@@ -5940,6 +6521,42 @@ private slots:
     QTRY_VERIFY(excludedToggle->property("enabled").toBool());
   }
 
+  void quarantinedScopeShowsWarningBadgeInSidebar()
+  {
+    UiFixture fixture;
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QTest::qWait(100);
+
+    QObject* navLocations = findRequired(window, "navLocationsButton");
+    QVERIFY(navLocations != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(navLocations, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 2);
+
+    QObject* skippedToggle = findRequired(window, "skippedFoldersToggleButton");
+    QVERIFY(skippedToggle != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(skippedToggle, "click"));
+    QTRY_VERIFY(findRequired(window, "skippedFoldersContent")->property("visible").toBool());
+
+    auto* includedWarning =
+      qobject_cast<QQuickItem*>(findRequired(window, "includedScopeWarning_0"));
+    auto* excludedWarning =
+      qobject_cast<QQuickItem*>(findRequired(window, "excludedScopeWarning_0"));
+    QVERIFY(includedWarning != nullptr);
+    QVERIFY(excludedWarning != nullptr);
+    QVERIFY(!includedWarning->property("visible").toBool());
+    QVERIFY(!excludedWarning->property("visible").toBool());
+
+    fixture.controller.setQuarantinedScopes({QStringLiteral("C:/fixture/excluded")});
+    QTRY_VERIFY(excludedWarning->property("visible").toBool());
+    QVERIFY(!includedWarning->property("visible").toBool());
+
+    fixture.controller.setQuarantinedScopes({});
+    QTRY_VERIFY(!excludedWarning->property("visible").toBool());
+    QVERIFY(fixture.warnings.isEmpty());
+  }
+
   void cleanupModeToggleSupportsMouseKeyboardAndScanLock()
   {
     UiFixture fixture;
@@ -5948,7 +6565,12 @@ private slots:
     window->show();
     QTest::qWait(100);
 
-    auto* toggle = qobject_cast<QQuickItem*>(findRequired(window, "cleanupModeToggle"));
+    QObject* navLocations = findRequired(window, "navLocationsButton");
+    QVERIFY(navLocations != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(navLocations, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 2);
+
+    auto* toggle = qobject_cast<QQuickItem*>(findRequired(window, "locationsCleanupModeToggle"));
     QVERIFY(toggle != nullptr);
     QVERIFY(!fixture.controller.cleanupModeEnabled());
     QVERIFY(!toggle->property("checked").toBool());
@@ -5969,7 +6591,7 @@ private slots:
 
     QAccessibleInterface* accessible = QAccessible::queryAccessibleInterface(toggle);
     QVERIFY(accessible != nullptr);
-    QCOMPARE(accessible->text(QAccessible::Name), QStringLiteral("Cleanup mode"));
+    QCOMPARE(accessible->text(QAccessible::Name), QStringLiteral("Prioritize largest files first"));
     QVERIFY(accessible->text(QAccessible::Description)
               .contains(QStringLiteral("Results stay the same")));
 
@@ -5994,6 +6616,8 @@ private slots:
     fixture.controller.populateModels();
     QQuickWindow* window = fixture.load();
     QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
 
     QObject* markRecommendedButton = findRequired(window, "markRecommendedButton");
     QObject* groupMarkCheck = findRequired(window, "groupMarkCheck");
@@ -6025,6 +6649,9 @@ private slots:
     QQuickWindow* window = fixture.load();
     QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
     window->show();
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+    QTest::qWait(100);
 
     QObject* groupMarkCheck = findRequired(window, "groupMarkCheck");
     QObject* groupMarkBusyIndicator = findRequired(window, "groupMarkBusyIndicator");
@@ -6054,6 +6681,9 @@ private slots:
     QQuickWindow* window = fixture.load();
     QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
     window->show();
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+    QTest::qWait(100);
 
     QObject* sectionHeader = findRequired(window, "selectedFilesSectionHeader");
     QObject* locationToggle = findRequired(window, "groupByLocationToggle");
@@ -6118,6 +6748,8 @@ private slots:
     QQuickWindow* window = fixture.load();
     QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
     window->show();
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
     QTest::qWait(100);
 
     fixture.controller.setStatusMessage(
@@ -6126,6 +6758,7 @@ private slots:
     fixture.controller.setPartialResultsAvailable(true);
 
     QObject* operationStrip = findRequired(window, "operationStrip");
+    QObject* statusPillButton = findRequired(window, "statusPillButton");
     QObject* groupsHeader = findRequired(window, "duplicateGroupsSectionHeader");
     QObject* safetyText = findRequired(window, "selectedFilesSafetyText");
     QObject* markRecommendedButton = findRequired(window, "markRecommendedButton");
@@ -6133,6 +6766,7 @@ private slots:
     QObject* fileMarkCheck = findRequired(window, "fileMarkCheck");
     QObject* startScanButton = findRequired(window, "startScanButton");
     QVERIFY(operationStrip != nullptr);
+    QVERIFY(statusPillButton != nullptr);
     QVERIFY(groupsHeader != nullptr);
     QVERIFY(safetyText != nullptr);
     QVERIFY(markRecommendedButton != nullptr);
@@ -6140,14 +6774,11 @@ private slots:
     QVERIFY(fileMarkCheck != nullptr);
     QVERIFY(startScanButton != nullptr);
 
-    QTRY_COMPARE(
-      operationStrip->property("title").toString(),
-      QStringLiteral("Partial results ready. 1 duplicate group(s)."));
-    QCOMPARE(operationStrip->property("tone").toString(), QStringLiteral("warning"));
-    const QString operationDetail = operationStrip->property("detail").toString();
-    QVERIFY(operationDetail.contains(QStringLiteral("weren't checked yet"), Qt::CaseInsensitive));
-    QVERIFY(operationDetail.contains(QStringLiteral("rechecked"), Qt::CaseInsensitive));
-    QVERIFY(!operationDetail.contains(QStringLiteral("running"), Qt::CaseInsensitive));
+    // Routine partial-results status stays out of the top OperationStrip and
+    // is surfaced cleanly via the Review subtitle, safety line, and status pill.
+    QTRY_VERIFY(!operationStrip->property("visible").toBool());
+    fixture.controller.setDirectoryIssueCounts(0, 0);
+    QTRY_COMPARE(statusPillButton->property("text").toString(), QStringLiteral("Partial results"));
     QTRY_COMPARE(
       groupsHeader->property("subtitle").toString(),
       QStringLiteral("Some files are still being checked"));
@@ -6184,10 +6815,9 @@ private slots:
     fixture.controller.setStatusMessage(QStringLiteral("Saved results ready."));
     fixture.controller.setPartialResultsAvailable(false);
     fixture.controller.setShowingPreviousResults(true);
-    QTRY_COMPARE(
-      operationStrip->property("detail").toString(),
-      QStringLiteral(
-        "Showing results from your last scan. Matches are rechecked before removal."));
+    QTRY_VERIFY(!operationStrip->property("visible").toBool());
+    QTRY_COMPARE(statusPillButton->property("text").toString(), QStringLiteral("Saved results"));
+    QTRY_COMPARE(groupsHeader->property("subtitle").toString(), QStringLiteral("Saved results"));
     QVERIFY(window->property("canEditTrashMarks").toBool());
 
     fixture.controller.setStatusMessage(QStringLiteral("Scanning for changes..."));
@@ -6855,6 +7485,8 @@ private slots:
     QQuickWindow* window = fixture.load();
     QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
     window->show();
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
     QObject* operationStrip = findRequired(window, "operationStrip");
     QObject* startButton = findRequired(window, "startScanButton");
     auto* restartButton = qobject_cast<QQuickItem*>(findRequired(window, "restartScanButton"));
@@ -7153,7 +7785,7 @@ private slots:
     QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
     window->show();
     QObject* operationStrip = findRequired(window, "operationStrip");
-    auto* pane = qobject_cast<QQuickItem*>(findRequired(window, "selectedFilesPane"));
+    auto* pane = qobject_cast<QQuickItem*>(findRequired(window, "stagingDock"));
     QObject* progressBar = findRequired(window, "trashProgressBar");
     auto* label = qobject_cast<QQuickItem*>(findRequired(window, "trashProgressLabel"));
     QVERIFY(operationStrip != nullptr);
@@ -7335,8 +7967,12 @@ private slots:
     window->show();
 
     QObject* startButton = findRequired(window, "startScanButton");
-    QObject* mediaFilter = findRequired(window, "mediaFilterCombo");
-    QVERIFY(mediaFilter != nullptr);
+    QObject* mediaFilterAll = findRequired(window, "mediaFilterAllButton");
+    QObject* mediaFilterPhotos = findRequired(window, "mediaFilterPhotosButton");
+    QObject* mediaFilterVideos = findRequired(window, "mediaFilterVideosButton");
+    QVERIFY(mediaFilterAll != nullptr);
+    QVERIFY(mediaFilterPhotos != nullptr);
+    QVERIFY(mediaFilterVideos != nullptr);
     QObject* operationStrip = findRequired(window, "operationStrip");
     QVERIFY(startButton != nullptr);
     QVERIFY(operationStrip != nullptr);
@@ -7350,7 +7986,9 @@ private slots:
         phase, false, QStringLiteral("Preparing scan phase %1.").arg(phase));
       QTRY_COMPARE(startButton->property("text").toString(), QStringLiteral("Preparing scan..."));
       QVERIFY(!startButton->property("enabled").toBool());
-      QVERIFY(!mediaFilter->property("enabled").toBool());
+      QVERIFY(!mediaFilterAll->property("enabled").toBool());
+      QVERIFY(!mediaFilterPhotos->property("enabled").toBool());
+      QVERIFY(!mediaFilterVideos->property("enabled").toBool());
       QCOMPARE(
         startButton->property("accessibleDescription").toString(),
         QStringLiteral("Preparing scan phase %1.").arg(phase));
@@ -7366,7 +8004,9 @@ private slots:
     fixture.controller.setScanStartState(6, true, blockReason);
     QTRY_COMPARE(startButton->property("text").toString(), QStringLiteral("Start scan"));
     QTRY_VERIFY(startButton->property("enabled").toBool());
-    QTRY_VERIFY(mediaFilter->property("enabled").toBool());
+    QTRY_VERIFY(mediaFilterAll->property("enabled").toBool());
+    QTRY_VERIFY(mediaFilterPhotos->property("enabled").toBool());
+    QTRY_VERIFY(mediaFilterVideos->property("enabled").toBool());
     QCOMPARE(startButton->property("accessibleDescription").toString(), blockReason);
     QTRY_COMPARE(operationStrip->property("title").toString(), QStringLiteral("Can't start scan"));
     QTRY_COMPARE(operationStrip->property("detail").toString(), blockReason);
@@ -7532,8 +8172,16 @@ private slots:
     fixture.controller.setProgressBreakdown({}, {});
     fixture.controller.setScanning(false);
     fixture.controller.setScanContract(0, 1, false, 2'000'000'001, 11, 0, 0);
-    QTRY_VERIFY(detailsButton->property("visible").toBool());
-    QVERIFY(QMetaObject::invokeMethod(detailsButton, "clicked"));
+    // After a normal scan finishes with Ready status, the top OperationStrip hides
+    // cleanly while retained diagnostics stay reachable from Health -> Scan details.
+    QTRY_VERIFY(!operationStrip->property("visible").toBool());
+    QObject* navHealth = findRequired(window, "navHealthButton");
+    QObject* openDetailsButton = findRequired(window, "healthOpenScanDetailsButton");
+    QVERIFY(navHealth != nullptr);
+    QVERIFY(openDetailsButton != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(navHealth, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 3);
+    QVERIFY(QMetaObject::invokeMethod(openDetailsButton, "click"));
     QTRY_VERIFY(detailsDialog->property("visible").toBool());
     QTRY_VERIFY(
       detailsDialog->property("diagnosticText")
@@ -8848,7 +9496,7 @@ private slots:
   void responsiveGeometry_data()
   {
     QTest::addColumn<QSize>("windowSize");
-    QTest::newRow("minimum") << QSize(1100, 700);
+    QTest::newRow("minimum") << QSize(1024, 640);
     QTest::newRow("compact") << QSize(1280, 720);
     QTest::newRow("default") << QSize(1440, 900);
     QTest::newRow("wide") << QSize(1920, 1080);
@@ -8864,12 +9512,14 @@ private slots:
     QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
     window->resize(windowSize);
     window->show();
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
     QTRY_COMPARE(window->size(), windowSize);
     QTest::qWait(100);
 
     constexpr const char* panelNames[] = {
-      "titleCommandBar", "scopeSidebar", "duplicateGroupsList", "selectedFilesView",
-      "duplicateGroupsReclaimableHeader", "duplicateGroupReclaimableText",
+      "titleCommandBar", "navigationRail", "groupsGridView", "selectedFilesView",
+      "groupSortCombo", "duplicateGroupReclaimableText",
       "startScanButton", "restartScanButton", "settingsButton"};
     for (const char* name : panelNames)
     {
@@ -8917,18 +9567,32 @@ private slots:
     QQuickWindow* window = fixture.load();
     QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
     window->show();
-    QObject* header = findRequired(window, "duplicateGroupsReclaimableHeader");
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+    QTest::qWait(50);
+    QObject* sortCombo = findRequired(window, "groupSortCombo");
     QObject* value = findRequired(window, "duplicateGroupReclaimableText");
-    QVERIFY(header != nullptr);
+    QVERIFY(sortCombo != nullptr);
     QVERIFY(value != nullptr);
     QCOMPARE(value->property("text").toString(), QStringLiteral("1.0 MiB"));
     QCOMPARE(fixture.controller.groupSort(), 0);
-    QVERIFY(QMetaObject::invokeMethod(header, "clicked"));
+    // Index 0 is "Biggest savings" (groupSort 6), index 1 is "Most copies" (groupSort 0).
+    // Invoke activated(index) directly without mutating currentIndex first.
+    QVERIFY(QMetaObject::invokeMethod(sortCombo, "activated", Q_ARG(int, 0)));
     QCOMPARE(fixture.controller.groupSort(), 6);
-    QVERIFY(header->property("sortedDescending").toBool());
-    QVERIFY(QMetaObject::invokeMethod(header, "clicked"));
-    QCOMPARE(fixture.controller.groupSort(), 7);
-    QVERIFY(header->property("sortedAscending").toBool());
+    QTRY_COMPARE(sortCombo->property("currentIndex").toInt(), 0);
+    QVERIFY(QMetaObject::invokeMethod(sortCombo, "activated", Q_ARG(int, 4)));
+    QCOMPARE(fixture.controller.groupSort(), 5);
+    QTRY_COMPARE(sortCombo->property("currentIndex").toInt(), 4);
+    QVERIFY(QMetaObject::invokeMethod(sortCombo, "activated", Q_ARG(int, 1)));
+    QCOMPARE(fixture.controller.groupSort(), 0);
+    QTRY_COMPARE(sortCombo->property("currentIndex").toInt(), 1);
+    // External model updates keep currentIndex synchronized.
+    fixture.controller.setGroupSort(3);
+    QTRY_COMPARE(sortCombo->property("currentIndex").toInt(), 2);
+    fixture.controller.setGroupSort(7);
+    QTRY_COMPARE(sortCombo->property("currentIndex").toInt(), -1);
+    QCOMPARE(sortCombo->property("displayText").toString(), QStringLiteral("Smallest savings"));
   }
 
   void progressAndThumbnailProtocols()
@@ -8993,18 +9657,2172 @@ private slots:
     QTRY_VERIFY(operationStrip->property("visible").toBool());
     QTRY_VERIFY(operationStrip->property("detail").toString().contains(QStringLiteral("Waiting")));
 
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+
     QObject* groupThumbnail = nullptr;
-    QObject* fileThumbnail = nullptr;
+    QObject* filePreview = nullptr;
     QTRY_VERIFY_WITH_TIMEOUT(
       (groupThumbnail = findRequired(window, "groupThumbnail")) != nullptr, 2000);
     QTRY_VERIFY_WITH_TIMEOUT(
-      (fileThumbnail = findRequired(window, "selectedFileThumbnail")) != nullptr, 2000);
+      (filePreview = findRequired(window, "selectedFilePreview")) != nullptr, 2000);
     QVERIFY(groupThumbnail != nullptr);
-    QVERIFY(fileThumbnail != nullptr);
+    QVERIFY(filePreview != nullptr);
     QVERIFY(groupThumbnail->property("source").toUrl().toString().startsWith(
       QStringLiteral("image://thumbs/")));
-    QVERIFY(fileThumbnail->property("source").toUrl().toString().startsWith(
+    QVERIFY(filePreview->property("source").toUrl().toString().startsWith(
       QStringLiteral("image://thumbs/")));
+    QVERIFY(window->findChildren<QObject*>(QStringLiteral("selectedFileThumbnail")).isEmpty());
+  }
+
+  void titleBarThemeMenuSwitchesSystemLightDarkAndSyncsSettings()
+  {
+    UiFixture fixture;
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QCoreApplication::processEvents();
+
+    QObject* appTitleBar = findRequired(window, "appTitleBar");
+    QVERIFY2(appTitleBar != nullptr, "Expected appTitleBar in Main window.");
+    QObject* themeMenuButton = findRequired(window, "themeMenuButton");
+    QVERIFY2(themeMenuButton != nullptr, "Expected themeMenuButton inside AppTitleBar.");
+    QObject* themeMenu = findRequired(window, "themeMenu");
+    QVERIFY2(themeMenu != nullptr, "Expected themeMenu popup attached to themeMenuButton.");
+    QObject* themeOptionSystem = findRequired(window, "themeOptionSystem");
+    QObject* themeOptionLight = findRequired(window, "themeOptionLight");
+    QObject* themeOptionDark = findRequired(window, "themeOptionDark");
+    QVERIFY(themeOptionSystem != nullptr);
+    QVERIFY(themeOptionLight != nullptr);
+    QVERIFY(themeOptionDark != nullptr);
+
+    QObject* settingsButton = findRequired(window, "settingsButton");
+    QObject* settingsDialog = findRequired(window, "settingsDialog");
+    QObject* settingsThemeComboBox = findRequired(window, "settingsThemeComboBox");
+    QVERIFY(settingsButton != nullptr);
+    QVERIFY(settingsDialog != nullptr);
+    QVERIFY2(
+      settingsThemeComboBox != nullptr,
+      "Expected settingsThemeComboBox inside SettingsDialog.");
+
+    QCOMPARE(fixture.controller.themeMode(), QStringLiteral("system"));
+    QCOMPARE(settingsThemeComboBox->property("currentIndex").toInt(), 0);
+    QVERIFY(themeOptionSystem->property("checked").toBool());
+    QVERIFY(!themeOptionLight->property("checked").toBool());
+    QVERIFY(!themeOptionDark->property("checked").toBool());
+
+    // Open titlebar theme menu and click Light (invokes AbstractButton::click -> nextCheckState).
+    QVERIFY(QMetaObject::invokeMethod(themeMenuButton, "click"));
+    QTRY_VERIFY_WITH_TIMEOUT(themeMenu->property("visible").toBool(), 1000);
+    QVERIFY(QMetaObject::invokeMethod(themeOptionLight, "click"));
+    QTRY_COMPARE(fixture.controller.themeMode(), QStringLiteral("light"));
+    QTRY_COMPARE(settingsThemeComboBox->property("currentIndex").toInt(), 1);
+    QCOMPARE(settingsThemeComboBox->property("currentText").toString(), QStringLiteral("Light"));
+    QVERIFY(themeOptionLight->property("checked").toBool());
+    QVERIFY(!themeOptionSystem->property("checked").toBool());
+    QVERIFY(!themeOptionDark->property("checked").toBool());
+
+    // Re-click the already-active Light option: exclusive group must keep it checked.
+    QVERIFY(QMetaObject::invokeMethod(themeMenuButton, "click"));
+    QTRY_VERIFY_WITH_TIMEOUT(themeMenu->property("visible").toBool(), 1000);
+    QVERIFY(QMetaObject::invokeMethod(themeOptionLight, "click"));
+    QCOMPARE(fixture.controller.themeMode(), QStringLiteral("light"));
+    QVERIFY2(
+      themeOptionLight->property("checked").toBool(),
+      "Re-clicking the already-active theme option must not uncheck it.");
+    QVERIFY(!themeOptionSystem->property("checked").toBool());
+    QVERIFY(!themeOptionDark->property("checked").toBool());
+
+    // Select Dark from titlebar theme menu via click().
+    QVERIFY(QMetaObject::invokeMethod(themeMenuButton, "click"));
+    QTRY_VERIFY_WITH_TIMEOUT(themeMenu->property("visible").toBool(), 1000);
+    QVERIFY(QMetaObject::invokeMethod(themeOptionDark, "click"));
+    QTRY_COMPARE(fixture.controller.themeMode(), QStringLiteral("dark"));
+    QTRY_COMPARE(settingsThemeComboBox->property("currentIndex").toInt(), 2);
+    QCOMPARE(settingsThemeComboBox->property("currentText").toString(), QStringLiteral("Dark"));
+    QVERIFY(themeOptionDark->property("checked").toBool());
+    QVERIFY(!themeOptionLight->property("checked").toBool());
+    QVERIFY(!themeOptionSystem->property("checked").toBool());
+
+    // Select System from titlebar theme menu via click().
+    QVERIFY(QMetaObject::invokeMethod(themeMenuButton, "click"));
+    QTRY_VERIFY_WITH_TIMEOUT(themeMenu->property("visible").toBool(), 1000);
+    QVERIFY(QMetaObject::invokeMethod(themeOptionSystem, "click"));
+    QTRY_COMPARE(fixture.controller.themeMode(), QStringLiteral("system"));
+    QTRY_COMPARE(settingsThemeComboBox->property("currentIndex").toInt(), 0);
+    QCOMPARE(settingsThemeComboBox->property("currentText").toString(), QStringLiteral("System"));
+    QVERIFY(themeOptionSystem->property("checked").toBool());
+    QVERIFY(!themeOptionLight->property("checked").toBool());
+    QVERIFY(!themeOptionDark->property("checked").toBool());
+
+    // Open Settings and verify the selector reflects and updates themeMode and menu check state.
+    QVERIFY(QMetaObject::invokeMethod(settingsButton, "click"));
+    QTRY_VERIFY_WITH_TIMEOUT(settingsDialog->property("visible").toBool(), 1000);
+    QVERIFY(QMetaObject::invokeMethod(settingsThemeComboBox, "activated", Q_ARG(int, 2)));
+    QTRY_COMPARE(fixture.controller.themeMode(), QStringLiteral("dark"));
+    QTRY_VERIFY(themeOptionDark->property("checked").toBool());
+    QVERIFY(!themeOptionSystem->property("checked").toBool());
+    QVERIFY(!themeOptionLight->property("checked").toBool());
+    QVERIFY(fixture.warnings.isEmpty());
+  }
+
+  void windowFallsBackToOpaqueCanvasWhenWindowChromeAbsent()
+  {
+    UiFixture fixture;
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QCoreApplication::processEvents();
+
+    // Evaluate FluentTheme.canvas via the same engine so we assert exact match.
+    QQmlComponent themeProbe(&fixture.engine);
+    themeProbe.setData(
+      QByteArrayLiteral(
+        "import QtQuick\nimport DedupApp\nQtObject { readonly property color canvas: FluentTheme.canvas }\n"),
+      QUrl(QStringLiteral("qrc:/qt/qml/DedupApp/ThemeProbe.qml")));
+    std::unique_ptr<QObject> probe(themeProbe.create());
+    QVERIFY2(probe != nullptr, qPrintable(themeProbe.errorString()));
+    const QColor expectedCanvas = probe->property("canvas").value<QColor>();
+    QVERIFY(expectedCanvas.isValid());
+    QCOMPARE(expectedCanvas.alpha(), 255);
+
+    QCOMPARE(window->color(), expectedCanvas);
+    QCOMPARE(window->color().alpha(), 255);
+
+    auto* appTitleBar = qobject_cast<QQuickItem*>(findRequired(window, "appTitleBar"));
+    QVERIFY2(appTitleBar != nullptr, "Expected appTitleBar when windowChrome is absent.");
+    QVERIFY(appTitleBar->isVisible());
+
+    constexpr const char* captionButtons[] = {
+      "minimizeWindowButton", "maximizeWindowButton", "closeWindowButton"};
+    for (const char* name : captionButtons)
+    {
+      auto* button = qobject_cast<QQuickItem*>(findRequired(window, name));
+      QVERIFY2(button != nullptr, qPrintable(QStringLiteral("Missing caption button: %1").arg(QLatin1String(name))));
+      QVERIFY2(
+        !button->isVisible(),
+        qPrintable(QStringLiteral("Caption button must be hidden when windowChrome is null: %1")
+                     .arg(QLatin1String(name))));
+    }
+
+    constexpr const char* interactiveTitleBarControls[] = {
+      "startScanButton", "globalSearchField", "statusPillButton", "themeMenuButton",
+      "settingsButton"};
+    for (const char* name : interactiveTitleBarControls)
+    {
+      auto* item = qobject_cast<QQuickItem*>(findRequired(window, name));
+      QVERIFY2(item != nullptr, qPrintable(QStringLiteral("Missing titlebar control: %1").arg(QLatin1String(name))));
+      QVERIFY2(item->isVisible(), qPrintable(QStringLiteral("Titlebar control must stay visible: %1").arg(QLatin1String(name))));
+      QAccessibleInterface* accessible = QAccessible::queryAccessibleInterface(item);
+      QVERIFY2(
+        accessible != nullptr && !accessible->text(QAccessible::Name).trimmed().isEmpty(),
+        qPrintable(QStringLiteral("Titlebar control must remain accessible: %1").arg(QLatin1String(name))));
+    }
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void navigationRailSwitchesAllFourPagesAndShowsBadges()
+  {
+    UiFixture fixture;
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QCoreApplication::processEvents();
+
+    QObject* rail = findRequired(window, "navigationRail");
+    QVERIFY2(rail != nullptr, "Expected navigationRail in Main window.");
+
+    QObject* navOverview = findRequired(window, "navOverviewButton");
+    QObject* navReview = findRequired(window, "navReviewButton");
+    QObject* navLocations = findRequired(window, "navLocationsButton");
+    QObject* navHealth = findRequired(window, "navHealthButton");
+    QVERIFY(navOverview != nullptr);
+    QVERIFY(navReview != nullptr);
+    QVERIFY(navLocations != nullptr);
+    QVERIFY(navHealth != nullptr);
+
+    // Default startup page is Overview (0).
+    QCOMPARE(window->property("activePageIndex").toInt(), 0);
+
+    for (QObject* tab : {navOverview, navReview, navLocations, navHealth})
+    {
+      QAccessibleInterface* iface = QAccessible::queryAccessibleInterface(tab);
+      QVERIFY(iface != nullptr);
+      QCOMPARE(iface->role(), QAccessible::PageTab);
+      QVERIFY(!iface->text(QAccessible::Name).trimmed().isEmpty());
+    }
+
+    const QList<QObject*> railTabs{navOverview, navReview, navLocations, navHealth};
+    const auto assertOnlyRailTabSelected = [&railTabs](const int expectedIndex) {
+      for (int i = 0; i < railTabs.size(); ++i)
+      {
+        QObject* tab = railTabs.at(i);
+        const bool expected = (i == expectedIndex);
+        QCOMPARE(tab->property("checked").toBool(), expected);
+        QAccessibleInterface* iface = QAccessible::queryAccessibleInterface(tab);
+        QVERIFY(iface != nullptr);
+        QCOMPARE(iface->state().selected, expected);
+      }
+    };
+
+    assertOnlyRailTabSelected(0);
+
+    // Re-clicking the active tab must keep it checked/selected.
+    QVERIFY(QMetaObject::invokeMethod(navOverview, "click"));
+    QCOMPARE(window->property("activePageIndex").toInt(), 0);
+    assertOnlyRailTabSelected(0);
+
+    QVERIFY(QMetaObject::invokeMethod(navReview, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+    assertOnlyRailTabSelected(1);
+
+    QVERIFY(QMetaObject::invokeMethod(navLocations, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 2);
+    assertOnlyRailTabSelected(2);
+
+    QVERIFY(QMetaObject::invokeMethod(navHealth, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 3);
+    assertOnlyRailTabSelected(3);
+
+    QVERIFY(QMetaObject::invokeMethod(navOverview, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 0);
+    assertOnlyRailTabSelected(0);
+
+    // navigateToPage(int) helper switches pages cleanly too.
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 2)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 2);
+    assertOnlyRailTabSelected(2);
+
+    // Locations badge reflects enabled scope count.
+    QObject* locationsBadge = findRequired(window, "navLocationsCountBadge");
+    QVERIFY(locationsBadge != nullptr);
+    QTRY_VERIFY(locationsBadge->property("visible").toBool());
+    QCOMPARE(navLocations->property("badgeCount").toInt(), 1);
+
+    fixture.controller.setScopeEnabled(QStringLiteral("C:/fixture"), false);
+    QTRY_COMPARE(navLocations->property("badgeCount").toInt(), 0);
+    QTRY_VERIFY(!locationsBadge->property("visible").toBool());
+    fixture.controller.setScopeEnabled(QStringLiteral("C:/fixture"), true);
+    QTRY_COMPARE(navLocations->property("badgeCount").toInt(), 1);
+    QTRY_VERIFY(locationsBadge->property("visible").toBool());
+
+    // Health attention dot tracks active issues, cache attention, and unresolved trash history.
+    QObject* healthDot = findRequired(window, "navHealthAttentionDot");
+    QVERIFY(healthDot != nullptr);
+    // MockAppController starts with 1 active directory issue.
+    QTRY_VERIFY(healthDot->property("visible").toBool());
+    QVERIFY(navHealth->property("attentionActive").toBool());
+
+    fixture.controller.setDirectoryIssueCounts(0, 0);
+    QTRY_VERIFY(!healthDot->property("visible").toBool());
+    QVERIFY(!navHealth->property("attentionActive").toBool());
+
+    fixture.controller.setUnresolvedTrashHistoryState(2, false);
+    QTRY_VERIFY(healthDot->property("visible").toBool());
+    QVERIFY(navHealth->property("attentionActive").toBool());
+
+    fixture.controller.setUnresolvedTrashHistoryState(0, false);
+    QTRY_VERIFY(!healthDot->property("visible").toBool());
+
+    fixture.controller.setCacheHealthCounts(0, 0, 1, 0);
+    QTRY_VERIFY(healthDot->property("visible").toBool());
+    QVERIFY(navHealth->property("attentionActive").toBool());
+
+    fixture.controller.setCacheHealthCounts(0, 0, 0, 0);
+    QTRY_VERIFY(!healthDot->property("visible").toBool());
+
+    // HealthPage's "Last scan details" card turns red on scan failure; nav dot reflects it as critical.
+    window->setProperty("retainedScanFailureText", QStringLiteral("Drive disconnected during scan."));
+    QTRY_VERIFY(healthDot->property("visible").toBool());
+    QVERIFY(navHealth->property("attentionActive").toBool());
+    QVERIFY(navHealth->property("attentionCritical").toBool());
+    window->setProperty("retainedScanFailureText", QString());
+    QTRY_VERIFY(!healthDot->property("visible").toBool());
+
+    // OperationStrip-only alerts (reset required, deferred volumes) must NOT light up the Health dot.
+    fixture.controller.setScanIndexResetState(true, false, 1024);
+    fixture.controller.setProgressBreakdown(
+      {},
+      {QVariantMap{{QStringLiteral("label"), QStringLiteral("D:/")},
+                   {QStringLiteral("deferred"), true}}});
+    QTest::qWait(40);
+    QVERIFY(!healthDot->property("visible").toBool());
+    QVERIFY(!navHealth->property("attentionActive").toBool());
+    fixture.controller.setScanIndexResetState(false, false, 0);
+    fixture.controller.setProgressBreakdown({}, {});
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void locationsPageUsesCheckBoxesShowsCapacityAndCollapsesSkippedFolders()
+  {
+    UiFixture fixture;
+    constexpr qint64 kGiB = 1024LL * 1024LL * 1024LL;
+    fixture.controller.setScopeStorageInfo(QVariantMap{
+      {QStringLiteral("C:/"),
+       QVariantMap{
+         {QStringLiteral("label"), QStringLiteral("System")},
+         {QStringLiteral("freeBytes"), qint64{120 * kGiB}},
+         {QStringLiteral("totalBytes"), qint64{500 * kGiB}},
+         {QStringLiteral("valid"), true},
+         {QStringLiteral("healthState"), 1},
+         {QStringLiteral("healthWarning"), QString()},
+       }},
+    });
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QCoreApplication::processEvents();
+
+    QObject* navLocations = findRequired(window, "navLocationsButton");
+    QVERIFY(navLocations != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(navLocations, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 2);
+
+    QObject* locationsPage = findRequired(window, "locationsPage");
+    QVERIFY2(locationsPage != nullptr, "Expected locationsPage in Main window.");
+
+    // Zero FluentToggle instances inside LocationsPage (CheckBox-based rows).
+    const QList<QObject*> allDescendants = locationsPage->findChildren<QObject*>();
+    for (QObject* descendant : allDescendants)
+    {
+      const QString className = QString::fromLatin1(descendant->metaObject()->className());
+      QVERIFY2(
+        !className.startsWith(QStringLiteral("FluentToggle")),
+        qPrintable(QStringLiteral("Unexpected FluentToggle in LocationsPage: %1").arg(className)));
+    }
+
+    QObject* includedToggle = findRequired(window, "includedScopeToggle_0");
+    QVERIFY(includedToggle != nullptr);
+    QVERIFY2(
+      QString::fromLatin1(includedToggle->metaObject()->className())
+        .contains(QStringLiteral("CheckBox")),
+      qPrintable(QStringLiteral("Expected CheckBox for includedScopeToggle_0, got %1")
+                   .arg(QString::fromLatin1(includedToggle->metaObject()->className()))));
+
+    // Capacity bar and capacity text populated from scopeStorageInfo.
+    QObject* capacityBar = findRequired(window, "includedScopeCapacityBar_0");
+    QObject* capacityText = findRequired(window, "includedScopeCapacityText_0");
+    QVERIFY(capacityBar != nullptr);
+    QVERIFY(capacityText != nullptr);
+    QTRY_VERIFY(capacityBar->property("visible").toBool());
+    QVERIFY(capacityText->property("text").toString().contains(QStringLiteral("free of")));
+
+    // Skipped folders collapsed by default with count badge.
+    QObject* skippedToggle = findRequired(window, "skippedFoldersToggleButton");
+    QObject* skippedContent = findRequired(window, "skippedFoldersContent");
+    QObject* skippedBadge = findRequired(window, "skippedFoldersCountBadge");
+    QVERIFY(skippedToggle != nullptr);
+    QVERIFY(skippedContent != nullptr);
+    QVERIFY(skippedBadge != nullptr);
+    QVERIFY(!skippedContent->property("visible").toBool());
+    QVERIFY(skippedBadge->property("text").toString().contains(QStringLiteral("1")));
+
+    QVERIFY(QMetaObject::invokeMethod(skippedToggle, "click"));
+    QTRY_VERIFY(skippedContent->property("visible").toBool());
+    QObject* excludedToggle = findRequired(window, "excludedScopeToggle_0");
+    QVERIFY(excludedToggle != nullptr);
+    QVERIFY2(
+      QString::fromLatin1(excludedToggle->metaObject()->className())
+        .contains(QStringLiteral("CheckBox")),
+      qPrintable(QStringLiteral("Expected CheckBox for excludedScopeToggle_0, got %1")
+                   .arg(QString::fromLatin1(excludedToggle->metaObject()->className()))));
+
+    // Prioritize largest files card bound to cleanupModeEnabled with scan-active lock.
+    QObject* priorityCard = findRequired(window, "prioritizeLargestFilesCard");
+    QObject* cleanupToggle = findRequired(window, "locationsCleanupModeToggle");
+    QObject* settingsCleanupToggle = findRequired(window, "settingsCleanupModeCheckBox");
+    QObject* addScopeButton = findRequired(window, "addScopeButton");
+    QVERIFY(priorityCard != nullptr);
+    QVERIFY(cleanupToggle != nullptr);
+    QVERIFY(settingsCleanupToggle != nullptr);
+    QVERIFY(addScopeButton != nullptr);
+    QVERIFY(!fixture.controller.cleanupModeEnabled());
+    QVERIFY(!cleanupToggle->property("checked").toBool());
+    QVERIFY(!settingsCleanupToggle->property("checked").toBool());
+
+    QVERIFY(QMetaObject::invokeMethod(cleanupToggle, "click"));
+    QTRY_VERIFY(fixture.controller.cleanupModeEnabled());
+    QTRY_VERIFY(cleanupToggle->property("checked").toBool());
+    QTRY_VERIFY(settingsCleanupToggle->property("checked").toBool());
+
+    // After clicking, the CheckBox binding must remain live when updated externally
+    // or from Settings -> Scanning.
+    fixture.controller.setCleanupModeEnabled(false);
+    QTRY_VERIFY(!cleanupToggle->property("checked").toBool());
+    QTRY_VERIFY(!settingsCleanupToggle->property("checked").toBool());
+
+    QVERIFY(QMetaObject::invokeMethod(settingsCleanupToggle, "click"));
+    QTRY_VERIFY(fixture.controller.cleanupModeEnabled());
+    QTRY_VERIFY(settingsCleanupToggle->property("checked").toBool());
+    QTRY_VERIFY(cleanupToggle->property("checked").toBool());
+
+    fixture.controller.setCleanupModeEnabled(false);
+    QTRY_VERIFY(!settingsCleanupToggle->property("checked").toBool());
+    QTRY_VERIFY(!cleanupToggle->property("checked").toBool());
+
+    // Scanning locks all scope edits and cleanup priority toggle.
+    fixture.controller.setScanning(true);
+    QTRY_VERIFY(!includedToggle->property("enabled").toBool());
+    QTRY_VERIFY(!excludedToggle->property("enabled").toBool());
+    QTRY_VERIFY(!addScopeButton->property("enabled").toBool());
+    QTRY_VERIFY(!cleanupToggle->property("enabled").toBool());
+
+    fixture.controller.setScanning(false);
+    QTRY_VERIFY(includedToggle->property("enabled").toBool());
+    QTRY_VERIFY(excludedToggle->property("enabled").toBool());
+    QTRY_VERIFY(addScopeButton->property("enabled").toBool());
+    QTRY_VERIFY(cleanupToggle->property("enabled").toBool());
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void healthPageCardsOpenExistingDialogsAndSettingsCategoriesPreserveContracts()
+  {
+    UiFixture fixture;
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QCoreApplication::processEvents();
+
+    QObject* navHealth = findRequired(window, "navHealthButton");
+    QVERIFY(navHealth != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(navHealth, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 3);
+
+    QObject* healthPage = findRequired(window, "healthPage");
+    QVERIFY2(healthPage != nullptr, "Expected healthPage in Main window.");
+    for (const char* cardName :
+         {"healthIssuesCard", "healthCacheCard", "healthScanDetailsCard",
+          "healthTrashRecoveryCard"})
+    {
+      QVERIFY2(
+        findRequired(window, cardName) != nullptr,
+        qPrintable(QStringLiteral("Missing HealthPage card: %1").arg(QLatin1String(cardName))));
+    }
+
+    const struct CardDialogPair
+    {
+      const char* buttonName;
+      const char* dialogName;
+    } pairs[] = {
+      {"healthOpenIssuesButton", "scanIssuesDialog"},
+      {"healthOpenCacheButton", "cacheHealthDialog"},
+      {"healthOpenScanDetailsButton", "scanDetailsDialog"},
+      {"healthOpenTrashRecoveryButton", "unresolvedTrashHistoryDialog"},
+    };
+    for (const auto& pair : pairs)
+    {
+      QObject* button = findRequired(window, pair.buttonName);
+      QObject* dialog = findRequired(window, pair.dialogName);
+      QVERIFY2(button != nullptr, pair.buttonName);
+      QVERIFY2(dialog != nullptr, pair.dialogName);
+      QVERIFY(QMetaObject::invokeMethod(button, "click"));
+      QTRY_VERIFY_WITH_TIMEOUT(dialog->property("visible").toBool(), 1000);
+      QVERIFY(QMetaObject::invokeMethod(dialog, "close"));
+      QTRY_VERIFY_WITH_TIMEOUT(!dialog->property("visible").toBool(), 1000);
+    }
+
+    // SettingsDialog category navigation preserves every existing control contract.
+    QObject* settingsButton = findRequired(window, "settingsButton");
+    QObject* settingsDialog = findRequired(window, "settingsDialog");
+    QVERIFY(settingsButton != nullptr);
+    QVERIFY(settingsDialog != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(settingsButton, "click"));
+    QTRY_VERIFY_WITH_TIMEOUT(settingsDialog->property("visible").toBool(), 1000);
+
+    QObject* navAppearance = findRequired(window, "settingsNavAppearance");
+    QObject* navGeneral = findRequired(window, "settingsNavGeneral");
+    QObject* navScanning = findRequired(window, "settingsNavScanning");
+    QObject* navStorage = findRequired(window, "settingsNavStorage");
+    QObject* settingsFlickable = findRequired(window, "settingsFlickable");
+    QVERIFY(navAppearance != nullptr);
+    QVERIFY(navGeneral != nullptr);
+    QVERIFY(navScanning != nullptr);
+    QVERIFY(navStorage != nullptr);
+    QVERIFY(settingsFlickable != nullptr);
+
+    const QList<QObject*> categoryTabs{navAppearance, navGeneral, navScanning, navStorage};
+    const auto assertOnlyCategorySelected = [&categoryTabs](const int expectedIndex) {
+      for (int i = 0; i < categoryTabs.size(); ++i)
+      {
+        QObject* tab = categoryTabs.at(i);
+        const bool expected = (i == expectedIndex);
+        QCOMPARE(tab->property("checked").toBool(), expected);
+        QAccessibleInterface* iface = QAccessible::queryAccessibleInterface(tab);
+        QVERIFY(iface != nullptr);
+        QCOMPARE(iface->state().selected, expected);
+      }
+    };
+
+    QVERIFY(QMetaObject::invokeMethod(navAppearance, "click"));
+    QTRY_COMPARE(settingsDialog->property("activeCategoryIndex").toInt(), 0);
+    assertOnlyCategorySelected(0);
+    QTRY_VERIFY(findRequired(window, "settingsThemeComboBox")->property("visible").toBool());
+
+    // Re-clicking active category must keep it selected and not latch followBottom on short pages.
+    QVERIFY(QMetaObject::invokeMethod(navAppearance, "click"));
+    QCOMPARE(settingsDialog->property("activeCategoryIndex").toInt(), 0);
+    assertOnlyCategorySelected(0);
+    QCoreApplication::processEvents();
+    QVERIFY(!settingsFlickable->property("followBottom").toBool());
+
+    QVERIFY(QMetaObject::invokeMethod(navGeneral, "click"));
+    QTRY_COMPARE(settingsDialog->property("activeCategoryIndex").toInt(), 1);
+    assertOnlyCategorySelected(1);
+    QTRY_VERIFY(findRequired(window, "minimizeToTrayCheckBox")->property("visible").toBool());
+    QTRY_VERIFY(
+      findRequired(window, "recycleCompletionSoundCheckBox")->property("visible").toBool());
+    QCoreApplication::processEvents();
+    QVERIFY(!settingsFlickable->property("followBottom").toBool());
+
+    QVERIFY(QMetaObject::invokeMethod(navScanning, "click"));
+    QTRY_COMPARE(settingsDialog->property("activeCategoryIndex").toInt(), 2);
+    assertOnlyCategorySelected(2);
+    QTRY_VERIFY(findRequired(window, "hashDuringDiscoveryCheckBox")->property("visible").toBool());
+    QCoreApplication::processEvents();
+    QVERIFY(!settingsFlickable->property("followBottom").toBool());
+
+    QVERIFY(QMetaObject::invokeMethod(navStorage, "click"));
+    QTRY_COMPARE(settingsDialog->property("activeCategoryIndex").toInt(), 3);
+    assertOnlyCategorySelected(3);
+    QCoreApplication::processEvents();
+    QVERIFY(!settingsFlickable->property("followBottom").toBool());
+    QCOMPARE(settingsFlickable->property("contentY").toReal(), 0.0);
+    QTRY_VERIFY(findRequired(window, "minimumFreeDiskSpaceSlider")->property("visible").toBool());
+    QTRY_VERIFY(findRequired(window, "minimumFreeDiskSpaceField")->property("visible").toBool());
+    QTRY_VERIFY(findRequired(window, "storageMaintenanceCard")->property("visible").toBool());
+    QTRY_VERIFY(findRequired(window, "changeDatabaseLocationButton")->property("visible").toBool());
+
+    QVERIFY(QMetaObject::invokeMethod(settingsDialog, "close"));
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void operationStripHidesRoutinePreviousResultsBannerAndShowsActionableAlerts()
+  {
+    UiFixture fixture;
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QCoreApplication::processEvents();
+
+    QObject* operationStrip = findRequired(window, "operationStrip");
+    QVERIFY(operationStrip != nullptr);
+
+    // Routine previous results and real C++ routine status messages must NOT
+    // show a permanent top warning banner.
+    fixture.controller.setShowingPreviousResults(true);
+    const QStringList routineStatuses{
+      QStringLiteral("Ready"),
+      QStringLiteral("Saved results ready."),
+      QStringLiteral("Results ready. Showing 2 duplicate groups."),
+      QStringLiteral("Results ready. 2 duplicate groups found."),
+      QStringLiteral("Scan completed. Checked 1,200 files."),
+      QStringLiteral("Cleanup mode: bigger duplicates are found first."),
+      QStringLiteral("Deduplicate mode: all files are scanned evenly."),
+      QStringLiteral("Files will be checked while the scan is still finding them."),
+      QStringLiteral("The scan will find all files first, then check them."),
+      QStringLiteral("Done. Start a scan when you're ready."),
+    };
+    for (const QString& routineStatus : routineStatuses)
+    {
+      fixture.controller.setStatusMessage(routineStatus);
+      QTRY_VERIFY2(
+        !operationStrip->property("visible").toBool(),
+        qPrintable(QStringLiteral("OperationStrip unexpectedly visible for routine status: %1")
+                     .arg(routineStatus)));
+    }
+
+    // Actionable error/block status messages still surface in OperationStrip.
+    fixture.controller.setStatusMessage(
+      QStringLiteral("Couldn't open saved scan data. Try Clear saved data in Settings."));
+    QTRY_VERIFY(operationStrip->property("visible").toBool());
+
+    fixture.controller.setStatusMessage(QStringLiteral("Ready"));
+    QTRY_VERIFY(!operationStrip->property("visible").toBool());
+
+    // Active scan shows the unified strip.
+    fixture.controller.setScanning(true);
+    QTRY_VERIFY(operationStrip->property("visible").toBool());
+    fixture.controller.setScanning(false);
+    QTRY_VERIFY(!operationStrip->property("visible").toBool());
+
+    // Low disk space blocking scan shows the strip.
+    constexpr qint64 kGiB = 1024LL * 1024LL * 1024LL;
+    fixture.controller.setDatabaseFreeBytes(1 * kGiB);
+    QTRY_VERIFY(operationStrip->property("visible").toBool());
+    fixture.controller.setDatabaseFreeBytes(50 * kGiB);
+    QTRY_VERIFY(!operationStrip->property("visible").toBool());
+
+    // Required scan index reset shows the strip.
+    fixture.controller.setScanIndexResetState(true, false, 2 * kGiB);
+    QTRY_VERIFY(operationStrip->property("visible").toBool());
+    fixture.controller.setScanIndexResetState(false, false, 0);
+    QTRY_VERIFY(!operationStrip->property("visible").toBool());
+
+    // Terminal scan failure shows the strip.
+    fixture.controller.setScanTerminationReason(9);
+    fixture.controller.setStatusMessage(QStringLiteral("Scan failed: Disk I/O error"));
+    QTRY_VERIFY(operationStrip->property("visible").toBool());
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void noHardcodedHexColorsOutsideFluentTheme()
+  {
+    const QDir qmlDir(QFileInfo(QString::fromUtf8(__FILE__)).absoluteDir().filePath(QStringLiteral("../qml")));
+    QVERIFY2(qmlDir.exists(), qPrintable(qmlDir.absolutePath()));
+
+    const QStringList qmlFiles = qmlDir.entryList(QStringList{QStringLiteral("*.qml")}, QDir::Files, QDir::Name);
+    QVERIFY(!qmlFiles.isEmpty());
+
+    const QRegularExpression hexColorPattern(QStringLiteral("[\"']#[0-9A-Fa-f]{3,8}[\"']"));
+    QStringList violations;
+    for (const QString& fileName : qmlFiles)
+    {
+      if (fileName.compare(QStringLiteral("FluentTheme.qml"), Qt::CaseInsensitive) == 0)
+      {
+        continue;
+      }
+      QFile file(qmlDir.filePath(fileName));
+      QVERIFY2(file.open(QIODevice::ReadOnly | QIODevice::Text), qPrintable(file.fileName()));
+      const QString content = QString::fromUtf8(file.readAll());
+      const QStringList lines = content.split(u'\n');
+      for (int lineIndex = 0; lineIndex < lines.size(); ++lineIndex)
+      {
+        const QRegularExpressionMatch match = hexColorPattern.match(lines.at(lineIndex));
+        if (match.hasMatch())
+        {
+          violations.push_back(QStringLiteral("%1:%2: %3")
+                                 .arg(fileName)
+                                 .arg(lineIndex + 1)
+                                 .arg(match.captured(0)));
+        }
+      }
+    }
+    QVERIFY2(
+      violations.isEmpty(),
+      qPrintable(QStringLiteral("Hardcoded hex colors found outside FluentTheme.qml:\n%1")
+                   .arg(violations.join(u'\n'))));
+  }
+
+  void reviewPageDefaultsToGridPersistsListToggleAndShowsVideoIconBadgeWithoutDuration()
+  {
+    const auto restoreViewMode = qScopeGuard([]() {
+      QSettings settings;
+      settings.setValue(QStringLiteral("WorkspaceLayoutV1/reviewViewMode"), QStringLiteral("grid"));
+      settings.sync();
+    });
+    const QRegularExpression durationPattern(QStringLiteral("\\b\\d{1,2}:\\d{2}\\b"));
+    {
+      UiFixture fixture;
+      fixture.controller.populateModels();
+      fixture.controller.setFirstDuplicateGroupMediaLabel(QStringLiteral("Video"));
+      QQuickWindow* window = fixture.load();
+      QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+      window->show();
+      QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+      QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+      QTest::qWait(100);
+
+      auto* reviewPage = qobject_cast<QQuickItem*>(findRequired(window, "reviewPage"));
+      auto* viewToggle = qobject_cast<QQuickItem*>(findRequired(window, "reviewViewModeToggle"));
+      auto* listView = qobject_cast<QQuickItem*>(findRequired(window, "groupsListView"));
+      auto* gridView = qobject_cast<QQuickItem*>(findRequired(window, "groupsGridView"));
+      QObject* listButton = findRequired(window, "viewModeListButton");
+      QObject* gridButton = findRequired(window, "viewModeGridButton");
+      QVERIFY2(reviewPage != nullptr, "Expected reviewPage in Main window.");
+      QVERIFY2(viewToggle != nullptr, "Expected reviewViewModeToggle inside ReviewPage.");
+      QVERIFY2(listView != nullptr, "Expected groupsListView inside ReviewPage.");
+      QVERIFY2(gridView != nullptr, "Expected groupsGridView inside ReviewPage.");
+      QVERIFY2(listButton != nullptr, "Expected viewModeListButton inside reviewViewModeToggle.");
+      QVERIFY2(gridButton != nullptr, "Expected viewModeGridButton inside reviewViewModeToggle.");
+
+      // Default is grid.
+      QCOMPARE(viewToggle->property("currentMode").toString(), QStringLiteral("grid"));
+      QTRY_VERIFY(gridView->isVisible());
+      QVERIFY(!listView->isVisible());
+      QTRY_VERIFY(fixture.controller.visibleDuplicateGroupReports() > 0);
+      QVERIFY(fixture.controller.lastVisibleDuplicateGroupKeys().contains(QStringLiteral("group-1")));
+
+      // Video card shows video icon badge ONLY (no duration strings like 01:42).
+      QObject* gridCard = findRequired(window, "duplicateGroupGridCard");
+      QVERIFY(gridCard != nullptr);
+      QObject* videoBadge = findRequired(gridCard, "groupVideoBadge");
+      QVERIFY(videoBadge != nullptr);
+      QTRY_VERIFY(videoBadge->property("visible").toBool());
+      for (QObject* child : gridCard->findChildren<QObject*>())
+      {
+        const QVariant textProp = child->property("text");
+        if (textProp.isValid() && textProp.typeId() == QMetaType::QString)
+        {
+          QVERIFY2(
+            !durationPattern.match(textProp.toString()).hasMatch(),
+            qPrintable(QStringLiteral("Unexpected duration text in video grid card: %1")
+                         .arg(textProp.toString())));
+        }
+      }
+
+      // Photo card hides video icon badge (re-fetch after model reset replaces delegate).
+      fixture.controller.setFirstDuplicateGroupMediaLabel(QStringLiteral("Photo"));
+      QTRY_VERIFY_WITH_TIMEOUT([window]() {
+        QObject* card = findRequired(window, "duplicateGroupGridCard");
+        QObject* badge = card ? findRequired(card, "groupVideoBadge") : nullptr;
+        return badge != nullptr && !badge->property("visible").toBool();
+      }(), 2000);
+      fixture.controller.setFirstDuplicateGroupMediaLabel(QStringLiteral("Video"));
+      QTRY_VERIFY_WITH_TIMEOUT([window]() {
+        QObject* card = findRequired(window, "duplicateGroupGridCard");
+        QObject* badge = card ? findRequired(card, "groupVideoBadge") : nullptr;
+        return badge != nullptr && badge->property("visible").toBool();
+      }(), 2000);
+
+      // Clicking grid groupMarkCheck must keep checkState bound when rejected/updated externally.
+      QObject* freshGridCard = findRequired(window, "duplicateGroupGridCard");
+      QVERIFY(freshGridCard != nullptr);
+      QObject* gridCheck = findRequired(freshGridCard, "groupMarkCheck");
+      QVERIFY(gridCheck != nullptr);
+      QTRY_COMPARE(gridCheck->property("checkState").toInt(), int(Qt::Unchecked));
+      QVERIFY(QMetaObject::invokeMethod(gridCheck, "click"));
+      QCOMPARE(fixture.controller.lastBulkMarkGroupKey(), QStringLiteral("group-1"));
+      QCOMPARE(fixture.controller.lastBulkMarkValue(), true);
+      QCOMPARE(gridCheck->property("checkState").toInt(), int(Qt::Unchecked));
+      fixture.controller.setFirstDuplicateGroupMarkState(Qt::Checked);
+      QTRY_VERIFY_WITH_TIMEOUT([window]() {
+        QObject* card = findRequired(window, "duplicateGroupGridCard");
+        QObject* check = card ? findRequired(card, "groupMarkCheck") : nullptr;
+        return check != nullptr && check->property("checkState").toInt() == int(Qt::Checked);
+      }(), 2000);
+      fixture.controller.setFirstDuplicateGroupMarkState(Qt::Unchecked);
+      QTRY_VERIFY_WITH_TIMEOUT([window]() {
+        QObject* card = findRequired(window, "duplicateGroupGridCard");
+        QObject* check = card ? findRequired(card, "groupMarkCheck") : nullptr;
+        return check != nullptr && check->property("checkState").toInt() == int(Qt::Unchecked);
+      }(), 2000);
+
+      // Toggle to list mode and verify persistence + video badge without duration + visible-group reporting.
+      const int reportsBeforeToggle = fixture.controller.visibleDuplicateGroupReports();
+      QVERIFY(QMetaObject::invokeMethod(listButton, "click"));
+      QTRY_COMPARE(viewToggle->property("currentMode").toString(), QStringLiteral("list"));
+      QTRY_VERIFY(listView->isVisible());
+      QVERIFY(!gridView->isVisible());
+      QVERIFY(listView->property("reuseItems").toBool());
+      QTRY_VERIFY(fixture.controller.visibleDuplicateGroupReports() > reportsBeforeToggle);
+      QVERIFY(fixture.controller.lastVisibleDuplicateGroupKeys().contains(QStringLiteral("group-1")));
+
+      QObject* listRow = findRequired(window, "duplicateGroupDelegate");
+      QVERIFY(listRow != nullptr);
+      QObject* listVideoBadge = findRequired(listRow, "groupVideoBadge");
+      QVERIFY(listVideoBadge != nullptr);
+      QTRY_VERIFY(listVideoBadge->property("visible").toBool());
+      for (QObject* child : listRow->findChildren<QObject*>())
+      {
+        const QVariant textProp = child->property("text");
+        if (textProp.isValid() && textProp.typeId() == QMetaType::QString)
+        {
+          QVERIFY2(
+            !durationPattern.match(textProp.toString()).hasMatch(),
+            qPrintable(QStringLiteral("Unexpected duration text in video list row: %1")
+                         .arg(textProp.toString())));
+        }
+      }
+      // Clicking list groupMarkCheck must keep checkState bound under reuseItems: true.
+      QObject* listCheck = findRequired(listRow, "groupMarkCheck");
+      QVERIFY(listCheck != nullptr);
+      QTRY_COMPARE(listCheck->property("checkState").toInt(), int(Qt::Unchecked));
+      QVERIFY(QMetaObject::invokeMethod(listCheck, "click"));
+      QCOMPARE(fixture.controller.lastBulkMarkGroupKey(), QStringLiteral("group-1"));
+      QCOMPARE(fixture.controller.lastBulkMarkValue(), true);
+      QCOMPARE(listCheck->property("checkState").toInt(), int(Qt::Unchecked));
+      fixture.controller.setFirstDuplicateGroupMarkState(Qt::Checked);
+      QTRY_VERIFY_WITH_TIMEOUT([window]() {
+        QObject* row = findRequired(window, "duplicateGroupDelegate");
+        QObject* check = row ? findRequired(row, "groupMarkCheck") : nullptr;
+        return check != nullptr && check->property("checkState").toInt() == int(Qt::Checked);
+      }(), 2000);
+      QObject* checkedListCheck =
+        findRequired(findRequired(window, "duplicateGroupDelegate"), "groupMarkCheck");
+      QVERIFY(checkedListCheck != nullptr);
+      QVERIFY(QMetaObject::invokeMethod(checkedListCheck, "click"));
+      QCOMPARE(fixture.controller.lastBulkMarkValue(), false);
+      QCOMPARE(checkedListCheck->property("checkState").toInt(), int(Qt::Checked));
+      fixture.controller.setFirstDuplicateGroupMarkState(Qt::Unchecked);
+      QTRY_VERIFY_WITH_TIMEOUT([window]() {
+        QObject* row = findRequired(window, "duplicateGroupDelegate");
+        QObject* check = row ? findRequired(row, "groupMarkCheck") : nullptr;
+        return check != nullptr && check->property("checkState").toInt() == int(Qt::Unchecked);
+      }(), 2000);
+      QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+    }
+
+    QSettings persisted;
+    persisted.sync();
+    QCOMPARE(
+      persisted.value(QStringLiteral("WorkspaceLayoutV1/reviewViewMode")).toString(),
+      QStringLiteral("list"));
+
+    {
+      UiFixture restarted;
+      restarted.controller.populateModels();
+      QQuickWindow* window = restarted.load();
+      QVERIFY2(window != nullptr, qPrintable(warningReport(restarted.warnings)));
+      window->show();
+      QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+      QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+      QTest::qWait(100);
+
+      auto* viewToggle = qobject_cast<QQuickItem*>(findRequired(window, "reviewViewModeToggle"));
+      auto* listView = qobject_cast<QQuickItem*>(findRequired(window, "groupsListView"));
+      auto* gridView = qobject_cast<QQuickItem*>(findRequired(window, "groupsGridView"));
+      QObject* gridButton = findRequired(window, "viewModeGridButton");
+      QVERIFY(viewToggle != nullptr && listView != nullptr && gridView != nullptr && gridButton != nullptr);
+      QCOMPARE(viewToggle->property("currentMode").toString(), QStringLiteral("list"));
+      QTRY_VERIFY(listView->isVisible());
+      QVERIFY(!gridView->isVisible());
+
+      // Restore default grid mode so later tests see a clean default state.
+      QVERIFY(QMetaObject::invokeMethod(gridButton, "click"));
+      QTRY_COMPARE(viewToggle->property("currentMode").toString(), QStringLiteral("grid"));
+      QVERIFY2(restarted.warnings.isEmpty(), qPrintable(warningReport(restarted.warnings)));
+    }
+
+    persisted.sync();
+    QCOMPARE(
+      persisted.value(QStringLiteral("WorkspaceLayoutV1/reviewViewMode")).toString(),
+      QStringLiteral("grid"));
+  }
+
+  void stagingDockVisibilityRedDangerButtonAndScrollClearanceAt1024x640()
+  {
+    const auto restoreViewMode = qScopeGuard([]() {
+      QSettings settings;
+      settings.setValue(QStringLiteral("WorkspaceLayoutV1/reviewViewMode"), QStringLiteral("grid"));
+      settings.sync();
+    });
+    UiFixture fixture;
+    fixture.controller.populateModels();
+    fixture.controller.setDuplicateGroupRowCount(40);
+    fixture.controller.setMarkedForTrashSummary(0, 0);
+    fixture.controller.setCanMoveMarkedToTrash(false);
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->resize(1024, 640);
+    window->show();
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+    QTRY_COMPARE(window->size(), QSize(1024, 640));
+    QTest::qWait(100);
+
+    auto* stagingDock = qobject_cast<QQuickItem*>(findRequired(window, "stagingDock"));
+    auto* trashButton = qobject_cast<QQuickItem*>(findRequired(window, "trashButton"));
+    auto* listView = qobject_cast<QQuickItem*>(findRequired(window, "groupsListView"));
+    auto* gridView = qobject_cast<QQuickItem*>(findRequired(window, "groupsGridView"));
+    QObject* listButton = findRequired(window, "viewModeListButton");
+    QObject* gridButton = findRequired(window, "viewModeGridButton");
+    QVERIFY2(stagingDock != nullptr, "Expected stagingDock overlay in Main window.");
+    QVERIFY2(trashButton != nullptr, "Expected trashButton inside StagingDock.");
+    QVERIFY2(listView != nullptr, "Expected groupsListView inside ReviewPage.");
+    QVERIFY2(gridView != nullptr, "Expected groupsGridView inside ReviewPage.");
+    QVERIFY(listButton != nullptr && gridButton != nullptr);
+
+    // Hidden when nothing is marked, no trash operation active, and no unresolved history.
+    QTRY_VERIFY(!stagingDock->isVisible());
+
+    // Visible when unresolved trash history exists alone.
+    fixture.controller.setUnresolvedTrashHistoryState(2, false);
+    QTRY_VERIFY(stagingDock->isVisible());
+    fixture.controller.setUnresolvedTrashHistoryState(0, false);
+    QTRY_VERIFY(!stagingDock->isVisible());
+
+    // Visible when trash operation is in progress alone.
+    fixture.controller.setTrashMoveProgress(true, 1, 4, QStringLiteral("Moving files"));
+    QTRY_VERIFY(stagingDock->isVisible());
+    fixture.controller.setTrashMoveProgress(false, 0, 0, {});
+    QTRY_VERIFY(!stagingDock->isVisible());
+
+    // Visible with red danger button when files are marked and can move.
+    fixture.controller.setMarkedForTrashSummary(3, 45LL * 1024 * 1024);
+    fixture.controller.setCanMoveMarkedToTrash(true);
+    QTRY_VERIFY(stagingDock->isVisible());
+    QTRY_VERIFY(trashButton->property("enabled").toBool());
+    QCOMPARE(trashButton->property("kind").toString(), QStringLiteral("danger"));
+
+    // GridView clearance at 1024x640.
+    QVERIFY(QMetaObject::invokeMethod(gridButton, "click"));
+    QTRY_VERIFY(gridView->isVisible());
+    QTRY_VERIFY(gridView->height() > 0.0);
+    const qreal requiredClearance = stagingDock->height() + 16.0;
+    QTRY_VERIFY2(
+      gridView->property("bottomMargin").toReal() >= requiredClearance,
+      qPrintable(QStringLiteral("Grid bottomMargin %1 < required %2")
+                   .arg(gridView->property("bottomMargin").toReal())
+                   .arg(requiredClearance)));
+    const qreal gridMaxY = qMax(
+      qreal(0.0),
+      gridView->property("contentHeight").toReal()
+        + gridView->property("bottomMargin").toReal()
+        - gridView->height());
+    QVERIFY(gridView->setProperty("contentY", gridMaxY));
+    QTest::qWait(80);
+    QQuickItem* lastGridCard = nullptr;
+    QMetaObject::invokeMethod(
+      gridView, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, lastGridCard), Q_ARG(int, 39));
+    QVERIFY(lastGridCard != nullptr);
+    QVERIFY2(
+      itemRectIn(lastGridCard, window->contentItem()).bottom()
+        <= itemRectIn(stagingDock, window->contentItem()).top() + 1.0,
+      qPrintable(QStringLiteral("Last grid card bottom %1 obscured by stagingDock top %2")
+                   .arg(itemRectIn(lastGridCard, window->contentItem()).bottom())
+                   .arg(itemRectIn(stagingDock, window->contentItem()).top())));
+
+    // ListView clearance at 1024x640.
+    QVERIFY(QMetaObject::invokeMethod(listButton, "click"));
+    QTRY_VERIFY(listView->isVisible());
+    QTRY_VERIFY(listView->height() > 0.0);
+    QTRY_VERIFY2(
+      listView->property("bottomMargin").toReal() >= requiredClearance,
+      qPrintable(QStringLiteral("List bottomMargin %1 < required %2")
+                   .arg(listView->property("bottomMargin").toReal())
+                   .arg(requiredClearance)));
+    const qreal listMaxY = qMax(
+      qreal(0.0),
+      listView->property("contentHeight").toReal()
+        + listView->property("bottomMargin").toReal()
+        - listView->height());
+    QVERIFY(listView->setProperty("contentY", listMaxY));
+    QTest::qWait(80);
+    QQuickItem* lastListRow = nullptr;
+    QMetaObject::invokeMethod(
+      listView, "itemAtIndex", Q_RETURN_ARG(QQuickItem*, lastListRow), Q_ARG(int, 39));
+    QVERIFY(lastListRow != nullptr);
+    QVERIFY2(
+      itemRectIn(lastListRow, window->contentItem()).bottom()
+        <= itemRectIn(stagingDock, window->contentItem()).top() + 1.0,
+      qPrintable(QStringLiteral("Last list row bottom %1 obscured by stagingDock top %2")
+                   .arg(itemRectIn(lastListRow, window->contentItem()).bottom())
+                   .arg(itemRectIn(stagingDock, window->contentItem()).top())));
+
+    // SelectedFilesPane action controls must not intersect stagingDock at 1024x640
+    // (both normally and with resolveTrashHistoryButton visible).
+    auto* markRecommendedButton =
+      qobject_cast<QQuickItem*>(findRequired(window, "markRecommendedButton"));
+    auto* clearMarksButton =
+      qobject_cast<QQuickItem*>(findRequired(window, "clearMarksButton"));
+    auto* cancelGroupVerificationButton =
+      qobject_cast<QQuickItem*>(findRequired(window, "cancelGroupVerificationButton"));
+    auto* resolveTrashHistoryButton =
+      qobject_cast<QQuickItem*>(findRequired(window, "resolveTrashHistoryButton"));
+    QVERIFY(markRecommendedButton != nullptr);
+    QVERIFY(clearMarksButton != nullptr);
+    QVERIFY(cancelGroupVerificationButton != nullptr);
+    QVERIFY(resolveTrashHistoryButton != nullptr);
+    const auto verifyInspectorClearsDock = [&]() {
+      const QRectF dockRect = itemRectIn(stagingDock, window->contentItem());
+      for (QQuickItem* btn : {markRecommendedButton, clearMarksButton, cancelGroupVerificationButton})
+      {
+        const QRectF btnRect = itemRectIn(btn, window->contentItem());
+        QVERIFY2(
+          !dockRect.intersects(btnRect),
+          qPrintable(QStringLiteral("stagingDock (%1,%2 %3x%4) intersects %5 (%6,%7 %8x%9)")
+                       .arg(dockRect.x()).arg(dockRect.y())
+                       .arg(dockRect.width()).arg(dockRect.height())
+                       .arg(btn->objectName())
+                       .arg(btnRect.x()).arg(btnRect.y())
+                       .arg(btnRect.width()).arg(btnRect.height())));
+        QVERIFY2(
+          btnRect.bottom() <= dockRect.top() + 1.0,
+          qPrintable(QStringLiteral("%1 bottom %2 not above stagingDock top %3")
+                       .arg(btn->objectName())
+                       .arg(btnRect.bottom())
+                       .arg(dockRect.top())));
+      }
+    };
+    QTRY_VERIFY(markRecommendedButton->height() > 0.0);
+    verifyInspectorClearsDock();
+
+    fixture.controller.setUnresolvedTrashHistoryState(2, false);
+    QTRY_VERIFY(resolveTrashHistoryButton->isVisible());
+    QTest::qWait(40);
+    verifyInspectorClearsDock();
+    fixture.controller.setUnresolvedTrashHistoryState(0, false);
+    QTRY_VERIFY(!resolveTrashHistoryButton->isVisible());
+
+    // Filter bar Clear + pagination buttons must stay inside reviewMasterPane bounds
+    // at 1024x640 and at minimumWidth 420.
+    auto* masterPane = qobject_cast<QQuickItem*>(findRequired(window, "reviewMasterPane"));
+    auto* clearFiltersButton =
+      qobject_cast<QQuickItem*>(findRequired(window, "clearMinimumDuplicateCopiesButton"));
+    auto* prevButton =
+      qobject_cast<QQuickItem*>(findRequired(window, "loadPreviousDuplicateGroupsButton"));
+    auto* nextButton =
+      qobject_cast<QQuickItem*>(findRequired(window, "loadMoreDuplicateGroupsButton"));
+    auto* paginationBar =
+      qobject_cast<QQuickItem*>(findRequired(window, "duplicateGroupPaginationBar"));
+    auto* splitterHandle =
+      qobject_cast<QQuickItem*>(findRequired(window, "resultsPaneSplitterHandle"));
+    QVERIFY(masterPane != nullptr && clearFiltersButton != nullptr
+            && prevButton != nullptr && nextButton != nullptr
+            && paginationBar != nullptr && splitterHandle != nullptr);
+    fixture.controller.setMinimumDuplicateCopies(3);
+    fixture.controller.setDuplicateGroupPagination(true, true, false);
+    QTRY_VERIFY(clearFiltersButton->isVisible());
+    QTRY_VERIFY(paginationBar->isVisible());
+    const auto verifyPaginationFitsMaster = [&](const QString& label) {
+      QTest::qWait(50);
+      const QRectF masterRect = itemRectIn(masterPane, window->contentItem());
+      for (QQuickItem* btn : {prevButton, nextButton})
+      {
+        const QRectF btnRect = itemRectIn(btn, window->contentItem());
+        QVERIFY2(
+          btnRect.left() >= masterRect.left() - 1.0
+            && btnRect.right() <= masterRect.right() + 1.0
+            && btnRect.top() >= masterRect.top() - 1.0
+            && btnRect.bottom() <= masterRect.bottom() + 1.0,
+          qPrintable(QStringLiteral("[%1] %2 (%3,%4 %5x%6) outside masterPane (%7,%8 %9x%10)")
+                       .arg(label, btn->objectName())
+                       .arg(btnRect.x()).arg(btnRect.y())
+                       .arg(btnRect.width()).arg(btnRect.height())
+                       .arg(masterRect.x()).arg(masterRect.y())
+                       .arg(masterRect.width()).arg(masterRect.height())));
+      }
+    };
+    verifyPaginationFitsMaster(QStringLiteral("1024x640-default-split"));
+    const qreal originalMasterWidth = masterPane->width();
+    splitterHandle->forceActiveFocus();
+    QTRY_VERIFY(splitterHandle->hasActiveFocus());
+    for (int i = 0; i < 8 && masterPane->width() > 421.0; ++i)
+    {
+      const qreal before = masterPane->width();
+      QTest::keyClick(window, Qt::Key_Left, Qt::ShiftModifier);
+      QTRY_VERIFY(masterPane->width() < before || masterPane->width() <= 421.0);
+    }
+    QTRY_VERIFY(masterPane->width() <= 421.0);
+    verifyPaginationFitsMaster(QStringLiteral("1024x640-min-width-420"));
+    QTest::keyClick(window, Qt::Key_Home);
+    QTRY_VERIFY(qAbs(masterPane->width() - originalMasterWidth) <= 2.0);
+    fixture.controller.setMinimumDuplicateCopies(0);
+    fixture.controller.setDuplicateGroupPagination(false, false, false);
+
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void lightThemePaletteMaintainsReadableContrastAndSurfaceSeparation()
+  {
+    QStyleHints* const styleHints = QGuiApplication::styleHints();
+    QVERIFY2(styleHints != nullptr, "Expected QGuiApplication::styleHints() to be available.");
+    const Qt::ColorScheme priorScheme = styleHints->colorScheme();
+    const QPalette priorPalette = QGuiApplication::palette();
+    bool paletteOverridden = false;
+    const auto restoreScheme = qScopeGuard([styleHints, priorScheme, priorPalette, &paletteOverridden]() {
+      if (paletteOverridden)
+      {
+        QGuiApplication::setPalette(priorPalette);
+      }
+      styleHints->setColorScheme(priorScheme);
+      QCoreApplication::processEvents();
+    });
+
+    const auto linearize = [](const double channel) -> double {
+      return channel <= 0.04045
+               ? (channel / 12.92)
+               : std::pow((channel + 0.055) / 1.055, 2.4);
+    };
+    const auto relativeLuminance = [&](const QColor& c) -> double {
+      return 0.2126 * linearize(c.redF())
+             + 0.7152 * linearize(c.greenF())
+             + 0.0722 * linearize(c.blueF());
+    };
+    const auto contrastRatio = [&](const QColor& fg, const QColor& bg) -> double {
+      const double l1 = relativeLuminance(fg);
+      const double l2 = relativeLuminance(bg);
+      const double lighter = (std::max)(l1, l2);
+      const double darker = (std::min)(l1, l2);
+      return (lighter + 0.05) / (darker + 0.05);
+    };
+
+    styleHints->setColorScheme(Qt::ColorScheme::Light);
+    if (styleHints->colorScheme() == Qt::ColorScheme::Unknown)
+    {
+      // QT_QPA_PLATFORM=offscreen ignores setColorScheme overrides, so drive
+      // FluentTheme's SystemPalette fallback deterministically for both modes.
+      QPalette lightPalette = priorPalette;
+      lightPalette.setColor(QPalette::Window, QColor(240, 240, 240));
+      QGuiApplication::setPalette(lightPalette);
+      paletteOverridden = true;
+    }
+    QCoreApplication::processEvents();
+
+    UiFixture fixture;
+    QQmlComponent themeProbe(&fixture.engine);
+    themeProbe.setData(
+      QByteArrayLiteral(
+        "import QtQuick\n"
+        "import DedupApp\n"
+        "QtObject {\n"
+        "  readonly property bool darkMode: FluentTheme.darkMode\n"
+        "  readonly property color canvas: FluentTheme.canvas\n"
+        "  readonly property color layer: FluentTheme.layer\n"
+        "  readonly property color surface: FluentTheme.surface\n"
+        "  readonly property color surfaceSecondary: FluentTheme.surfaceSecondary\n"
+        "  readonly property color stroke: FluentTheme.stroke\n"
+        "  readonly property color strokeStrong: FluentTheme.strokeStrong\n"
+        "  readonly property color textPrimary: FluentTheme.textPrimary\n"
+        "  readonly property color textSecondary: FluentTheme.textSecondary\n"
+        "  readonly property color textTertiary: FluentTheme.textTertiary\n"
+        "  readonly property color keepPillBg: FluentTheme.keepPillBg\n"
+        "  readonly property color keepPillText: FluentTheme.keepPillText\n"
+        "  readonly property color removePillBg: FluentTheme.removePillBg\n"
+        "  readonly property color removePillText: FluentTheme.removePillText\n"
+        "  readonly property color micaChromeTint: FluentTheme.micaChromeTint\n"
+        "}\n"),
+      QUrl(QStringLiteral("qrc:/qt/qml/DedupApp/LightPaletteProbe.qml")));
+    std::unique_ptr<QObject> probe(themeProbe.create());
+    QVERIFY2(probe != nullptr, qPrintable(themeProbe.errorString()));
+    QTRY_VERIFY(!probe->property("darkMode").toBool());
+
+    const QColor canvas = probe->property("canvas").value<QColor>();
+    const QColor layer = probe->property("layer").value<QColor>();
+    const QColor surface = probe->property("surface").value<QColor>();
+    const QColor surfaceSecondary = probe->property("surfaceSecondary").value<QColor>();
+    const QColor stroke = probe->property("stroke").value<QColor>();
+    const QColor strokeStrong = probe->property("strokeStrong").value<QColor>();
+    const QColor textPrimary = probe->property("textPrimary").value<QColor>();
+    const QColor textSecondary = probe->property("textSecondary").value<QColor>();
+    const QColor textTertiary = probe->property("textTertiary").value<QColor>();
+    const QColor keepPillBg = probe->property("keepPillBg").value<QColor>();
+    const QColor keepPillText = probe->property("keepPillText").value<QColor>();
+    const QColor removePillBg = probe->property("removePillBg").value<QColor>();
+    const QColor removePillText = probe->property("removePillText").value<QColor>();
+    const QColor lightMicaChromeTint = probe->property("micaChromeTint").value<QColor>();
+
+    QVERIFY(canvas.isValid());
+    QVERIFY(layer.isValid());
+    QVERIFY(surface.isValid());
+    QVERIFY(surfaceSecondary.isValid());
+    QVERIFY2(canvas != layer, "Light mode canvas and layer must be distinct.");
+    QVERIFY2(canvas != surface, "Light mode canvas and surface must be distinct.");
+    QVERIFY2(canvas != surfaceSecondary, "Light mode canvas and surfaceSecondary must be distinct.");
+    QVERIFY2(layer != surface, "Light mode layer and surface must be distinct.");
+    QVERIFY2(layer != surfaceSecondary, "Light mode layer and surfaceSecondary must be distinct.");
+    QVERIFY2(surface != surfaceSecondary, "Light mode surface and surfaceSecondary must be distinct.");
+    QVERIFY2(
+      surface != QColor(QStringLiteral("#FFFFFF")),
+      "Light mode surface must not use harsh pure white (#FFFFFF).");
+    const double canvasLuminance = relativeLuminance(canvas);
+    QVERIFY2(
+      canvasLuminance < 0.85,
+      qPrintable(QStringLiteral("Light mode canvas luminance %1 must be < 0.85 (%2).")
+                   .arg(canvasLuminance, 0, 'f', 4)
+                   .arg(canvas.name())));
+
+    const auto verifyContrast = [&](const char* fgName, const QColor& fg,
+                                    const char* bgName, const QColor& bg,
+                                    const double minRatio) {
+      const double ratio = contrastRatio(fg, bg);
+      QVERIFY2(
+        ratio >= minRatio,
+        qPrintable(QStringLiteral("Contrast %1 (%2) on %3 (%4) is %5:1, expected >= %6:1.")
+                     .arg(QLatin1String(fgName), fg.name(),
+                          QLatin1String(bgName), bg.name())
+                     .arg(ratio, 0, 'f', 2)
+                     .arg(minRatio, 0, 'f', 1)));
+    };
+
+    verifyContrast("textPrimary", textPrimary, "surface", surface, 7.0);
+    verifyContrast("textPrimary", textPrimary, "layer", layer, 7.0);
+    verifyContrast("textSecondary", textSecondary, "surface", surface, 7.0);
+    verifyContrast("textSecondary", textSecondary, "layer", layer, 7.0);
+    verifyContrast("textTertiary", textTertiary, "surface", surface, 4.5);
+    verifyContrast("textTertiary", textTertiary, "layer", layer, 4.5);
+    verifyContrast("keepPillText", keepPillText, "keepPillBg", keepPillBg, 4.5);
+    verifyContrast("removePillText", removePillText, "removePillBg", removePillBg, 4.5);
+
+    QVERIFY2(
+      stroke.alphaF() >= 0.14,
+      qPrintable(QStringLiteral("Light mode stroke alpha %1 must be >= 0.14.")
+                   .arg(stroke.alphaF(), 0, 'f', 4)));
+    QVERIFY2(
+      strokeStrong.alphaF() >= 0.24,
+      qPrintable(QStringLiteral("Light mode strokeStrong alpha %1 must be >= 0.24.")
+                   .arg(strokeStrong.alphaF(), 0, 'f', 4)));
+
+    QVERIFY2(lightMicaChromeTint.isValid(), "Expected FluentTheme.micaChromeTint in Light mode.");
+    QVERIFY2(
+      lightMicaChromeTint.alphaF() > 0.0,
+      qPrintable(QStringLiteral("Light mode micaChromeTint alpha %1 must be > 0.0.")
+                   .arg(lightMicaChromeTint.alphaF(), 0, 'f', 4)));
+
+    styleHints->setColorScheme(Qt::ColorScheme::Dark);
+    if (styleHints->colorScheme() == Qt::ColorScheme::Unknown)
+    {
+      QPalette darkPalette = priorPalette;
+      darkPalette.setColor(QPalette::Window, QColor(32, 32, 32));
+      QGuiApplication::setPalette(darkPalette);
+      paletteOverridden = true;
+    }
+    QCoreApplication::processEvents();
+    QTRY_VERIFY(probe->property("darkMode").toBool());
+    const QColor darkMicaChromeTint = probe->property("micaChromeTint").value<QColor>();
+    QVERIFY2(darkMicaChromeTint.isValid(), "Expected FluentTheme.micaChromeTint in Dark mode.");
+    QCOMPARE(darkMicaChromeTint.alphaF(), 0.0f);
+
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void groupInspectorShowsKeepReasonRemovePillsVideoOpenFileAndNoDuplicateRowThumbnails()
+  {
+    UiFixture fixture;
+    fixture.controller.populateModels();
+    fixture.controller.setDuplicateGroupsRows({
+      QVariantMap{
+        {QStringLiteral("key"), QStringLiteral("group-vid")},
+        {QStringLiteral("groupMarkState"), Qt::PartiallyChecked},
+        {QStringLiteral("sampleThumbnailId"), QStringLiteral("vid-thumb")},
+        {QStringLiteral("sampleThumbnailVersion"), 2},
+        {QStringLiteral("sampleThumbnailGeneration"), 1},
+        {QStringLiteral("mediaLabel"), QStringLiteral("Video")},
+        {QStringLiteral("occurrences"), 2},
+        {QStringLiteral("fileSizeHuman"), QStringLiteral("12.0 MiB")},
+        {QStringLiteral("totalSizeHuman"), QStringLiteral("24.0 MiB")},
+        {QStringLiteral("reclaimableSize"), qint64{12 * 1024 * 1024}},
+        {QStringLiteral("reclaimableSizeHuman"), QStringLiteral("12.0 MiB")},
+        {QStringLiteral("dimensions"), QStringLiteral("1920 x 1080")},
+        {QStringLiteral("sampleName"), QStringLiteral("clip.mp4")},
+        {QStringLiteral("samplePath"), QStringLiteral("C:/fixture/clip.mp4")},
+        {QStringLiteral("hashShort"), QStringLiteral("abcdef012345")},
+        {QStringLiteral("oldestHuman"), QStringLiteral("2025-01-01")},
+        {QStringLiteral("newestHuman"), QStringLiteral("2025-01-03")},
+      },
+    });
+    fixture.controller.selectGroup(QStringLiteral("group-vid"));
+    fixture.controller.setSelectedFilesRows({
+      QVariantMap{
+        {QStringLiteral("thumbnailId"), QStringLiteral("vid-thumb")},
+        {QStringLiteral("thumbnailVersion"), 2},
+        {QStringLiteral("thumbnailGeneration"), 1},
+        {QStringLiteral("mediaLabel"), QStringLiteral("Video")},
+        {QStringLiteral("path"), QStringLiteral("C:/fixture/clip.mp4")},
+        {QStringLiteral("name"), QStringLiteral("clip.mp4")},
+        {QStringLiteral("directory"), QStringLiteral("C:/fixture")},
+        {QStringLiteral("sizeHuman"), QStringLiteral("12.0 MiB")},
+        {QStringLiteral("dimensions"), QStringLiteral("1920 x 1080")},
+        {QStringLiteral("createdHuman"), QStringLiteral("2025-01-01")},
+        {QStringLiteral("modifiedHuman"), QStringLiteral("2025-01-01")},
+        {QStringLiteral("accessedHuman"), QStringLiteral("2025-01-02")},
+        {QStringLiteral("oldestConfidence"), QStringLiteral("High")},
+        {QStringLiteral("oldestRank"), 1},
+        {QStringLiteral("oldestReasonSummary"), QStringLiteral("Oldest creation time")},
+        {QStringLiteral("canTrash"), true},
+        {QStringLiteral("trashCapability"), QStringLiteral("Recycle Bin")},
+        {QStringLiteral("trashEligibilityLabel"), QStringLiteral("Recycle Bin")},
+        {QStringLiteral("trashEligibilityReason"), QString()},
+        {QStringLiteral("exactDuplicateVerified"), true},
+        {QStringLiteral("markedForTrash"), false},
+        {QStringLiteral("recommendedKeepCandidate"), true},
+        {QStringLiteral("isNewestOccurrence"), false},
+      },
+      QVariantMap{
+        {QStringLiteral("thumbnailId"), QStringLiteral("vid-thumb")},
+        {QStringLiteral("thumbnailVersion"), 2},
+        {QStringLiteral("thumbnailGeneration"), 1},
+        {QStringLiteral("mediaLabel"), QStringLiteral("Video")},
+        {QStringLiteral("path"), QStringLiteral("C:/fixture/copy/clip.mp4")},
+        {QStringLiteral("name"), QStringLiteral("clip.mp4")},
+        {QStringLiteral("directory"), QStringLiteral("C:/fixture/copy")},
+        {QStringLiteral("sizeHuman"), QStringLiteral("12.0 MiB")},
+        {QStringLiteral("dimensions"), QStringLiteral("1920 x 1080")},
+        {QStringLiteral("createdHuman"), QStringLiteral("2025-01-03")},
+        {QStringLiteral("modifiedHuman"), QStringLiteral("2025-01-03")},
+        {QStringLiteral("accessedHuman"), QStringLiteral("2025-01-04")},
+        {QStringLiteral("oldestConfidence"), QStringLiteral("Low")},
+        {QStringLiteral("oldestRank"), 2},
+        {QStringLiteral("oldestReasonSummary"), QString()},
+        {QStringLiteral("canTrash"), true},
+        {QStringLiteral("trashCapability"), QStringLiteral("Recycle Bin")},
+        {QStringLiteral("trashEligibilityLabel"), QStringLiteral("Recycle Bin")},
+        {QStringLiteral("trashEligibilityReason"), QString()},
+        {QStringLiteral("exactDuplicateVerified"), true},
+        {QStringLiteral("markedForTrash"), true},
+        {QStringLiteral("recommendedKeepCandidate"), false},
+        {QStringLiteral("isNewestOccurrence"), true},
+      },
+    });
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+    QTest::qWait(100);
+
+    auto* inspector = qobject_cast<QQuickItem*>(findRequired(window, "groupInspectorPane"));
+    QVERIFY2(inspector != nullptr, "Expected groupInspectorPane inside ReviewPage.");
+    QObject* preview = findRequired(window, "selectedFilePreview");
+    QVERIFY2(preview != nullptr, "Expected large selectedFilePreview hero.");
+    QTRY_VERIFY(preview->property("source").toUrl().toString().startsWith(
+      QStringLiteral("image://thumbs/")));
+
+    const auto findVisualChildren = [](QQuickItem* rootItem, const QString& name) {
+      QList<QQuickItem*> matches;
+      std::function<void(QQuickItem*)> visit = [&](QQuickItem* item) {
+        if (item == nullptr) return;
+        if (item->objectName() == name) matches.push_back(item);
+        for (QQuickItem* child : item->childItems()) visit(child);
+      };
+      visit(rootItem);
+      return matches;
+    };
+
+    QVERIFY2(
+      findVisualChildren(inspector, QStringLiteral("selectedFileThumbnail")).isEmpty(),
+      "Copy rows must not render duplicate per-row selectedFileThumbnail items.");
+
+    QTRY_COMPARE(findVisualChildren(inspector, QStringLiteral("keepPill")).size(), 2);
+    const auto keepPills = findVisualChildren(inspector, QStringLiteral("keepPill"));
+    const auto removePills = findVisualChildren(inspector, QStringLiteral("removePill"));
+    QCOMPARE(keepPills.size(), 2);
+    QCOMPARE(removePills.size(), 2);
+    int visibleKeepCount = 0;
+    int visibleRemoveCount = 0;
+    for (QQuickItem* pill : keepPills)
+    {
+      if (pill->property("visible").toBool()) ++visibleKeepCount;
+    }
+    for (QQuickItem* pill : removePills)
+    {
+      if (pill->property("visible").toBool()) ++visibleRemoveCount;
+    }
+    QCOMPARE(visibleKeepCount, 1);
+    QCOMPARE(visibleRemoveCount, 1);
+
+    const auto keepReasons = findVisualChildren(inspector, QStringLiteral("keepReasonText"));
+    QQuickItem* visibleKeepReason = nullptr;
+    for (QQuickItem* reason : keepReasons)
+    {
+      if (reason->property("visible").toBool())
+      {
+        visibleKeepReason = reason;
+        break;
+      }
+    }
+    QVERIFY2(visibleKeepReason != nullptr, "Expected visible keepReasonText on recommended keep row.");
+    const QString reasonText = visibleKeepReason->property("text").toString();
+    QVERIFY2(
+      reasonText.contains(QStringLiteral("Oldest"), Qt::CaseInsensitive)
+        && reasonText.contains(QStringLiteral("High"), Qt::CaseInsensitive),
+      qPrintable(QStringLiteral("Expected KEEP reason to include Oldest and High, got: %1").arg(reasonText)));
+
+    // Verify CheckBox and FluentToggle clicks never break controller-driven checked bindings.
+    QObject* locationToggle = findRequired(window, "groupByLocationToggle");
+    QVERIFY(locationToggle != nullptr);
+    QVERIFY(!locationToggle->property("checked").toBool());
+    QVERIFY(QMetaObject::invokeMethod(locationToggle, "click"));
+    QTRY_VERIFY(fixture.controller.selectedGroupByLocationEnabled());
+    QTRY_VERIFY(locationToggle->property("checked").toBool());
+    fixture.controller.setSelectedGroupByLocationEnabled(false);
+    QTRY_VERIFY(!locationToggle->property("checked").toBool());
+
+    const auto fileChecks = findVisualChildren(inspector, QStringLiteral("fileMarkCheck"));
+    QCOMPARE(fileChecks.size(), 2);
+    QVERIFY(!fileChecks.at(0)->property("checked").toBool());
+    QVERIFY(fileChecks.at(1)->property("checked").toBool());
+    QVERIFY(QMetaObject::invokeMethod(fileChecks.at(0), "click"));
+    QTest::qWait(40);
+    // MockAppController doesn't mutate the row automatically, so binding must stay intact (false).
+    QVERIFY(!fileChecks.at(0)->property("checked").toBool());
+
+    QObject* playButton = findRequired(window, "inspectorPlayVideoButton");
+    QVERIFY2(playButton != nullptr, "Expected inspectorPlayVideoButton overlay for video preview.");
+    QTRY_VERIFY(playButton->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(playButton, "clicked"));
+    QCOMPARE(fixture.controller.openedFiles(), QStringList{QStringLiteral("C:/fixture/clip.mp4")});
+
+    QObject* quickLookButton = findRequired(window, "quickLookButton");
+    QVERIFY2(quickLookButton != nullptr, "Expected quickLookButton in GroupInspectorPane.");
+    QVERIFY(QMetaObject::invokeMethod(quickLookButton, "clicked"));
+    QObject* overlay = findRequired(window, "quickLookOverlay");
+    QVERIFY(overlay != nullptr);
+    QTRY_VERIFY(overlay->property("visible").toBool());
+    QObject* qlPlayButton = findRequired(window, "quickLookPlayVideoButton");
+    QVERIFY(qlPlayButton != nullptr);
+    QTRY_VERIFY(qlPlayButton->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(qlPlayButton, "clicked"));
+    QCOMPARE(
+      fixture.controller.openedFiles(),
+      (QStringList{QStringLiteral("C:/fixture/clip.mp4"), QStringLiteral("C:/fixture/clip.mp4")}));
+    QVERIFY(QMetaObject::invokeMethod(overlay, "close"));
+    QTRY_VERIFY(!overlay->property("visible").toBool());
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void quickLookOverlayOpensOnSpaceNavigatesGroupsAndClosesOnEsc()
+  {
+    UiFixture fixture;
+    fixture.controller.populateModels();
+    fixture.controller.setDuplicateGroupRowCount(3);
+    fixture.controller.selectGroup(QStringLiteral("group-1"));
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+    QTest::qWait(100);
+
+    QObject* overlay = findRequired(window, "quickLookOverlay");
+    QVERIFY2(overlay != nullptr, "Expected quickLookOverlay mounted in Main.qml.");
+    QVERIFY(!overlay->property("visible").toBool());
+
+    QObject* prevButton = findRequired(window, "quickLookPrevButton");
+    QObject* nextButton = findRequired(window, "quickLookNextButton");
+    QObject* keepBestButton = findRequired(window, "quickLookKeepBestButton");
+    QObject* playVideoButton = findRequired(window, "quickLookPlayVideoButton");
+    QVERIFY(prevButton != nullptr);
+    QVERIFY(nextButton != nullptr);
+    QVERIFY(keepBestButton != nullptr);
+    QVERIFY(playVideoButton != nullptr);
+
+    QTest::keyClick(window, Qt::Key_Space);
+    QTRY_VERIFY(overlay->property("visible").toBool());
+
+    QTest::keyClick(window, Qt::Key_Down);
+    QTRY_COMPARE(fixture.controller.selectedGroupKey(), QStringLiteral("group-2"));
+
+    QTest::keyClick(window, Qt::Key_Up);
+    QTRY_COMPARE(fixture.controller.selectedGroupKey(), QStringLiteral("group-1"));
+
+    QTest::keyClick(window, Qt::Key_K);
+    QTRY_COMPARE(fixture.controller.autoMarkRequests(), 1);
+
+    QTest::keyClick(window, Qt::Key_Escape);
+    QTRY_VERIFY(!overlay->property("visible").toBool());
+
+    QVERIFY(QMetaObject::invokeMethod(overlay, "openForCurrentGroup"));
+    QTRY_VERIFY(overlay->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(nextButton, "clicked"));
+    QTRY_COMPARE(fixture.controller.selectedGroupKey(), QStringLiteral("group-2"));
+    QVERIFY(QMetaObject::invokeMethod(prevButton, "clicked"));
+    QTRY_COMPARE(fixture.controller.selectedGroupKey(), QStringLiteral("group-1"));
+    QVERIFY(QMetaObject::invokeMethod(keepBestButton, "clicked"));
+    QTRY_COMPARE(fixture.controller.autoMarkRequests(), 2);
+    QVERIFY(QMetaObject::invokeMethod(overlay, "close"));
+    QTRY_VERIFY(!overlay->property("visible").toBool());
+
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void reviewShortcutsIgnoredWhenTextInputFocusedModalOpenOrMarkingBlocked()
+  {
+    UiFixture fixture;
+    fixture.controller.populateModels();
+    fixture.controller.setDuplicateGroupRowCount(2);
+    fixture.controller.selectGroup(QStringLiteral("group-1"));
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+    QTest::qWait(100);
+
+    QObject* overlay = findRequired(window, "quickLookOverlay");
+    QVERIFY2(overlay != nullptr, "Expected quickLookOverlay mounted in Main.qml.");
+    auto* searchField = qobject_cast<QQuickItem*>(findRequired(window, "globalSearchField"));
+    auto* copiesField = qobject_cast<QQuickItem*>(findRequired(window, "minimumDuplicateCopiesField"));
+    QObject* settingsDialog = findRequired(window, "settingsDialog");
+    QObject* trashConfirmDialog = findRequired(window, "trashConfirmDialog");
+    QVERIFY(searchField != nullptr);
+    QVERIFY(copiesField != nullptr);
+    QVERIFY(settingsDialog != nullptr);
+    QVERIFY(trashConfirmDialog != nullptr);
+
+    // 1. Focus inside globalSearchField (Esc clears search focus).
+    searchField->forceActiveFocus();
+    QTRY_VERIFY(searchField->hasActiveFocus());
+    QTest::keyClick(window, Qt::Key_Space);
+    QTest::keyClick(window, Qt::Key_K);
+    QCoreApplication::processEvents();
+    QVERIFY(!overlay->property("visible").toBool());
+    QCOMPARE(fixture.controller.autoMarkRequests(), 0);
+    QTest::keyClick(window, Qt::Key_Escape);
+    QTRY_VERIFY(!searchField->hasActiveFocus());
+
+    // 2. Focus inside minimumDuplicateCopiesField.
+    copiesField->forceActiveFocus();
+    QTRY_VERIFY(copiesField->hasActiveFocus());
+    QTest::keyClick(window, Qt::Key_Space);
+    QTest::keyClick(window, Qt::Key_K);
+    QCoreApplication::processEvents();
+    QVERIFY(!overlay->property("visible").toBool());
+    QCOMPARE(fixture.controller.autoMarkRequests(), 0);
+
+    // Clear text-input focus so subsequent checks genuinely exercise modal and mark guards.
+    copiesField->setFocus(false);
+    QTRY_VERIFY(!copiesField->hasActiveFocus());
+    QVERIFY(!searchField->hasActiveFocus());
+
+    // 3. Modal settingsDialog open.
+    QVERIFY(QMetaObject::invokeMethod(settingsDialog, "open"));
+    QTRY_VERIFY(settingsDialog->property("visible").toBool());
+    QTest::keyClick(window, Qt::Key_Space);
+    QTest::keyClick(window, Qt::Key_K);
+    QCoreApplication::processEvents();
+    QVERIFY(!overlay->property("visible").toBool());
+    QCOMPARE(fixture.controller.autoMarkRequests(), 0);
+    QVERIFY(QMetaObject::invokeMethod(settingsDialog, "close"));
+    QTRY_VERIFY(!settingsDialog->property("visible").toBool());
+
+    // 4. Modal trashConfirmDialog open.
+    QVERIFY(QMetaObject::invokeMethod(trashConfirmDialog, "open"));
+    QTRY_VERIFY(trashConfirmDialog->property("visible").toBool());
+    QTest::keyClick(window, Qt::Key_Space);
+    QTest::keyClick(window, Qt::Key_K);
+    QCoreApplication::processEvents();
+    QVERIFY(!overlay->property("visible").toBool());
+    QCOMPARE(fixture.controller.autoMarkRequests(), 0);
+    QVERIFY(QMetaObject::invokeMethod(trashConfirmDialog, "close"));
+    QTRY_VERIFY(!trashConfirmDialog->property("visible").toBool());
+
+    // 5. canEditTrashMarks == false (scanning).
+    fixture.controller.setScanning(true);
+    QTRY_VERIFY(!window->property("canEditTrashMarks").toBool());
+    QTest::keyClick(window, Qt::Key_K);
+    QCoreApplication::processEvents();
+    QCOMPARE(fixture.controller.autoMarkRequests(), 0);
+    fixture.controller.setScanning(false);
+    QTRY_VERIFY(window->property("canEditTrashMarks").toBool());
+
+    // 6. groupVerificationInProgress == true.
+    fixture.controller.setGroupVerificationInProgress(true);
+    QTest::keyClick(window, Qt::Key_K);
+    QCoreApplication::processEvents();
+    QCOMPARE(fixture.controller.autoMarkRequests(), 0);
+    fixture.controller.setGroupVerificationInProgress(false);
+
+    // 7. Focus inside GroupInspectorPane list suppresses Up/Down group switching.
+    auto* selectedFilesView = qobject_cast<QQuickItem*>(findRequired(window, "selectedFilesView"));
+    QVERIFY(selectedFilesView != nullptr);
+    selectedFilesView->forceActiveFocus();
+    QTRY_VERIFY(selectedFilesView->hasActiveFocus());
+    QTest::keyClick(window, Qt::Key_Down);
+    QTest::keyClick(window, Qt::Key_Up);
+    QCoreApplication::processEvents();
+    QCOMPARE(fixture.controller.selectedGroupKey(), QStringLiteral("group-1"));
+    selectedFilesView->setFocus(false);
+    QTRY_VERIFY(!selectedFilesView->hasActiveFocus());
+
+    // 8. Open Overlay.overlay popups (themeMenu and ComboBox popup) suppress Up/Down/Space/K.
+    QObject* themeMenu = findRequired(window, "themeMenu");
+    QVERIFY(themeMenu != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(themeMenu, "open"));
+    QTRY_VERIFY(themeMenu->property("visible").toBool());
+    QTest::keyClick(window, Qt::Key_Down);
+    QTest::keyClick(window, Qt::Key_Up);
+    QVERIFY(themeMenu->property("visible").toBool());
+    QTest::keyClick(window, Qt::Key_K);
+    QCoreApplication::processEvents();
+    QVERIFY(themeMenu->property("visible").toBool());
+    QCOMPARE(fixture.controller.selectedGroupKey(), QStringLiteral("group-1"));
+    QCOMPARE(fixture.controller.autoMarkRequests(), 0);
+    // Space may activate the focused MenuItem and close the menu, but must never open Quick Look.
+    QTest::keyClick(window, Qt::Key_Space);
+    QCoreApplication::processEvents();
+    QVERIFY(!overlay->property("visible").toBool());
+    if (themeMenu->property("visible").toBool())
+    {
+      QVERIFY(QMetaObject::invokeMethod(themeMenu, "close"));
+      QTRY_VERIFY(!themeMenu->property("visible").toBool());
+    }
+
+    QObject* groupSortCombo = findRequired(window, "groupSortCombo");
+    QVERIFY(groupSortCombo != nullptr);
+    QObject* groupSortPopup = groupSortCombo->property("popup").value<QObject*>();
+    QVERIFY(groupSortPopup != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(groupSortPopup, "open"));
+    QTRY_VERIFY(groupSortPopup->property("visible").toBool());
+    QTest::keyClick(window, Qt::Key_Down);
+    QVERIFY(groupSortPopup->property("visible").toBool());
+    QTest::keyClick(window, Qt::Key_K);
+    QCoreApplication::processEvents();
+    QVERIFY(groupSortPopup->property("visible").toBool());
+    QCOMPARE(fixture.controller.selectedGroupKey(), QStringLiteral("group-1"));
+    QCOMPARE(fixture.controller.autoMarkRequests(), 0);
+    QTest::keyClick(window, Qt::Key_Space);
+    QCoreApplication::processEvents();
+    QVERIFY(!overlay->property("visible").toBool());
+    if (groupSortPopup->property("visible").toBool())
+    {
+      QVERIFY(QMetaObject::invokeMethod(groupSortPopup, "close"));
+      QTRY_VERIFY(!groupSortPopup->property("visible").toBool());
+    }
+
+    // 9. Non-Review page (Locations) ignores Review shortcuts.
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 2)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 2);
+    QTest::keyClick(window, Qt::Key_Space);
+    QTest::keyClick(window, Qt::Key_K);
+    QCoreApplication::processEvents();
+    QVERIFY(!overlay->property("visible").toBool());
+    QCOMPARE(fixture.controller.autoMarkRequests(), 0);
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+
+    // 10. Clean state on Review page allows Up/Down group navigation and K.
+    QTest::keyClick(window, Qt::Key_Down);
+    QTRY_COMPARE(fixture.controller.selectedGroupKey(), QStringLiteral("group-2"));
+    QTest::keyClick(window, Qt::Key_Up);
+    QTRY_COMPARE(fixture.controller.selectedGroupKey(), QStringLiteral("group-1"));
+    QTest::keyClick(window, Qt::Key_K);
+    QTRY_COMPARE(fixture.controller.autoMarkRequests(), 1);
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void overviewPageShowsOnboardingWhenEmptyAndHeroMetricsWhenPopulated()
+  {
+    UiFixture fixture;
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QTest::qWait(100);
+
+    // Default startup page is Overview (0).
+    QCOMPARE(window->property("activePageIndex").toInt(), 0);
+
+    auto* overviewPage = qobject_cast<QQuickItem*>(findRequired(window, "overviewPage"));
+    auto* onboardingCard = qobject_cast<QQuickItem*>(findRequired(window, "overviewOnboardingCard"));
+    auto* heroCard = qobject_cast<QQuickItem*>(findRequired(window, "overviewHeroCard"));
+    auto* donut = qobject_cast<QQuickItem*>(findRequired(window, "overviewMediaDonut"));
+    auto* videosCard = qobject_cast<QQuickItem*>(findRequired(window, "quickStartVideosCard"));
+    auto* highCopiesCard =
+      qobject_cast<QQuickItem*>(findRequired(window, "quickStartHighCopiesCard"));
+    auto* photosCard = qobject_cast<QQuickItem*>(findRequired(window, "quickStartPhotosCard"));
+    QVERIFY2(overviewPage != nullptr, "Expected overviewPage mounted at StackLayout index 0.");
+    QVERIFY2(onboardingCard != nullptr, "Expected overviewOnboardingCard inside OverviewPage.");
+    QVERIFY2(heroCard != nullptr, "Expected overviewHeroCard inside OverviewPage.");
+    QVERIFY2(donut != nullptr, "Expected overviewMediaDonut inside overviewHeroCard.");
+    QVERIFY2(videosCard != nullptr, "Expected quickStartVideosCard inside OverviewPage.");
+    QVERIFY2(highCopiesCard != nullptr, "Expected quickStartHighCopiesCard inside OverviewPage.");
+    QVERIFY2(photosCard != nullptr, "Expected quickStartPhotosCard inside OverviewPage.");
+
+    // Empty state: onboarding visible, hero & quick-start cards hidden.
+    QTRY_VERIFY(onboardingCard->isVisible());
+    QVERIFY(!heroCard->isVisible());
+    QVERIFY(!videosCard->isVisible());
+    QVERIFY(!highCopiesCard->isVisible());
+    QVERIFY(!photosCard->isVisible());
+
+    // Onboarding "Prioritize largest files first" toggle stays synced with controller.
+    QObject* cleanupToggle = findRequired(window, "overviewCleanupModeToggle");
+    QVERIFY2(cleanupToggle != nullptr, "Expected overviewCleanupModeToggle in onboarding card.");
+    QCOMPARE(cleanupToggle->property("checked").toBool(), false);
+    cleanupToggle->setProperty("checked", true);
+    QVERIFY(QMetaObject::invokeMethod(cleanupToggle, "toggled"));
+    QTRY_COMPARE(fixture.controller.cleanupModeEnabled(), true);
+    fixture.controller.setCleanupModeEnabled(false);
+    QTRY_COMPARE(cleanupToggle->property("checked").toBool(), false);
+
+    // Populated state with valid overviewMetrics.
+    constexpr qint64 kGiB = 1024LL * 1024LL * 1024LL;
+    const qint64 totalReclaimable = 482LL * kGiB;
+    const qint64 videoReclaimable = 342LL * kGiB;
+    const qint64 photoReclaimable = 140LL * kGiB;
+    const qint64 highCopyReclaimable = 68LL * kGiB;
+    fixture.controller.populateModels();
+    fixture.controller.setOverviewMetrics(QVariantMap{
+      {QStringLiteral("totalGroupCount"), qint64{1250}},
+      {QStringLiteral("totalReclaimableBytes"), totalReclaimable},
+      {QStringLiteral("photoGroupCount"), qint64{800}},
+      {QStringLiteral("photoReclaimableBytes"), photoReclaimable},
+      {QStringLiteral("videoGroupCount"), qint64{450}},
+      {QStringLiteral("videoReclaimableBytes"), videoReclaimable},
+      {QStringLiteral("highCopyGroupCount"), qint64{75}},
+      {QStringLiteral("highCopyReclaimableBytes"), highCopyReclaimable},
+      {QStringLiteral("valid"), true},
+    });
+
+    QTRY_VERIFY(!onboardingCard->isVisible());
+    QTRY_VERIFY(heroCard->isVisible());
+    QTRY_VERIFY(donut->isVisible());
+    QVERIFY(videosCard->isVisible());
+    QVERIFY(highCopiesCard->isVisible());
+    QVERIFY(photosCard->isVisible());
+    QTest::qWait(50);
+
+    // Hero displays formatted totalReclaimableBytes.
+    QObject* totalText = findRequired(window, "overviewTotalReclaimableText");
+    QVERIFY(totalText != nullptr);
+    QCOMPARE(
+      totalText->property("text").toString(),
+      fixture.controller.formatBytesForUi(totalReclaimable));
+
+    // Donut exposes full Accessible name and description.
+    QAccessibleInterface* donutA11y = QAccessible::queryAccessibleInterface(donut);
+    QVERIFY(donutA11y != nullptr);
+    QVERIFY(!donutA11y->text(QAccessible::Name).trimmed().isEmpty());
+    const QString donutDesc = donutA11y->text(QAccessible::Description);
+    QVERIFY2(
+      donutDesc.contains(QStringLiteral("Videos")) && donutDesc.contains(QStringLiteral("Photos")),
+      qPrintable(donutDesc));
+
+    // All 3 quick-start cards display exact counts & bytes matching overviewMetrics.
+    QObject* videosStats = findRequired(window, "quickStartVideosStatsText");
+    QObject* highCopiesStats = findRequired(window, "quickStartHighCopiesStatsText");
+    QObject* photosStats = findRequired(window, "quickStartPhotosStatsText");
+    QVERIFY(videosStats != nullptr);
+    QVERIFY(highCopiesStats != nullptr);
+    QVERIFY(photosStats != nullptr);
+    const QString videosStatsText = videosStats->property("text").toString();
+    const QString highCopiesStatsText = highCopiesStats->property("text").toString();
+    const QString photosStatsText = photosStats->property("text").toString();
+    QVERIFY2(
+      videosStatsText.contains(fixture.controller.formatCountForUi(450))
+        && videosStatsText.contains(fixture.controller.formatBytesForUi(videoReclaimable)),
+      qPrintable(videosStatsText));
+    QVERIFY2(
+      highCopiesStatsText.contains(fixture.controller.formatCountForUi(75))
+        && highCopiesStatsText.contains(fixture.controller.formatBytesForUi(highCopyReclaimable)),
+      qPrintable(highCopiesStatsText));
+    QVERIFY2(
+      photosStatsText.contains(fixture.controller.formatCountForUi(800))
+        && photosStatsText.contains(fixture.controller.formatBytesForUi(photoReclaimable)),
+      qPrintable(photosStatsText));
+
+    // Filtered mediaMode with 0 groups (e.g., Videos filter on a photo-only library) must keep
+    // overviewHeroCard and quick-start cards visible when overviewMetrics.valid && totalGroupCount > 0.
+    fixture.controller.setMediaMode(2);
+    fixture.controller.clearModels();
+    fixture.controller.setScanDisplayChecked(2400);
+    fixture.controller.setScanTerminationReason(1);
+    fixture.controller.setOverviewMetrics(QVariantMap{
+      {QStringLiteral("totalGroupCount"), qint64{800}},
+      {QStringLiteral("totalReclaimableBytes"), photoReclaimable},
+      {QStringLiteral("photoGroupCount"), qint64{800}},
+      {QStringLiteral("photoReclaimableBytes"), photoReclaimable},
+      {QStringLiteral("videoGroupCount"), qint64{0}},
+      {QStringLiteral("videoReclaimableBytes"), qint64{0}},
+      {QStringLiteral("highCopyGroupCount"), qint64{20}},
+      {QStringLiteral("highCopyReclaimableBytes"), qint64{10 * kGiB}},
+      {QStringLiteral("valid"), true},
+    });
+    QCOMPARE(fixture.controller.duplicateGroupTotalCount(), qint64{0});
+    QTRY_VERIFY(heroCard->isVisible());
+    QVERIFY(!onboardingCard->isVisible());
+    QVERIFY(videosCard->isVisible());
+    QVERIFY(highCopiesCard->isVisible());
+    QVERIFY(photosCard->isVisible());
+    QTest::qWait(50);
+
+    // Clean 0-duplicate completion shows positive completion copy inside overviewOnboardingCard.
+    fixture.controller.setMediaMode(0);
+    fixture.controller.setOverviewMetrics(QVariantMap{
+      {QStringLiteral("totalGroupCount"), qint64{0}},
+      {QStringLiteral("totalReclaimableBytes"), qint64{0}},
+      {QStringLiteral("photoGroupCount"), qint64{0}},
+      {QStringLiteral("photoReclaimableBytes"), qint64{0}},
+      {QStringLiteral("videoGroupCount"), qint64{0}},
+      {QStringLiteral("videoReclaimableBytes"), qint64{0}},
+      {QStringLiteral("highCopyGroupCount"), qint64{0}},
+      {QStringLiteral("highCopyReclaimableBytes"), qint64{0}},
+      {QStringLiteral("valid"), true},
+    });
+    QTRY_VERIFY(onboardingCard->isVisible());
+    QVERIFY(!heroCard->isVisible());
+    QObject* cleanCompletionBanner = findRequired(window, "overviewZeroDuplicatesSummary");
+    QVERIFY(cleanCompletionBanner != nullptr);
+    QTRY_VERIFY(cleanCompletionBanner->property("visible").toBool());
+
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void overviewQuickStartCardsApplyExactFiltersAndNavigateToReview()
+  {
+    UiFixture fixture;
+    constexpr qint64 kGiB = 1024LL * 1024LL * 1024LL;
+    fixture.controller.populateModels();
+    fixture.controller.setOverviewMetrics(QVariantMap{
+      {QStringLiteral("totalGroupCount"), qint64{900}},
+      {QStringLiteral("totalReclaimableBytes"), qint64{100 * kGiB}},
+      {QStringLiteral("photoGroupCount"), qint64{600}},
+      {QStringLiteral("photoReclaimableBytes"), qint64{30 * kGiB}},
+      {QStringLiteral("videoGroupCount"), qint64{300}},
+      {QStringLiteral("videoReclaimableBytes"), qint64{70 * kGiB}},
+      {QStringLiteral("highCopyGroupCount"), qint64{45}},
+      {QStringLiteral("highCopyReclaimableBytes"), qint64{15 * kGiB}},
+      {QStringLiteral("valid"), true},
+    });
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QTest::qWait(100);
+
+    QCOMPARE(window->property("activePageIndex").toInt(), 0);
+    QObject* videosCard = findRequired(window, "quickStartVideosCard");
+    QObject* highCopiesCard = findRequired(window, "quickStartHighCopiesCard");
+    QObject* photosCard = findRequired(window, "quickStartPhotosCard");
+    QVERIFY(videosCard != nullptr);
+    QVERIFY(highCopiesCard != nullptr);
+    QVERIFY(photosCard != nullptr);
+
+    // 1. Videos card -> mediaMode=2, minimumDuplicateCopies=0, groupSort=6 (ReclaimableDesc), page=1.
+    QVERIFY(QMetaObject::invokeMethod(videosCard, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+    QCOMPARE(fixture.controller.mediaMode(), 2);
+    QCOMPARE(fixture.controller.minimumDuplicateCopies(), 0);
+    QCOMPARE(fixture.controller.groupSort(), 6);
+
+    // Navigate back to Overview.
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 0)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 0);
+
+    // 2. High copies card -> mediaMode=0, minimumDuplicateCopies=10, groupSort=0 (CopiesDesc), page=1.
+    QVERIFY(QMetaObject::invokeMethod(highCopiesCard, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+    QCOMPARE(fixture.controller.mediaMode(), 0);
+    QCOMPARE(fixture.controller.minimumDuplicateCopies(), 10);
+    QCOMPARE(fixture.controller.groupSort(), 0);
+
+    // Navigate back to Overview.
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 0)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 0);
+
+    // 3. Photos card -> mediaMode=1, minimumDuplicateCopies=0, groupSort=6 (ReclaimableDesc), page=1.
+    QVERIFY(QMetaObject::invokeMethod(photosCard, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+    QCOMPARE(fixture.controller.mediaMode(), 1);
+    QCOMPARE(fixture.controller.minimumDuplicateCopies(), 0);
+    QCOMPARE(fixture.controller.groupSort(), 6);
+
+    // Navigate back to Overview and verify secondary "Resume last review" link works when a group is selected.
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 0)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 0);
+    QObject* resumeLink = findRequired(window, "overviewResumeReviewButton");
+    QVERIFY(resumeLink != nullptr);
+    QTRY_VERIFY(resumeLink->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(resumeLink, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void overviewDrivesCardDisplaysRealStorageAndHealthWithoutApproximateDupBytes()
+  {
+    UiFixture fixture;
+    constexpr qint64 kGiB = 1024LL * 1024LL * 1024LL;
+    fixture.controller.setScopes(
+      QStringList{QStringLiteral("C:/"), QStringLiteral("D:/Media")},
+      QStringList{QStringLiteral("C:/"), QStringLiteral("D:/Media")});
+    fixture.controller.setScopeStorageInfo(QVariantMap{
+      {QStringLiteral("C:/"),
+       QVariantMap{
+         {QStringLiteral("label"), QStringLiteral("System")},
+         {QStringLiteral("freeBytes"), qint64{120 * kGiB}},
+         {QStringLiteral("totalBytes"), qint64{500 * kGiB}},
+         {QStringLiteral("valid"), true},
+         {QStringLiteral("healthState"), 1},
+         {QStringLiteral("healthWarning"), QString()},
+       }},
+      {QStringLiteral("D:/"),
+       QVariantMap{
+         {QStringLiteral("label"), QStringLiteral("Media")},
+         {QStringLiteral("freeBytes"), qint64{40 * kGiB}},
+         {QStringLiteral("totalBytes"), qint64{1000 * kGiB}},
+         {QStringLiteral("valid"), true},
+         {QStringLiteral("healthState"), 2},
+         {QStringLiteral("healthWarning"), QStringLiteral("SMART predictive warning")},
+       }},
+    });
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QTest::qWait(100);
+
+    QCOMPARE(window->property("activePageIndex").toInt(), 0);
+    auto* drivesCard = qobject_cast<QQuickItem*>(findRequired(window, "overviewDrivesCard"));
+    QObject* manageBtn = findRequired(window, "overviewManageLocationsButton");
+    QVERIFY2(drivesCard != nullptr, "Expected overviewDrivesCard inside OverviewPage.");
+    QVERIFY2(manageBtn != nullptr, "Expected overviewManageLocationsButton inside overviewDrivesCard.");
+    QTRY_VERIFY(drivesCard->isVisible());
+
+    QObject* cap0 = findRequired(window, "overviewDriveCapacityText_0");
+    QObject* bar0 = findRequired(window, "overviewDriveCapacityBar_0");
+    QObject* health0 = findRequired(window, "overviewDriveHealthBadge_0");
+    QObject* cap1 = findRequired(window, "overviewDriveCapacityText_1");
+    QObject* health1 = findRequired(window, "overviewDriveHealthBadge_1");
+    QVERIFY(cap0 != nullptr);
+    QVERIFY(bar0 != nullptr);
+    QVERIFY(health0 != nullptr);
+    QVERIFY(cap1 != nullptr);
+    QVERIFY(health1 != nullptr);
+
+    const QString cap0Text = cap0->property("text").toString();
+    QVERIFY2(
+      cap0Text.contains(fixture.controller.formatBytesForUi(120 * kGiB))
+        && cap0Text.contains(fixture.controller.formatBytesForUi(500 * kGiB)),
+      qPrintable(cap0Text));
+    QVERIFY(bar0->property("visible").toBool());
+    QCOMPARE(health0->property("text").toString(), QStringLiteral("Healthy"));
+    QCOMPARE(health1->property("text").toString(), QStringLiteral("Warning"));
+
+    // Verify zero approximate duplicate-byte or "% dup" guesses inside overviewDrivesCard.
+    const QList<QObject*> descendants = drivesCard->findChildren<QObject*>();
+    for (QObject* child : descendants)
+    {
+      const QVariant textProp = child->property("text");
+      if (!textProp.isValid())
+        continue;
+      const QString text = textProp.toString().toLower();
+      QVERIFY2(
+        !text.contains(QStringLiteral("dup")) && !text.contains(QStringLiteral("reclaimable")),
+        qPrintable(QStringLiteral("Unexpected approximate duplicate text in overviewDrivesCard: %1")
+                     .arg(text)));
+    }
+
+    // Manage locations button navigates to Locations (activePageIndex == 2).
+    QVERIFY(QMetaObject::invokeMethod(manageBtn, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 2);
+
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void globalSearchDebouncesToControllerAndNavigatesToReview()
+  {
+    UiFixture fixture;
+    fixture.controller.populateModels();
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QTest::qWait(100);
+
+    // Starts on Overview (0).
+    QCOMPARE(window->property("activePageIndex").toInt(), 0);
+    auto* searchField = qobject_cast<QQuickItem*>(findRequired(window, "globalSearchField"));
+    QObject* clearBtn = findRequired(window, "clearGlobalSearchButton");
+    QVERIFY(searchField != nullptr);
+    QVERIFY(clearBtn != nullptr);
+
+    const auto typeAscii = [window](const QString& text) {
+      for (const QChar ch : text)
+      {
+        QTest::keyClick(window, ch.toLatin1());
+      }
+    };
+
+    // Typing debounces 250 ms before committing to controller.groupSearchQuery and switching to Review.
+    searchField->forceActiveFocus();
+    QTRY_VERIFY(searchField->hasActiveFocus());
+    typeAscii(QStringLiteral("vacation"));
+    QCOMPARE(searchField->property("text").toString(), QStringLiteral("vacation"));
+    QCOMPARE(fixture.controller.groupSearchQuery(), QString());
+
+    QTRY_COMPARE_WITH_TIMEOUT(fixture.controller.groupSearchQuery(), QStringLiteral("vacation"), 1000);
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+
+    // Clear button immediately resets groupSearchQuery to "".
+    QVERIFY(clearBtn->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(clearBtn, "click"));
+    QCOMPARE(searchField->property("text").toString(), QString());
+    QCOMPARE(fixture.controller.groupSearchQuery(), QString());
+
+    // Return/Enter from Locations immediately commits search and switches to Review.
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 2)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 2);
+    searchField->forceActiveFocus();
+    QTRY_VERIFY(searchField->hasActiveFocus());
+    typeAscii(QStringLiteral("holiday"));
+    QTest::keyClick(window, Qt::Key_Return);
+    QCOMPARE(fixture.controller.groupSearchQuery(), QStringLiteral("holiday"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+
+    // External clear via ReviewPage's Clear button syncs globalSearchField.text back to "".
+    QObject* reviewClearBtn = findRequired(window, "clearMinimumDuplicateCopiesButton");
+    QVERIFY(reviewClearBtn != nullptr);
+    QTRY_VERIFY(reviewClearBtn->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(reviewClearBtn, "click"));
+    QTRY_COMPARE(fixture.controller.groupSearchQuery(), QString());
+    QTRY_COMPARE(searchField->property("text").toString(), QString());
+
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void finalFixWaveContracts()
+  {
+    const auto restoreViewMode = qScopeGuard([]() {
+      QSettings settings;
+      settings.setValue(QStringLiteral("WorkspaceLayoutV1/reviewViewMode"), QStringLiteral("grid"));
+      settings.sync();
+    });
+    UiFixture fixture;
+    fixture.controller.setScopes({}, {});
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->resize(1280, 820);
+    window->show();
+    QTest::qWait(100);
+
+    // 1. Disabled primary FluentButtons drop highlighted so WinUI doesn't draw a low-contrast grey pill.
+    QObject* startScanButton = findRequired(window, "startScanButton");
+    QObject* onboardingStartButton = findRequired(window, "overviewOnboardingStartScanButton");
+    QVERIFY(startScanButton != nullptr && onboardingStartButton != nullptr);
+    QVERIFY(!startScanButton->property("enabled").toBool());
+    QVERIFY(!startScanButton->property("highlighted").toBool());
+    QVERIFY(!onboardingStartButton->property("enabled").toBool());
+    QVERIFY(!onboardingStartButton->property("highlighted").toBool());
+    fixture.controller.setScopes({QStringLiteral("C:/fixture")}, {QStringLiteral("C:/fixture")});
+    QTRY_VERIFY(startScanButton->property("enabled").toBool());
+    QVERIFY(startScanButton->property("highlighted").toBool());
+    QVERIFY(onboardingStartButton->property("highlighted").toBool());
+
+    // 2. FluentScrollBar hides when size >= 1.0 (non-scrolling Overview) and shows when size < 1.0.
+    auto* overviewFlickable = qobject_cast<QQuickItem*>(findRequired(window, "overviewFlickable"));
+    QVERIFY(overviewFlickable != nullptr);
+    QQuickItem* overviewScrollBar = nullptr;
+    for (QQuickItem* child : overviewFlickable->findChildren<QQuickItem*>())
+    {
+      if (QString::fromLatin1(child->metaObject()->className()).contains(QStringLiteral("FluentScrollBar")))
+      {
+        overviewScrollBar = child;
+        break;
+      }
+    }
+    QVERIFY2(overviewScrollBar != nullptr, "Expected FluentScrollBar on overviewFlickable.");
+    QCOMPARE(overviewScrollBar->implicitWidth(), qreal(12));
+    QTRY_VERIFY(overviewScrollBar->property("size").toReal() >= 1.0);
+    QTRY_VERIFY(!overviewScrollBar->isVisible());
+    window->resize(1024, 340);
+    QTRY_VERIFY(overviewScrollBar->property("size").toReal() < 1.0);
+    QTRY_VERIFY(overviewScrollBar->isVisible());
+    window->resize(1024, 640);
+    QTRY_COMPARE(window->size(), QSize(1024, 640));
+
+    // 3. Step 2 CheckBox carries label directly and aligns flush with Start scan;
+    //    Locations CheckBoxes stay compact (no 73px dead gap) and clicking labels toggles them.
+    auto* overviewToggle = qobject_cast<QQuickItem*>(findRequired(window, "overviewCleanupModeToggle"));
+    auto* onboardingStartItem = qobject_cast<QQuickItem*>(onboardingStartButton);
+    QVERIFY(overviewToggle != nullptr && onboardingStartItem != nullptr);
+    QCOMPARE(overviewToggle->property("text").toString(),
+             QStringLiteral("Prioritize largest files first (Cleanup mode)"));
+    QCOMPARE(overviewToggle->property("leftPadding").toReal(), qreal(0));
+    QVERIFY2(
+      qAbs(itemRectIn(overviewToggle, window->contentItem()).left()
+           - itemRectIn(onboardingStartItem, window->contentItem()).left()) <= 1.0,
+      "Expected overviewCleanupModeToggle to align flush with Start scan button.");
+
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 2)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 2);
+    QTest::qWait(50);
+    auto* locationsToggle = qobject_cast<QQuickItem*>(findRequired(window, "locationsCleanupModeToggle"));
+    auto* locationsLabelCol = qobject_cast<QQuickItem*>(findRequired(window, "locationsCleanupModeLabelColumn"));
+    auto* scopeToggle = qobject_cast<QQuickItem*>(findRequired(window, "includedScopeToggle_0"));
+    auto* scopeLabelCol = qobject_cast<QQuickItem*>(findRequired(window, "includedScopeToggle_0_labelColumn"));
+    QVERIFY(locationsToggle != nullptr && locationsLabelCol != nullptr);
+    QVERIFY(scopeToggle != nullptr && scopeLabelCol != nullptr);
+    QVERIFY2(locationsToggle->width() <= 28.0,
+             qPrintable(QStringLiteral("locationsCleanupModeToggle too wide: %1").arg(locationsToggle->width())));
+    QVERIFY2(scopeToggle->width() <= 28.0,
+             qPrintable(QStringLiteral("includedScopeToggle_0 too wide: %1").arg(scopeToggle->width())));
+
+    QVERIFY(!fixture.controller.cleanupModeEnabled());
+    const QPoint cleanupLabelCenter =
+      locationsLabelCol->mapToScene(QPointF(locationsLabelCol->width() / 2.0,
+                                            locationsLabelCol->height() / 2.0)).toPoint();
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, cleanupLabelCenter);
+    QTRY_VERIFY(fixture.controller.cleanupModeEnabled());
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, cleanupLabelCenter);
+    QTRY_VERIFY(!fixture.controller.cleanupModeEnabled());
+
+    QCOMPARE(fixture.controller.enabledScopes().size(), 1);
+    const QPoint scopeLabelCenter =
+      scopeLabelCol->mapToScene(QPointF(scopeLabelCol->width() / 2.0,
+                                        scopeLabelCol->height() / 2.0)).toPoint();
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, scopeLabelCenter);
+    QTRY_COMPARE(fixture.controller.enabledScopes().size(), 0);
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, scopeLabelCenter);
+    QTRY_COMPARE(fixture.controller.enabledScopes().size(), 1);
+
+    // 4 & 10. Global search field enforces maximumLength <= 1024; appStatusBar exists with valid fill.
+    QObject* globalSearchField = findRequired(window, "globalSearchField");
+    QObject* appStatusBar = findRequired(window, "appStatusBar");
+    QVERIFY(globalSearchField != nullptr && appStatusBar != nullptr);
+    QCOMPARE(globalSearchField->property("maximumLength").toInt(), 1024);
+    QVERIFY(appStatusBar->property("color").value<QColor>().isValid());
+
+    // 5. StagingDock visibility adds bottomMargin scroll clearance on Overview, Locations, and Health.
+    auto* stagingDock = qobject_cast<QQuickItem*>(findRequired(window, "stagingDock"));
+    auto* locationsFlickable = qobject_cast<QQuickItem*>(findRequired(window, "locationsFlickable"));
+    auto* healthFlickable = qobject_cast<QQuickItem*>(findRequired(window, "healthFlickable"));
+    QVERIFY(stagingDock != nullptr && locationsFlickable != nullptr && healthFlickable != nullptr);
+    fixture.controller.setMarkedForTrashSummary(0, 0);
+    QTRY_VERIFY(!stagingDock->isVisible());
+    QCOMPARE(overviewFlickable->property("bottomMargin").toReal(), qreal(0));
+    QCOMPARE(locationsFlickable->property("bottomMargin").toReal(), qreal(0));
+    QCOMPARE(healthFlickable->property("bottomMargin").toReal(), qreal(0));
+
+    fixture.controller.setMarkedForTrashSummary(2, 10LL * 1024 * 1024);
+    fixture.controller.setCanMoveMarkedToTrash(true);
+    QTRY_VERIFY(stagingDock->isVisible());
+    const qreal expectedClearance = stagingDock->height() + 16.0;
+    QTRY_VERIFY(overviewFlickable->property("bottomMargin").toReal() >= expectedClearance);
+    QTRY_VERIFY(locationsFlickable->property("bottomMargin").toReal() >= expectedClearance);
+    QTRY_VERIFY(healthFlickable->property("bottomMargin").toReal() >= expectedClearance);
+    fixture.controller.setMarkedForTrashSummary(0, 0);
+    QTRY_VERIFY(!stagingDock->isVisible());
+
+    // 6. ReviewPage empty state shows filtered copy & "Clear filter" when mediaMode has 0 matches
+    //    on a non-empty library.
+    QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+    fixture.controller.setOverviewMetrics(QVariantMap{
+      {QStringLiteral("valid"), true},
+      {QStringLiteral("totalGroupCount"), qint64{12}},
+      {QStringLiteral("photoGroupCount"), qint64{12}},
+      {QStringLiteral("videoGroupCount"), qint64{0}},
+    });
+    fixture.controller.clearModels();
+    fixture.controller.setDuplicateGroupMatchingTotal(0, true);
+    fixture.controller.setMediaMode(2);
+    QObject* emptyState = findRequired(window, "duplicateGroupsEmptyState");
+    QVERIFY(emptyState != nullptr);
+    QTRY_VERIFY(emptyState->property("visible").toBool());
+    QCOMPARE(emptyState->property("title").toString(), QStringLiteral("No groups match this filter"));
+    QVERIFY(emptyState->property("description").toString().contains(QStringLiteral("videos")));
+    QCOMPARE(emptyState->property("actionText").toString(), QStringLiteral("Clear filter"));
+
+    // Respect scan-active lock on mediaMode: hide "Clear filter" when only mediaMode is active during scan.
+    fixture.controller.setScanning(true);
+    QTRY_COMPARE(emptyState->property("actionText").toString(), QString());
+    fixture.controller.setScanning(false);
+    QTRY_COMPARE(emptyState->property("actionText").toString(), QStringLiteral("Clear filter"));
+    QVERIFY(QMetaObject::invokeMethod(emptyState, "actionTriggered"));
+    QTRY_COMPARE(fixture.controller.mediaMode(), 0);
+
+    // 7. ReviewPage resets scroll position for both List and Grid when groupSearchQuery or mediaMode changes.
+    fixture.controller.populateModels();
+    fixture.controller.setDuplicateGroupRowCount(40);
+    auto* groupsList = qobject_cast<QQuickItem*>(findRequired(window, "groupsListView"));
+    auto* groupsGrid = qobject_cast<QQuickItem*>(findRequired(window, "groupsGridView"));
+    QObject* listButton = findRequired(window, "viewModeListButton");
+    QObject* gridButton = findRequired(window, "viewModeGridButton");
+    QVERIFY(groupsList != nullptr && groupsGrid != nullptr && listButton != nullptr && gridButton != nullptr);
+
+    QVERIFY(QMetaObject::invokeMethod(gridButton, "click"));
+    QTRY_VERIFY(groupsGrid->isVisible());
+    QVERIFY(groupsGrid->setProperty("contentY", 300));
+    QTRY_VERIFY(groupsGrid->property("contentY").toReal() > 100.0);
+    fixture.controller.setGroupSearchQuery(QStringLiteral("holiday"));
+    QTRY_COMPARE(groupsGrid->property("contentY").toReal(), qreal(0));
+
+    QVERIFY(groupsGrid->setProperty("contentY", 300));
+    QTRY_VERIFY(groupsGrid->property("contentY").toReal() > 100.0);
+    fixture.controller.setMediaMode(1);
+    QTRY_COMPARE(groupsGrid->property("contentY").toReal(), qreal(0));
+
+    QVERIFY(QMetaObject::invokeMethod(listButton, "click"));
+    QTRY_VERIFY(groupsList->isVisible());
+    QVERIFY(groupsList->setProperty("contentY", 300));
+    QTRY_VERIFY(groupsList->property("contentY").toReal() > 100.0);
+    fixture.controller.setGroupSearchQuery(QString());
+    QTRY_COMPARE(groupsList->property("contentY").toReal(), qreal(0));
+
+    QVERIFY(groupsList->setProperty("contentY", 300));
+    QTRY_VERIFY(groupsList->property("contentY").toReal() > 100.0);
+    fixture.controller.setMediaMode(0);
+    QTRY_COMPARE(groupsList->property("contentY").toReal(), qreal(0));
+
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
   }
 };
 

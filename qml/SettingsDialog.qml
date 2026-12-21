@@ -14,6 +14,107 @@ Dialog {
     property double storageClockMs: Date.now()
     property bool recoveryReviewRequested: false
     property bool showTechnicalDetails: false
+    property int activeCategoryIndex: 0
+
+    readonly property bool wideCategoryLayout: root.availableWidth >= 560
+
+    function selectCategory(index) {
+        const clamped = Math.max(0, Math.min(3, Number(index) || 0))
+        if (root.activeCategoryIndex !== clamped) {
+            root.activeCategoryIndex = clamped
+            settingsFlickable.followBottom = false
+            settingsFlickable.retainedContentY = 0
+            settingsFlickable.contentY = 0
+        }
+    }
+
+    component CategoryNavButton: AbstractButton {
+        id: navItem
+
+        required property int categoryIndex
+        required property string glyph
+        required property string labelText
+
+        readonly property bool isCurrent: root.activeCategoryIndex === navItem.categoryIndex
+
+        Layout.fillWidth: true
+        implicitHeight: 36
+        hoverEnabled: true
+        focusPolicy: Qt.StrongFocus
+        checkable: false
+
+        Binding {
+            target: navItem
+            property: "checked"
+            value: navItem.isCurrent
+        }
+
+        Accessible.role: Accessible.PageTab
+        Accessible.selected: navItem.isCurrent
+        Accessible.name: navItem.labelText
+        Accessible.description: qsTr("Open %1 settings").arg(navItem.labelText)
+
+        onClicked: root.selectCategory(navItem.categoryIndex)
+
+        background: Rectangle {
+            radius: FluentTheme.controlRadius
+            color: navItem.down
+                   ? FluentTheme.surfacePressed
+                   : navItem.isCurrent
+                     ? FluentTheme.surfaceHover
+                     : navItem.hovered
+                       ? FluentTheme.surfaceHover
+                       : "transparent"
+            border.width: navItem.visualFocus ? 2 : 0
+            border.color: FluentTheme.accent
+
+            Rectangle {
+                visible: navItem.isCurrent && root.wideCategoryLayout
+                anchors.left: parent.left
+                anchors.leftMargin: 2
+                anchors.verticalCenter: parent.verticalCenter
+                width: 3
+                height: 16
+                radius: 1.5
+                color: FluentTheme.accent
+            }
+
+            Rectangle {
+                visible: navItem.isCurrent && !root.wideCategoryLayout
+                anchors.bottom: parent.bottom
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: Math.max(20, parent.width - 16)
+                height: 2
+                radius: 1
+                color: FluentTheme.accent
+            }
+        }
+
+        contentItem: RowLayout {
+            spacing: FluentTheme.space8
+            anchors.fill: parent
+            anchors.leftMargin: FluentTheme.space12
+            anchors.rightMargin: FluentTheme.space8
+
+            FluentIcon {
+                glyph: navItem.glyph
+                size: 14
+                color: navItem.isCurrent ? FluentTheme.accent : FluentTheme.textSecondary
+            }
+
+            Text {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                text: navItem.labelText
+                color: navItem.isCurrent ? FluentTheme.textPrimary : FluentTheme.textSecondary
+                font.family: navItem.isCurrent ? FluentTheme.strongFontFamily : FluentTheme.fontFamily
+                font.pixelSize: FluentTheme.fontCaption
+                elide: Text.ElideRight
+                verticalAlignment: Text.AlignVCenter
+                Accessible.ignored: true
+            }
+        }
+    }
 
     signal minimizeToTrayToggled(bool enabled)
     signal requestDatabaseFolderPicker()
@@ -31,7 +132,7 @@ Dialog {
     closePolicy: root.controller.databaseStorageOperationInProgress
                  || root.controller.storageMaintenanceInProgress
                  ? Popup.NoAutoClose : Popup.CloseOnEscape
-    implicitWidth: 720
+    implicitWidth: 780
     implicitHeight: 640
     width: Math.min(implicitWidth,
                     parent ? Math.max(0, parent.width - 32) : implicitWidth)
@@ -47,15 +148,20 @@ Dialog {
     }
     // A Dialog can become visible through the popup stack before its
     // opened signal is delivered while the window is being restored.
-    // Keep the storage probe lease tied to actual visibility as well.
+    // Keep the storage probe lease tied to actual visibility as well, and
+    // synchronize the threshold control here (never a second time in onOpened,
+    // which fires after the enter transition and would wipe an early edit).
     onVisibleChanged: {
         if (visible) {
+            minimumFreeDiskSpaceControl.syncFromController()
             root.controller.setDatabaseStorageMetricsVisible(true)
             root.storageClockMs = Date.now()
             root.controller.refreshStorageSummary()
         }
     }
+    onAboutToHide: root.flushPendingEdits()
     onClosed: {
+        root.flushPendingEdits()
         root.requestRejectDatabaseDecision()
         root.controller.setDatabaseStorageMetricsVisible(false)
     }
@@ -99,16 +205,77 @@ Dialog {
         }
     }
 
-    contentItem: Flickable {
+    contentItem: GridLayout {
+        id: settingsBodyGrid
+        columns: root.wideCategoryLayout ? 2 : 1
+        columnSpacing: FluentTheme.space12
+        rowSpacing: FluentTheme.space8
+
+        // Category navigation sidebar (collapses to a compact top grid at narrow widths).
+        Rectangle {
+            objectName: "settingsCategoryNav"
+            Layout.preferredWidth: root.wideCategoryLayout ? 176 : -1
+            Layout.fillWidth: !root.wideCategoryLayout
+            Layout.fillHeight: root.wideCategoryLayout
+            implicitHeight: categoryNavGrid.implicitHeight + FluentTheme.space8 * 2
+            radius: FluentTheme.controlRadius
+            color: FluentTheme.surfaceSecondary
+            border.width: 1
+            border.color: FluentTheme.stroke
+
+            GridLayout {
+                id: categoryNavGrid
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: FluentTheme.space8
+                columns: root.wideCategoryLayout ? 1 : 2
+                columnSpacing: FluentTheme.space4
+                rowSpacing: FluentTheme.space4
+
+                CategoryNavButton {
+                    objectName: "settingsNavAppearance"
+                    categoryIndex: 0
+                    glyph: FluentTheme.glyphTheme
+                    labelText: qsTr("Appearance")
+                }
+
+                CategoryNavButton {
+                    objectName: "settingsNavGeneral"
+                    categoryIndex: 1
+                    glyph: FluentTheme.glyphSettings
+                    labelText: qsTr("General")
+                }
+
+                CategoryNavButton {
+                    objectName: "settingsNavScanning"
+                    categoryIndex: 2
+                    glyph: FluentTheme.glyphPlay
+                    labelText: qsTr("Scanning")
+                }
+
+                CategoryNavButton {
+                    objectName: "settingsNavStorage"
+                    categoryIndex: 3
+                    glyph: FluentTheme.glyphHardDrive
+                    labelText: qsTr("Storage & Cache")
+                }
+            }
+        }
+
+        Flickable {
         id: settingsFlickable
         objectName: "settingsFlickable"
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        Layout.minimumWidth: 0
         clip: true
         contentWidth: width
         // Keep a small breathing room between the last action row and the
         // dialog footer.  The explicit child height also makes the
         // Flickable's bounds agree with the layout after wrapped text or
         // asynchronous storage information changes.
-        contentHeight: settingsContent.implicitHeight + settingsBottomPadding
+        contentHeight: settingsContent.activePageHeight + settingsBottomPadding
         property real settingsBottomPadding: FluentTheme.space16
         property real retainedContentY: 0
         property real previousContentHeight: 0
@@ -132,7 +299,7 @@ Dialog {
             const maximum = maximumContentY()
             retainedContentY = Math.max(0, Math.min(contentY, maximum))
             if (viewportInteractionActive)
-                followBottom = isNearBottom(retainedContentY, contentHeight)
+                followBottom = maximum > 0 && isNearBottom(retainedContentY, contentHeight)
         }
 
         function settleViewport(revision) {
@@ -156,8 +323,9 @@ Dialog {
                 return
             }
             const previousMaximum = Math.max(0, previousContentHeight - height)
-            if (previousMaximum - retainedContentY <= 2
-                    || previousMaximum - contentY <= 2)
+            if (previousMaximum > 0
+                    && (previousMaximum - retainedContentY <= 2
+                        || previousMaximum - contentY <= 2))
                 followBottom = true
             previousContentHeight = contentHeight
             ++layoutRevision
@@ -207,57 +375,473 @@ Dialog {
             }
         }
 
-        ColumnLayout {
+        StackLayout {
             id: settingsContent
             objectName: "settingsContent"
             width: settingsFlickable.width
-            height: implicitHeight
-            spacing: FluentTheme.space16
+            height: activePageHeight
+            currentIndex: root.activeCategoryIndex
 
-            SectionHeader {
-                Layout.fillWidth: true
-                title: qsTr("General")
-                subtitle: qsTr("How the app behaves")
+            readonly property real activePageHeight: {
+                switch (root.activeCategoryIndex) {
+                case 0: return appearanceCategoryPage.implicitHeight
+                case 1: return generalCategoryPage.implicitHeight
+                case 2: return scanningCategoryPage.implicitHeight
+                default: return storageCategoryPage.implicitHeight
+                }
             }
 
-            CheckBox {
-                objectName: "minimizeToTrayCheckBox"
+            // Category 0: Appearance
+            ColumnLayout {
+                id: appearanceCategoryPage
+                objectName: "settingsAppearancePage"
                 Layout.fillWidth: true
-                text: qsTr("Close window to tray")
-                checked: root.minimizeToTray
-                enabled: root.trayAvailable || checked
-                Accessible.description: root.trayAvailable
-                                        ? qsTr("Closing the window keeps the app running in the system tray")
-                                        : qsTr("The system tray is unavailable")
-                onToggled: root.minimizeToTrayToggled(checked)
-                ToolTip.visible: hovered && !root.trayAvailable
-                ToolTip.text: qsTr("System tray is not available.")
+                Layout.alignment: Qt.AlignTop
+                spacing: FluentTheme.space16
+
+                SectionHeader {
+                    objectName: "appearanceSectionHeader"
+                    Layout.fillWidth: true
+                    title: qsTr("Appearance")
+                    subtitle: qsTr("Choose light, dark, or Windows theme")
+                }
+
+                RowLayout {
+                    objectName: "settingsThemeRow"
+                    Layout.fillWidth: true
+                    Layout.rightMargin: settingsVerticalScrollBar.implicitWidth + FluentTheme.space8
+                    spacing: FluentTheme.space12
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+
+                        Text {
+                            text: qsTr("Theme")
+                            color: FluentTheme.textPrimary
+                            font.family: FluentTheme.strongFontFamily
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: qsTr("Applies immediately across the window and dialogs.")
+                            color: FluentTheme.textSecondary
+                            font.pixelSize: FluentTheme.fontCaption
+                            wrapMode: Text.Wrap
+                        }
+                    }
+
+                    ComboBox {
+                        id: settingsThemeComboBox
+                        objectName: "settingsThemeComboBox"
+                        Layout.preferredWidth: 180
+                        model: [qsTr("System"), qsTr("Light"), qsTr("Dark")]
+                        currentIndex: {
+                            const mode = String(root.controllerValue("themeMode", "system"))
+                            if (mode === "light")
+                                return 1
+                            if (mode === "dark")
+                                return 2
+                            return 0
+                        }
+                        Accessible.name: qsTr("App theme")
+                        Accessible.description: qsTr("Choose System, Light, or Dark appearance")
+                        onActivated: function(index) {
+                            if (index === 1)
+                                root.controller.setThemeMode("light")
+                            else if (index === 2)
+                                root.controller.setThemeMode("dark")
+                            else
+                                root.controller.setThemeMode("system")
+                        }
+                    }
+                }
             }
 
-            CheckBox {
-                objectName: "recycleCompletionSoundCheckBox"
+            // Category 1: General
+            ColumnLayout {
+                id: generalCategoryPage
+                objectName: "settingsGeneralPage"
                 Layout.fillWidth: true
-                text: qsTr("Play a sound when moving to Recycle Bin finishes")
-                checked: root.controller.recycleCompletionSoundEnabled
-                Accessible.description: qsTr("Plays a short chime when files have been moved to the Recycle Bin")
-                onToggled: root.controller.recycleCompletionSoundEnabled = checked
+                Layout.alignment: Qt.AlignTop
+                spacing: FluentTheme.space16
+
+                SectionHeader {
+                    Layout.fillWidth: true
+                    title: qsTr("General")
+                    subtitle: qsTr("How the app behaves")
+                }
+
+                CheckBox {
+                    objectName: "minimizeToTrayCheckBox"
+                    Layout.fillWidth: true
+                    text: qsTr("Close window to tray")
+                    checked: root.minimizeToTray
+                    enabled: root.trayAvailable || checked
+                    Accessible.description: root.trayAvailable
+                                            ? qsTr("Closing the window keeps the app running in the system tray")
+                                            : qsTr("The system tray is unavailable")
+                    onToggled: root.minimizeToTrayToggled(checked)
+                    ToolTip.visible: hovered && !root.trayAvailable
+                    ToolTip.text: qsTr("System tray is not available.")
+                }
+
+                CheckBox {
+                    objectName: "recycleCompletionSoundCheckBox"
+                    Layout.fillWidth: true
+                    text: qsTr("Play a sound when moving to Recycle Bin finishes")
+                    checked: root.controller.recycleCompletionSoundEnabled
+                    Accessible.description: qsTr("Plays a short chime when files have been moved to the Recycle Bin")
+                    onToggled: root.controller.recycleCompletionSoundEnabled = checked
+                }
             }
 
-            CheckBox {
-                id: hashDuringDiscoveryCheckBox
-                objectName: "hashDuringDiscoveryCheckBox"
+            // Category 2: Scanning
+            ColumnLayout {
+                id: scanningCategoryPage
+                objectName: "settingsScanningPage"
                 Layout.fillWidth: true
-                text: qsTr("Check files while still finding them")
-                checked: Boolean(root.controllerValue("hashDuringDiscoveryEnabled", false))
-                // The running scan keeps the order it started with.
-                enabled: !root.controller.scanning && root.controller.scanPhase === 0
-                Accessible.description: qsTr("Start checking files before the whole scan has found every file, so duplicates show up sooner. Cleanup mode always finds every file first.")
-                onToggled: root.controller.hashDuringDiscoveryEnabled = checked
-                ToolTip.visible: hovered
-                ToolTip.delay: 600
-                ToolTip.text: enabled
-                              ? qsTr("Duplicates show up sooner on very large drives. Off by default: the scan finds every file first, then checks them. Cleanup mode always finds every file first.")
-                              : qsTr("Can be changed when no scan is running.")
+                Layout.alignment: Qt.AlignTop
+                spacing: FluentTheme.space16
+
+                SectionHeader {
+                    Layout.fillWidth: true
+                    title: qsTr("Scanning")
+                    subtitle: qsTr("How scans discover and prioritize duplicate files")
+                }
+
+                CheckBox {
+                    id: hashDuringDiscoveryCheckBox
+                    objectName: "hashDuringDiscoveryCheckBox"
+                    Layout.fillWidth: true
+                    text: qsTr("Check files while still finding them")
+                    checked: Boolean(root.controllerValue("hashDuringDiscoveryEnabled", false))
+                    // The running scan keeps the order it started with.
+                    enabled: !root.controller.scanning && root.controller.scanPhase === 0
+                    Accessible.description: qsTr("Start checking files before the whole scan has found every file, so duplicates show up sooner. Cleanup mode always finds every file first.")
+                    onToggled: root.controller.hashDuringDiscoveryEnabled = checked
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: enabled
+                                  ? qsTr("Duplicates show up sooner on very large drives. Off by default: the scan finds every file first, then checks them. Cleanup mode always finds every file first.")
+                                  : qsTr("Can be changed when no scan is running.")
+                }
+
+                CheckBox {
+                    id: settingsCleanupModeCheckBox
+                    objectName: "settingsCleanupModeCheckBox"
+                    Layout.fillWidth: true
+                    text: qsTr("Prioritize largest files first (Cleanup mode)")
+                    enabled: !root.controller.scanning
+                             && root.controller.scanPhase === 0
+                             && !root.controller.scanIndexResetRequired
+                             && !root.controller.scanIndexResetInProgress
+                    Accessible.role: Accessible.CheckBox
+                    Accessible.checkable: true
+                    Accessible.checked: checked
+                    Accessible.description: enabled
+                                            ? qsTr("Show the biggest duplicates first. Results stay the same.")
+                                            : qsTr("Can't be changed during a scan.")
+
+                    function requestCleanupMode(requested) {
+                        if (!enabled)
+                            return
+                        root.controller.cleanupModeEnabled = requested
+                        Qt.callLater(function() {
+                            settingsCleanupModeCheckBox.checked = Qt.binding(function() {
+                                return Boolean(root.controllerValue("cleanupModeEnabled", false))
+                            })
+                        })
+                    }
+
+                    onToggled: requestCleanupMode(checked)
+                    Keys.onReturnPressed: function(event) {
+                        requestCleanupMode(!checked)
+                        event.accepted = true
+                    }
+                    Keys.onEnterPressed: function(event) {
+                        requestCleanupMode(!checked)
+                        event.accepted = true
+                    }
+                }
+
+                Binding {
+                    target: settingsCleanupModeCheckBox
+                    property: "checked"
+                    value: Boolean(root.controllerValue("cleanupModeEnabled", false))
+                }
+            }
+
+            // Category 3: Storage & Cache
+            ColumnLayout {
+                id: storageCategoryPage
+                objectName: "settingsStoragePage"
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignTop
+                spacing: FluentTheme.space16
+
+            ColumnLayout {
+                id: minimumFreeDiskSpaceControl
+                objectName: "minimumFreeDiskSpaceControl"
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.rightMargin: settingsVerticalScrollBar.implicitWidth + FluentTheme.space8
+                spacing: FluentTheme.space8
+
+                readonly property real minGiB: Number(
+                    root.controllerValue("minimumFreeDiskSpaceMinGiB", 0.5))
+                readonly property real maxGiB: Number(
+                    root.controllerValue("minimumFreeDiskSpaceMaxGiB", 1000.0))
+                readonly property real sliderMinGiB: Number(
+                    root.controllerValue("minimumFreeDiskSpaceSliderMinGiB", 1.0))
+                readonly property real sliderMaxGiB: Number(
+                    root.controllerValue("minimumFreeDiskSpaceSliderMaxGiB", 50.0))
+                property bool initialized: false
+                property bool syncingFromController: false
+                property bool inputInvalid: false
+                property string validationError: ""
+
+                function formatGiBForField(gib) {
+                    const rounded = Math.round(Number(gib) * 100) / 100
+                    if (!isFinite(rounded))
+                        return "5"
+                    if (Math.abs(rounded - Math.round(rounded)) < 0.0001)
+                        return String(Math.round(rounded))
+                    return rounded.toFixed(2).replace(/0+$/, "").replace(/\.$/, "")
+                }
+
+                function clampForSlider(gib) {
+                    return Math.max(sliderMinGiB, Math.min(sliderMaxGiB, Number(gib)))
+                }
+
+                function parseGiB(raw) {
+                    const trimmed = String(raw || "").trim()
+                    const normalized = trimmed.replace(",", ".")
+                    const rangeError = qsTr("Enter a value between %1 and %2 GB.")
+                        .arg(formatGiBForField(minGiB))
+                        .arg(formatGiBForField(maxGiB))
+                    if (!/^\d+(\.\d+)?$/.test(normalized))
+                        return { valid: false, value: 0, message: rangeError }
+                    const parsed = Number(normalized)
+                    if (!isFinite(parsed) || parsed < minGiB || parsed > maxGiB)
+                        return { valid: false, value: 0, message: rangeError }
+                    return { valid: true, value: parsed, message: "" }
+                }
+
+                function syncFromController() {
+                    minimumFreeDiskSpaceDebounce.stop()
+                    const currentGiB = Number(
+                        root.controllerValue("minimumFreeDiskSpaceGiB", 5.0))
+                    syncingFromController = true
+                    minimumFreeDiskSpaceSlider.value = clampForSlider(currentGiB)
+                    minimumFreeDiskSpaceField.text = formatGiBForField(currentGiB)
+                    inputInvalid = false
+                    validationError = ""
+                    syncingFromController = false
+                }
+
+                function applySliderInteraction(rawValue) {
+                    if (!initialized || syncingFromController)
+                        return
+                    minimumFreeDiskSpaceDebounce.stop()
+                    const snapped = Math.max(
+                        sliderMinGiB,
+                        Math.min(sliderMaxGiB, Math.round(Number(rawValue))))
+                    syncingFromController = true
+                    minimumFreeDiskSpaceSlider.value = snapped
+                    minimumFreeDiskSpaceField.text = formatGiBForField(snapped)
+                    inputInvalid = false
+                    validationError = ""
+                    syncingFromController = false
+                    root.controller.minimumFreeDiskSpaceGiB = snapped
+                }
+
+                function handleFieldTextInput() {
+                    if (!initialized || syncingFromController)
+                        return
+                    minimumFreeDiskSpaceDebounce.stop()
+                    const parsed = parseGiB(minimumFreeDiskSpaceField.text)
+                    if (parsed.valid) {
+                        inputInvalid = false
+                        validationError = ""
+                        syncingFromController = true
+                        minimumFreeDiskSpaceSlider.value = clampForSlider(parsed.value)
+                        syncingFromController = false
+                        minimumFreeDiskSpaceDebounce.restart()
+                    } else {
+                        inputInvalid = true
+                        validationError = parsed.message
+                    }
+                }
+
+                function commitFieldValue(normalizeText) {
+                    minimumFreeDiskSpaceDebounce.stop()
+                    const parsed = parseGiB(minimumFreeDiskSpaceField.text)
+                    if (!parsed.valid) {
+                        inputInvalid = true
+                        validationError = parsed.message
+                        return
+                    }
+                    inputInvalid = false
+                    validationError = ""
+                    syncingFromController = true
+                    minimumFreeDiskSpaceSlider.value = clampForSlider(parsed.value)
+                    syncingFromController = false
+                    root.controller.minimumFreeDiskSpaceGiB = parsed.value
+                    if (normalizeText) {
+                        const savedGiB = Number(
+                            root.controllerValue("minimumFreeDiskSpaceGiB", parsed.value))
+                        syncingFromController = true
+                        minimumFreeDiskSpaceSlider.value = clampForSlider(savedGiB)
+                        minimumFreeDiskSpaceField.text = formatGiBForField(savedGiB)
+                        syncingFromController = false
+                    }
+                }
+
+                function flushPendingEdit() {
+                    if (minimumFreeDiskSpaceDebounce.running)
+                        commitFieldValue(true)
+                }
+
+                Component.onCompleted: {
+                    syncFromController()
+                    initialized = true
+                }
+
+                Timer {
+                    id: minimumFreeDiskSpaceDebounce
+                    interval: 300
+                    repeat: false
+                    onTriggered: minimumFreeDiskSpaceControl.commitFieldValue(false)
+                }
+
+                Connections {
+                    target: root.controller
+                    function onMinimumFreeDiskSpaceChanged() {
+                        if (!minimumFreeDiskSpaceField.activeFocus
+                                && !minimumFreeDiskSpaceSlider.pressed)
+                            minimumFreeDiskSpaceControl.syncFromController()
+                    }
+                }
+
+                Text {
+                    objectName: "minimumFreeDiskSpaceLabel"
+                    Layout.fillWidth: true
+                    text: qsTr("Minimum free disk space")
+                    color: FluentTheme.textPrimary
+                    font.family: FluentTheme.strongFontFamily
+                    wrapMode: Text.Wrap
+                }
+
+                Text {
+                    objectName: "minimumFreeDiskSpaceDescription"
+                    Layout.fillWidth: true
+                    text: qsTr("Keep at least this much free space on the saved scan data drive before starting or continuing a scan.")
+                    color: FluentTheme.textSecondary
+                    font.pixelSize: FluentTheme.fontCaption
+                    wrapMode: Text.Wrap
+                }
+
+                RowLayout {
+                    objectName: "minimumFreeDiskSpaceRow"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    spacing: FluentTheme.space12
+
+                    Slider {
+                        id: minimumFreeDiskSpaceSlider
+                        objectName: "minimumFreeDiskSpaceSlider"
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        Layout.preferredWidth: 0
+                        from: minimumFreeDiskSpaceControl.sliderMinGiB
+                        to: minimumFreeDiskSpaceControl.sliderMaxGiB
+                        stepSize: 1
+                        live: true
+                        Accessible.name: qsTr("Minimum free disk space in gigabytes")
+                        Accessible.description: qsTr("Suggested range %1 to %2 GB. Type a value in the box for decimals or larger limits.")
+                            .arg(minimumFreeDiskSpaceControl.formatGiBForField(
+                                     minimumFreeDiskSpaceControl.sliderMinGiB))
+                            .arg(minimumFreeDiskSpaceControl.formatGiBForField(
+                                     minimumFreeDiskSpaceControl.sliderMaxGiB))
+                        onMoved: minimumFreeDiskSpaceControl.applySliderInteraction(value)
+                        onValueChanged: minimumFreeDiskSpaceControl.applySliderInteraction(value)
+                    }
+
+                    TextField {
+                        id: minimumFreeDiskSpaceField
+                        objectName: "minimumFreeDiskSpaceField"
+                        Layout.preferredWidth: 88
+                        horizontalAlignment: TextInput.AlignRight
+                        inputMethodHints: Qt.ImhFormattedNumbersOnly
+                        selectByMouse: true
+                        Accessible.name: qsTr("Minimum free disk space value in gigabytes")
+                        Accessible.description: qsTr("Enter a value between %1 and %2 GB.")
+                            .arg(minimumFreeDiskSpaceControl.formatGiBForField(
+                                     minimumFreeDiskSpaceControl.minGiB))
+                            .arg(minimumFreeDiskSpaceControl.formatGiBForField(
+                                     minimumFreeDiskSpaceControl.maxGiB))
+                        onTextEdited: minimumFreeDiskSpaceControl.handleFieldTextInput()
+                        onTextChanged: minimumFreeDiskSpaceControl.handleFieldTextInput()
+                        onAccepted: minimumFreeDiskSpaceControl.commitFieldValue(true)
+                        onActiveFocusChanged: {
+                            if (!activeFocus && minimumFreeDiskSpaceDebounce.running)
+                                minimumFreeDiskSpaceControl.commitFieldValue(true)
+                        }
+                    }
+
+                    Text {
+                        objectName: "minimumFreeDiskSpaceUnitText"
+                        text: qsTr("GB")
+                        color: FluentTheme.textSecondary
+                    }
+                }
+
+                Text {
+                    objectName: "minimumFreeDiskSpaceHintText"
+                    Layout.fillWidth: true
+                    text: qsTr("Suggested slider range: %1–%2 GB (manual entry: %3–%4 GB)")
+                        .arg(minimumFreeDiskSpaceControl.formatGiBForField(
+                                 minimumFreeDiskSpaceControl.sliderMinGiB))
+                        .arg(minimumFreeDiskSpaceControl.formatGiBForField(
+                                 minimumFreeDiskSpaceControl.sliderMaxGiB))
+                        .arg(minimumFreeDiskSpaceControl.formatGiBForField(
+                                 minimumFreeDiskSpaceControl.minGiB))
+                        .arg(minimumFreeDiskSpaceControl.formatGiBForField(
+                                 minimumFreeDiskSpaceControl.maxGiB))
+                    color: FluentTheme.textSecondary
+                    font.pixelSize: FluentTheme.fontCaption
+                    wrapMode: Text.Wrap
+                }
+
+                Text {
+                    objectName: "minimumFreeDiskSpaceErrorText"
+                    Layout.fillWidth: true
+                    visible: minimumFreeDiskSpaceControl.inputInvalid
+                    text: minimumFreeDiskSpaceControl.validationError
+                    color: FluentTheme.warning
+                    font.pixelSize: FluentTheme.fontCaption
+                    wrapMode: Text.Wrap
+                    Accessible.name: text
+                }
+
+                Text {
+                    objectName: "minimumFreeDiskSpaceLowWarningText"
+                    Layout.fillWidth: true
+                    visible: root.controllerValue("databaseFreeSpaceBelowMinimum", false) === true
+                    text: qsTr("Current free space on the saved scan data drive (%1) is below the %2 limit. Scanning can't start or resume until you free up space or lower this limit.")
+                        .arg(root.controller.formatBytesForUi(
+                                 root.controller.databaseFreeBytes))
+                        .arg(root.controller.formatBytesForUi(
+                                 root.controllerValue(
+                                     "minimumFreeDiskSpaceBytes",
+                                     5 * 1024 * 1024 * 1024)))
+                    color: FluentTheme.warning
+                    font.pixelSize: FluentTheme.fontCaption
+                    wrapMode: Text.Wrap
+                    Accessible.name: qsTr("Free disk space below minimum limit")
+                    Accessible.description: text
+                }
             }
 
             Rectangle {
@@ -697,10 +1281,16 @@ Dialog {
                           ? root.controller.formatBytesForUi(
                                 root.controller.databaseFreeBytes)
                           : qsTr("Unavailable")
-                    color: freeSpaceValid ? FluentTheme.textPrimary : FluentTheme.warning
+                    color: !freeSpaceValid
+                           || root.controllerValue("databaseFreeSpaceBelowMinimum", false) === true
+                           ? FluentTheme.warning : FluentTheme.textPrimary
                     wrapMode: Text.Wrap
                     Accessible.name: qsTr("Free space on drive")
-                    Accessible.description: text + ". " + qsTr("Free space on this drive. The app needs at least 5 GiB free to work safely.")
+                    Accessible.description: text + ". " + qsTr("Free space on this drive. The app needs at least %1 free to work safely.")
+                        .arg(root.controller.formatBytesForUi(
+                                 root.controllerValue(
+                                     "minimumFreeDiskSpaceBytes",
+                                     5 * 1024 * 1024 * 1024)))
                     HoverHandler { id: freeSpaceHover }
                     ToolTip {
                         objectName: "settingsFreeSpaceToolTip"
@@ -1015,11 +1605,25 @@ Dialog {
                                         Layout.fillWidth: true
                                         Layout.minimumWidth: 0
                                         visible: retainedScanRow.modelData.canResume
+                                        enabled: root.controller.canRequestScanStart !== undefined
+                                                 ? root.controller.canRequestScanStart
+                                                 : true
                                         text: qsTr("Resume scan")
-                                        accessibleDescription: qsTr("Continue the saved scan")
+                                        accessibleDescription: !enabled
+                                                               && root.controller.scanStartBlockReason !== undefined
+                                                               && root.controller.scanStartBlockReason.length > 0
+                                                               ? root.controller.scanStartBlockReason
+                                                               : qsTr("Continue the saved scan")
+                                        ToolTip.visible: hovered && !enabled
+                                                         && accessibleDescription.length > 0
+                                        ToolTip.delay: 400
+                                        ToolTip.text: accessibleDescription
                                         onClicked: {
+                                            root.flushPendingEdits()
                                             root.close()
-                                            root.controller.startScan()
+                                            if (root.controller.canRequestScanStart === undefined
+                                                    || root.controller.canRequestScanStart)
+                                                root.controller.startScan()
                                         }
                                     }
                                 }
@@ -1435,17 +2039,27 @@ Dialog {
                  Accessible.name: qsTr("Saved scan data error")
                 Accessible.description: text
             }
+            }
+        }
         }
     }
 
+    function flushPendingEdits() {
+        minimumFreeDiskSpaceControl.flushPendingEdit()
+    }
+
     function focusScanCacheLocationReview() {
+        root.selectCategory(3)
         root.open()
         Qt.callLater(function() {
             if (!root.visible)
                 return
+            const headerTop = scanCacheStorageSectionHeader.mapToItem(
+                        settingsFlickable.contentItem, 0, 0).y
             settingsFlickable.contentY = Math.max(
                         0,
-                        scanCacheStorageSectionHeader.y - FluentTheme.space16)
+                        Math.min(headerTop - FluentTheme.space16,
+                                 settingsFlickable.maximumContentY()))
             reviewScanCacheLocationButton.forceActiveFocus()
         })
     }
