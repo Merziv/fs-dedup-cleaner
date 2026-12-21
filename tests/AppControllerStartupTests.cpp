@@ -2301,7 +2301,9 @@ private slots:
   void terminalRetiredPlanDoesNotResurrectFinalSnapshot();
   void scanPlanGenerationSupersedesPriorFinalLatch();
   void replacementPlanGenerationIsReportedAsRecheckPass();
+  void partialResultsFlagRefreshesOffGuiThreadWhenNoGroupsLoadFollows();
   void startupExcludedWorkRepairCompletesAcrossBatchesWithProgressStatus();
+  void queuedGroupsLoadRepointsAwayFromRetiredSummaryPath();
   void staleScanPlanPacketDoesNotOverwriteCurrentEta();
   void sameGenerationMailboxChoosesEtaWithWinningPlan();
   void scanPlanProgressIsMonotonicAndEtaSettlesTruthfully();
@@ -9394,6 +9396,87 @@ void AppControllerStartupTests::partialResultsFlagRefreshesWithGroupsReloadOffGu
   QVERIFY(!resolverRanOnGuiThread.load(std::memory_order_acquire));
 }
 
+void AppControllerStartupTests::partialResultsFlagRefreshesOffGuiThreadWhenNoGroupsLoadFollows()
+{
+  resetAppDataDirectoryOrFail();
+
+  QTemporaryDir scopeDir;
+  QVERIFY(scopeDir.isValid());
+  const QString firstPath =
+    QDir(scopeDir.path()).filePath(QStringLiteral("partial-nogroups-a.jpg"));
+  const QString secondPath =
+    QDir(scopeDir.path()).filePath(QStringLiteral("partial-nogroups-b.jpg"));
+  const QByteArray payload("partial no-groups duplicate bytes");
+  QVERIFY(writeTestFile(firstPath, payload));
+  QVERIFY(writeTestFile(secondPath, payload));
+
+  AppController controller;
+  controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+  controller.startApplicationServices();
+  QTRY_VERIFY_WITH_TIMEOUT(controller.statusMessage().startsWith(QStringLiteral("Ready.")), 10000);
+  controller.addScope(scopeDir.path());
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.m_duplicateGroupsLoadCompletionPending, 10000);
+
+  QString seedError;
+  QVERIFY2(
+    seedCompletedDuplicateGroups(
+      controller.m_database.databasePath(), {{firstPath, secondPath}}, &seedError, true),
+    qPrintable(seedError));
+  QVERIFY(!controller.partialResultsAvailable());
+
+  // Remove the only scope so scan completion triggers no duplicate-groups reload.
+  controller.removeScope(scopeDir.path());
+  QVERIFY(controller.resultScopes().isEmpty());
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.m_duplicateGroupsLoadCompletionPending, 10000);
+
+  const auto runSyntheticCompletedScan = [&](const QString& operationId) {
+    controller.m_scanning = true;
+    controller.m_scanFinishing = false;
+    controller.m_scanGeneration += 1;
+    controller.m_activeScanOperationId = operationId;
+    controller.m_scanControl = std::make_shared<ScanControl>(controller.m_dataEpoch);
+    controller.m_scanLifecycleTimer.start();
+
+    QPromise<ScanResult> promise;
+    promise.start();
+    QObject::disconnect(&controller.m_scanWatcher, nullptr, &controller, nullptr);
+    controller.m_scanWatcher.setFuture(promise.future());
+    ScanResult scanResult;
+    scanResult.operationId = operationId;
+    scanResult.dataEpoch = controller.m_dataEpoch;
+    scanResult.terminationReason = dedup::ScanTerminationReason::Completed;
+    scanResult.processed = 2;
+    scanResult.total = 2;
+    promise.addResult(scanResult);
+    promise.finish();
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.m_scanWatcher.isRunning(), 5000);
+    controller.onScanFinished();
+  };
+
+  runSyntheticCompletedScan(QStringLiteral("partial-flag-no-groups-set"));
+  QVERIFY(!controller.m_duplicateGroupsLoadCompletionPending);
+  QVERIFY(!controller.m_pendingDuplicateGroupsLoad.valid);
+  QTRY_VERIFY_WITH_TIMEOUT(controller.partialResultsAvailable(), 10000);
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.m_partialResultsRefreshWatcher.isRunning(), 10000);
+  QVERIFY(!controller.m_partialResultsRefreshPending);
+
+  QVERIFY(controller.m_dbWriteCoordinator != nullptr);
+  const bool cleared =
+    controller.m_dbWriteCoordinator
+      ->submit([](QSqlDatabase& db) {
+        QSqlQuery query(db);
+        return query.exec(QStringLiteral("UPDATE scan_runs SET is_partial = 0"));
+      })
+      .get();
+  QVERIFY(cleared);
+
+  runSyntheticCompletedScan(QStringLiteral("partial-flag-no-groups-clear"));
+  QVERIFY(!controller.m_duplicateGroupsLoadCompletionPending);
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.partialResultsAvailable(), 10000);
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.m_partialResultsRefreshWatcher.isRunning(), 10000);
+  QVERIFY(!controller.m_partialResultsRefreshPending);
+}
+
 void AppControllerStartupTests::startupSeparatesExcludedRepairAndSafeReopenTimings()
 {
   resetAppDataDirectoryOrFail();
@@ -11310,6 +11393,78 @@ void AppControllerStartupTests::groupsSummaryUnusablePathRetired()
   QVERIFY(!QFileInfo::exists(summaryPath));
   QVERIFY(QFileInfo::exists(freshPath));
   QVERIFY(controller.m_groupsSummaryPatchBaseRevision != 0);
+}
+
+void AppControllerStartupTests::queuedGroupsLoadRepointsAwayFromRetiredSummaryPath()
+{
+  resetAppDataDirectoryOrFail();
+  QTemporaryDir scopeDir;
+  QVERIFY(scopeDir.isValid());
+  const QDir scope(scopeDir.path());
+  QString databasePath;
+  QString errorMessage;
+  QVERIFY2(
+    seedGroupsSummaryFixture(
+      scopeDir.path(),
+      {{scope.filePath(QStringLiteral("a0.jpg")), scope.filePath(QStringLiteral("b0.jpg"))}},
+      &databasePath, &errorMessage),
+    qPrintable(errorMessage));
+
+  const auto recorded = std::make_shared<RecordedGroupsLoads>();
+  const auto seenPathsMutex = std::make_shared<QMutex>();
+  const auto seenPaths = std::make_shared<QStringList>();
+  AppController::ServiceOverrides services = recordedGroupsLoadServices(recorded);
+  auto innerResolver = std::move(services.duplicateGroupsResolver);
+  services.duplicateGroupsResolver =
+    [innerResolver = std::move(innerResolver), seenPathsMutex, seenPaths](
+      const DuplicateQueryService::GroupsRequest& request) {
+      {
+        QMutexLocker locker(seenPathsMutex.get());
+        seenPaths->push_back(request.groupsSummaryPath);
+      }
+      return innerResolver(request);
+    };
+
+  AppController controller(nullptr, std::move(services));
+  const auto releaseHeldLoad = qScopeGuard(
+    [&recorded] { recorded->release.store(true, std::memory_order_release); });
+  controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+  controller.startApplicationServices();
+  const auto settled = [&controller]() {
+    return !controller.m_duplicateGroupsLoadCompletionPending
+           && !controller.m_pendingDuplicateGroupsLoad.valid;
+  };
+  QTRY_COMPARE_WITH_TIMEOUT(controller.duplicateGroups().size(), 1, 30000);
+  QTRY_VERIFY_WITH_TIMEOUT(settled(), 30000);
+  const QString summaryPath = controller.m_groupsSummaryPath;
+  QVERIFY(QFileInfo::exists(summaryPath));
+
+  // Hold a load that falls back to direct query and retires summaryPath.
+  recorded->dropNextSummary.store(true, std::memory_order_release);
+  recorded->holdNext.store(true, std::memory_order_release);
+  controller.refreshGroupsFromDatabase(false);
+  QTRY_VERIFY_WITH_TIMEOUT(recorded->held.load(std::memory_order_acquire), 30000);
+
+  // Queue another load while summaryPath is still active (sort change reuses the active summary).
+  controller.setGroupSort(2);
+  QVERIFY(controller.m_pendingDuplicateGroupsLoad.valid);
+  QCOMPARE(controller.m_pendingDuplicateGroupsLoad.groupsSummaryPath, summaryPath);
+
+  // Release the failing summary load: the queued load must be re-pointed away from summaryPath.
+  recorded->release.store(true, std::memory_order_release);
+  QTRY_VERIFY_WITH_TIMEOUT(settled(), 30000);
+  const QString freshPath = controller.m_groupsSummaryPath;
+  QVERIFY(!freshPath.isEmpty());
+  QVERIFY(freshPath != summaryPath);
+  QVERIFY(QFileInfo::exists(freshPath));
+  QVERIFY(!QFileInfo::exists(summaryPath));
+  QString lastRequestedPath;
+  {
+    QMutexLocker locker(seenPathsMutex.get());
+    QVERIFY(!seenPaths->isEmpty());
+    lastRequestedPath = seenPaths->constLast();
+  }
+  QCOMPARE(lastRequestedPath, freshPath);
 }
 
 void AppControllerStartupTests::retiredGroupsSummaryKeptUntilRemoved()

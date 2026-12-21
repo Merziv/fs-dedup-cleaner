@@ -108,6 +108,53 @@ QString duplicateGroupsLoadPhaseStatus(const AppController::DuplicateGroupsLoadP
   return {};
 }
 
+std::optional<bool> queryPartialResultsFlagOffThread(
+  const QString& databasePath,
+  const QString& operationId,
+  const quint64 dataEpoch,
+  const std::shared_ptr<DatabaseReadCoordinator>& readCoordinator,
+  const std::shared_ptr<std::atomic_bool>& cancelToken = {})
+{
+  if (databasePath.isEmpty())
+  {
+    return std::nullopt;
+  }
+  const auto token = cancelToken ? cancelToken : std::make_shared<std::atomic_bool>(false);
+  if (token->load(std::memory_order_acquire))
+  {
+    return std::nullopt;
+  }
+  // Own lease, token and connection, all released before any groups reader takes
+  // its own: a barrier during this short read must not cancel that reader.
+  const auto readLease = acquireDatabaseQueryReadLease(
+    readCoordinator,
+    DatabaseReadKind::Other,
+    dedup::OperationContext{operationId, dataEpoch, token});
+  if (readCoordinator && !readLease.has_value())
+  {
+    return std::nullopt;
+  }
+  if (token->load(std::memory_order_acquire))
+  {
+    return std::nullopt;
+  }
+  std::optional<bool> hasPartial;
+  const QString connectionName =
+    QStringLiteral("partial_results_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+  {
+    QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+    database.setDatabaseName(databasePath);
+    database.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
+    if (database.open())
+    {
+      hasPartial = DatabaseManager::hasPartialResultsFromDatabase(database);
+      database.close();
+    }
+  }
+  QSqlDatabase::removeDatabase(connectionName);
+  return hasPartial;
+}
+
 }  // namespace
 
 bool AppController::showingPreviousResults() const
@@ -467,6 +514,26 @@ void AppController::startDuplicateGroupsLoad(DuplicateGroupsLoadRequest request)
   {
     return;
   }
+  // A queued load may still point at a summary path that the previous load
+  // retired (direct-query fallback or unremovable leftovers). Re-point it to a
+  // fresh non-retired path before resolving its revision and patch state.
+  if (!request.groupsSummaryPath.isEmpty()
+      && m_retiredGroupsSummaryPaths.contains(request.groupsSummaryPath))
+  {
+    if (m_groupsSummaryPath.isEmpty()
+        || m_retiredGroupsSummaryPaths.contains(m_groupsSummaryPath))
+    {
+      m_groupsSummaryPath =
+        m_groupsSummaryCacheTag.isEmpty()
+          ? DuplicateQueryService::newGroupsSummaryPath()
+          : DuplicateQueryService::groupsSummaryPathForView(
+              m_groupsSummaryCacheTag,
+              DuplicateQueryService::groupsSummaryViewTag(
+                request.mediaMode, request.scopes, request.excludedScopes),
+              m_retiredGroupsSummaryPaths);
+    }
+    request.groupsSummaryPath = m_groupsSummaryPath;
+  }
   // A request queued before a full invalidation must not read the kept file by its old key.
   if (!request.groupsSummaryPath.isEmpty()
       && request.groupsSummaryRevision < m_groupsSummaryInvalidatedRevision)
@@ -533,30 +600,8 @@ void AppController::startDuplicateGroupsLoad(DuplicateGroupsLoadRequest request)
       result.partialResultsRequested = refreshPartialResults;
       if (refreshPartialResults)
       {
-        // Own lease, token and connection, all released before the groups reader takes
-        // its own: a barrier during this short read must not cancel that reader.
-        const auto readLease = acquireDatabaseQueryReadLease(
-          readCoordinator,
-          DatabaseReadKind::Other,
-          dedup::OperationContext{
-            request.operationId, request.dataEpoch, std::make_shared<std::atomic_bool>(false)});
-        if (!readCoordinator || readLease.has_value())
-        {
-          const QString connectionName = QStringLiteral("partial_results_%1")
-                                           .arg(QUuid::createUuid().toString(QUuid::Id128));
-          {
-            QSqlDatabase database =
-              QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-            database.setDatabaseName(request.databasePath);
-            database.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
-            if (database.open())
-            {
-              result.hasPartialResults = DatabaseManager::hasPartialResultsFromDatabase(database);
-              database.close();
-            }
-          }
-          QSqlDatabase::removeDatabase(connectionName);
-        }
+        result.hasPartialResults = queryPartialResultsFlagOffThread(
+          request.databasePath, request.operationId, request.dataEpoch, readCoordinator);
       }
       DuplicateQueryService::GroupsRequest groupsRequest{
         request.databasePath,
@@ -594,6 +639,74 @@ void AppController::startDuplicateGroupsLoad(DuplicateGroupsLoadRequest request)
       return result;
     });
   m_duplicateGroupsLoadWatcher.setFuture(future);
+}
+
+void AppController::refreshPartialResultsFlagIfPending()
+{
+  if (
+    !m_partialResultsRefreshPending || m_duplicateGroupsLoadCompletionPending
+    || m_pendingDuplicateGroupsLoad.valid || m_partialResultsRefreshWatcher.isRunning()
+    || m_partialResultsRefreshCompletionPending
+    || m_scanning || m_shuttingDown || m_controlledShutdownRequested
+    || m_scanCacheResetDrainActive || m_scanIndexResetRequired || !m_databaseReady
+    || m_database.databasePath().isEmpty())
+  {
+    return;
+  }
+  m_partialResultsRefreshPending = false;
+  m_partialResultsRefreshCompletionPending = true;
+  const quint64 generation = ++m_partialResultsRefreshGeneration;
+  const quint64 dataEpoch = m_dataEpoch;
+  const QString databasePath = m_database.databasePath();
+  const QString operationId =
+    dedup::diagnostics::createOperationId(QStringLiteral("partial-results-refresh"));
+  const std::shared_ptr<DatabaseReadCoordinator> readCoordinator = m_databaseReadCoordinator;
+  auto cancelToken = std::make_shared<std::atomic_bool>(false);
+  m_partialResultsRefreshCancelToken = cancelToken;
+  QFuture<PartialResultsRefreshResult> future = QtConcurrent::run(
+    [generation, dataEpoch, databasePath, operationId, readCoordinator, cancelToken]() {
+      PartialResultsRefreshResult result;
+      result.generation = generation;
+      result.dataEpoch = dataEpoch;
+      result.hasPartialResults = queryPartialResultsFlagOffThread(
+        databasePath, operationId, dataEpoch, readCoordinator, cancelToken);
+      return result;
+    });
+  m_partialResultsRefreshWatcher.setFuture(future);
+}
+
+void AppController::onPartialResultsRefreshFinished()
+{
+  const PartialResultsRefreshResult result = m_partialResultsRefreshWatcher.result();
+  m_partialResultsRefreshCompletionPending = false;
+  m_partialResultsRefreshCancelToken.reset();
+  if (m_shuttingDown)
+  {
+    return;
+  }
+  const bool current =
+    result.generation == m_partialResultsRefreshGeneration && result.dataEpoch == m_dataEpoch;
+  if (current)
+  {
+    if (result.hasPartialResults.has_value())
+    {
+      setPartialResultsAvailable(*result.hasPartialResults);
+      if (m_partialResultsRefreshPending)
+      {
+        refreshPartialResultsFlagIfPending();
+      }
+    }
+    else if (!m_scanCacheResetDrainActive)
+    {
+      // Read lease was denied (for example a scan barrier) or open failed; keep armed for a
+      // later groups load without spinning here.
+      m_partialResultsRefreshPending = true;
+    }
+  }
+  else if (m_partialResultsRefreshPending)
+  {
+    refreshPartialResultsFlagIfPending();
+  }
 }
 
 void AppController::settleScanResultsReloadWithoutDispatch(const QString& reason)
@@ -693,7 +806,7 @@ void AppController::onDuplicateGroupsLoadFinished()
            && completedRequest.groupsSummaryPath == m_groupsSummaryPath)
   {
     // Direct-query fallback (delete-pending file, surviving sidecar): never offer this name again.
-    // shortcut: a load queued on this path still runs on it; re-point it if this gets common.
+    // Any queued load still naming this path is re-pointed in startDuplicateGroupsLoad().
     m_retiredGroupsSummaryPaths.insert(m_groupsSummaryPath);
     m_groupsSummaryPath.clear();
     m_groupsSummaryPatchBaseRevision = 0;
@@ -749,6 +862,7 @@ void AppController::onDuplicateGroupsLoadFinished()
   {
     if (result.hasPartialResults.has_value() && currentEpochResult && !scanPreempted)
     {
+      ++m_partialResultsRefreshGeneration;
       setPartialResultsAvailable(*result.hasPartialResults);
     }
     else
@@ -911,6 +1025,10 @@ void AppController::onDuplicateGroupsLoadFinished()
       startDuplicateGroupsLoad(std::move(pending));
       startedPendingLoad = true;
     }
+  }
+  if (!startedPendingLoad && m_partialResultsRefreshPending && !result.partialResultsRequested)
+  {
+    refreshPartialResultsFlagIfPending();
   }
 
   if (

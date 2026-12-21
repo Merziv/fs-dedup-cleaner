@@ -1630,6 +1630,7 @@ void AppController::requestScanStart(const bool requestedRestart)
   // of the current WAL size.
   const bool databaseReaderWatcherActive =
     m_duplicateGroupsLoadWatcher.isRunning() || m_duplicateGroupsLoadCompletionPending
+    || m_partialResultsRefreshWatcher.isRunning() || m_partialResultsRefreshCompletionPending
     || m_cacheHealthSummaryWatcher.isRunning()
     || m_storageDiagnosticsWatcher.isRunning();
   const bool databaseReaderLeaseActive =
@@ -1640,6 +1641,10 @@ void AppController::requestScanStart(const bool requestedRestart)
     {
       markDuplicateGroupsLoadPreemptedByScan();
       m_duplicateGroupsLoadCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_partialResultsRefreshCancelToken)
+    {
+      m_partialResultsRefreshCancelToken->store(true, std::memory_order_release);
     }
     if (m_cacheHealthSummaryCancelToken)
     {
@@ -3789,8 +3794,8 @@ void AppController::onScanFinished()
   m_partialPersistenceInProgress = partialPersistencePending;
   if ((!hasScanError && !wasCancelled) || cancelledCommittedResultsAvailable)
   {
-    // shortcut: answered by the next groups load; if none follows, the flag
-    // keeps its previous value until a later load.
+    // Answered by the terminal groups load when one starts; if no groups load
+    // follows, refreshPartialResultsFlagIfPending() answers it off the GUI thread.
     m_partialResultsRefreshPending = true;
   }
   if (partialPersistencePending)
@@ -4288,6 +4293,7 @@ void AppController::onScanFinished()
       scheduleBackgroundMaintenance();
     }
   }
+  refreshPartialResultsFlagIfPending();
   emit scanningChanged();
 }
 
@@ -4457,6 +4463,8 @@ void AppController::applyPartialScanPersistenceResult(
     if (!completedRuns)
     {
       // No finished run means no partial run; no reload follows to clear the flag.
+      m_partialResultsRefreshPending = false;
+      ++m_partialResultsRefreshGeneration;
       setPartialResultsAvailable(false);
     }
     setShowingPreviousResults(false);
@@ -4511,6 +4519,7 @@ void AppController::applyPartialScanPersistenceResult(
       scheduleBackgroundMaintenance();
     }
   }
+  refreshPartialResultsFlagIfPending();
 }
 
 void AppController::noteCommittedResultsProgress(const ScanProgress& progressPacket)
@@ -4552,6 +4561,7 @@ void AppController::resumeDeferredScanStartAfterDatabaseReader()
   }
   const bool databaseReaderWatcherActive =
     m_duplicateGroupsLoadWatcher.isRunning() || m_duplicateGroupsLoadCompletionPending
+    || m_partialResultsRefreshWatcher.isRunning() || m_partialResultsRefreshCompletionPending
     || m_cacheHealthSummaryWatcher.isRunning() || m_storageDiagnosticsWatcher.isRunning();
   const bool databaseReaderLeaseActive =
     m_databaseReadCoordinator && m_databaseReadCoordinator->activeReaderCount() > 0;
@@ -4560,6 +4570,10 @@ void AppController::resumeDeferredScanStartAfterDatabaseReader()
     if (m_duplicateGroupsLoadCancelToken)
     {
       m_duplicateGroupsLoadCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_partialResultsRefreshCancelToken)
+    {
+      m_partialResultsRefreshCancelToken->store(true, std::memory_order_release);
     }
     if (m_cacheHealthSummaryCancelToken)
     {

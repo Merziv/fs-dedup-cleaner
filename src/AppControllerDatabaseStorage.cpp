@@ -1468,6 +1468,7 @@ void AppController::beginScanCacheResetDrain()
     invalidateGroupsSummary();
     ++m_selectedFilesLoadGeneration;
     ++m_duplicateGroupsLoadGeneration;
+    ++m_partialResultsRefreshGeneration;
     ++m_bulkMarkGeneration;
     ++m_cacheHealthSummaryGeneration;
     ++m_directoryIssueLoadGeneration;
@@ -1497,6 +1498,7 @@ void AppController::beginScanCacheResetDrain()
   cancel(m_selectedLocationIndexCancelToken);
   cancel(m_selectedLocationPageCancelToken);
   cancel(m_duplicateGroupsLoadCancelToken);
+  cancel(m_partialResultsRefreshCancelToken);
   cancel(m_excludedScopePruneCancelToken);
   cancel(m_bulkMarkCancelToken);
   cancel(m_duplicateReconciliationCancelToken);
@@ -1514,6 +1516,7 @@ void AppController::beginScanCacheResetDrain()
   cancelSelectedLocationQueries(true);
   m_pendingSelectedFilesLoad = SelectedFilesLoadRequest();
   m_pendingDuplicateGroupsLoad = DuplicateGroupsLoadRequest();
+  m_partialResultsRefreshPending = false;
   m_pendingExcludedScopePruneScopes.clear();
   m_pendingSourceVolumeHealthLocators.clear();
   m_storageDiagnosticsRefreshPending = false;
@@ -1559,6 +1562,8 @@ bool AppController::scanCacheResetDrainIdle() const
          && !m_selectedLocationPageCompletionPending
          && !m_duplicateGroupsLoadWatcher.isRunning()
          && !m_duplicateGroupsLoadCompletionPending
+         && !m_partialResultsRefreshWatcher.isRunning()
+         && !m_partialResultsRefreshCompletionPending
          && !m_excludedScopePruneWatcher.isRunning() && !m_bulkMarkWatcher.isRunning()
          && !m_cacheHealthSummaryWatcher.isRunning()
          && !m_directoryIssuesLoadWatcher.isRunning()

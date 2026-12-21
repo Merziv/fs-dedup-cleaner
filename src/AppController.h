@@ -1662,6 +1662,13 @@ private:
     std::optional<bool> hasPartialResults;
   };
 
+  struct PartialResultsRefreshResult
+  {
+    quint64 generation = 0;
+    quint64 dataEpoch = 0;
+    std::optional<bool> hasPartialResults;
+  };
+
   enum class DuplicateGroupsLoadCancellationReason : std::uint8_t
   {
     None = 0,
@@ -2133,6 +2140,8 @@ private:
     SelectedGroupLoadPhase phase, const QString& status = {});
   void startDuplicateGroupsLoad(DuplicateGroupsLoadRequest request);
   void onDuplicateGroupsLoadFinished();
+  void refreshPartialResultsFlagIfPending();
+  void onPartialResultsRefreshFinished();
   void settleScanResultsReloadWithoutDispatch(const QString& reason);
   void refreshGroupsAfterUserCancellation();
   void setDuplicateGroupsLoadState(DuplicateGroupsLoadPhase phase, const QString& status = {});
@@ -2696,6 +2705,9 @@ private:
   QFutureWatcher<SelectedLocationIndexResult> m_selectedLocationIndexWatcher;
   QFutureWatcher<SelectedLocationPageResult> m_selectedLocationPageWatcher;
   QFutureWatcher<DuplicateGroupsLoadResult> m_duplicateGroupsLoadWatcher;
+  QFutureWatcher<PartialResultsRefreshResult> m_partialResultsRefreshWatcher;
+  bool m_partialResultsRefreshCompletionPending = false;
+  quint64 m_partialResultsRefreshGeneration = 0;
   QFutureWatcher<ScopeCachePruneResult> m_excludedScopePruneWatcher;
   QFutureWatcher<BulkMarkResult> m_bulkMarkWatcher;
   QFutureWatcher<DirectoryIssuesLoadResult> m_directoryIssuesLoadWatcher;
@@ -2718,6 +2730,7 @@ private:
   std::shared_ptr<std::atomic_bool> m_selectedLocationIndexCancelToken;
   std::shared_ptr<std::atomic_bool> m_selectedLocationPageCancelToken;
   std::shared_ptr<std::atomic_bool> m_duplicateGroupsLoadCancelToken;
+  std::shared_ptr<std::atomic_bool> m_partialResultsRefreshCancelToken;
   std::shared_ptr<std::atomic_bool> m_excludedScopePruneCancelToken;
   std::shared_ptr<std::atomic_bool> m_bulkMarkCancelToken;
   // Issue dialog reads are independent cancellable jobs.  They are read-only

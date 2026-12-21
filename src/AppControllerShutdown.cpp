@@ -401,6 +401,7 @@ void AppController::requestControlledShutdownCancellations()
   cancel(m_selectedLocationIndexCancelToken);
   cancel(m_selectedLocationPageCancelToken);
   cancel(m_duplicateGroupsLoadCancelToken);
+  cancel(m_partialResultsRefreshCancelToken);
   cancel(m_excludedScopePruneCancelToken);
   cancel(m_bulkMarkCancelToken);
   cancel(m_excludedWorkRepairCancelToken);
@@ -448,6 +449,7 @@ bool AppController::controlledShutdownWorkPending() const
          || m_selectedLocationIndexCompletionPending
          || m_selectedLocationPageCompletionPending
          || m_duplicateGroupsLoadWatcher.isRunning() || m_duplicateGroupsLoadCompletionPending
+         || m_partialResultsRefreshWatcher.isRunning() || m_partialResultsRefreshCompletionPending
          || m_bulkMarkWatcher.isRunning()
          || m_directoryIssuesLoadWatcher.isRunning() || m_directoryIssueCountWatcher.isRunning()
          || m_directoryIssueExclusionPreviewWatcher.isRunning()
@@ -574,7 +576,8 @@ void AppController::updateControlledShutdownDiagnostics()
     add(ShutdownWaitOwner::SelectedLocation,
         QStringLiteral("Selected-location indexing or paging is being drained."));
   }
-  if (m_duplicateGroupsLoadWatcher.isRunning() || m_duplicateGroupsLoadCompletionPending)
+  if (m_duplicateGroupsLoadWatcher.isRunning() || m_duplicateGroupsLoadCompletionPending
+      || m_partialResultsRefreshWatcher.isRunning() || m_partialResultsRefreshCompletionPending)
   {
     add(ShutdownWaitOwner::DuplicateGroups,
         QStringLiteral("Duplicate-group results are closing their database reader."));

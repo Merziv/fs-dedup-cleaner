@@ -1518,6 +1518,11 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
     &QFutureWatcher<DuplicateGroupsLoadResult>::finished,
     this,
     &AppController::onDuplicateGroupsLoadFinished);
+  connect(
+    &m_partialResultsRefreshWatcher,
+    &QFutureWatcher<PartialResultsRefreshResult>::finished,
+    this,
+    &AppController::onPartialResultsRefreshFinished);
   // This timer owns UI and diagnostic cadence. Direct snapshot requests
   // retain a one-second guard; timer callbacks bypass that second guard so
   // a near-boundary wake cannot discard every other diagnostic heartbeat.
@@ -1731,6 +1736,11 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
   connect(
     &m_duplicateGroupsLoadWatcher,
     &QFutureWatcher<DuplicateGroupsLoadResult>::finished,
+    this,
+    notifyShutdownState);
+  connect(
+    &m_partialResultsRefreshWatcher,
+    &QFutureWatcher<PartialResultsRefreshResult>::finished,
     this,
     notifyShutdownState);
   connect(
@@ -2334,6 +2344,7 @@ AppController::~AppController()
      m_selectedLocationIndexCancelToken,
      m_selectedLocationPageCancelToken,
      m_duplicateGroupsLoadCancelToken,
+     m_partialResultsRefreshCancelToken,
      m_excludedScopePruneCancelToken,
      m_bulkMarkCancelToken,
      m_excludedWorkRepairCancelToken,
@@ -2468,6 +2479,10 @@ AppController::~AppController()
   if (m_duplicateGroupsLoadWatcher.isRunning())
   {
     m_duplicateGroupsLoadWatcher.waitForFinished();
+  }
+  if (m_partialResultsRefreshWatcher.isRunning())
+  {
+    m_partialResultsRefreshWatcher.waitForFinished();
   }
   if (m_excludedScopePruneWatcher.isRunning())
   {
@@ -3531,6 +3546,8 @@ void AppController::onDatabaseInitializationFinished()
   {
     emit scanIndexResetStateChanged();
   }
+  m_partialResultsRefreshPending = false;
+  ++m_partialResultsRefreshGeneration;
   setPartialResultsAvailable(initResult.hasPartialResults);
   m_excludedWorkRepairError = initResult.excludedWorkRepairError;
   // Startup already performs one bounded directory-issue probe.  Treat that
@@ -3749,6 +3766,8 @@ bool AppController::databaseReadersIdle(const QString& allowedOperationId) const
   return !m_storageDiagnosticsWatcher.isRunning()
          && !m_cacheHealthSummaryWatcher.isRunning()
          && !m_selectedFilesLoadWatcher.isRunning() && !m_duplicateGroupsLoadWatcher.isRunning()
+         && !m_partialResultsRefreshWatcher.isRunning()
+         && !m_partialResultsRefreshCompletionPending
          && !m_excludedScopePruneWatcher.isRunning() && !m_bulkMarkWatcher.isRunning()
          && !m_directoryIssuesLoadWatcher.isRunning()
          && !m_directoryIssueCountWatcher.isRunning()
@@ -3820,12 +3839,17 @@ bool AppController::advanceDataEpoch()
   {
     m_duplicateGroupsLoadCancelToken->store(true);
   }
+  if (m_partialResultsRefreshCancelToken)
+  {
+    m_partialResultsRefreshCancelToken->store(true, std::memory_order_release);
+  }
   if (m_bulkMarkCancelToken)
   {
     m_bulkMarkCancelToken->store(true);
   }
   ++m_selectedFilesLoadGeneration;
   ++m_duplicateGroupsLoadGeneration;
+  ++m_partialResultsRefreshGeneration;
   ++m_bulkMarkGeneration;
   return true;
 }
