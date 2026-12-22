@@ -209,7 +209,7 @@ Item {
                         elide: Text.ElideMiddle
                         ToolTip.visible: pathHover.hovered && (truncated || locationRow.scopeQuarantined)
                         ToolTip.text: locationRow.scopeQuarantined
-                                      ? qsTr("%1 — couldn't be authorized (missing or inaccessible). Remove or turn it off to re-enable moving files.")
+                                      ? qsTr("%1 couldn't be authorized (missing or inaccessible). Remove or turn it off to re-enable moving files.")
                                         .arg(locationRow.path)
                                       : locationRow.path
 

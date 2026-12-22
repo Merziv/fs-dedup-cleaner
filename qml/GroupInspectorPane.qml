@@ -468,8 +468,8 @@ Item {
                 model: [
                     qsTr("Newest first"),
                     qsTr("Oldest first"),
-                    qsTr("Name A–Z"),
-                    qsTr("Name Z–A"),
+                    qsTr("Name A-Z"),
+                    qsTr("Name Z-A"),
                     qsTr("Largest first")
                 ]
                 font.family: FluentTheme.fontFamily

@@ -241,7 +241,7 @@ Dialog {
                 Layout.fillWidth: true
                 text: root.controller.directoryIssueMatchingCount === 0
                       ? qsTr("No matching problems")
-                      : qsTr("Showing %1–%2 of %3")
+                      : qsTr("Showing %1-%2 of %3")
                         .arg(root.controller.formatCountForUi(root.controller.directoryIssuePageStart + 1))
                         .arg(root.controller.formatCountForUi(root.controller.directoryIssuePageEnd))
                         .arg(root.controller.formatCountForUi(root.controller.directoryIssueMatchingCount))

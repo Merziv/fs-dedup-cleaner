@@ -786,7 +786,7 @@ Item {
                                     horizontalAlignment: Text.AlignHCenter
                                     text: page.metricsValid
                                           ? page.controller.formatBytesForUi(page.totalReclaimableBytes)
-                                          : qsTr("—")
+                                          : "-"
                                     color: FluentTheme.textPrimary
                                     font.family: FluentTheme.strongFontFamily
                                     font.pixelSize: 15

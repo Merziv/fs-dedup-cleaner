@@ -6943,7 +6943,7 @@ private slots:
     QTRY_VERIFY(diagnosticText->property("text").toString().contains(
       QStringLiteral("42 directories completed · 8 pending")));
     QVERIFY(diagnosticText->property("text").toString().contains(
-      QStringLiteral("C:/photos — 31 done, 4 pending")));
+      QStringLiteral("C:/photos (31 done, 4 pending)")));
     QVERIFY(diagnosticText->property("text").toString().contains(QStringLiteral("D:/archive")));
     // Healthy locations are not listed in the compact strip.
     QVERIFY(operationStrip->property("secondaryDetail").toString().isEmpty());
@@ -7725,7 +7725,7 @@ private slots:
         QCOMPARE(volumeSummaries().size(), 2);
       }
       fixture.controller.setScanning(false);
-      QTRY_COMPARE(timeLeft(), QStringLiteral("—"));
+      QTRY_COMPARE(timeLeft(), QStringLiteral("-"));
       QTRY_COMPARE(
         scopeSummaries(),
         QStringList({QStringLiteral("Done"),
@@ -7777,7 +7777,7 @@ private slots:
 
     fixture.controller.setScanTerminationReason(3);
     fixture.controller.setScanning(false);
-    QTRY_COMPARE(card(filesLeft, QStringLiteral("value")), QStringLiteral("—"));
+    QTRY_COMPARE(card(filesLeft, QStringLiteral("value")), QStringLiteral("-"));
     QTRY_VERIFY(card(filesChecked, QStringLiteral("detail")).startsWith(QStringLiteral("At least ")));
     QVERIFY2(!card(filesChecked, QStringLiteral("detail")).contains(QStringLiteral("counting")),
              qPrintable(card(filesChecked, QStringLiteral("detail"))));

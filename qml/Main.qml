@@ -988,7 +988,7 @@ ApplicationWindow {
             default:
             return progressAge >= 15
                     && controller.scanPlateauReason.length > 0
-                    ? qsTr("No progress lately — see Details") : ""
+                    ? qsTr("No progress lately. See Details") : ""
         }
     }
     readonly property string operationProgressBreakdown: {
@@ -1035,7 +1035,7 @@ ApplicationWindow {
                         : qsTr("%1 done, %2 pending")
                           .arg(controller.formatCountForUi(scope.directoriesCompleted))
                           .arg(controller.formatCountForUi(scope.directoriesPending))
-            parts.push(qsTr("%1 — %2").arg(scope.locator).arg(scopeState))
+            parts.push(qsTr("%1 (%2)").arg(scope.locator).arg(scopeState))
             ++shownScopes
         }
         if (enabledScopeCount > shownScopes)
@@ -1086,7 +1086,7 @@ ApplicationWindow {
                         .arg(controller.formatCountForUi(
                                  volume.lastProgressSecondsAgo))
             if (volumeState.length > 0)
-                parts.push(qsTr("%1 — %2").arg(volume.label).arg(volumeState))
+                parts.push(qsTr("%1 (%2)").arg(volume.label).arg(volumeState))
         }
         return parts.join("  ·  ")
     }
@@ -1144,11 +1144,11 @@ ApplicationWindow {
         // rate or warning.
         const compactWaitSummary = root.compactScanWaitSummary
         if (compactWaitSummary.length > 0
-                && compactWaitSummary !== qsTr("No progress lately — see Details"))
+                && compactWaitSummary !== qsTr("No progress lately. See Details"))
             return ""
         if (Number(controller.scanProgressSecondsSinceUpdate || 0) >= 15
                 && controller.scanPlateauReason.length > 0)
-            return qsTr("No progress lately — see Details")
+            return qsTr("No progress lately. See Details")
         return ""
     }
     readonly property string operationStripSummary: {
@@ -1352,12 +1352,12 @@ ApplicationWindow {
             return ""
         const count = function(key) {
             const value = pipeline[key]
-            return value === undefined || value === null ? "—"
+            return value === undefined || value === null ? "-"
                                                          : controller.formatCountForUi(value)
         }
         const bytes = function(key) {
             const value = pipeline[key]
-            return value === undefined || value === null ? "—"
+            return value === undefined || value === null ? "-"
                                                          : controller.formatBytesForUi(value)
         }
         var lines = []
@@ -1395,7 +1395,7 @@ ApplicationWindow {
             const row = volumeRows[volumeIndex]
             if (!row || !row.technicalDetails || String(row.technicalDetails).length === 0)
                 continue
-            volumeTechnicalDetails.push(qsTr("%1 — %2")
+            volumeTechnicalDetails.push(qsTr("%1\n%2")
                                         .arg(row.label || qsTr("Volume"))
                                         .arg(String(row.technicalDetails)))
         }

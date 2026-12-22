@@ -818,7 +818,7 @@ Dialog {
                 Text {
                     objectName: "minimumFreeDiskSpaceHintText"
                     Layout.fillWidth: true
-                    text: qsTr("Suggested slider range: %1–%2 GB (manual entry: %3–%4 GB)")
+                    text: qsTr("Suggested slider range: %1-%2 GB (manual entry: %3-%4 GB)")
                         .arg(minimumFreeDiskSpaceControl.formatGiBForField(
                                  minimumFreeDiskSpaceControl.sliderMinGiB))
                         .arg(minimumFreeDiskSpaceControl.formatGiBForField(
@@ -1224,10 +1224,10 @@ Dialog {
                           ? qsTr("Measuring…")
                           : !root.controller.storageSummaryComplete || root.controller.storageMeasuredAtMs <= 0
                             ? (root.controller.storageDiagnosticsUnavailableReason.length > 0
-                               ? root.controller.storageDiagnosticsUnavailableReason : qsTr("Unavailable — refresh to measure"))
+                               ? root.controller.storageDiagnosticsUnavailableReason : qsTr("Unavailable. Refresh to measure"))
                             : qsTr("%1%2")
                                 .arg(new Date(root.controller.storageMeasuredAtMs).toLocaleString(Qt.locale(), Locale.ShortFormat))
-                                .arg(outdated ? qsTr(" · Outdated — refresh to update") : "")
+                                .arg(outdated ? qsTr(" · Outdated, refresh to update") : "")
                     color: outdated || !root.controller.storageSummaryComplete
                            ? FluentTheme.warning : FluentTheme.textSecondary
                     wrapMode: Text.Wrap

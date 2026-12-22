@@ -858,9 +858,9 @@ Item {
                                 const total = page.controller.formatCountForUi(
                                     page.controller.matchingDuplicateGroupTotalCount)
                                 return masterPane.width >= 760
-                                       ? qsTr("%1–%2 of %3 duplicate groups")
+                                       ? qsTr("%1-%2 of %3 duplicate groups")
                                          .arg(rangeStart).arg(rangeEnd).arg(total)
-                                       : qsTr("%1–%2 of %3")
+                                       : qsTr("%1-%2 of %3")
                                          .arg(rangeStart).arg(rangeEnd).arg(total)
                             }
                             color: FluentTheme.textSecondary

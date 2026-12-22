@@ -62,7 +62,7 @@ Dialog {
                                              || Object.keys(pipeline).length > 0
                                              || scopeRows.length > 0 || volumeRows.length > 0
     readonly property bool ratesAreHistorical: Boolean(value(overview, "ratesAreHistorical", false))
-    readonly property string emptyValue: "—"
+    readonly property string emptyValue: "-"
 
     objectName: "scanDetailsDialog"
     parent: Overlay.overlay
