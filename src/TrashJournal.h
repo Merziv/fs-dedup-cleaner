@@ -90,9 +90,9 @@ public:
     qint64 ordinal = 0;
     ItemState state = ItemState::Pending;
     QString originalPath;
-    // Current durable recovery locator. New operations leave it empty before
-    // recycling; after a verified shell move it is the path below $Recycle.Bin.
-    // Older operations may retain a reversible same-directory staging path.
+    // Where the file is now, for recovery. New operations leave it empty before recycling, and
+    // after a verified shell move it is the path below $Recycle.Bin. Older operations may still
+    // have a reversible staging path in the same directory.
     QString stagedPath;
     QString pathKey;
     quint64 volumeSerial = 0;
@@ -116,8 +116,8 @@ public:
       stagedPath;  // nullopt preserves the current recovery locator; empty clears it.
     ItemState state = ItemState::Pending;
     QString error;
-    // A handle-relative rename on FAT-family filesystems can refresh the
-    // 64-bit directory-entry index. nullopt preserves the current 16-byte ID.
+    // A handle-relative rename on a FAT-family filesystem can change the 64-bit directory-entry
+    // index. nullopt keeps the current 16-byte ID.
     std::optional<QByteArray> fileId;
   };
 
@@ -145,28 +145,28 @@ public:
   [[nodiscard]] static Result<BegunOperation>
     beginOperation(QSqlDatabase& database, const QVector<ItemInput>& items);
 
-  // Updates the current recovery locator, refreshed physical ID, state, and
-  // error atomically while the operation is unfinished.
+  // Updates the recovery locator, physical ID, state and error atomically while the operation is
+  // unfinished.
   [[nodiscard]] static Result<ItemRecord>
     updateItem(QSqlDatabase& database, const ItemUpdate& update);
 
-  // Applies every update in one transaction with the same per-item rules as
-  // updateItem. Any rejected update rolls the whole batch back.
+  // Applies all updates in one transaction with the same per-item rules as updateItem. One rejected
+  // update rolls back the whole batch.
   [[nodiscard]] static Result<QVector<ItemRecord>>
     updateItems(QSqlDatabase& database, const QVector<ItemUpdate>& updates);
 
-  // Valid final states are Moved, Reconciled, and RolledBack. Failed items remain recoverable,
-  // so their operation must stay unfinished until every item reaches a completed state.
+  // Valid final states are Moved, Reconciled and RolledBack. Failed items can still be recovered,
+  // so their operation has to stay unfinished until every item reaches a completed state.
   [[nodiscard]] static Result<OperationRecord> finishOperation(
     QSqlDatabase& database, qint64 operationId, OperationState finalState, QString error = {});
 
-  // Returns all items belonging to unfinished operations, including terminal items. This lets
-  // startup recovery finish an operation after a crash between its last item write and final write.
+  // Returns all items of unfinished operations, including the finished items, so startup recovery
+  // can close an operation that crashed between its last item write and its final write.
   [[nodiscard]] static Result<QVector<ItemRecord>> loadIncompleteItems(QSqlDatabase& database);
 
-  // Runs the callback for one item and normalises its outcome into the update startup recovery
-  // persists: callback errors become retryable Failed items; only Cancelled is returned as an
-  // error. Performs no database access, so callers may run it off the writer thread.
+  // Runs the callback for one item and turns its outcome into the update that startup recovery
+  // saves. Callback errors become retryable Failed items. Only Cancelled is returned as an error.
+  // Does not touch the database, so callers may run it off the writer thread.
   [[nodiscard]] static Result<ItemUpdate>
     decideItem(const ReconcileCallback& callback, const ItemRecord& item);
 };

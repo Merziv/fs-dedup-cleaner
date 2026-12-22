@@ -1,7 +1,7 @@
 #pragma once
 
-// Shared operation-lifetime resources, rolling-slot coordination primitives,
-// and telemetry helpers used across ScanWorker and the pipeline slot runner.
+// Resources that live as long as the operation, rolling-slot coordination and telemetry helpers,
+// shared by ScanWorker and the pipeline slot runner.
 
 #include "BoundedScopeRevalidation.h"
 #include "DbWriteCoordinator.h"
@@ -69,10 +69,9 @@ struct DurableSessionStart
   int generation = 1;
   dedup::DiscoverySessionState state = dedup::DiscoverySessionState::BaselineDiscovery;
   dedup::DiscoveryCoverageState coverage = dedup::DiscoveryCoverageState::Partial;
-  // The durable session's immutable configuration may include a temporarily
-  // unavailable included scope.  Keep the persisted digest alongside the
-  // lightweight descriptor so a continuation can distinguish that expected
-  // quarantine from a real mid-operation configuration change.
+  // The session's fixed configuration may include a scope that is unavailable for now. Keep the
+  // saved digest with the descriptor so a continuation can tell that expected case from a real
+  // configuration change in the middle of the operation.
   QByteArray configurationDigest;
   bool created = false;
   QString errorMessage;
@@ -93,18 +92,17 @@ struct PreparedProgressPublicationFence final
   bool pauseAcknowledged = false;
   std::size_t inFlight = 0;
 
-  // Admission is linearized with both the per-slot retirement state and the
-  // operation-level pause acknowledgement.  Once this returns true, the
-  // caller owns one in-flight publication and must call finish() exactly once.
+  // Admission is ordered with both the slot's retirement and the operation's pause acknowledgement.
+  // Once this returns true, the caller owns one publication in flight and must call finish()
+  // exactly once.
   [[nodiscard]] bool tryBegin(
     const std::shared_ptr<PreparedProgressPublicationState>& slot,
     const bool pauseRequested) noexcept;
 
   void finish() noexcept;
 
-  // Mark the operation-level acknowledgement before emitting the paused
-  // packet, then wait only for callbacks that had already crossed admission.
-  // No native validation future or writer boundary is waited on here.
+  // Marks the pause as acknowledged before the paused packet is emitted, then waits only for
+  // callbacks that were already admitted. Doesn't wait for native validation futures or the writer.
   void acknowledgePause();
 
   void resume() noexcept;
@@ -122,10 +120,8 @@ struct RollingSlotCommitGate
     qint64 observedP95CandidateBytes = 0;
     int walSampleCount = 0;
     int writerBacklogSamples = 0;
-    // The policy snapshot carries the bounded history used by the next
-    // resource-admission decision.  Keeping the samples, rather than only
-    // their count/P95, prevents a Prepared child from evaluating against a
-    // pre-predecessor history after its gate is released.
+    // Samples used by the next resource-admission decision. With only their count and P95, a
+    // Prepared child would decide on history from before its predecessor once its gate is released.
     QVector<qint64> walBytesPerRowSamples;
     QVector<qint64> candidateBytesSamples;
   };
@@ -219,33 +215,28 @@ struct RollingSlotCommitGate
 
   std::mutex mutex;
   std::condition_variable condition;
-  // Set only after the Prepared slot owns a durable candidate prefix and an
-  // actual processing worker has started. Queue admission alone is not a
-  // readiness signal: a task can remain queued behind the shared scheduler.
+  // Set only after the Prepared slot owns saved candidates and a worker has started on them. Being
+  // queued isn't enough, because a task can wait behind the shared scheduler.
   bool preparedValidationStarted = false;
-  // An empty replay successor has no validation worker to admit.  It may
-  // cross the readiness boundary once its replay has proved that it owns no
-  // leases, publication rows, or pending validation work, but it must remain
-  // distinct from both an active validator and the future-completion flag.
+  // A replay with nothing to do has no validation worker to admit. It counts as ready once it has
+  // proved that it owns no leases, publication rows or pending validation work. Keep this separate
+  // from an active validator and from the future-completion flag.
   bool preparedNoWorkReady = false;
-  // The replay lease is a writer transaction that can take seconds on a large
-  // cache; the readiness grace is measured from its return, not its start.
+  // The replay lease is a writer transaction that can take seconds on a large cache, so the
+  // readiness grace period starts when it returns.
   bool preparedLeaseReady = false;
   bool preparedReadinessTimedOut = false;
-  // Exactly one actual Prepared worker claims the test seam/readiness handoff.
-  // This is separate from preparedValidationStarted so the callback can run
-  // without holding mutex (the callback may deliberately block in tests).
+  // One Prepared worker claims the test hook and readiness handoff. Separate from
+  // preparedValidationStarted so the callback can run without holding mutex, because tests may
+  // block in it.
   bool preparedReadinessHookClaimed = false;
   bool preparedWorkFinished = false;
   std::chrono::steady_clock::time_point preparedWorkStartedAt;
   std::chrono::steady_clock::time_point preparedWorkFinishedAt;
   std::chrono::steady_clock::time_point headCommitStartedAt;
-  // These fields measure the interval in which a Prepared scheduler worker
-  // is actually executing validation or content hashing, rather than the
-  // broader lifetime from slot admission through its writer-gate wait. They
-  // are all protected by
-  // `mutex`; the interval is kept as one active-count window so a large slot
-  // cannot allocate an unbounded event history.
+  // Time during which a Prepared scheduler worker is really validating or hashing, without the time
+  // from slot admission or the wait at the writer gate. All protected by `mutex`. Kept as one
+  // active-count window so a large slot can't grow an unlimited event history.
   int activePreparedWorkCount = 0;
   qint64 preparedWorkStartedCount = 0;
   qint64 preparedWorkFinishedCount = 0;
@@ -254,9 +245,8 @@ struct RollingSlotCommitGate
   qint64 preparedLeaseCount = 0;
   bool preparedLeaseCountKnown = true;
   bool preparedNativeCohortKnown = true;
-  // Set only after the slot's exact durable lease quota has been reached.
-  // This is a membership/admission boundary, not a claim that validation or
-  // hashing has finished; the counters below still determine the witness.
+  // Set only after the slot has its full lease quota. Membership is closed then, but validation and
+  // hashing may still be running. The counters below still decide the witness.
   bool preparedCohortSealed = false;
   std::chrono::steady_clock::time_point preparedNativeStartFirstAt;
   std::chrono::steady_clock::time_point preparedNativeStartLastAt;
@@ -277,43 +267,35 @@ struct RollingSlotCommitGate
   bool preparedQueueObservationValid = false;
   std::uint64_t preparedQueuedMetadataValidations = 0;
   bool preparedMetadataDispatchBlocked = false;
-  // Queue observations are retained per scheduler device so an observation
-  // from a second Prepared device cannot overwrite a still-queued first
-  // device.  The map is populated once per gate with the bounded device list;
-  // worker callbacks update existing entries only and therefore do not
-  // allocate on the validation hot path.
+  // Queue observations are kept per scheduler device, so one from a second Prepared device can't
+  // overwrite a first device that is still queued. The map is filled once per gate and worker
+  // callbacks only update existing entries, so the validation hot path doesn't allocate.
   QHash<qsizetype, PreparedQueueDeviceObservation> preparedQueueByDevice;
   std::size_t preparedQueueInvalidDeviceCount = 0;
   std::size_t preparedQueueBlockedDeviceCount = 0;
   bool preparedQueueUnexpectedDevice = false;
   RollingPreparedFeederPhase preparedFeederPhase = RollingPreparedFeederPhase::Other;
-  // Fast gate for the diagnostics-only scheduler snapshot.  Prepared tasks
-  // are numerous; do not take a scheduler/device snapshot outside the one
-  // Head transaction currently being measured.
+  // Cheap check for the diagnostic scheduler snapshot. There are many Prepared tasks, so don't take
+  // a scheduler or device snapshot outside the one Head transaction being measured.
   std::atomic_bool headCommitDiagnosticsActive = false;
   bool headCommitFinished = false;
-  // A predecessor publishes the result of its adaptive evaluation before it
-  // releases this gate.  Prepared consumes this once, immediately before it
-  // reserves its own successor.  Keeping the snapshot on the gate makes the
-  // hand-off immutable and sequence ordered: no active Prepared resource is
-  // mutated while it is validating, and no policy sample can be evaluated a
-  // second time by the foreground reaper.
+  // The predecessor publishes its adaptive result here before it releases this gate. Prepared
+  // consumes it once, right before reserving its own successor. Handing it over on the gate keeps
+  // the order. No Prepared resource changes while it is validating, and the foreground reaper can't
+  // evaluate a policy sample twice.
   std::optional<AdaptivePolicyPublication> adaptivePolicyPublication;
   std::atomic_bool abortPrepared = false;
-  // A Prepared slot may cross its exact return boundary on the worker thread
-  // before the foreground reaper observes the settled future.  Keep the
-  // diagnostic returned event linearized with that same slot gate so the
-  // foreground retirement path cannot emit a duplicate notification.
+  // A Prepared slot may return on the worker thread before the foreground reaper sees the finished
+  // future. The returned event is claimed on this gate, so the foreground can't send a duplicate
+  // notification.
   std::atomic_bool returnedNotificationClaimed = false;
-  // Closing this state is the linearized retirement boundary for Prepared
-  // progress. Native work/result ownership remains with the slot and is
-  // still drained normally; only new telemetry publication is suppressed.
+  // Closing this retires Prepared progress. The slot still owns its native work and result, which
+  // are drained normally. Only new telemetry is suppressed.
   std::shared_ptr<PreparedProgressPublicationState> progressPublicationState =
     std::make_shared<PreparedProgressPublicationState>();
-  // Prepared can be blocked before it reaches its validation gate while it
-  // waits for scheduler descriptors.  The readiness watchdog must be able to
-  // wake that admission wait independently of the saturated scheduler; the
-  // slot-local stop source is bridged to the child's scheduler below.
+  // Prepared can be blocked waiting for scheduler descriptors before it reaches its validation
+  // gate. The readiness watchdog must be able to wake it even when the scheduler is full, so this
+  // stop source is connected to the child's scheduler below.
   std::stop_source preparedStopSource;
 
   static void incrementSaturated(qint64& value, const qint64 amount = 1) noexcept;
@@ -339,10 +321,9 @@ struct RollingSlotCommitGate
   [[nodiscard]] FeederPhaseScope scopedPreparedFeederPhase(
     const RollingPreparedFeederPhase phase) noexcept;
 
-  // The Head writer supplies a fresh, bounded scheduler snapshot immediately
-  // before timing begins.  The device list is established before Prepared is
-  // launched, so this operation only creates fixed map entries and never
-  // broadens scheduler admission.
+  // The Head writer supplies a fresh scheduler snapshot right before timing begins. The device list
+  // is set before Prepared launches, so this only creates a fixed set of map entries and never
+  // widens scheduler admission.
   void setPreparedQueueDeviceSlots(const QVector<qsizetype>& deviceSlots);
 
   void resetPreparedQueueAggregationLocked() noexcept;
@@ -356,28 +337,25 @@ struct RollingSlotCommitGate
   void accountPreparedWorkUntil(
     const std::chrono::steady_clock::time_point now) noexcept;
 
-  // Capture the last O(1) scheduler view alongside the gate's active-worker
-  // count.  The observation is deliberately diagnostic-only: it never admits,
-  // retires, or resizes scheduler work.
+  // Records the last O(1) scheduler view along with the gate's active-worker count. Diagnostics
+  // only. It never admits, retires or resizes scheduler work.
   void observePreparedQueueState(
     const qsizetype deviceSlot,
     const bool valid,
     const std::uint64_t queuedMetadataValidations,
     const bool metadataDispatchBlocked) noexcept;
 
-  // Record only durable file leases that this Prepared slot actually received.
-  // The target/reservation is intentionally not used as a cohort-size proxy.
+  // Count only file leases this Prepared slot really received. The target or reservation doesn't
+  // tell the cohort size.
   void notePreparedLeaseCount(const qsizetype count) noexcept;
 
-  // The replay source has no further candidates for this Prepared slot.  The
-  // caller must establish this from an actual finite lease quota or an
-  // authoritative exhausted replay index; reservation targets alone are not
-  // accepted here.  Work may still be executing after this boundary.
+  // Replay has no more candidates for this Prepared slot. The caller must know that from a finite
+  // lease quota or an exhausted replay index. A reservation target isn't enough. Work may still be
+  // running after this.
   void markPreparedCohortSealed() noexcept;
 
-  // Cache requeues, journal-only candidates, explicit skips and content-hash
-  // follow-up work make the exact metadata-native cohort unknowable from the
-  // file-lease count alone.  Keep the raw timing, but suppress any exhaustion
+  // With cache requeues, journal-only candidates, explicit skips or hash follow-up work, the lease
+  // count alone can't give the native metadata cohort. Keep the raw timing but report no exhaustion
   // witness for this slot.
   void notePreparedNativeCohortUnknown() noexcept;
 
@@ -389,27 +367,23 @@ struct RollingSlotCommitGate
 
   void notePreparedSlotFinished() noexcept;
 
-  // Claim the one readiness callback without holding the gate while user/test
-  // code runs. A queued task never reaches this method, so it cannot falsely
-  // satisfy the two-second Prepared watchdog.
+  // Claims the one readiness callback without holding the gate while user or test code runs. A
+  // queued task never gets here, so it can't satisfy the two-second Prepared watchdog by mistake.
   bool claimPreparedReadinessHook() noexcept;
 
-  // Begin measuring one actual Prepared processing task. When publishReadiness
-  // is true this also wakes Head; the caller invokes the testing seam before
-  // this method, keeping the seam immediately before the real signal.
+  // Starts timing one Prepared task. With publishReadiness it also wakes Head. The caller runs the
+  // test hook before this call, right before the real signal.
   bool notePreparedWorkStarted(const bool publishReadiness) noexcept;
 
-  // Publish a readiness boundary for a replay that has no work to schedule.
-  // This deliberately does not set preparedValidationStarted or
-  // preparedWorkFinished: the future still has to complete its normal FIFO
-  // settlement after Head releases the predecessor boundary.
+  // Signals readiness for a replay with no work to schedule. Doesn't set preparedValidationStarted
+  // or preparedWorkFinished, because the future still has to finish in FIFO order after Head
+  // releases the predecessor.
   bool notePreparedNoWorkReady() noexcept;
 
   void notePreparedLeaseReady() noexcept;
 
-  // Bounded readiness wait shared by the Head commit and its watchdog so both
-  // agree on the deadline: it slides while the replay lease still holds the
-  // writer, capped at three graces so a stuck lease stays bounded.
+  // Readiness wait shared by the Head commit and its watchdog so both use the same deadline. The
+  // deadline moves while the replay lease still holds the writer, up to three grace periods.
   template <typename Predicate>
   bool waitForPreparedReadiness(
     std::unique_lock<std::mutex>& lock, const qint64 timeoutMs, Predicate&& ready)
@@ -495,10 +469,9 @@ struct RollingOperationCoordinator final
 
   [[nodiscard]] RollingRateWindowPoint currentPoint() const;
 
-  // Rate samples follow the plan-scoped checked count the user sees, so they
-  // include writer/commit waits. Operation-level `processed` stands still
-  // while a replacement plan generation re-checks files it already counted,
-  // which starved the ETA.
+  // Rate samples follow the plan's checked count that the user sees, so they include writer and
+  // commit waits. Operation-level `processed` stands still while a new plan generation re-checks
+  // files it already counted, which would starve the ETA.
   void appendProgressSample(
     const qint64 sessionId, const int generation, const qint64 elapsedMs, const qint64 processed);
 
@@ -544,9 +517,8 @@ struct PreparedLeaseRecoveryState final
 
 struct ScanWorker::OperationResources
 {
-  // One bounded, revisioned frontier summary shared by Head, Prepared and the
-  // operation-owned discovery producer. No filesystem or SQL work occurs
-  // under this lock. Only committed receipts may change its counters.
+  // One revisioned frontier summary shared by Head, Prepared and the discovery producer. No
+  // filesystem or SQL work under this lock. Only committed receipts may change its counters.
   struct DurableBreakdown final
   {
     mutable std::mutex mutex;
@@ -557,17 +529,15 @@ struct ScanWorker::OperationResources
     quint64 revision = 0;
     quint64 appendSequence = 0;
     QHash<int, qint64> committedFilesByScope;
-    // Unique-membership progress has a separate revision from the detailed
-    // directory frontier.  The generic frontier revision is still advanced
-    // when a receipt is accepted so an in-flight durable-progress query
-    // cannot overwrite a committed writer result.
+    // Unique-membership progress has its own revision, apart from the detailed directory frontier.
+    // Accepting a receipt still advances the general frontier revision, so a progress query already
+    // in flight can't overwrite a committed writer result.
     ScanUniqueCheckedSnapshot uniqueChecked;
     dedup::ScanUniqueCheckedProgressTracker uniqueProgress;
     quint64 uniqueRevision = 0;
-    // A plan invalidation clears the unique snapshot but retains the context
-    // tombstone.  Receipts already admitted by the old plan can arrive after
-    // that boundary; they must not recreate an authoritative count until a
-    // new context is bound or an accepted progress seed reopens admission.
+    // Invalidating a plan clears the unique snapshot but keeps a marker for the old context.
+    // Receipts admitted by the old plan can still arrive after that. They must not bring back a
+    // trusted count until a new context is bound or an accepted progress seed reopens admission.
     bool uniqueReceiptAdmissionOpen = false;
 
     static qint64 add(const qint64 current, const qint64 delta);
@@ -618,10 +588,9 @@ struct ScanWorker::OperationResources
     void overlay(Packet& packet) const
     {
       std::lock_guard lock(mutex);
-      // ScanResult retains the operation's invalidation history for its outer
-      // consumer. It must not suppress a later matching, freshly seeded
-      // directory summary. Progress packets carry the separate one-shot reset
-      // notification, which must remain empty at that notification boundary.
+      // ScanResult keeps the operation's invalidation history for its outer consumer. That history
+      // must not hide a later matching directory summary with a fresh seed. Only progress packets
+      // carry the one-time reset notification, and the field has to stay empty in that packet.
       if constexpr (std::is_same_v<Packet, ScanProgress>)
       {
         if (packet.candidatePlanInvalidated)
@@ -639,9 +608,8 @@ struct ScanWorker::OperationResources
         packet.uniqueChecked = {};
         return;
       }
-      // The operation-owned summary is the only source allowed to advance
-      // this field. Clear any copied slot-local value before conditionally
-      // publishing the matching committed snapshot below.
+      // Only the operation's own summary may advance this field. Clear any value copied from a slot
+      // before publishing the matching committed snapshot below.
       packet.uniqueChecked = {};
       if (value)
       {
@@ -714,20 +682,18 @@ struct ScanWorker::OperationResources
   };
   std::shared_ptr<DurableBreakdown> durableBreakdown = std::make_shared<DurableBreakdown>();
   struct RetiredPreparedSlot;
-  // The rolling coordinator owns at most one successor beyond the currently
-  // admitted Prepared slot.  It is intentionally separate from the slot's
-  // incoming commit gate: the slot that creates this resource publishes it
-  // here only after its predecessor Head has committed, and the outer
-  // operation consumes it only when that Prepared slot is promoted.
+  // The rolling coordinator owns at most one successor beyond the current Prepared slot. This is
+  // separate from the slot's incoming commit gate. The slot that creates this resource publishes it
+  // here only after its predecessor Head has committed, and the outer operation takes it only when
+  // that Prepared slot is promoted.
   struct RollingPreparedHandoff final
   {
     struct QueuedSlot final
     {
       std::shared_ptr<OperationResources> resources;
-      // The future belongs to the predecessor OperationResources because
-      // that object launched runPipelineSlot for `resources`.  Keeping it in
-      // the handoff avoids accidentally adopting the successor's (initially
-      // empty) outgoing future.
+      // This future belongs to the predecessor's OperationResources, which launched runPipelineSlot
+      // for `resources`. Keep it in the handoff so nobody picks up the successor's own outgoing
+      // future, which is empty at first.
       std::shared_future<ScanResult> future;
       std::shared_future<void> readinessWatchdog;
       qint64 runId = 0;
@@ -748,11 +714,10 @@ struct ScanWorker::OperationResources
     ScanResult value;
   };
 
-  // Every rolling slot forwards through one operation-owned sink.  A
-  // Prepared successor must not capture the predecessor's already-adjusted
-  // callback: doing so nests the per-take counters again for slot 3 and later
-  // successors.  The outer operation replaces this callback at each bounded
-  // take while the slot callbacks only copy and invoke the current sink.
+  // Every rolling slot forwards progress through one sink owned by the operation. A Prepared
+  // successor must not capture its predecessor's callback, which is already adjusted. That would
+  // add the per-take counters again for slot 3 and later. The outer operation replaces this
+  // callback at each take, and slot callbacks only copy and call the current sink.
   struct RollingProgressSink final
   {
     mutable std::mutex mutex;
@@ -794,11 +759,9 @@ struct ScanWorker::OperationResources
       const qint64 provisionalCount = -1);
   };
 
-  // Discovery continues to be owned by the operation while a recursive
-  // Prepared chain is promoted.  The producer mailbox is deliberately tiny;
-  // fold every serviced quantum into this bounded summary instead of retaining
-  // an unbounded list of per-path events or borrowing a foreground slot's
-  // stack-local reducer.
+  // The operation keeps owning discovery while a chain of Prepared slots is promoted. The producer
+  // mailbox is tiny, so fold every serviced quantum into this summary. Don't keep an unlimited list
+  // of per-path events or borrow a reducer from a foreground slot's stack.
   struct ForwardedDiscoveryState final
   {
     mutable std::mutex mutex;
@@ -818,8 +781,8 @@ struct ScanWorker::OperationResources
     bool frontierDrained = false;
     int frontierClosedGeneration = 0;
     qint64 exactCandidateCount = -1;
-    // Durable count reported by an open fence whose only remaining frontier
-    // is traversal retries; -1 when no such estimate is current.
+    // Saved count from an open fence whose only remaining frontier is traversal retries. -1 when
+    // there is no current estimate.
     qint64 provisionalCandidateCount = -1;
     bool nativeWait = false;
     bool cancelled = false;
@@ -843,9 +806,9 @@ struct ScanWorker::OperationResources
     void acknowledgeFrontierClosed(const int generation) noexcept;
   };
 
-  // One operation-owned root/plan ticket, independent of the two validation
-  // slots. It retains no slot callbacks or stack references and never leases
-  // files. Native root proofs are bounded; SQLite still has one writer.
+  // One root/plan ticket for the operation, independent of the two validation slots. It holds no
+  // slot callbacks or stack references and never leases files. Native root proofs are limited, and
+  // SQLite still has one writer.
   struct CandidatePlanFenceTicket final
   {
     struct Result final
@@ -855,8 +818,8 @@ struct ScanWorker::OperationResources
       std::optional<dedup::DiscoveryProgress> plan;
       QString error;
     };
-    // Several recursive rolling slots may service the same operation-owned
-    // ticket. Serialize admission/receipt/retry state, not its native work.
+    // Several recursive rolling slots may service the same ticket. The mutex covers admission,
+    // receipt and retry state but not the native work.
     std::mutex mutex;
     bool retiring = false;
     std::shared_future<Result> future;
@@ -866,7 +829,8 @@ struct ScanWorker::OperationResources
     int attemptedGeneration = 0;
     scan_internal::SteadyClock::time_point retryNotBefore{};
     std::chrono::milliseconds retryDelay{250};
-    // executeScheduledUsn joins/cancels per group; never the scheduler-wide default group 0.
+    // executeScheduledUsn joins and cancels per group. Never use the scheduler-wide default group
+    // 0.
     dedup::WorkScheduler::TaskGroupId taskGroupId = scan_internal::allocateScanTaskGroupId();
 
     void requestStop() noexcept;
@@ -874,9 +838,9 @@ struct ScanWorker::OperationResources
     void stopAndJoin() noexcept;
   };
 
-  // Discovery owns this actor for the entire operation, not for a rolling
-  // validation slot. Its one future serializes journal pages through the
-  // existing writer; neither Head nor Prepared waits for its native reads.
+  // Discovery owns this actor for the entire operation, independent of any validation slot. Its one
+  // future sends journal pages through the existing writer one after another. Neither Head nor
+  // Prepared waits for its native reads.
   struct JournalMaterializer final
   {
     std::mutex mutex;
@@ -901,12 +865,10 @@ struct ScanWorker::OperationResources
     std::shared_ptr<OperationResources> resources;
     std::shared_future<ScanResult> future;
     std::shared_future<void> readinessWatchdog;
-    // Cleanup of an empty reserved run is deliberately decoupled from the
-    // Head publication path.  Once the Prepared future has returned, the
-    // cleanup can still be queued on the sole writer while Head publishes its
-    // own boundary.  Keep the shared future here so successor admission never
-    // submits a duplicate DELETE and terminal teardown can drain the same
-    // operation instead of racing it.
+    // Cleaning up an empty reserved run is separate from publishing Head. After the Prepared future
+    // returns, the cleanup can still be queued on the only writer while Head publishes. Keep the
+    // shared future here so successor admission never submits a second DELETE and teardown can wait
+    // for the same operation.
     std::shared_future<QString> cleanupFuture;
     qint64 sequence = 0;
   };
@@ -914,105 +876,91 @@ struct ScanWorker::OperationResources
   std::shared_ptr<const dedup::ScopeAuthorizationSnapshot> authorizationSnapshot;
   std::shared_ptr<DbWriteCoordinator> writeCoordinator;
   std::shared_ptr<dedup::WorkScheduler> workScheduler;
-  // Each rolling slot owns a scheduler task group.  Group ids are deliberately
-  // independent from durable run ids because a Prepared slot is reserved
-  // before its database run is published and multiple operations may share a
-  // scheduler during tests or controlled shutdown.
+  // Each rolling slot has its own scheduler task group. Group ids are independent of run ids,
+  // because a Prepared slot is reserved before its database run is published, and several
+  // operations may share a scheduler during tests or controlled shutdown.
   dedup::WorkScheduler::TaskGroupId schedulerTaskGroupId = 0;
   std::shared_ptr<const dedup::ScanVolumePlan> scanVolumePlan;
   std::shared_ptr<scan_internal::RollingOperationCoordinator> rollingCoordinator;
   bool staleSpoolsScavenged = false;
   bool stagedRunsResumed = false;
   bool schedulerConfigured = false;
-  // A durable-frontier continuation is one user operation, not a new scan.
-  // Retain the journal J0 probes and compatible session handle so every
-  // bounded rolling slot does not re-query every configured volume and recover
-  // the whole session before dispatching the next batch.
+  // Continuing a saved frontier is still the same user operation. Keep the journal J0 probes and
+  // session handle so each rolling slot doesn't query every volume and recover the whole session
+  // again before its next batch.
   bool journalBootstrapComplete = false;
   bool journalFastPathAvailable = false;
   QVector<scan_internal::ScanJournalBaseline> journalBaselines;
-  // Head resolves at most one nonempty journal page per take. Rotate the
-  // first physical-volume lane so bounded publication cannot starve peers.
+  // Head resolves at most one nonempty journal page per take. Rotate which physical volume goes
+  // first so none is starved.
   qsizetype nextJournalVolumeIndex = 0;
   QSet<QByteArray> journalFallbackVolumeKeys;
   QHash<QByteArray, QString> journalFallbackReasons;
-  // A directory rename may be safely re-enumerated only for a proven
-  // subtree.  Keep that volume marker for the lifetime of the foreground
-  // operation so a later bounded continuation does not retire unrelated
-  // siblings with a whole-scope stale-row sweep.
+  // A directory rename may be re-enumerated only for a proven subtree. Keep that volume's marker
+  // for the whole foreground operation, so a later continuation doesn't sweep stale rows across the
+  // whole scope and drop unrelated siblings.
   QSet<QByteArray> localizedJournalFallbackVolumeKeys;
   bool durableSessionOpened = false;
-  // Unlike DurableSessionStart::created, this survives the descriptor refresh
-  // performed by each bounded in-process continuation.
+  // Unlike DurableSessionStart::created, this survives the descriptor refresh in each in-process
+  // continuation.
   bool durableSessionCreatedInOperation = false;
-  // Stale-row retirement must use the first run of the foreground operation,
-  // not the first run of each bounded durable continuation. Otherwise the
-  // final take deletes rows committed by its already-successful predecessors.
+  // Removing stale rows must use the first run of the whole foreground operation. With the first
+  // run of each continuation, the last take would delete rows committed by the takes before it.
   qint64 firstRunIdInOperation = 0;
   scan_internal::DurableSessionStart durableSession;
-  // A successfully queued partial-persistence bootstrap already owns the
-  // atomic lease return for this session. Operation retirement must not wait
-  // behind that asynchronous owner before reporting scan cancellation.
+  // A queued partial-persistence bootstrap already owns the atomic lease return for this session.
+  // Operation retirement must not wait for it before reporting that the scan was cancelled.
   qint64 partialPersistenceLeaseOwnerSessionId = 0;
-  // A Head pass that exits abnormally while a Prepared successor is still
-  // alive must defer whole-session directory-lease recovery until operation
-  // retirement has settled that successor. Keep the immutable session id even
-  // when the producer has already dropped its last directory pointer; an
-  // empty producer snapshot is not proof that the session has no lease.
+  // If a Head pass exits abnormally while a Prepared successor is alive, recovering the session's
+  // directory leases has to wait until operation retirement has finished that successor. Keep the
+  // session id even when the producer has dropped its last directory pointer, because an empty
+  // producer snapshot doesn't prove that the session has no lease.
   qint64 deferredDurableLeaseRecoverySessionId = 0;
   bool deferredVolumesRetried = false;
   bool excludedWorkRepaired = false;
-  // The durable contract contains reachable roots only. Keep user-facing
-  // coverage incomplete when an enabled root could not be authorized.
+  // The saved contract has only reachable roots. Show the user incomplete coverage when an enabled
+  // root couldn't be authorized.
   std::shared_ptr<std::atomic_bool> configuredScopeUnavailable =
     std::make_shared<std::atomic_bool>(false);
   bool cacheValidationRequeueOperationPrepared = false;
   QHash<QString, int> cacheValidationRequeueDiscoveryScopes;
-  // Shared across rolling slots: a confirmed replacement must reach fresh
-  // foreground discovery before this user-visible scan can finish.
+  // Shared across rolling slots. A confirmed replacement must go through new foreground discovery
+  // before the scan the user sees can finish.
   std::shared_ptr<std::atomic_bool> cloudRediscoveryRequested =
     std::make_shared<std::atomic_bool>(false);
-  // A scope whose durable directory enumeration completed in an earlier
-  // bounded take remains a valid candidate-publication scope for later takes
-  // that only drain its already-leased files. The proof is still revalidated
-  // before every publication and removed immediately on any failed proof.
+  // A scope whose enumeration finished in an earlier take can still publish candidates in later
+  // takes that only drain its leased files. The proof is checked again before every publication and
+  // removed as soon as a check fails.
   QSet<int> completedEnumerationScopeIndices;
-  // Finalization-only root proofs can be reused across bounded rolling
-  // continuations in the same authorization epoch.  The authoritative
-  // publication proof still revalidates applicable scopes immediately before
-  // the atomic commit; this set avoids reopening every completed scope while
-  // earlier bounded slots are draining.
+  // Root proofs used only for finalization can be reused across continuations in the same
+  // authorization epoch. This set avoids reopening every completed scope while earlier slots drain.
+  // Publication still revalidates the scopes involved right before the atomic commit.
   std::shared_ptr<const dedup::ScopeAuthorizationSnapshot>
     completedScopeLocatorRevalidationSnapshot;
   quint64 completedScopeLocatorRevalidationEpoch = 0;
   QSet<int> completedScopeLocatorRevalidated;
-  // Table-swap publication test hooks intentionally keep the validated rows
-  // in the staging image until the final table swap.  A bounded durable
-  // continuation must therefore keep using the same unfinished run; opening
-  // a fresh run would strand the prior staged rows under an older run id and
-  // make the final publication appear empty.
+  // Test hooks for table-swap publication keep validated rows in the staging image until the final
+  // swap, so a continuation must keep using the same unfinished run. A new run would strand the
+  // staged rows under the old run id and the final publication would look empty.
   qint64 tableSwapPublicationRunId = 0;
   qint64 durableProgressSessionId = 0;
   int durableProgressGeneration = 0;
   std::optional<dedup::DiscoveryProgress> durableProgressCache;
   quint64 durableProgressCommittedAppendSequence = 0;
-  // The durable candidate rows completed before this user-visible operation
-  // started. Keep this immutable for a plan generation while bounded Head /
-  // Prepared takes advance the cached progress snapshot; otherwise a later
-  // take would turn its own commits into a second baseline on resume.
+  // Candidate rows completed before this operation started. Don't change it within a plan
+  // generation while Head and Prepared takes advance the cached progress. Otherwise a later take
+  // would turn its own commits into a second baseline on resume.
   qint64 processedBaseline = 0;
   int processedBaselineGeneration = 0;
   bool processedBaselineKnown = false;
-  // Operation-local work already represented by the outer continuation
-  // accumulator before the current slot starts.  When a journal/fallback
-  // boundary installs a new plan generation, the durable progress snapshot
-  // includes that earlier work; subtracting this value keeps the new
-  // generation baseline from counting it twice in the UI.
+  // Work of this operation that the outer continuation had already counted when the current slot
+  // started. When a journal or fallback boundary installs a new plan generation, the saved progress
+  // includes that work. Subtract this so the UI doesn't count it twice.
   qint64 processedBeforeCurrentPass = 0;
-  // Adaptive rolling-pipeline state. A successor run keeps the target that was
-  // reserved for it even when a later Head commit changes the next target.
-  // It is marked partial only after the preceding Head transaction commits.
-  // That makes crash recovery deterministic without exposing successor rows.
+  // State of the adaptive rolling pipeline. A successor run keeps the target it was reserved with,
+  // even if a later Head commit changes the next target. It is marked partial only after the
+  // preceding Head transaction commits, so crash recovery is deterministic and never exposes
+  // successor rows.
   qint64 preparedRunId = 0;
   qint64 rollingHeadSlotSequence = 0;
   qint64 rollingPreparedSlotSequence = 0;
@@ -1033,19 +981,15 @@ struct ScanWorker::OperationResources
   qint64 rollingAdaptiveTargetCandidates = 4'096;
   qint64 rollingHeadReservedCandidates = 0;
   qint64 rollingPreparedReservedCandidates = 0;
-  // A Prepared resource object represents the successor of an already
-  // reserved Head slot. Keep that Head reservation separately from the
-  // current slot fields above so replay admission can size the durable active
-  // queue for both bounded slots without mistaking the successor target for
-  // the preceding Head target.
+  // A Prepared resource object is the successor of a Head slot that is already reserved. Keep that
+  // Head's reservation apart from the current slot's fields above, so replay admission can size the
+  // active queue for both slots and doesn't mistake the successor target for the Head target.
   qint64 rollingPrecedingHeadReservedCandidates = 0;
   double rollingCommittedFilesPerSecond = 0.0;
   qint64 rollingPredictedWalBytes = 0;
   qint64 rollingPredictedCandidateMemoryBytes = 0;
-  // Exact bounded admission estimate (Pending + Leased, excluding private
-  // spool/deferred work) captured at the latest durable lease boundary.  A
-  // zero value means no estimate has been obtained and must not be treated as
-  // proof that an 8K trial is ready.
+  // Admission estimate (Pending + Leased, without private spool and deferred work) taken at the
+  // latest lease. Zero means there is no estimate yet and doesn't prove that an 8K trial is ready.
   qint64 rollingQueueReadyCandidates = 0;
   bool rollingQueueReadyKnown = false;
   QString rollingAdaptiveDecisionReason;
@@ -1054,68 +998,59 @@ struct ScanWorker::OperationResources
   qint64 rollingObservedP95WalBytesPerRow = 0;
   int rollingWalSampleCount = 0;
   qint64 rollingLastCommittedWalBytesPerRow = 0;
-  // A slot-local sample is merged into the operation only when its durable
-  // commit crossed a representative rolling boundary.  Prepared inherits the
-  // accumulated operation samples, but never inherits this one-shot marker.
+  // A slot's sample is merged into the operation only if its commit crossed a representative
+  // rolling boundary. Prepared inherits the operation's collected samples but never this one-time
+  // marker.
   bool rollingLastCommittedWalSampleRepresentative = false;
   qint64 rollingPreviousWalBytes = -1;
   QVector<qint64> rollingWalBytesPerRowSamples;
     qint64 rollingObservedP95CandidateBytes = 0;
     qint64 rollingLastCandidateP95Bytes = 0;
     QVector<qint64> rollingCandidateBytesSamples;
-    // Sequence of the slot whose adaptive decision is represented by the
-    // policy/history above.  A Prepared slot that is cancelled or times out
-    // before its own commit retains the predecessor sequence and must never
-    // overwrite a newer Head policy when it is reaped.
+    // Sequence of the slot whose adaptive decision the policy and history above reflect. A Prepared
+    // slot that is cancelled or times out before its own commit keeps its predecessor's sequence
+    // and must not overwrite a newer Head policy when it is reaped.
     qint64 rollingAdaptivePolicySourceSequence = 0;
     bool rollingLastResourceAdmissionAllowed = true;
-  // This is scoped to the currently owned slot.  The operation-level flag
-  // above summarizes the latest decision, but a Prepared successor's
-  // admission outcome must never overwrite the Head's result.
+  // Applies to the current slot only. The operation-level flag above holds the latest decision, and
+  // a Prepared successor's admission result must not overwrite the Head's.
   bool rollingSlotResourceAdmissionAllowed = true;
   bool rollingSlowVolumePressure = false;
   double rollingMetadataThroughputReference = 0.0;
   qint64 rollingSlotStartedMs = 0;
   int rollingHealthyCommittedSlots = 0;
-  // This is changed by the predecessor Head after its atomic publication and
-  // read by the Prepared worker at its next bounded commit boundary.  It must
-  // be atomic: the worker may be validating while the Head publishes.
+  // The predecessor Head changes this after its atomic publication, and the Prepared worker reads
+  // it at its next commit. It must be atomic because the worker may be validating while Head
+  // publishes.
   std::atomic_bool rollingSuccessorReservationEnabled = true;
   bool deferRollingTailCommit = false;
   std::shared_ptr<scan_internal::RollingSlotCommitGate> rollingCommitGate;
-  // Optional memory admission for the extra Prepared stage backlog.  The
-  // permit is shared with any released writer callable so cancellation
-  // cannot make the bytes look available while that callable still owns its
-  // records.
+  // Optional memory admission for the extra Prepared stage backlog. A released writer callable
+  // shares the permit, so after a cancel the bytes don't look free while that callable still owns
+  // its records.
   std::shared_ptr<scan_internal::PreparedStageBufferBudget> preparedStageBufferBudget;
-  // A failed Prepared exact-prefix return is retained independently from the
-  // slot future.  Outer retirement retries this state only after the future
-  // has settled, so Head never performs a whole-session reset while Prepared
-  // still owns file leases.
+  // A failed Prepared prefix return is kept apart from the slot future. Outer retirement retries it
+  // only after the future is done, so Head never resets the whole session while Prepared still owns
+  // file leases.
   std::shared_ptr<scan_internal::PreparedLeaseRecoveryState> preparedLeaseRecovery;
   std::shared_ptr<OperationResources> rollingPreparedResources;
-  // Shared by every bounded slot in this operation.  The active slot may
-  // publish one queued successor after its predecessor Head is durable; no
-  // slot may publish another successor while this value is occupied.
+  // Shared by every slot of this operation. The active slot may queue one successor once its
+  // predecessor Head is saved. While this holds one, no slot may queue another.
   std::shared_ptr<RollingPreparedHandoff> rollingPreparedHandoff;
   std::shared_ptr<std::atomic_bool> rollingTelemetrySuppressed;
   std::shared_ptr<RollingTelemetryBase> rollingTelemetryBase;
   std::shared_ptr<RollingProgressSink> rollingProgressSink;
-  // A Prepared slot owns its own rolling telemetry while it validates and
-  // publishes.  Once its future is settled, its completed Head sample can be
-  // adopted by the operation owner.  Keep the sequence monotonic so a late
-  // reaping path can never replace a newer Head sample with an older one.
+  // Takes over the Head sample of a finished Prepared slot once its future is done. The sequence
+  // only moves forward, so a late reap can't replace a newer sample with an older one.
   void mergeCompletedCommitMetrics(const OperationResources& completed) noexcept;
   void adoptRollingAdaptivePolicy(const OperationResources& completed) noexcept;
   void releaseSuccessorAdmission();
-  // A shared future keeps the worker-owned async state alive without making
-  // std::future's destructor join on the Head/operation thread.  The future
-  // is still reaped at the next pass boundary (or the operation guard) before
-  // another Prepared successor is admitted.
+  // Shared so that dropping this copy doesn't join the worker on the Head/operation thread. It is
+  // still reaped at the next pass boundary (or by the operation guard) before another Prepared
+  // successor is admitted.
   std::shared_future<ScanResult> rollingPreparedFuture;
-  // The readiness deadline is monitored independently of the Head slot.  The
-  // watchdog only touches the slot gate, so a slow Prepared setup can be
-  // retired after its deadline without making Head wait before publication.
+  // Watches the readiness deadline outside the Head slot. It only touches the slot gate, so a slow
+  // Prepared setup can be retired once its deadline passes.
   std::shared_future<void> rollingPreparedReadinessWatchdog;
   qint64 rollingPreparedReadinessDeadlineMs = 0;
   std::shared_ptr<RetiredPreparedSlot> rollingRetiredPrepared;
@@ -1124,9 +1059,8 @@ struct ScanWorker::OperationResources
   qint64 completedPreparedSlotSequence = 0;
   qint64 completedPreparedReservedCandidates = 0;
   bool rollingTerminalFinalizationPending = false;
-  // The durable producer, rather than an individual rolling slot, owns the
-  // native continuation and its bounded event mailbox.  Slots retain only a
-  // shared producer handle and never borrow its stack state.
+  // The producer owns the native continuation and its limited event mailbox. Slots only hold a
+  // shared handle to it and never borrow its stack state.
   std::shared_ptr<scan_internal::DurableDiscoveryProducer> durableDiscoveryProducer;
   std::shared_ptr<scan_internal::SuccessfulFilePrunePump> successfulFilePruner;
   std::shared_ptr<ForwardedDiscoveryState> forwardedDiscovery =
@@ -1136,9 +1070,9 @@ struct ScanWorker::OperationResources
   std::shared_ptr<JournalMaterializer> journalMaterializer =
     std::make_shared<JournalMaterializer>();
   std::shared_ptr<scan_internal::DurableDiscoveryHandleAdmissionGate> durableDiscoveryHandleGate;
-  // Shared by the foreground Head and every Prepared successor in this
-  // operation.  It serializes pause acknowledgement with already-admitted
-  // Prepared telemetry without serializing native validation or SQLite work.
+  // Shared by the foreground Head and every Prepared successor. A pause acknowledgement waits here
+  // for Prepared telemetry that was already admitted. Native validation and SQLite work don't go
+  // through it.
   std::shared_ptr<scan_internal::PreparedProgressPublicationFence> preparedProgressPublicationFence =
     std::make_shared<scan_internal::PreparedProgressPublicationFence>();
 };
@@ -1177,9 +1111,8 @@ struct CandidateValidationTask
 {
   HashTask task;
   CachedFileEntry cached;
-  // Release the candidate-admission marker after all native leases below.
-  // This keeps the shared gate's active count aligned with the full lease
-  // lifetime, including the brief destruction window at task handoff.
+  // Declared before the native leases so it is released after them. The gate's active count then
+  // covers the whole lease lifetime, including the short teardown at task handoff.
   std::shared_ptr<DurableDiscoveryCandidateReservation> candidateAdmissionToken;
   dedup::OperationHandleBudget::Lease handleReservation;
   dedup::WorkScheduler::DescriptorLease hashHeadroom;
@@ -1192,8 +1125,8 @@ struct ValidatedCandidate final
   HashTask task;
   CachedFileEntry cached;
   bool unchangedAndReusable = false;
-  // Keep this before every native holder so the admission marker is released
-  // only after the authorized path and revalidation lease are gone.
+  // Keep this above the native holders. The admission marker has to be released after the
+  // authorized path and the revalidation lease.
   std::shared_ptr<DurableDiscoveryCandidateReservation> candidateAdmissionToken;
   std::optional<dedup::AuthorizedPath> authorizedPath;
   dedup::OperationHandleBudget::Lease revalidationHeadroom;
@@ -1216,16 +1149,13 @@ struct CandidateValidationResult
   HashTask task;
   std::shared_ptr<ValidatedCandidate> validated;
   QString errorMessage;
-  // Set only after this candidate crosses the metadata-native validation
-  // boundary.  A queued cancellation has no native start and therefore must
-  // not be counted as a retired native candidate.
+  // Set once the candidate enters native metadata validation. One cancelled in the queue never
+  // started, so it doesn't count as a retired native candidate.
   bool nativeValidationStarted = false;
 };
 
-// Candidate validation is intentionally split into a small number of
-// observable stages.  These counters are local to one pipeline slot and are
-// published only as diagnostics, so a slow native operation on one slot
-// cannot contaminate another scan operation's adaptive policy.
+// Per-stage counters of candidate validation. They are local to one pipeline slot and only
+// published as diagnostics, so a slow native operation can't skew another scan's adaptive policy.
 struct CandidateValidationStageMetrics final
 {
   static void addSaturated(std::atomic<qint64>& target, const qint64 value) noexcept
@@ -1273,10 +1203,9 @@ struct CandidateValidationStageMetrics final
     }
   }
 
-  // Keep total, sample count, and maximum for every stage.  The count and
-  // maximum are important on a reuse-heavy scan: a large total can otherwise
-  // be mistaken for one slow outlier, while many sub-millisecond operations
-  // disappear entirely when only integer milliseconds are retained.
+  // Total, sample count and maximum for every stage. When most files are reused, a large total can
+  // look like one slow outlier, and sub-millisecond operations vanish if only whole milliseconds
+  // are kept.
   Timing schedulerQueueWait;
   Timing rootProof;
   Timing authorizedOpen;
@@ -1284,11 +1213,10 @@ struct CandidateValidationStageMetrics final
   Timing cacheLookup;
 };
 
-// A proof owns native directory handles and an exact handle-budget lease.
-// Keep this cache bounded by both entry count and retained handles.  Entries
-// are shared so an eviction cannot invalidate a proof currently being used by
-// another validation worker; the next worker simply falls back to a full
-// anchored open when the proof no longer matches.
+// Each proof owns native directory handles and a handle-budget lease, so the cache is limited by
+// both entry count and held handles. Entries are shared, so evicting one doesn't break a worker
+// that still uses it. The next worker falls back to a full anchored open if the proof no longer
+// matches.
 class ParentDirectoryProofCache final
 {
 public:
@@ -1466,10 +1394,9 @@ private:
   const qsizetype m_handleLimit = 0;
   mutable QMutex m_mutex;
   QHash<QString, Entry> m_entries;
-  // Cache eviction removes discoverability, not ownership: a validation
-  // worker may still hold an aliasing shared pointer to the proof.  Keep the
-  // live-handle count in the proof's control block so capacity and diagnostics
-  // remain accurate until the final borrower releases it.
+  // Eviction only hides an entry. A worker may still hold an aliasing pointer to the proof, so the
+  // live-handle count sits in the proof's control block and stays correct until the last borrower
+  // lets go.
   std::shared_ptr<std::atomic<qsizetype>> m_liveRetainedHandles =
     std::make_shared<std::atomic<qsizetype>>(0);
   quint64 m_useSequence = 0;
@@ -1590,9 +1517,9 @@ struct InFlightCandidateValidation
   QFuture<CandidateValidationResult> future;
 };
 
-// Candidate validation and hashing complete on WorkScheduler workers. A shared pulse lets the
-// coordinator wait for whichever future finishes first without sleeping for a fixed polling
-// interval after every file. The bounded timeout remains a cancellation/shutdown backstop.
+// Candidate validation and hashing finish on WorkScheduler workers. This lets the coordinator wait
+// for whichever future is first without a fixed polling sleep after every file. The timeout is a
+// backstop for cancellation and shutdown.
 class ScanCompletionPulse final
 {
 public:
@@ -1678,9 +1605,9 @@ struct HashResult
   int height = -1;
 };
 
-// WorkScheduler may discard a queued task during cancellation. Keep the future completion in the
-// task capture itself so destroying an unstarted task still publishes one cancelled result and no
-// accepted hash future can remain unfinished.
+// WorkScheduler may drop a queued task on cancellation. The completion lives in the task capture,
+// so destroying an unstarted task still publishes one cancelled result and no accepted hash future
+// stays unfinished.
 class HashPromiseCompletion final
 {
 public:
@@ -1848,8 +1775,8 @@ struct ScopeTraversalJob final
     {
       return;
     }
-    // Producer completion is the traversal/content-open barrier. Tear down
-    // every native cursor/frontier/root handle and its exact lease first.
+    // Content may be opened once the producer completes, so release every native cursor, frontier
+    // and root handle and its lease first.
     session.reset();
     startupLease.release();
     metadataLease.release();
@@ -1871,16 +1798,15 @@ inline constexpr std::size_t kCleanupScheduleReplayDescriptorCount = 32;
 inline constexpr std::size_t kReplayScratchControlDescriptorCount = 1;
 inline constexpr std::size_t kReplayCandidateDescriptorCount = 1;
 inline constexpr std::size_t kReplayHashHeadroomDescriptorCount = 1;
-// Cleanup retains its 32-row numeric schedule quantum plus one scratch
-// descriptor. Two candidate-owned descriptors and one active hash allow the
-// minimum configuration to keep making progress without weakening 31:1 aging.
+// Cleanup needs its 32-row schedule quantum plus one scratch descriptor. Two candidate descriptors
+// and one active hash keep the minimum configuration moving without weakening the 31:1 aging.
 inline constexpr std::size_t kMinimumCleanupSchedulerDescriptorCount =
   kCleanupScheduleReplayDescriptorCount + kReplayScratchControlDescriptorCount
   + kReplayCandidateDescriptorCount + kReplayHashHeadroomDescriptorCount + 1;
 static_assert(kMinimumCleanupSchedulerDescriptorCount == 36);
-// Pending directories are identity-bound descriptors. The reservation covers
-// the retained reopen root, current cursor, just-opened child, delete-on-close
-// frontier spool, and two transient native metadata/reopen handles.
+// Pending directories are identity-bound descriptors. The reservation covers the kept reopen root,
+// the current cursor, the just-opened child, the delete-on-close frontier spool and two short-lived
+// native metadata/reopen handles.
 inline constexpr qsizetype kAuthorizedTraversalHandleReservation = 6;
 inline constexpr std::uint32_t kNativeFileAttributeOffline = 0x00001000U;
 inline constexpr std::uint32_t kNativeFileAttributeRecallOnOpen = 0x00040000U;
@@ -1910,19 +1836,16 @@ void bindValues(QSqlQuery& query, int* bindIndex, const QStringList& values);
 void bindValues(QSqlQuery& query, int* bindIndex, const QVariantList& values);
 [[nodiscard]] QString mediaWhereClause(dedup::MediaMode mode);
 
-// Owns the execution state and lifecycle of one ScanWorker pipeline slot
-// (either Foreground Head or Prepared successor).
-//
-// Member declaration order enforces safe reverse-order destruction:
-//   1. Caller inputs/references & output ScanResult (outlive everything)
-//   2. Mutexes, atomics & shared coordination primitives
-//   3. Immutable config, timers, and plain slot state/bookkeeping
-//   4. External service/budget handles (authorization, writer, scheduler, governor)
-//   5. SQLite read connection + ScopedSqlConnection guard, spools, permits & queues
-//   6. Producers, in-flight futures/tasks & stop callbacks (destroyed FIRST)
-//
-// executePhases() also arms scope guards in phase order, so every worker thread,
-// traversal job, stop callback and durable lease settles before run() returns.
+// One ScanWorker pipeline slot, either the foreground Head or a Prepared successor.
+// Members are destroyed in reverse declaration order, so keep them grouped like this:
+// 1. Caller inputs/references and the output ScanResult (outlive everything)
+// 2. Mutexes, atomics and shared coordination primitives
+// 3. Immutable config, timers and plain slot state
+// 4. External service/budget handles (authorization, writer, scheduler, governor)
+// 5. SQLite read connection with its ScopedSqlConnection guard, spools, permits and queues
+// 6. Producers, in-flight futures/tasks and stop callbacks (destroyed first)
+// executePhases() also arms scope guards in phase order, so all worker threads, traversal jobs,
+// stop callbacks and leases are finished before run() returns.
 class PipelineSlotRunner final
 {
 public:
@@ -2244,9 +2167,7 @@ private:
   [[nodiscard]] QVector<qint64> ownedLeasesOnVolume(const QByteArray& volumeKey);
   void settleAsSlowVolumeDeferred();
 
-  // =========================================================================
-  // GROUP 1: Caller inputs/references & output ScanResult (destroyed LAST)
-  // =========================================================================
+  // Group 1: caller inputs/references and output ScanResult (destroyed last)
   const ScanRequest& request;
   const std::function<void(const ScanProgress&)>& progressCallback;
   const std::shared_ptr<ScanControl>& scanControl;
@@ -2256,9 +2177,7 @@ private:
   ScanResult result;
   std::optional<ScanResult> alternateReturnResult;
 
-  // =========================================================================
-  // GROUP 2: Mutexes, atomics & shared coordination primitives
-  // =========================================================================
+  // Group 2: mutexes, atomics and shared coordination primitives
   QMutex scopeResultsMutex;
   std::atomic_bool handleAdmissionFailed{false};
   std::atomic_int activeValidationWorkerCount{0};
@@ -2274,9 +2193,7 @@ private:
   std::shared_ptr<RollingSlotCommitGate> preparedWorkGate;
   std::shared_ptr<TraversalAdmissionCounters> traversalAdmissions;
 
-  // =========================================================================
-  // GROUP 3: Slot configuration, timers & plain state/bookkeeping
-  // =========================================================================
+  // Group 3: slot configuration, timers and plain state
   dedup::WorkScheduler::TaskGroupId schedulerTaskGroupId = 0;
   bool preparedRollingPass = false;
   qint64 preparedSlotSequence = 0;
@@ -2493,9 +2410,7 @@ private:
   QSet<QByteArray> initialJournalReconciliationVolumeKeys;
   QSet<QByteArray> completedJournalFallbackVolumeKeys;
 
-  // =========================================================================
-  // GROUP 4: External service & budget handles (outlive spools/queues/tasks)
-  // =========================================================================
+  // Group 4: external service and budget handles (outlive spools, queues and tasks)
   std::shared_ptr<const dedup::ScopeAuthorizationSnapshot> authorizationSnapshot;
   std::shared_ptr<dedup::OperationHandleBudget> operationHandleBudget;
   std::shared_ptr<DbWriteCoordinator> writeCoordinator;
@@ -2504,9 +2419,7 @@ private:
   std::shared_ptr<dedup::ResourceGovernor> resourceGovernor;
   dedup::ScanVolumePlan scanVolumePlan;
 
-  // =========================================================================
-  // GROUP 5: SQLite read connection, spools, permits & bounded queues
-  // =========================================================================
+  // Group 5: SQLite read connection, spools, permits and queues
   QSqlDatabase db;
   std::optional<ScopedSqlConnection> connectionGuard;
   CandidateQueue candidateQueue;
@@ -2520,9 +2433,7 @@ private:
   PhysicalIdentitySpoolSet physicalIdentitySet;
   std::unique_ptr<PhysicalIdentitySpoolSet> cleanupCanonicalIdentitySet;
 
-  // =========================================================================
-  // GROUP 6: Producers, in-flight work & stop callbacks (destroyed FIRST)
-  // =========================================================================
+  // Group 6: producers, in-flight work and stop callbacks (destroyed first)
   std::function<bool()> advanceDiscoveryWhileWaiting;
   std::function<bool()> servicePreparedDiscoveryWhileWaiting;
   std::shared_ptr<DurableDiscoveryProducer> localDurableDiscoveryProducer;

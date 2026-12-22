@@ -61,10 +61,9 @@ public:
     qint64 rows = -1;
   };
 
-  // A read-only, point-in-time description of the scan cache.  The object
-  // breakdown uses SQLite dbstat when available and otherwise reports bounded
-  // row-sample estimates labelled as "table (estimated)" or "index (estimated)".
-  // Summary-only requests never count rows or inspect table/index pages.
+  // Read-only snapshot of the scan cache's storage. Object sizes come from SQLite dbstat when
+  // available, otherwise from limited row samples labelled "table (estimated)" or "index
+  // (estimated)". Summary-only requests never count rows or read table/index pages.
   struct StorageDiagnostics
   {
     bool available = false;
@@ -114,14 +113,14 @@ public:
   struct IncrementalVacuumResult;
   struct IncrementalVacuumOptions
   {
-    // Zero preserves the dedicated Optimize storage page/byte-only budget.
+    // Zero keeps the page/byte-only budget of Optimize storage.
     qint64 maximumElapsedMs = 0;
     const std::atomic_bool* cancellationToken = nullptr;
-    // Finish a checkpoint deferred after an already committed vacuum, even
-    // when that transaction consumed the last freelist page.
+    // Finish the checkpoint deferred by a committed vacuum, even if that one used up the last
+    // freelist page.
     bool checkpointOnly = false;
-    // Defaults preserve the historical 4,096-page / 16 MiB bounded slice;
-    // dedicated storage optimization raises these to 16,384 pages / 64 MiB.
+    // The defaults give a slice of 4,096 pages / 16 MiB. Optimize storage raises it to 16,384 pages
+    // / 64 MiB.
     int maximumPagesCap = 4096;
     qint64 maximumBytes = 16LL * 1024LL * 1024LL;
   };
@@ -153,9 +152,8 @@ public:
     latestDurableScanSession(QString* errorMessage = nullptr) const;
   [[nodiscard]] std::optional<dedup::DiscoveryConfigurationStatus> classifyDurableScanConfiguration(
     const dedup::DiscoverySessionSeed& desired, QString* errorMessage = nullptr) const;
-  // The confirmed clean reset replaces scan/hash/frontier/validation state
-  // and preserves only the safety-critical Trash journal.  Nothing is
-  // mutated unless the caller passes CleanResetConfirmation::Confirmed.
+  // Confirmed clean reset: drops scan, hash, frontier and validation state and keeps only the Trash
+  // journal. Changes nothing unless the caller passes CleanResetConfirmation::Confirmed.
   bool resetScanCache(
     CleanResetConfirmation confirmation,
     CleanResetResult* result = nullptr,
@@ -165,10 +163,9 @@ public:
     CleanResetConfirmation confirmation,
     CleanResetResult* result = nullptr,
     QString* errorMessage = nullptr);
-  // A reset/compaction publication keeps its rollback sibling until the new
-  // main database has been reopened and validated.  These identity-bound
-  // helpers are also used by startup recovery and failure paths; they never
-  // touch the separate profile database.
+  // A reset or compaction keeps its rollback copy until the new main has been reopened and
+  // validated. These helpers check its identity before touching it, and startup recovery and
+  // failure paths use them too. They never touch the profile database.
   [[nodiscard]] static bool finalizeResetDatabaseBackupAtPath(
     const QString& databasePath,
     QString* errorMessage = nullptr,
@@ -188,14 +185,14 @@ public:
     CleanResetConfirmation confirmation,
     qint64 operatingReserveBytes = dedup::kDatabaseFreeSpaceReserveBytes);
   [[nodiscard]] bool hasCompletedScanRuns() const;
-  // Empty when the durable results revision is unavailable.
+  // Empty when the results revision is unavailable.
   [[nodiscard]] QByteArray resultsLineage() const;
   [[nodiscard]] bool hasPartialResults() const;
   [[nodiscard]] static bool hasPartialResultsFromDatabase(const QSqlDatabase& db);
 
   struct CacheValidationRow
   {
-    // Stable canonical files.file_id. rowId remains the cursor spelling.
+    // Stable files.file_id. Cursors call it rowId.
     qint64 rowId = 0;
     qint64 fileId = 0;
     QString path;
@@ -211,7 +208,7 @@ public:
     qint64 accessedMs = 0;
     quint32 attributes = 0;
     int mediaType = 0;
-    // Preserve cursor metadata after the query is finalized.
+    // Cursor fields, kept after the query is finalized.
     qint64 lastAttemptMs = 0;
     qint64 lastSuccessfulMs = 0;
     qint64 firstIndexedMs = 0;
@@ -228,8 +225,7 @@ public:
     bool cancelled = false;
     QString resumeAfterPathKey;
     QByteArray resumeAfterPathKeyBlob;
-    // Compatibility spelling: this is the stable files.file_id tie-breaker,
-    // never an implicit SQLite rowid.
+    // The stable files.file_id as tie-breaker, despite the name. Never an implicit SQLite rowid.
     qint64 resumeAfterRowId = 0;
     qint64 resumeAfterLastAttemptMs = 0;
     qint64 resumeAfterLastSuccessfulMs = 0;
@@ -254,10 +250,8 @@ public:
     bool preserveUncertainRows = false;
     QStringList deferredPathKeys;
     QString deferredReason;
-    // Canonical identities and duplicate-group identities affected by the
-    // atomic publication.  The path lists above serve callers that only need
-    // display strings; these fields are the authoritative inputs for a
-    // targeted result refresh.
+    // Path and group keys changed by the atomic publish. Use these to refresh results. The path
+    // lists above are only for display.
     QVector<QByteArray> affectedPathKeys;
     QStringList affectedDuplicateGroupKeys;
     int malformedRowsRemoved = 0;
@@ -325,9 +319,8 @@ public:
     QVector<SweepSeed> sweepSeeds;
   };
 
-  // Durable per-scope sweep state.  These records are
-  // intentionally independent from the scan frontier: an idle verifier may
-  // stop and resume without replaying already examined cache rows.
+  // Saved sweep state per scope. Separate from the scan frontier, so an idle verifier can stop and
+  // resume without checking the same cache rows again.
   enum class CacheValidationSweepState : std::uint8_t
   {
     Idle = 0,
@@ -341,7 +334,7 @@ public:
     QString scopeLocator;
     CacheValidationSweepState state{CacheValidationSweepState::Idle};
     QByteArray cursorPathKey;
-    // Compatibility spelling: canonical files.file_id tie-breaker.
+    // files.file_id as tie-breaker, despite the name.
     qint64 cursorRowId = 0;
     qint64 lastStartedMs = 0;
     qint64 lastCompletedMs = 0;
@@ -361,9 +354,8 @@ public:
     QString errorMessage;
   };
 
-  // Durable state for the user-requested full verification run.  These
-  // records use the stable INTEGER PRIMARY KEY exposed as files.file_id:
-  // cursorRowId is a canonical file_id, never an implicit SQLite rowid.
+  // Saved state of a full verification run started by the user. cursorRowId is a files.file_id
+  // (INTEGER PRIMARY KEY), never an implicit SQLite rowid.
   enum class CacheValidationRunMode : std::uint8_t
   {
     AutomaticSlice = 0,
@@ -393,13 +385,11 @@ public:
 
   struct CacheValidationFileState
   {
-    // Canonical cache identity.  This is the only identity persisted in
-    // cache_validation_file_state.  file_id is intentionally separate from
-    // the physical identity carried by CacheValidationRow.
+    // files.file_id, the only identity saved with the state. The physical file identity is in
+    // CacheValidationRow.
     qint64 fileId = 0;
-    // Transient path-key boundary compatibility.  Callers that still receive
-    // a path key may leave fileId at zero; DatabaseManager resolves it against
-    // files once before writing state.  It is never written to SQLite state.
+    // For callers that only have a path key: leave fileId at zero and DatabaseManager looks it up
+    // in files before writing. Never stored.
     QByteArray pathKey;
     quint64 volumeSerial = 0;
     qint64 firstIndexedMs = 0;
@@ -472,16 +462,15 @@ public:
     qint64 runId = 0;
     qint64 targetGeneration = 0;
     CacheValidationOrderingLane lane{CacheValidationOrderingLane::Untracked};
-    // Selects rows without a known volume, or with state from a different
-    // physical volume than the currently authorized root.
+    // Selects rows with no known volume, or whose state comes from a different physical volume than
+    // the authorized root.
     bool untrackedOnly = false;
     CacheValidationTimestampLane timestampLane{
       CacheValidationTimestampLane::NeverSuccessfullyVerified};
     QByteArray scopePathKeyPrefix;
     quint64 volumeSerial = 0;
-    // More-specific configured scopes own their rows.  Target preparation
-    // must use the same exclusions as helper paging or overlapping scopes
-    // inflate the durable run total and remaining counters.
+    // Rows belong to the most specific scope. Counting has to use the same exclusions as paging, or
+    // overlapping scopes inflate the run total and the remaining count.
     QVector<QByteArray> excludedScopePathKeyPrefixes;
   };
 
@@ -509,31 +498,29 @@ public:
 
   struct CacheCleanupOptions
   {
-    // An independent browsing cursor; never imports the scope sweep position.
+    // A separate browsing cursor. It never takes over the scope sweep position.
     std::optional<dedup::DuplicateGroup> duplicateGroup;
     int maxCheckedPaths = -1;
     qint64 maxElapsedMs = -1;
     QString resumeAfterPathKey;
     QByteArray resumeAfterPathKeyBlob;
-    // Compatibility spelling: stable files.file_id tie-breaker.
+    // Stable files.file_id as tie-breaker, despite the name.
     qint64 resumeAfterRowId = 0;
-    // When set, scan only the canonical BLOB key range for one configured
-    // scope.  The range is [prefix, prefix+0xff), so canonical pagination
-    // remains `(path_key,file_id)` and never falls back to text LIKE matching.
+    // When set, scan only one scope's key range, [prefix, prefix+0xff). Paging stays on
+    // `(path_key,file_id)` and never falls back to text LIKE.
     QByteArray scopePathKeyPrefix;
-    // Manual full verification may select the untracked or timestamped ordering
-    // lane.  Automatic cleanup leaves these at their canonical defaults.
+    // Manual full verification may pick the untracked or timestamped lane. Automatic cleanup keeps
+    // the defaults.
     CacheValidationOrderingLane orderingLane{CacheValidationOrderingLane::Untracked};
     CacheValidationTimestampLane timestampLane{
       CacheValidationTimestampLane::NeverSuccessfullyVerified};
     qint64 targetGeneration = 0;
     quint64 volumeSerial = 0;
-    // More-specific configured scopes are excluded from a broad parent lane;
-    // each row is then verified exactly once by its most-specific authority.
+    // More specific scopes are left out of a broad parent lane, so each row is verified once, by
+    // its most specific scope.
     QVector<QByteArray> excludedScopePathKeyPrefixes;
-    // Foreground manual verification may request oldest-first ordering over
-    // the validation-state lanes; when false, canonical path-key ordering is
-    // retained.
+    // Manual verification may ask for oldest first over the validation-state lanes. When false,
+    // rows come in path-key order.
     bool prioritizeOldest = false;
     qint64 validationRunId = 0;
     qint64 resumeAfterLastAttemptMs = 0;
@@ -542,11 +529,9 @@ public:
     QVector<CacheCleanupResult::SweepSeed> sweepSeeds;
   };
 
-  // Bounded cleanup report for rows that were already indexed below an
-  // intrinsically protected Windows root.  The operation only mutates the
-  // SQLite cache/frontier/archive; it never opens, moves, or deletes a
-  // filesystem object.  `moreRemaining` lets the idle maintenance caller
-  // yield between small writer transactions.
+  // Result of removing rows indexed below a protected Windows root. Only the SQLite cache, frontier
+  // and archive change. Files on disk are never opened, moved or deleted. `moreRemaining` lets idle
+  // maintenance yield between small writer transactions.
   struct IntrinsicProtectedPruneResult
   {
     int cacheRowsRemoved = 0;
@@ -576,8 +561,8 @@ public:
     bool yielded = false;
     bool cancelled = false;
     bool checkpointPending = false;
-    // First actual page attempt; preparatory checkpoints/BEGIN never start
-    // the automatic reclamation cooldown on their own.
+    // First real page attempt. Checkpoints and BEGIN before it do not start the automatic
+    // reclamation cooldown.
     qint64 startedAtMs = 0;
     int requestedPages = 0;
     qint64 pageSize = 0;
@@ -588,9 +573,9 @@ public:
     QString errorMessage;
   };
 
-  // Called only from the serialized writer at a foreground-safe batch boundary.
-  // A passive checkpoint is used first; TRUNCATE is attempted only when every
-  // frame was checkpointed and the WAL still exceeds the configured ceiling.
+  // Called only from the writer, between batches when foreground work is safe. Runs a passive
+  // checkpoint first and tries TRUNCATE only when every frame was checkpointed and the WAL is still
+  // over its configured limit.
   [[nodiscard]] static WalCheckpointResult checkpointWalAtSafeBoundary(
     QSqlDatabase& db, qint64 maximumWalBytes = 512LL * 1024LL * 1024LL);
 
@@ -659,25 +644,23 @@ public:
     QString errorMessage;
   };
 
-  // A deliberately small aggregate used by the Scan Issues badge and other
-  // live status surfaces.  Unlike DirectoryIssuePage this never applies the
-  // archive ordering or materializes page rows; the active count is scoped to
-  // the resolved current session and excludes configured locator exclusions.
+  // Small aggregate for the Scan Issues badge and other live status. Unlike DirectoryIssuePage it
+  // skips the archive ordering and loads no page rows. The active count covers the resolved current
+  // session and leaves out excluded locations.
   struct DirectoryIssueCounts
   {
     qint64 activeCount = 0;
     qint64 totalHistoryCount = 0;
     QString errorMessage;
-    // History is intentionally lazy: the live badge needs only activeCount,
-    // while the issues dialog requests the more expensive all-history total.
-    // A false value means totalHistoryCount is not a measured zero.
+    // The badge needs only activeCount. The issues dialog asks for the full history total, which
+    // costs more. When this is false, a zero totalHistoryCount was not measured.
     bool historyCountIncluded = true;
   };
 
   struct ScopeLocatorExclusion
   {
-    // In-memory form of a profile locator exclusion used by the issue/archive
-    // adapters.  The durable record belongs to ProfileStateStore.
+    // In-memory copy of a profile exclusion, for the issue and archive code. ProfileStateStore owns
+    // the saved one.
     QString path;
     QString anchorScope;
     qint64 sourceIssueId = 0;
@@ -752,8 +735,8 @@ public:
     std::optional<qint64> end;
     std::optional<QStringList> keys;
   };
-  // What lets a later session reuse a persisted summary, read in the build or
-  // adopt snapshot. All stay empty when the results revision is unavailable.
+  // Lets a later session reuse a saved summary. Read in the build or adopt snapshot. All fields are
+  // empty when the results revision is unavailable.
   struct GroupsSummaryStamp
   {
     QString viewKey;
@@ -763,25 +746,24 @@ public:
   };
   // Every log row in seq order; empty when the table is absent.
   [[nodiscard]] static QVector<ResultsRevisionLink> readResultsRevisionLinks(const QSqlDatabase& db);
-  // The sorted union of the groups changed between the two tokens when every
-  // token change between them is one finished logged link, otherwise nullopt.
-  // An empty list when stamp == current.
+  // Sorted union of the groups changed between the two tokens, or nullopt unless every token change
+  // in between is one finished logged link. Empty list when stamp == current.
   [[nodiscard]] static std::optional<QStringList> chainResultsRevision(
     qint64 stamp, qint64 current, const QVector<ResultsRevisionLink>& links);
-  // Appends "step1=", "step2=", "index=" and "meta=" millisecond pairs to
-  // phaseTimings as each phase completes. durableStamp() is stored beside the
-  // key; without it the summary can never be adopted.
+  // Appends "step1=", "step2=", "index=" and "meta=" millisecond pairs to phaseTimings as each
+  // phase finishes. durableStamp() is stored beside the key. Without it the summary can never be
+  // adopted.
   [[nodiscard]] static bool buildDuplicateGroupsSummaryFromDatabase(
     const QSqlDatabase& db, const QString& manifestPath, const std::function<QString()>& snapshotCacheKey,
     dedup::MediaMode mode, const QStringList& scopes, const QStringList& excludedScopes,
     QString* errorMessage, const std::atomic_bool* cancelToken, QStringList* phaseTimings = nullptr,
     int indexedSort = 0, const std::function<GroupsSummaryStamp()>& durableStamp = {});
-  // Re-stamps an existing summary with snapshotCacheKey(). It recomputes the
-  // listed group signatures when its key equals baseCacheKey() (in session)
-  // plus the groups of the logged links from its stored stamp to durableStamp()
-  // (adopt). The durable stamp advances only along such a chain and is cleared
-  // otherwise. Returns false without changing the summary when neither applies.
-  // Appends "patch=<ms>" when in session, else "adopt=<ms>".
+  // Re-stamps an existing summary with snapshotCacheKey(). In session (its key equals
+  // baseCacheKey()) it recomputes the listed group signatures. When logged links lead from its
+  // stored stamp to durableStamp() (adopt) it also recomputes the groups of those links. The
+  // durable stamp moves only along such a chain and is cleared otherwise.
+  // Returns false and leaves the summary unchanged when neither applies. Appends "patch=<ms>" when
+  // in session, else "adopt=<ms>".
   [[nodiscard]] static bool patchDuplicateGroupsSummaryInDatabase(
     const QSqlDatabase& db, const QString& manifestPath,
     const std::function<QString()>& baseCacheKey,
@@ -789,9 +771,8 @@ public:
     dedup::MediaMode mode, const QStringList& scopes, const QStringList& excludedScopes,
     QString* errorMessage, const std::atomic_bool* cancelToken, QStringList* phaseTimings = nullptr,
     const std::function<GroupsSummaryStamp()>& durableStamp = {});
-  // SHA-256 over every SQL text that shapes a persisted summary: the candidate
-  // pass, the build and patch aggregates, the summary DDL and the sort orders,
-  // plus the scope LIKE patterns those aggregates bind.
+  // SHA-256 over all SQL text that shapes a saved summary: the candidate pass, the build and patch
+  // aggregates, the summary DDL, the sort orders and the scope LIKE patterns the aggregates bind.
   [[nodiscard]] static QByteArray duplicateGroupsSummaryFingerprint(
     const QSqlDatabase& db, dedup::MediaMode mode, const QStringList& scopes,
     const QStringList& excludedScopes);
@@ -811,9 +792,8 @@ public:
     const std::atomic_bool* cancelToken = nullptr);
   using DuplicateFileBatchConsumer =
     std::function<bool(QVector<dedup::DuplicateFile>&& files)>;
-  // Streams one exact duplicate group without materializing the complete group
-  // in application memory. The same finished-run, path-identity, scope and
-  // exclusion predicates used by the ordinary selected-file query apply.
+  // Streams one duplicate group without loading all of it into memory. Uses the same finished-run,
+  // path-identity, scope and exclusion filters as the normal selected-file query.
   [[nodiscard]] static bool streamFilesForGroupFromDatabase(
     const QSqlDatabase& db,
     const dedup::DuplicateGroup& group,
@@ -874,11 +854,10 @@ public:
       int maxRows,
       QString* errorMessage = nullptr,
       const std::atomic_bool* cancelToken = nullptr);
-  // Performs one bounded, canonical path-key page of cache verification. The
-  // callback is invoked only after the row has been read from SQLite and must
-  // perform any secure, no-follow filesystem proof. Missing rows are safe to
-  // delete only when the callback has already proven the containing scope
-  // online; Unknown/CloudPlaceholder observations are retained and archived.
+  // Verifies one limited page of cache rows in path-key order. The callback runs after the row was
+  // read from SQLite and has to do any secure, no-follow file check itself. A missing row may be
+  // deleted only if the callback has proven the containing scope online. Unknown and
+  // CloudPlaceholder rows are kept and archived.
   [[nodiscard]] static CacheCleanupResult verifyStaleCacheRowsFromDatabase(
     QSqlDatabase& db,
     const std::atomic_bool* cancelToken,
@@ -902,9 +881,8 @@ public:
     const CacheValidationFileState& state,
     QString* errorMessage = nullptr,
     bool manageTransaction = true);
-  // Records a completed secure validation by path key.  It intentionally
-  // leaves first_indexed_ms unknown; only the set-based scan
-  // publication helper below can distinguish a genuinely new/replaced row.
+  // Records a finished secure validation by path key. Leaves first_indexed_ms unknown, because only
+  // the scan publication helper below can tell a new or replaced row.
   static bool markCacheValidationPathsVerifiedToDatabase(
     QSqlDatabase& db,
     const QVector<QByteArray>& pathKeys,
@@ -913,8 +891,8 @@ public:
     QString* errorMessage = nullptr,
     const std::atomic_bool* cancelToken = nullptr,
     bool manageTransaction = true);
-  // Set-based companion for scan publication: updates all securely accepted
-  // rows in one scan-stage run without materializing millions of path keys.
+  // Set-based version for scan publication. Updates every securely accepted row of one scan-stage
+  // run without loading millions of path keys.
   static bool markCacheValidationScanRunVerifiedToDatabase(
     QSqlDatabase& db,
     qint64 scanRunId,
@@ -973,10 +951,9 @@ private:
   QString m_databaseStorageManifestPath;
   QString m_pathConfigurationError;
   QSqlDatabase m_db;
-  // QSQLITE cannot adopt an already-open Windows HANDLE. Keep an ancestor
-  // namespace lease and a leaf lease alongside the connection instead. The
-  // leases deny delete/rename sharing, so the path supplied to SQLite remains
-  // the physically inspected database for the whole connection lifetime.
+  // QSQLITE cannot adopt an open Windows HANDLE, so hold an ancestor namespace lease and a lease on
+  // the file for as long as the connection lives. They deny delete/rename sharing, so the path
+  // given to SQLite stays the file we inspected.
   std::optional<dedup::InspectedFile> m_databaseNamespaceLease;
   std::optional<dedup::InspectedFile> m_databaseLeafLease;
   dedup::SchemaMaintenanceStatus m_schemaMaintenanceStatus;

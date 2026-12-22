@@ -169,11 +169,10 @@ void ScanUniqueCheckedProgressTrackerTests::reconcilesReceiptAndKeysAtomically()
     static_cast<int>(tracker.recordCompleted(*second, key(23), validHint())),
     static_cast<int>(dedup::ScanUniqueCheckedRecordResult::Recorded));
 
-  // A stale durable count is rejected without changing either slot's
-  // provisional ownership.
+  // A stale saved count is rejected without changing either slot's provisional ownership.
   QVERIFY(!tracker.reconcileCommitted(*first, durableSnapshot(kContext, 1), {key(22)}));
-  // A writer may commit a key first observed by the other slot. Reconcile all
-  // owners, rather than treating the token that noticed it as exclusive.
+  // A writer may commit a key the other slot saw first. Reconcile all owners, because the token
+  // that noticed the key doesn't own it alone.
   QVERIFY(tracker.reconcileCommitted(*first, durableSnapshot(kContext, 3), {key(23)}));
   QCOMPARE(tracker.snapshot().count, qint64{3});
   QCOMPARE(tracker.snapshot().provisionalCount, qint64{1});
@@ -303,8 +302,8 @@ void ScanUniqueCheckedProgressTrackerTests::lateOlderTokensAreSuppressedUntilRet
     static_cast<int>(dedup::ScanUniqueCheckedRecordResult::Recorded));
   QVERIFY(tracker.reconcileCommitted(*older, durableSnapshot(kContext, 1), {pathKey}));
 
-  // The commit cutoff covers every open token at that boundary, so callbacks
-  // from either old token cannot recreate provisional work.
+  // The commit cutoff covers every open token at that boundary, so callbacks from either old token
+  // can't recreate provisional work.
   QCOMPARE(
     static_cast<int>(tracker.recordCompleted(*older, pathKey, validHint())),
     static_cast<int>(dedup::ScanUniqueCheckedRecordResult::Duplicate));
@@ -314,9 +313,9 @@ void ScanUniqueCheckedProgressTrackerTests::lateOlderTokensAreSuppressedUntilRet
   QVERIFY(tracker.closeSlot(*older));
   QVERIFY(tracker.closeSlot(*newer));
 
-  // Once the open-token tombstone boundary retires, a fresh lease may carry
-  // the key again; its later durable receipt still supplies the absolute
-  // count, so the tracker does not accumulate an unbounded historical set.
+  // Once the open-token tombstone boundary retires, a fresh lease may carry the key again. Its
+  // later saved receipt still gives the absolute count, so the tracker keeps no ever-growing
+  // history.
   const auto fresh = tracker.beginSlot();
   QVERIFY(fresh.has_value());
   QCOMPARE(
@@ -334,8 +333,8 @@ void ScanUniqueCheckedProgressTrackerTests::openEmptySlotsSurviveNewAdmissions()
   QVERIFY(first.has_value());
   QVERIFY(second.has_value());
 
-  // The first token remains usable after a later empty token is admitted;
-  // beginSlot must not prune it as if it were a retired tombstone.
+  // The first token still works after a later empty token is admitted. beginSlot must not prune it
+  // like a retired tombstone.
   QCOMPARE(
     static_cast<int>(tracker.recordCompleted(*first, key(8000), validHint())),
     static_cast<int>(dedup::ScanUniqueCheckedRecordResult::Recorded));

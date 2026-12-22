@@ -45,9 +45,8 @@ enum class ScanCancellationOrigin : std::uint8_t
   InternalSafetyAbort = 5,
 };
 
-// Typed terminal outcome shared by the scan control plane and the worker
-// result.  In particular, a Prepared rolling slot can be returned locally
-// without turning the user-visible operation into a cancellation.
+// Final outcome shared by the scan controls and the worker result. A Prepared slot can be returned
+// locally without the whole operation counting as cancelled.
 enum class ScanTerminationReason : std::uint8_t
 {
   None = 0,
@@ -60,9 +59,9 @@ enum class ScanTerminationReason : std::uint8_t
   PreparedSlotTimeout = 7,
   AutomaticConsistencyContinuation = 8,
   Error = 9,
-  // The scan made a safe, actionable partial stop because a database reader
-  // outside the worker prevented the WAL checkpoint from completing.  This is
-  // deliberately distinct from both a failed scan and a user cancellation.
+  // The scan stopped safely with partial results because a database reader outside the worker kept
+  // the WAL checkpoint from completing. This is neither a failed scan nor a user cancellation, and
+  // the user can act on it.
   PartialCoverageBlocked = 10,
 };
 }  // namespace dedup
@@ -89,21 +88,18 @@ enum class RollingAdaptiveDecisionReason : std::uint8_t
   UnhealthyCommit,
   TrialAccepted,
   TrialRejected,
-  // A previously reserved 4,096 slot finished while an 8,192 trial was
-  // armed.  It must not consume or reject the trial; the next actual 8,192
-  // slot remains eligible for evaluation.
+  // A slot reserved at 4,096 finished while an 8,192 trial was armed. The trial stays open for the
+  // next slot reserved at 8,192.
   TrialAwaitingActualSlot,
-  // The actual 8,192 slot did not fill its reservation.  This is an
-  // inconclusive sample and must not start the six-commit rejection cooldown.
+  // The 8,192 slot did not fill its reservation, so the sample is inconclusive and must not start
+  // the six-commit rejection cooldown.
   TrialInconclusive,
   WaitingForQueueReady,
   WaitingForWalSamples,
   RecoveredFromHardPressure,
 };
 
-// The target is deliberately separate from the size reserved by either
-// rolling slot.  A slot keeps the size with which it was admitted; this state
-// only governs the next reservation.
+// Governs only the next reservation. A slot keeps the size it was admitted with.
 enum class RollingAdaptiveState : std::uint8_t
 {
   Normal4096,
@@ -122,14 +118,12 @@ struct RollingAdaptivePolicyState
   int walMeasurementCommits = 0;
   int emergencyCooldownCommitsRemaining = 0;
   qint64 metadataP95ReferenceMs = 0;
-  // Three preceding stable 4,096-slot rates are retained to make the 8,192
-  // trial comparison operation-wide and deterministic without allocating in
-  // the noexcept policy evaluator.
+  // Rates of the last three stable 4,096 slots, the baseline for the 8,192 trial. A fixed array
+  // because the policy evaluator is noexcept and must not allocate.
   std::array<double, 3> stable4096ThroughputSamples{};
   int stable4096ThroughputSampleCount = 0;
-  // Partial 4,096 reservations are accumulated into an equivalent sample so
-  // discovery boundaries do not prevent a trial when a directory or scope
-  // temporarily yields fewer candidates than the slot target.
+  // Partial 4,096 reservations add up to one equivalent sample, so a directory or scope that
+  // briefly yields too few candidates doesn't prevent a trial.
   qint64 stable4096AccumulatedCandidates = 0;
   qint64 stable4096AccumulatedDurationMs = 0;
   qint64 stable4096AccumulatedValidatedCandidates = 0;
@@ -140,12 +134,10 @@ struct RollingAdaptivePolicyState
 struct RollingAdaptiveCommitTelemetry
 {
   qint64 committedSlotCandidates = 0;
-  // Immutable target with which the slot being evaluated was admitted.  This
-  // is intentionally separate from the next-slot policy target: Head may
-  // reserve a successor before its own commit is evaluated.
+  // Size the evaluated slot was admitted with. Can differ from the next-slot target, because Head
+  // may reserve a successor before its own commit is evaluated.
   qint64 reservedSlotCandidates = 0;
-  // Approximate ready work observed at the boundary.  Zero means the caller
-  // has no bounded queue estimate.
+  // Approximate work ready at the boundary. Zero means the caller has no queue estimate.
   qint64 queueReadyCandidates = 0;
   bool queueReadyEstimateKnown = false;
   qint64 commitDurationMs = 0;
@@ -159,25 +151,23 @@ struct RollingAdaptiveCommitTelemetry
   bool validationThroughputRegressed = false;
   bool walSampleSufficient = false;
   bool resourceAdmissionAllowed = true;
-  // Admission is owned by the slot being evaluated.  A rejected Prepared
-  // successor must not poison the current Head's adaptive state.
+  // Refers to the slot being evaluated. A rejected Prepared successor must not affect the current
+  // Head's adaptive state.
   bool slotAdmissionAllowed = true;
   bool memoryPressure = false;
   bool walPressure = false;
   bool diskPressure = false;
   bool pinnedReaderPressure = false;
-  // A failed rolling admission is meaningful only when it comes from the
-  // bounded memory/WAL/disk/pinned-reader gate.  It is intentionally distinct
-  // from slow-volume telemetry, which must not poison healthy slots.
+  // Set only when the memory/WAL/disk/pinned-reader gate refused admission. Slow volumes are
+  // reported separately because they must not affect healthy slots.
   bool hardResourcePressure = false;
   bool slowVolumePressure = false;
 };
 
-// Bounded diagnostic phases for a Prepared replay feeder while a Head commit
-// is being measured.  The phase is advisory only: it never changes replay
-// admission, scheduler limits, or cancellation behavior.  The fixed order is
-// also the order used by RollingCommitTimingTelemetry::preparedFeederPhaseIdleNs
-// and the corresponding JSON fields.
+// What the Prepared replay feeder was doing while a Head commit was measured. For diagnostics only:
+// it doesn't affect replay admission, scheduler limits or cancellation.
+// RollingCommitTimingTelemetry::preparedFeederPhaseIdleNs and the matching JSON fields use the same
+// order.
 enum class RollingPreparedFeederPhase : std::uint8_t
 {
   HydrateScheduleRead = 0,
@@ -192,52 +182,44 @@ enum class RollingPreparedFeederPhase : std::uint8_t
 inline constexpr std::size_t kRollingPreparedFeederPhaseCount =
   static_cast<std::size_t>(RollingPreparedFeederPhase::Count);
 
-// Exact diagnostics for one rolling Head publication transaction.  The
-// nanosecond fields are deliberately separate from the millisecond
-// progress fields: they describe only the interval after SQLite transaction()
-// succeeded and until commit/rollback returned.  Prepared-state fields support
-// an overlap cohort only when validation was actually admitted at transaction
-// start; a reserved or pending slot is not evidence of work.
+// Timing of one rolling Head publication. Unlike the millisecond progress fields, the nanosecond
+// fields cover only the time from a successful SQLite transaction() until commit/rollback returned.
+// Prepared fields count toward overlap only if validation was already admitted when the transaction
+// started. A reserved or pending slot is no evidence of work.
 struct RollingCommitTimingTelemetry
 {
   QString operationId;
   qint64 runId = 0;
   qint64 headSlot = 0;
-  // Ordinal of the actual submitProgressiveCommit invocation for this Head
-  // boundary.  A failed transaction followed by a repair retry therefore has
-  // distinct timing identities even when the run/head slot is unchanged.
+  // Number of this submitProgressiveCommit call for the Head boundary. A retry after a failed
+  // transaction gets its own number even when the run and head slot are the same.
   qint64 transactionAttempt = 0;
   qint64 preparedSlot = 0;
   qint64 transactionStartUtcMs = 0;
   qint64 transactionEndUtcMs = 0;
   qint64 transactionNs = 0;
   qint64 preparedOverlapNs = 0;
-  // Diagnostics for time inside the Head transaction when no Prepared native
-  // worker was executing.  Scheduler fields are the last O(1) view of the
-  // Prepared task's device queue; queued work may belong to another slot, so
-  // these fields distinguish feeder-empty from device-queued time without
-  // claiming per-slot ownership.  None participates in overlap or policy.
+  // Time inside the Head transaction with no Prepared native worker running. Scheduler fields are
+  // the last O(1) view of the Prepared task's device queue. Queued work there may belong to another
+  // slot, so they only tell an empty feeder from a queued device. None of this affects overlap or
+  // policy.
   qint64 preparedIdleNs = 0;
   qint64 preparedFeederEmptyIdleNs = 0;
   qint64 preparedSchedulerQueuedIdleNs = 0;
   qint64 preparedSchedulerBlockedIdleNs = 0;
   qint64 preparedUnknownIdleNs = 0;
   qint64 preparedIdleTransitions = 0;
-  // Feeder-empty idle time partitioned by the Prepared foreground feeder's
-  // current bounded phase.  The entries sum to preparedFeederEmptyIdleNs for
-  // a valid timing record; queued/unknown idle is intentionally not assigned
-  // to a feeder phase.
+  // Feeder-empty idle time split by the feeder's current phase. In a valid record the entries add
+  // up to preparedFeederEmptyIdleNs. Queued or unknown idle time isn't assigned to a phase.
   std::array<qint64, kRollingPreparedFeederPhaseCount> preparedFeederPhaseIdleNs{};
   bool preparedReadyAtStart = false;
   bool preparedActiveAtStart = false;
   bool preparedFinishedBeforeCommitEnd = false;
-  // Production-safe evidence for qualifying a Prepared cohort.  These fields
-  // are scoped to the immutable `preparedSlot` above; they must never be
-  // inferred from the reserved target or from a still-pending slot future.
-  // Work counters include metadata validation and content-hash workers,
-  // because both contribute to the active overlap gate. Native counters are
-  // deliberately narrower: they cover only metadata candidates that crossed
-  // the native validation boundary and whose results were retired.
+  // Shows whether the Prepared cohort qualifies. The fields belong to `preparedSlot` above, so
+  // don't derive them from the reserved target or a pending slot future.
+  // Work counters include metadata validation and content hashing, since both count toward the
+  // overlap gate. Native counters cover only metadata candidates that crossed the native validation
+  // boundary and whose results were retired.
   qint64 preparedLeaseCount = 0;
   bool preparedLeaseCountKnown = false;
   qint64 preparedWorkStartedBegin = 0;
@@ -267,12 +249,9 @@ struct RollingAdaptiveDecision
   bool targetChanged = false;
 };
 
-// Reader-barrier plumbing is intentionally a small callback contract at the
-// worker boundary.  The controller/database layer can cancel an app-owned
-// result reader and wait for its connection to close without making the scan
-// worker depend on a particular helper-process implementation.  The worker
-// retries the original WAL admission after a drained result and reports a
-// persistent external pin as actionable Partial coverage.
+// Callbacks through which the worker asks the controller/database layer to cancel an app-owned
+// result reader and wait for its connection to close. The worker then retries WAL admission, and
+// reports a lasting external pin as Partial coverage the user can act on.
 enum class RollingReaderBarrierOutcome : std::uint8_t
 {
   NotNeeded = 0,
@@ -294,10 +273,8 @@ struct RollingReaderBarrierResult
   RollingReaderBarrierOutcome outcome = RollingReaderBarrierOutcome::NotNeeded;
   QString detail;
   qint64 waitedMs = 0;
-  // Optional SQLite checkpoint telemetry supplied by the controller/helper.
-  // Zero means that the probe did not expose frame counts; the worker keeps
-  // the fields in the request/response contract so diagnostics can include
-  // them whenever the underlying reader coordinator has them.
+  // Optional SQLite checkpoint numbers from the controller/helper, for diagnostics. Zero means the
+  // probe reported no frame counts.
   qint64 walFrames = 0;
   qint64 walCheckpointedFrames = 0;
   qint64 walBusyFrames = 0;
@@ -360,10 +337,8 @@ struct ScanVolumeProgress
   qint64 metadataP95Ms = 0;
   double metadataThroughputPerSecond = 0.0;
   int deferralRetryCount = 0;
-  // Per-volume metadata-validator admission telemetry.  These values are
-  // copied from WorkScheduler's bounded device snapshot so the details view
-  // can explain a slow or trial-limited volume without exposing scheduler
-  // internals in the normal operation strip.
+  // Metadata-validator admission for this volume, copied from WorkScheduler's device snapshot. Lets
+  // the details view explain a slow or trial-limited volume.
   bool metadataValidationTelemetryAvailable = false;
   int metadataValidationLimit = 0;
   int metadataValidationBestLimit = 0;
@@ -373,10 +348,8 @@ struct ScanVolumeProgress
   bool metadataPathological = false;
   QString metadataValidationDecisionReason;
   QString journalFallbackReason;
-  // Path-free scheduler lane identity used to correlate per-volume durable
-  // progress with the physical-device admission telemetry.  A missing live
-  // scheduler snapshot is represented explicitly instead of retaining a
-  // previous slot value.
+  // Scheduler lane, without any path, used to match per-volume progress with physical-device
+  // admission. -1 when there is no live scheduler snapshot.
   qsizetype schedulerDeviceSlot = -1;
 };
 
@@ -387,110 +360,87 @@ struct ScanRequest
   QStringList scopes;
   // Configured roots retain cached results even while their scan switch is off.
   QStringList retainedCacheScopes;
-  // Every exclusion is a configured path boundary. Scan discovery, journal
-  // replay, and cache filtering apply it without opening its directory target.
+  // Each exclusion is a configured path boundary. Discovery, journal replay and cache filtering
+  // apply it without opening the directory.
   QStringList excludedScopes;
-  // Compatibility field: when supplied, this must remain a valid subset of
-  // excludedScopes. All scan exclusions now use the same lexical policy.
+  // Kept for compatibility. If set, it must be a valid subset of excludedScopes. All scan
+  // exclusions use the same lexical rule.
   QStringList locatorOnlyExcludedScopes;
   dedup::MediaMode mediaMode = dedup::MediaMode::Both;
   dedup::ScanSchedulingMode schedulingMode = dedup::ScanSchedulingMode::Deduplicate;
-  // Opt-in: let each durable take validate/hash a bounded discovered batch
-  // before the whole frontier drains, so duplicates appear sooner on very
-  // large trees. Ignored in Cleanup mode, whose ordering needs the complete
-  // cohort. The default keeps discovery strictly before hashing.
+  // Opt-in: each take validates and hashes a batch before the whole frontier drains, so duplicates
+  // appear sooner on very large trees. Ignored in Cleanup mode, whose order needs the complete
+  // cohort. By default all discovery finishes before hashing.
   bool hashDuringDiscovery = false;
-  // Discard the saved traversal frontier once at operation startup. Cached
-  // signatures remain eligible for normal identity-checked reuse.
+  // Drop the saved traversal frontier once at the start. Cached signatures can still be reused
+  // after the normal identity check.
   bool restartFromBeginning = false;
   std::shared_ptr<DbWriteCoordinator> writeCoordinator;
   std::shared_ptr<dedup::ResourceGovernor> resourceGovernor;
   std::shared_ptr<dedup::WorkScheduler> workScheduler;
-  // Explicit user retries for durable slow-volume barriers. Each value is the
-  // canonical volume key exposed by ScanVolumeProgress; retry never discards
-  // or rewinds pending work.
+  // Slow volumes the user asked to retry, as the canonical volume keys from ScanVolumeProgress. A
+  // retry never discards or rewinds pending work.
   QVector<QByteArray> retryDeferredVolumeKeys;
-  // Invoked after an accepted cancellation has durably merged its validated
-  // staged rows. The callback runs on the database-writer thread and must
-  // marshal UI work back to the owning thread.
+  // Called after an accepted cancellation has merged and saved its validated rows. Runs on the
+  // database-writer thread, so UI work must be marshalled back to the owning thread.
   std::function<void(const PartialScanPersistenceResult&)> partialPersistenceFinished;
-  // Runs on the database-writer thread after a staged batch owns execution
-  // and immediately before its SQLite upsert. Tests use it to request Cancel
-  // at the ReleaseCallerWhenRunning boundary; production leaves it empty.
+  // Runs on the database-writer thread once a staged batch is executing, right before its SQLite
+  // upsert. Tests cancel here at the ReleaseCallerWhenRunning boundary.
   std::function<void()> beforeStageWriteForTesting;
-  // Runs on the producer immediately before handing a full newer batch to
-  // the already-active stage writer. Production leaves this empty.
+  // Runs on the producer right before it hands a newer full batch to the active stage writer.
   std::function<void()> beforeStageWriteReapForTesting;
-  // Observes each bounded canonical-key cache lookup immediately before
-  // execution; production composition leaves this empty.
+  // Runs right before each canonical-key cache lookup.
   std::function<void(qsizetype)> observeCacheLookupPageForTesting;
-  // Observes the same lookup with the rolling-slot identity.  `slotSequence`
-  // is zero for a non-rolling pass, and `prepared` is true only for the
-  // Prepared successor.  This keeps cache-preload ordering tests from having
-  // to infer worker ownership from thread ids while leaving production
-  // lookup behavior unchanged.
+  // Same lookup with the slot identity. `slotSequence` is zero outside rolling passes and
+  // `prepared` is true only for the Prepared successor. Lets tests check cache-preload order
+  // without guessing the worker from thread ids.
   std::function<void(qint64, bool, bool, qsizetype)> observeRollingSlotCacheLookupPageForTesting;
   std::shared_ptr<const dedup::ScanVolumePlan> scanVolumePlanOverrideForTesting;
-  // Optional retained included-root authority. Mixed include/exclude snapshots
-  // are rejected; physical exclusions belong only to destructive operations.
+  // Optional snapshot of the authorized included roots. Snapshots that mix includes and excludes
+  // are rejected, because physical exclusions belong only to destructive operations.
   std::shared_ptr<const dedup::ScopeAuthorizationSnapshot> authorizationSnapshot;
   std::function<dedup::LocalFileState(const QString&)> pathStateOverride;
-  // Deterministic provider boundary for the approved isolated cloud regressions.
+  // Cloud provider stand-in for isolated regression tests.
   std::function<dedup::CloudFileWorkerResult(
     const dedup::InspectedFile&, const dedup::CloudFileWorkerRequest&, const std::atomic_bool*)>
     cloudWorkerOverrideForTesting;
-  // Test failpoint invoked by the production handle-bound hash after the
-  // first non-empty chunk has been consumed and before the final identity
-  // snapshot is queried.
+  // For tests: runs in the real handle-based hash after the first non-empty chunk is read and
+  // before the final identity snapshot.
   std::function<void(const QString&)> afterFirstHashChunk;
-  // Deterministic test seams around handle-free queueing and native-handle
-  // admission. They are never populated by production composition.
+  // Test hooks around queueing without a handle and native-handle admission.
   std::function<void(const QString&)> beforeHashHandleAdmission;
   std::function<void(const QString&)> beforeEnumeratedCandidateOpen;
   std::function<void()> afterTraversalCompleteForTesting;
-  // Test-only gate invoked only by the operation-owned asynchronous
-  // candidate-plan fence after it has captured its immutable identity and
-  // before it performs root revalidation or any writer action. Returning
-  // false models a retryable proof deferral; production composition leaves
-  // this empty.
+  // Runs only in the asynchronous candidate-plan fence, after it has captured its identity and
+  // before it revalidates roots or writes anything. Return false to simulate a proof deferral that
+  // can be retried.
   std::function<bool()> beforeAsyncCandidatePlanFenceForTesting;
   std::function<void()> observeAsyncCandidatePlanIdentityStaleForTesting;
-  // Test-only hook immediately before the durable candidate-plan closure
-  // query. It allows plan-closure telemetry regressions to simulate a
-  // journal reconciliation shrinking the exact membership count after a
-  // larger discovery lower bound was already published.
+  // Runs right before the candidate-plan closure query. Lets tests simulate a journal
+  // reconciliation that shrinks the exact membership count after a larger discovery lower bound was
+  // published.
   std::function<void()> beforeCandidatePlanClosureForTesting;
-  // Observes the actual journal identity lookup statement for isolated
-  // EXPLAIN regressions. Never populated by production composition.
+  // Receives the SQL of the journal identity lookup for EXPLAIN tests.
   std::function<void(const QString&)> observeJournalIdentityLookupSqlForTesting;
-  // Runs on the foreground operation thread immediately after the durable
-  // materialized-journal replay descriptor is loaded and before the existing
-  // cancellation gate. Tests use the `(hasReplay, deferred)` notification to
-  // request cancellation at that exact ownership boundary; production leaves
-  // it empty and it never changes replay state.
+  // Runs on the foreground operation thread after the materialized-journal replay descriptor is
+  // loaded and before the cancellation check. Arguments are `(hasReplay, deferred)`. Doesn't change
+  // replay state.
   std::function<void(bool, bool)> afterMaterializedJournalReplayForTesting;
-  // Observes each candidate-plan closure decision before its guard returns.
-  // The first argument identifies the rolling Prepared replay; the second is
-  // true when closure was skipped (including the Prepared-only guard).  This
-  // makes the single-writer ownership rule observable without requiring a
-  // writer transaction for a decision that must be skipped.
+  // Reports each candidate-plan closure decision before its guard returns. First argument: rolling
+  // Prepared replay. Second: closure was skipped, which includes the Prepared-only guard. Lets
+  // tests check the single-writer rule without a writer transaction for a skipped decision.
   std::function<void(bool, bool)> observeCandidatePlanClosureDecisionForTesting;
-  // Invoked after the stale-spool iterator yields an entry and before that
-  // entry is inspected. Tests use it to request cancellation while startup
-  // scavenging is in progress; production composition leaves it empty.
+  // Runs after the stale-spool iterator yields an entry and before the entry is inspected. Tests
+  // cancel here during startup scavenging.
   std::function<void()> beforeStaleSpoolScavengeEntryForTesting;
-  // Test observer invoked before a regular candidate receives FILE_READ_DATA.
-  // It is guaranteed to run only after all traversal workers have joined and
-  // released their directory-handle reservations.
+  // For tests: runs before a regular candidate is opened with FILE_READ_DATA. By then all traversal
+  // workers have joined and released their directory-handle reservations.
   std::function<void(const QString&)> beforeCandidateContentOpen;
-  // Test-only observer invoked synchronously after a candidate validation task
-  // has been accepted by the scheduler.  This is intentionally distinct from
-  // beforeCandidateContentOpen: the latter runs on a scheduler worker and is
-  // not a deterministic admission boundary for pipeline-order tests.
+  // Runs synchronously after the scheduler accepts a validation task. beforeCandidateContentOpen
+  // runs on a scheduler worker, so pipeline-order tests can't use it as a fixed admission point.
   std::function<void()> afterCandidateValidationAdmissionForTesting;
-  // Test-only hook after a candidate crosses the Prepared readiness gate and
-  // immediately before its native content-open path. The slot sequence
-  // distinguishes Head from Prepared without blocking readiness signalling.
+  // Runs after a candidate passes the Prepared readiness gate, right before its content is opened.
+  // The slot sequence tells Head from Prepared. Doesn't block the readiness signal.
   std::function<void(qint64, const QString&)> beforeRollingSlotCandidateContentOpenForTesting;
   std::function<void(int)> afterHashTaskQueued;
   std::function<void()> observeHashPeakHandles;
@@ -498,80 +448,65 @@ struct ScanRequest
   int maxInFlightHashTasksOverrideForTesting = 0;
   int progressiveCommitRowThresholdOverrideForTesting = 0;
   qint64 progressiveCommitIntervalMsOverrideForTesting = 0;
-  // Test failpoint invoked after a progressive batch has published its
-  // verified rows, advanced its durable frontier, finalized the partial run,
-  // and created the next run, but before the encompassing transaction commits.
-  // Throwing rolls the entire batch back. Production leaves this empty.
+  // Runs after a batch has published its verified rows, advanced the saved frontier, finished the
+  // partial run and created the next one, but before the transaction commits. Throwing rolls the
+  // whole batch back.
   std::function<void()> afterProgressiveBatchAppliedBeforeCommitForTesting;
   qint64 maxPhysicalIdentityEntriesOverrideForTesting = 0;
   qint64 maxEligibilitySpoolSegmentBytesOverrideForTesting = 0;
   qint64 maxEligibilitySpoolTotalBytesOverrideForTesting = 0;
   std::function<void(qint64, qint64)> observePhysicalIdentitySetUsageForTesting;
   std::function<void(qint64, qint64)> observePhysicalIdentitySpoolLimitsForTesting;
-  // Test failpoint invoked at the beginning of a deferred staged-run cleanup
-  // batch. Production composition leaves this empty.
   std::function<void()> beforeAsyncStagedRunCleanupBatchForTesting;
   int stagedRunCleanupBatchSizeOverrideForTesting = 0;
-  // This seam runs immediately before the eligibility spool admission. It is
-  // intentionally outside the spool implementation so tests can request
-  // cancellation at the same boundary as a real user cancellation race.
+  // Runs right before the eligibility spool is admitted, so tests can cancel where a real user
+  // cancellation would race.
   std::function<void()> beforeEligibilitySpoolOpenForTesting;
-  // Test-only paths used to validate crash cleanup and the private SQLite
-  // schema. Production composition leaves both observers empty.
-  // The first namespace-race seam runs after the complete TEMP component
-  // lease is acquired but before a private spool leaf is created. The second
-  // runs after exact SQLite child creation and immediately before QSQLITE opens its
-  // path locator. Production leaves both empty.
+  // For crash-cleanup and private-schema tests. The first hook runs once the lease on the full TEMP
+  // path is held, before a private spool file is created. The second runs after the SQLite child
+  // file is created, right before QSQLITE opens it by path.
   std::function<void()> afterPrivateSpoolNamespaceLeaseForTesting;
   std::function<void()> beforePrivateSqliteOpenForTesting;
   std::function<void(qsizetype)> observePrivateSpoolNamespaceHandlesForTesting;
   std::function<void(const QString&)> observeEligibilitySpoolPathForTesting;
   std::function<void(qint64, qint64, qint64)> observeEligibilitySpoolUsageForTesting;
-  // Counts successful eligibility-spool flushes.  Production composition
-  // leaves this empty; the regression uses it to verify that random replay
-  // reads do not flush the same already-written spool once per candidate.
+  // Counts successful eligibility-spool flushes. Tests check that random replay reads don't flush
+  // the same spool once per candidate.
   std::function<void()> observeEligibilitySpoolFlushForTesting;
   std::function<void(const QString&)> observeEligibilityAppendForTesting;
   std::function<void(const QString&)> observeDeduplicateSchedulePathForTesting;
   std::function<void(const QString&)> observeCleanupSchedulePathForTesting;
-  // Test-only bounded-phase probes. Callbacks run at numeric batch boundaries
-  // and may request cancellation; production composition leaves them empty.
+  // Run at numeric batch boundaries and may request cancellation.
   std::function<void(qint64)> beforeCleanupCanonicalizationBatchForTesting;
   std::function<void(qint64)> beforeCleanupCohortRebuildBatchForTesting;
   std::function<void(qint64)> beforeCleanupScheduleMaterializationBatchForTesting;
-  // Numeric-only synthetic rows exercise bounded Cleanup materialization at
-  // production scale without creating locator-bearing test fixtures. The
-  // unique-size form drives cohort ranking; the per-device form deliberately
-  // supplies one equal-rank cohort in device-list order. Production leaves
-  // both empty.
+  // Synthetic numeric rows for testing Cleanup materialization at production scale without path
+  // fixtures. The unique-size form drives cohort ranking. The per-device form supplies one
+  // equal-rank cohort in device-list order.
   qint64 cleanupSyntheticUniqueCohortRowsForTesting = 0;
   QVector<qint64> cleanupSyntheticSameCohortRowsByDeviceForTesting;
   std::function<void(qint64)> beforeDeduplicateScheduleBatchForTesting;
-  // Numeric-only replay batch probe; the flag identifies Prepared replay.
+  // Called for each replay batch, with numbers only. The flag marks Prepared replay.
   std::function<void(bool, qsizetype)> observeReplayCandidateBatchForTesting;
   std::function<void(int, const QString&)> observeDurableDirectoryLeaseForTesting;
-  // Observes the one startup-only durable recovery transaction. Continuations
-  // in the same foreground operation reuse their established session instead
-  // of repeating session-wide crash recovery work.
+  // Observes the single startup recovery transaction. Continuations in the same foreground
+  // operation reuse their session and don't repeat the session-wide crash recovery.
   std::function<void()> beforeDurableStartupRecoveryForTesting;
-  // Test-only notification after startup recovery has committed and before
-  // compatible-session admission. Tests use this narrow boundary to install
-  // a live journal-candidate lease without creating an orphan that startup
-  // recovery would legitimately return. Production leaves it empty.
+  // Runs after startup recovery has committed and before a compatible session is admitted. Tests
+  // install a live journal-candidate lease here, which startup recovery would otherwise return as
+  // an orphan.
   std::function<void()> afterDurableStartupRecoveryForTesting;
   std::function<void()> beforeCleanupScheduleReplayForTesting;
   std::function<void(qint64, qint64)> observeCleanupDispatchForTesting;
-  // Runs on the self-contained native USN worker immediately before a journal
-  // query, read, or file-ID resolution. Captures must own every object they
-  // may access because a deliberately non-cooperative test provider can be
-  // retained in the single bounded quarantine after scan cancellation.
+  // Runs on the native USN worker right before a journal query, read or file-ID resolution.
+  // Captures must own everything they touch: a test provider that never returns can stay in the
+  // single quarantine slot after the scan is cancelled.
   std::function<void()> beforeUsnNativeOperationForTesting;
-  // Runs inside the admitted scheduler task before the isolated native USN
-  // call. Numeric-only values let tests prove exact handle ownership and
-  // truthful descriptor/result-memory admission without exposing locators.
+  // Runs in the admitted scheduler task before the native USN call. Passes only numbers, so tests
+  // can check handle ownership and descriptor/result-memory admission without seeing paths.
   std::function<void(qsizetype, std::uint64_t, std::uint64_t)> observeUsnAdmissionForTesting;
-  // Runs after the scheduler task publishes its USN result but before that
-  // task returns and retires its active-task accounting.
+  // Runs after the scheduler task publishes its USN result but before the task returns and leaves
+  // the active-task count.
   std::function<void()> afterUsnPromiseCompletionForTesting;
   std::function<dedup::UsnJournalResult<dedup::UsnJournalState>(
     const std::filesystem::path&, const std::atomic_bool*)>
@@ -582,177 +517,142 @@ struct ScanRequest
   std::function<dedup::UsnJournalResult<std::filesystem::path>(
     const std::filesystem::path&, const dedup::VolumeFileId&, const std::atomic_bool*)>
     usnResolveOverrideForTesting;
-  // Runs inside the journal fast-path writer transaction before its first
-  // cancellation check. Tests use an owned direct operation token to prove
-  // late cancellation rolls the checkpoint back.
+  // Runs in the journal fast-path writer transaction before its first cancellation check. Tests
+  // cancel here through their own operation token to prove that a late cancellation rolls the
+  // checkpoint back.
   std::function<void()> beforeJournalFastPathCommitForTesting;
   bool forceJournalCheckpointAdvanceForTesting = false;
-  // Numeric-only replay observers used to prove bounded aging and device
-  // ordering and scheduler-level device fairness without exposing candidate locators.
+  // Numeric replay observers for checking the aging limit, device order and fairness between
+  // devices in the scheduler, without exposing paths.
   std::function<void(qint64)> observeCleanupAgingRowsInspectedForTesting;
   std::function<void(qint64, int, qint64, qint64)> observeCleanupDeviceDispatchForTesting;
-  // Final-publication cancellation probes. The first runs immediately before
-  // the cancellation short-circuit; the second runs only for a scope that is
-  // actually about to be reopened for locator revalidation.
+  // Cancellation hooks for the final publication. The first runs right before the cancellation
+  // check, the second only for a scope that is about to be reopened for locator revalidation.
   std::function<void()> beforeFinalScopeRevalidationForTesting;
   std::function<void(qsizetype)> beforeScopeLocatorRevalidationForTesting;
   std::function<void(const QString&)> observePhysicalIdentitySpoolPathForTesting;
   std::shared_ptr<dedup::OperationHandleBudget> authorizationHandleBudgetOverrideForTesting;
   std::function<void(bool, qsizetype)> observeFailedScopeHandleRetirementForTesting;
-  // Deterministic scope-local traversal rejection. This exists only so tests
-  // can prove failed-root handle retirement without relying on path depth or
-  // host-specific native-handle pressure.
+  // Rejects traversal of one scope, so tests can check that a failed root's handles are released
+  // without depending on path depth or handle pressure on the host.
   std::function<bool(qsizetype)> rejectScopeTraversalForTesting;
-  // Deterministic native walk failure for one leased durable directory.  Given
-  // the directory's scope-relative path and the automatic traversal retries it
-  // has already used, return a Win32 error to fail its directory listing, or
-  // nullopt to walk it normally.  Exercises the retry-then-archive policy
-  // without host-specific I/O failures.
+  // Makes the native walk of one leased directory fail. Receives the scope-relative path and the
+  // number of automatic retries already used. Return a Win32 error to fail the listing, or nullopt
+  // to walk it normally. Used to test the retry-then-archive policy.
   std::function<std::optional<int>(const QString&, int)>
     durableDirectoryWalkErrorOverrideForTesting;
-  // Test observer invoked immediately before final publication validation opens
-  // a file with content-read access. Preserved CloudPlaceholder/ProbeFailed rows
-  // must never reach this observer.
+  // Runs right before final publication validation opens a file with content-read access. Preserved
+  // CloudPlaceholder/ProbeFailed rows must not reach it.
   std::function<void(const QString&)> beforeFinalPublicationContentOpenForTesting;
-  // Test failpoint invoked immediately before the final content and authority
-  // revalidation that precedes publication.
+  // Runs right before the final content and authority revalidation that precedes publication.
   std::function<void()> beforePublicationCommitForTesting;
-  // Runs after ScanControl has atomically claimed CommitOwned and immediately
-  // before SQLite commit. Tests may hold this boundary to prove that a late
-  // cancellation is rejected rather than misreported as a cancelled run.
+  // Runs after ScanControl has atomically claimed CommitOwned, right before the SQLite commit.
+  // Tests block here to check that a late cancellation is rejected and not reported as a cancelled
+  // run.
   std::function<void()> afterPublicationCommitOwnershipForTesting;
-  // Runs after the last scan-thread scope proof but before the publication
-  // command begins its transaction. A bounded proof inside the transaction
-  // must still reject a namespace replacement introduced at this boundary.
+  // Runs after the last scope proof on the scan thread but before the publication transaction
+  // begins. The proof inside the transaction must still catch a namespace replaced at this point.
   std::function<void()> afterFinalScopeProofBeforePublicationTransactionForTesting;
-  // Ownership-safe deterministic seam for a native provider that stops
-  // responding during the bounded scope proof inside the publication
+  // Simulates a native provider that stops responding during the scope proof inside the publication
   // transaction. Captures must own all state they may use after cancellation.
   std::function<void(const dedup::ScopeAuthorizationNativeOpenContext&)>
     beforePublicationScopeNativeOpenForTesting;
-  // Durable-frontier crash-boundary seams. Production composition leaves all
-  // of these empty; tests use them to prove that no committed work can be
-  // skipped when a process stops at a transaction boundary.
+  // Hooks at the crash boundaries of the durable frontier. Tests use them to prove that no
+  // committed work is skipped when the process stops at a transaction boundary.
   std::function<void()> afterDirectoryLeaseForTesting;
-  // Runs on the sole writer before a durable directory lease, not on the
-  // validation feeder. Used to verify bounded async lease ownership.
+  // Runs on the writer thread before a directory lease, not on the validation feeder. Used to check
+  // asynchronous lease ownership.
   std::function<void()> beforeDurableDirectoryLeaseForTesting;
-  // Runs on the sole writer after a file-lease transaction has returned its
-  // rows and immediately before the bounded active-candidate counter refresh.
-  // The bool is true for a Prepared rolling slot and false for Head. Tests
-  // use this to inject a writer exception at the exact post-lease boundary;
-  // production leaves it empty so the returned rows remain the authority for
-  // exact lease recovery.
+  // Runs on the writer thread after a file-lease transaction has returned its rows, right before
+  // the active-candidate counter refresh. True for a Prepared slot, false for Head. Tests throw
+  // here to check that lease recovery still uses the returned rows.
   std::function<void(bool)> beforeDurableCandidateCountAfterLeaseForTesting;
-  // Called only when the operation-owned immutable discovery writer endpoint
-  // is created, never once per rolling validation slot.
+  // Called only when the operation's discovery writer endpoint is created, never once per rolling
+  // slot.
   std::function<void(qint64, quint64)> observeDurableDiscoveryWriterContextForTesting;
-  // Observes accepted producer-mailbox events with their immutable operation
-  // identity and monotonic mailbox sequence. Production leaves this empty;
-  // tests use it to prove stale events cannot update coordinator counters.
+  // Observes accepted producer-mailbox events with their operation identity and mailbox sequence.
+  // Tests use it to prove that stale events can't update the coordinator's counters.
   std::function<void(qint64, quint64, quint64)> observeDurableDiscoveryProducerEventForTesting;
-  // Path-free observer for the producer-owned native boundary. Arguments are
-  // native entries consumed, eligible file rows staged, and the producer's
-  // monotonic continuation revision. Production leaves it empty; tests use
-  // it to prove native progress crosses the operation-owned producer rather
-  // than a rolling slot callback.
+  // Receives native entries consumed, eligible file rows staged and the producer's continuation
+  // revision, without paths. Tests use it to check that native progress goes through the
+  // operation's producer and not through a rolling slot callback.
   std::function<void(qint64, qint64, quint64)> observeDurableDiscoveryNativeAdvanceForTesting;
-  // Invoked on the operation-owned native admission actor immediately before
-  // descriptor/handle admission.  The callback receives only the scope index,
-  // durable directory id, and immutable authorization epoch; it must not
-  // capture a slot-local ScanResult or retain native handles.
+  // Runs on the native admission actor right before descriptor/handle admission. Arguments: scope
+  // index, durable directory id, authorization epoch. Must not capture a slot-local ScanResult or
+  // keep native handles.
   std::function<void(qsizetype, qint64, quint64)> observeDurableNativeAdmissionForTesting;
-  // Actor-owned observation after a child native open and before its outcome
-  // is classified. Capture shared-lifetime state only; bool is open success.
+  // Runs on the actor after a child native open, before its outcome is classified. The bool is true
+  // when the open succeeded. Capture only state with shared lifetime.
   std::function<void(bool)> observeDurableNativeInspectionForTesting;
   std::function<void()> beforeDirectoryEnumerationCommitForTesting;
-  // Test-only hook inside the writer transaction, immediately before the
-  // bounded directory-finalization statement. This is distinct from the
-  // submit-side hook above so tests can hold the writer boundary without
-  // preventing the scan thread from admitting validation work.
+  // Runs inside the writer transaction right before the directory-finalization statement. The
+  // submit-side hook above is separate, so a test can hold the writer here while the scan thread
+  // keeps admitting validation work.
   std::function<void()> beforeDirectoryEnumerationFinishForTesting;
-  // Test-only: the durable discovery actor waits for a detached directory
-  // completion future to become ready before polling it. Because the writer is
-  // FIFO, the speculative successor lease queued ahead of that finish has
-  // settled too, forcing the 'lease and finish both settled' interleaving.
+  // Makes the discovery actor wait for a detached directory completion before polling it. The
+  // writer is FIFO, so the successor lease queued ahead of it has finished too, which forces the
+  // case where both lease and finish are done.
   bool settleDetachedDirectoryCompletionBeforePollForTesting = false;
-  // Test-only: invoked on the producer actor immediately before it reports
-  // ServiceStatus::FrontierDrained, with the durable session id.
+  // Runs on the producer actor right before it reports ServiceStatus::FrontierDrained, with the
+  // durable session id.
   std::function<void(qint64)> observeDurableDiscoveryFrontierDrainedForTesting;
   std::function<QString()> directoryEnumerationStorageReserveFailureForTesting;
   // Runs on the writer before one immutable discovery append is published.
   std::function<void(qint64, qsizetype, qsizetype)> beforeDirectoryEnumerationAppendForTesting;
-  // Observes the defensive recovery of durable file leases at a terminal
-  // scan exit. In-process frontier continuations must retain their already
-  // settled lease state and never invoke this full-table recovery pass.
+  // Observes the recovery of file leases when a scan ends. Frontier continuations in the same
+  // process keep their lease state and must not trigger this full-table pass.
   std::function<void()> beforeReturnOutstandingDurableLeasesForTesting;
-  // Runs only for the operation-level retirement recovery, immediately before
-  // its filtered session-return writer transaction. This is distinct from the
-  // per-pass hook above so tests can prove deferred Head recovery happens only
-  // after all Prepared futures and exact cleanup have settled.
+  // Runs only in the recovery at the end of the operation, right before the filtered transaction
+  // that returns the session's leases. Tests use it to prove that deferred Head recovery waits for
+  // all Prepared futures and their cleanup.
   std::function<void()> beforeOperationRetirementDurableLeaseRecoveryForTesting;
-  // Runs inside the exact file-lease return transaction immediately before
-  // the bounded update. The bool identifies a Prepared successor. Production
-  // leaves this empty; tests use a one-shot throw to prove that Prepared keeps
-  // its exact IDs for an outer retry after the slot future settles.
+  // Runs inside the transaction that returns the exact file leases, right before the update. The
+  // bool marks a Prepared successor. Tests throw once here to prove that Prepared keeps its IDs for
+  // an outer retry after the slot future finishes.
   std::function<void(bool)> beforeReturnCurrentTakeFileLeasesForTesting;
-  // Runs on the writer before each bounded journal-stage/lease cleanup
-  // attempt (1 or 2). Production leaves this empty. Tests inject transient
-  // and persistent failures without weakening the durable recovery marker.
+  // Runs on the writer thread before each journal-stage/lease cleanup attempt (1 or 2). Tests
+  // inject one-off and lasting failures without weakening the saved recovery marker.
   std::function<void(int)> beforeReturnJournalPageLeasesForTesting;
-  // Runs on the scan thread immediately before an exact Prepared lease/run
-  // cleanup task is submitted to the serialized writer. The callback receives
-  // the abandoned reserved run id and must use an independent test connection
-  // only; it must never submit work to the writer from inside this callback.
+  // Runs on the scan thread right before a Prepared lease/run cleanup is submitted to the writer.
+  // Receives the abandoned reserved run id. Use only a separate test connection here and never
+  // submit work to the writer.
   std::function<void(qint64)> beforePreparedLeaseCleanupForTesting;
-  // Runs on the scan thread immediately before the bounded current/queued
-  // exact-lease recovery retry. The callback receives the immutable session,
-  // reserved-run, and file-id proof; production leaves it empty.
+  // Runs on the scan thread right before the lease recovery retry for the current and queued slots.
+  // Receives the session id, reserved run id and file ids.
   std::function<void(qint64, qint64, const QVector<qint64>&)>
     beforePreparedLeaseRecoveryRetryForTesting;
-  // Called once per foreground operation immediately before initial journal
-  // recovery admission. Production leaves this empty.
+  // Called once per foreground operation, right before initial journal recovery admission.
   std::function<void()> beforeJournalRecoveryForTesting;
-  // Counts authoritative aggregate refreshes. Local transactional deltas
-  // between refreshes must not invoke this hook.
+  // Counts aggregate refreshes from the database. Local transactional deltas in between must not
+  // call this.
   std::function<void()> observeDurableProgressQueryForTesting;
-  // Force one initial Prepared aggregate query for a delivery-race fixture.
-  // false retains its copied local cache; true drops only that local copy.
-  // The operation summary and real writer/commit boundaries remain intact.
-  // Unset in production, which never adds this aggregate query.
+  // Forces one initial Prepared aggregate query for a delivery-race test. `false` keeps its local
+  // cache, `true` drops only that copy. The operation summary and the real writer/commit boundaries
+  // are untouched. Production leaves this unset and never runs the query.
   std::optional<bool> refreshPreparedDurableProgressForTesting;
-  // Delays delivery, not execution, of an authoritative query so a test can
-  // let a real committed producer receipt overtake it. Empty in production.
-  // The arguments identify a Prepared caller and an existing local cache,
-  // preventing a test from waiting for a commit owned by its own callback.
+  // Delays the delivery of an aggregate query that has already run, so a committed producer receipt
+  // can overtake it. The arguments mark a Prepared caller and an existing local cache, so a test
+  // doesn't wait for a commit its own callback owns.
   std::function<void(bool, bool)> afterDurableProgressQueryForTesting;
-  // Read-only cache snapshots, valid only for the duration of the callback.
-  // A rejected read retains the previous cache or, on first use, adopts a
-  // matching newer operation snapshot. It never installs the rejected read.
+  // Read-only cache snapshots, valid only during the callback. A rejected read is never installed:
+  // the previous cache stays, or on first use a matching newer operation snapshot is taken.
   std::function<void(bool, const dedup::DiscoveryProgress*, const dedup::DiscoveryProgress*)>
     observeDurableProgressCacheDecisionForTesting;
-  // Forces an authoritative aggregate read after each discovery mutation has
-  // committed but before its acknowledgement is merged. This reproduces the
-  // writer/mailbox overtaking race deterministically; production leaves it
-  // disabled.
+  // Forces an aggregate read after each discovery mutation has committed but before its
+  // acknowledgement is merged, which reproduces the writer/mailbox race every time.
   bool forceAuthoritativeProgressBeforeEnumerationAckForTesting = false;
   std::function<void(qsizetype)> observeDurableEnumerationBufferedEntriesForTesting;
-  // Reports the bounded discovery-publication queue depth.  Production keeps
-  // at most one writer transaction in flight and one queued successor; the
-  // seam makes that backpressure contract observable without exposing it in
-  // the normal progress strip.
+  // Reports the discovery-publication queue depth. Production allows one writer transaction in
+  // flight and one queued successor.
   std::function<void(qsizetype)> observeDurableEnumerationWriteQueueDepthForTesting;
-  // Observes an immutable discovery envelope after its writer transaction has
-  // committed.  Counts are the actual INSERT counts, not the attempted
-  // buffered sizes; this is test-only evidence of durable membership
-  // publication ordering.
+  // Observes a discovery envelope after its writer transaction has committed. The counts are rows
+  // really inserted, which can differ from the buffered sizes.
   std::function<void(qint64, qint64)> observeDurableEnumerationAppendForTesting;
-  // Makes one otherwise valid native entry follow the production
-  // missing-path-key/identity branch. This proves that a poisoned entry cannot
-  // pin its containing durable directory at the head of every resumed take.
+  // Makes a valid native entry take the missing-path-key/identity branch, to prove that one bad
+  // entry can't hold its directory at the head of every resumed take.
   std::function<bool(const QString&)> invalidateDurableEnumerationEntryForTesting;
-  // Bounds one in-process durable-frontier take so tests can exercise the
-  // production 65,536-file continuation without creating that many files.
+  // Limits one durable-frontier take so tests can reach the 65,536-file continuation without
+  // creating that many files.
   qint64 durableFrontierTakeFileLimitOverrideForTesting = 0;
   // Replaces the wall-clock budget after which hash-during-discovery stops
   // discovering and checks whatever files are already waiting.
@@ -760,68 +660,50 @@ struct ScanRequest
   // Reports each hash-during-discovery early exit from the discovery loop
   // ("batch_full" or "time_budget") with the number of waiting files.
   std::function<void(const QString&, qint64)> observeInterleavedDiscoveryExitForTesting;
-  // Reports that the durable discovery producer is about to run.  Prepared
-  // rolling successors never invoke this producer because they replay the
-  // prefix reserved by Head.
+  // Reports that the durable discovery producer is about to run. Prepared successors never call it,
+  // because they replay the prefix Head reserved.
   std::function<void(bool)> observeDurableDiscoveryPumpForTesting;
-  // Test-only observation of the operation-owned producer service performed
-  // while the foreground coordinator is collecting a recursive Prepared
-  // chain. The callback receives the completed Head sequence, producer event
-  // revision, and absolute committed candidate high-water.
+  // Observes the producer running while the foreground coordinator collects a recursive Prepared
+  // chain. Receives the completed Head sequence, the producer event revision and the committed
+  // candidate high-water mark.
   std::function<void(qint64, quint64, qint64)>
     observeForwardedDiscoveryServiceForTesting;
-  // Actor-owned observation immediately before the producer decides whether
-  // its retained native envelope is ready for publication.  The arguments
-  // are the retained entry count and the operation-scope envelope age in
-  // milliseconds; production leaves this empty.
+  // Runs on the actor right before the producer decides whether its native envelope is ready to
+  // publish. Receives the number of entries held and the envelope's age in milliseconds.
   std::function<void(qsizetype, qint64)> observeDurableDiscoveryEnvelopeForTesting;
-  // Actor-owned notification after a service quantum has reached a genuine
-  // writer/native/admission wait.  This is distinct from the coordinator's
-  // enqueue observer and is used only to prove actor progress in tests.
+  // Runs on the actor when a service quantum has reached a real writer/native/admission wait.
+  // Separate from the coordinator's enqueue observer, to prove that the actor made progress.
   std::function<void()> observeDurableDiscoveryServiceWaitForTesting;
-  // Overrides the ordinary/replay discovery pump deadline. Production keeps
-  // the default 250 ms quantum; tests use a shorter boundary to prove that a
-  // single large directory cannot monopolize validation admission.
+  // Overrides the discovery pump deadline (250 ms by default). Tests shorten it to prove that one
+  // large directory can't hold up validation admission.
   qint64 durableDiscoveryPumpMaximumMsOverrideForTesting = 0;
-  // Test-only clock seam for the durable discovery envelope. Production uses
-  // the normal 100 ms age bound; a long value lets the capacity regression
-  // deterministically reach the near-full (4,096 - native quantum) boundary
-  // without relying on host filesystem speed.
+  // Replaces the 100 ms age limit of the discovery envelope. With a long value tests can reach the
+  // near-full boundary (4,096 minus the native quantum) at any filesystem speed.
   qint64 durableDiscoveryEnvelopeMaximumAgeMsOverrideForTesting = 0;
-  // Observes operation-lifetime bounded rolling-slot state. The sequence is
-  // one-based and monotonically increases in durable publication order.
-  // Production leaves this empty. The callback is deliberately notification
-  // only: it must not retain worker-owned state or block production work.
+  // Reports rolling-slot state. The sequence starts at one and increases in publication order. The
+  // callback must not keep worker-owned state or block.
   std::function<void(qint64, const QString&)> observeRollingSlotForTesting;
-  // Runs on the scan thread immediately before the bounded Head commit is
-  // submitted to the single database writer. This lets tests hold the commit
-  // boundary without allowing a Prepared slot to publish out of order.
+  // Runs on the scan thread right before the Head commit is submitted to the writer. Tests can hold
+  // the commit here without letting a Prepared slot publish out of order.
   std::function<void(qint64)> beforeRollingSlotCommitForTesting;
-  // Runs after a rolling Head transaction has committed successfully and
-  // before the scan thread observes or promotes the Prepared successor.  The
-  // callback is notification-only; it exists to prove that Head publication
-  // is durable even while Prepared validation is still running.
+  // Runs after a Head transaction has committed and before the scan thread observes or promotes the
+  // Prepared successor. Notification only, to prove that Head is saved while Prepared is still
+  // validating.
   std::function<void(qint64)> afterRollingSlotCommitForTesting;
-  // Test-only seam immediately after Head publication.  When it returns true
-  // for a Prepared sequence, the scan thread requests that slot's local gate
-  // abort and waits only for the bounded Prepared future, making the typed
-  // timeout result deterministic before the normal collector observes it.
-  // Production composition leaves it empty.
+  // Runs right after Head publication. When it returns true for a Prepared sequence, the scan
+  // thread aborts that slot's local gate and waits only for its future, so the timeout result is
+  // there before the normal collector sees it.
   std::function<bool(qint64, const std::function<void()>&)>
     forcePreparedLocalReturnAfterHeadCommitForTesting;
-  // Exact row-completion witness for deterministic rolling-slot tests.  The
-  // bool identifies Prepared replay; the count is incremented after the row
-  // has been accepted into the slot's completion bookkeeping and before any
-  // progress cadence/commit boundary runs.  Production leaves it empty.
+  // Reports each finished row. The bool marks Prepared replay. The count goes up after the slot has
+  // accepted the row and before any progress or commit boundary runs.
   std::function<void(bool, qint64)> observeFinishedCandidateForTesting;
-  // Observes the exact structured timing record emitted for each completed
-  // rolling Head transaction. Production composition leaves this empty; the
-  // callback exists so deterministic tests can validate operation binding and
-  // distinguish an actually-ready Prepared slot from reservation-only work.
+  // Observes the timing record of each completed Head transaction. Tests use it to check operation
+  // binding and to tell a Prepared slot that was ready from one that was only reserved.
   std::function<void(const RollingCommitTimingTelemetry&)>
     observeRollingCommitTimingForTesting;
-  // Test-only override for the logical rolling slot capacity. A positive
-  // value bypasses adaptation and is clamped to the durable-frontier bound.
+  // Overrides the rolling slot capacity. A positive value bypasses adaptation and is clamped to the
+  // durable-frontier limit.
   qint64 rollingPipelineSlotLimitOverrideForTesting = 0;
   // Caps physical fixture leasing without changing the adaptive policy target.
   qint64 rollingPipelinePhysicalLeaseLimitOverrideForTesting = 0;
@@ -830,147 +712,114 @@ struct ScanRequest
   std::optional<RollingAdaptivePolicyState> rollingInitialAdaptiveStateOverrideForTesting;
   std::function<qint64()> rollingMonotonicMillisecondsForTesting;
   std::function<void(qint64, qint64)> observeRollingSlotTargetForTesting;
-  // Observes the active durable promotion target used by a Prepared replay.
-  // This is the bounded Head+Prepared target, distinct from the immutable
-  // per-slot target exposed above, and is intentionally test-only telemetry.
+  // Observes the promotion target of a Prepared replay. This is the combined Head+Prepared target.
+  // The fixed per-slot target is exposed above.
   std::function<void(qint64, qint64)> observeRollingPreparedPromotionTargetForTesting;
-  // Deterministic queue-readiness seam for adaptive runtime tests. A
-  // non-negative value represents an authoritative bounded Pending+Leased
-  // estimate; production composition leaves this unset so the worker uses
-  // DurableScanState::activeCandidateCounts(). A negative value means the
-  // test deliberately withholds the estimate and exercises fail-closed
-  // WaitingForQueueReady behavior.
+  // Overrides the queue-ready estimate in adaptive tests. A non-negative value is a trusted
+  // Pending+Leased count. A negative one withholds the estimate, which leads to
+  // WaitingForQueueReady. When unset, the worker uses DurableScanState::activeCandidateCounts().
   std::function<qint64()> rollingQueueReadyCandidatesOverrideForTesting;
-  // Returns a non-empty named hard-pressure reason to reject this logical
-  // reservation before it leases candidates. Production leaves this empty;
-  // deterministic tests use it to prove that a temporary 2,048 admission
-  // retries the normal 4,096 floor at the next unreserved boundary.
+  // Return a non-empty hard-pressure reason to reject this reservation before it leases candidates.
+  // Tests use it to prove that a temporary 2,048 admission goes back to 4,096 at the next
+  // unreserved boundary.
   std::function<QString(qint64)> rollingSlotAdmissionFailureForTesting;
-  // Test-only provider for the optional Prepared successor's storage reserve.
-  // The argument is the effective two-slot projection target (the larger of
-  // the current Head and Prepared targets). A non-empty return simulates the
-  // real disk-reserve rejection; production leaves it unset so the 5 GiB
-  // reserve and projected WAL/database growth checks remain authoritative.
+  // Simulates a disk-reserve rejection for the optional Prepared successor by returning a non-empty
+  // string. The argument is the larger of the current Head and Prepared targets. When unset, the
+  // real 5 GiB reserve and the projected WAL/database growth checks apply.
   std::function<QString(qint64)> rollingPreparedStorageReserveFailureForTesting;
   std::function<void(const RollingAdaptiveDecision&)>
     observeRollingAdaptiveDecisionForTesting;
-  // Observes the bounded adaptive-history snapshot after one slot's policy
-  // evaluation. The callback is test-only and reports sequence, WAL sample
-  // count, candidate-size sample count, and both observed P95 values. It is
-  // used to prove that a Prepared hand-off carries each predecessor sample
-  // exactly once rather than re-evaluating or dropping history.
+  // Observes the adaptive history after a slot's policy evaluation: sequence, WAL sample count,
+  // candidate-size sample count and both P95 values. Proves that a Prepared hand-off carries each
+  // earlier sample once, with none dropped or evaluated again.
   std::function<void(qint64, qsizetype, qsizetype, qint64, qint64)>
     observeRollingAdaptiveHistoryForTesting;
   std::function<void(
     qint64, qint64, qint64, const RollingRateWindowSnapshot&)>
     observeRollingRateForTesting;
-  // Test-only production-gate seam.  `false` retains the former bounded
-  // sequential commit/drain behavior so the same Release binary can compare
-  // it with the rolling successor pipeline on an identical isolated fixture.
-  // Production callers leave this unset.
+  // Set to `false` to use the sequential commit/drain path, so one Release binary can compare it
+  // with the rolling pipeline on the same fixture. Production leaves it unset.
   std::optional<bool> rollingPipelineSuccessorEnabledOverrideForTesting;
-  // Fires immediately before a rolling-slot candidate receives FILE_READ_DATA.
-  // The locator is test-only and must not be retained by production code.
+  // Runs right before a rolling-slot candidate is opened with FILE_READ_DATA. Production code must
+  // not keep the path.
   std::function<void(qint64, const QString&)> observeRollingSlotNativeValidationForTesting;
-  // Notification-only seam on the executing metadata worker, immediately
-  // before it publishes Prepared readiness. Must not block; native-validation
-  // fault/hold callbacks above run after readiness has been published.
+  // Runs on the metadata worker right before it publishes Prepared readiness. Must not block. The
+  // native-validation fault/hold callbacks above run after readiness.
   std::function<void(qint64)> observeRollingSlotValidationExecutionForTesting;
-  // Observes a durable candidate lease owned by a rolling slot, after the
-  // lease transaction commits and before that candidate is scheduled.
+  // Observes a rolling slot's candidate lease after its transaction commits and before the
+  // candidate is scheduled.
   std::function<void(qint64, qsizetype)> observeRollingSlotCandidateLeaseForTesting;
-  // Observes rolling-slot resource admission.  `attempted` is false for a
-  // Prepared successor because Head has already made and copied the durable
-  // WAL/memory/storage decision; the successor must not repeat that writer-
-  // serializing admission path.
+  // Observes rolling-slot resource admission. `attempted` is false for a Prepared successor: Head
+  // has already made and copied the WAL/memory/storage decision, and the successor must not repeat
+  // it because that path serializes the writer.
   std::function<void(qint64, bool)> observeRollingSlotResourceAdmissionForTesting;
-  // Fires immediately before a rolling slot starts scheduling candidate
-  // validation. Production leaves this empty.
+  // Runs right before a rolling slot starts scheduling candidate validation.
   std::function<void(qint64)> observeRollingSlotScheduleReadyForTesting;
-  // Test-only seam that makes one Prepared replay return an empty durable
-  // prefix without leasing a candidate. The caller must use this only with
-  // a fixture that still has pending foreground work; production leaves it
-  // empty. This exercises the empty-successor readiness boundary without
-  // relying on timing or device scheduling.
+  // Makes one Prepared replay return an empty prefix without leasing a candidate, to test the
+  // empty-successor readiness boundary. The fixture must still have pending foreground work.
   std::function<bool()> forceEmptyRollingPreparedReplayForTesting;
-  // Test-only seam immediately before a Prepared replay's optional bounded
-  // stage-buffer memory reservation. The argument is the exact bounded
-  // request in bytes; a test may occupy request+1 bytes to force the
-  // non-blocking two-batch fallback without exhausting validator headroom.
+  // Runs right before a Prepared replay reserves its optional stage-buffer memory. The argument is
+  // the request in bytes. A test can occupy request+1 bytes to force the non-blocking two-batch
+  // fallback without using up validator headroom.
   std::function<void(qint64)> beforePreparedStageBufferAdmissionForTesting;
-  // Reports the optional Prepared stage-buffer reservation. `requestedBytes`
-  // is the bounded request, `reservedBytes` is zero when the optional permit
-  // was denied, and `maximumExtraRows` is the corresponding row capacity.
+  // Reports the optional Prepared stage-buffer reservation. `requestedBytes` is the request,
+  // `reservedBytes` is zero when it was denied, and `maximumExtraRows` is the matching row
+  // capacity.
   std::function<void(qint64, qint64, qint64, bool)>
     observePreparedStageBufferAdmissionForTesting;
-  // Reports the rows/retained bytes currently held by the optional Prepared
-  // deferred/in-flight buffers. Production composition leaves this empty.
+  // Reports the rows and bytes held by the optional Prepared deferred/in-flight buffers.
   std::function<void(qint64, qint64)> observePreparedStageBufferUsageForTesting;
-  // Test-only seam immediately before a Prepared slot's replay scratch
-  // descriptor reservation. It can occupy the remaining bounded scheduler
-  // descriptors to prove the independent readiness watchdog can cancel a
-  // pre-admission wait without touching the foreground Head.
+  // Runs right before a Prepared slot reserves its replay scratch descriptors. A test can take the
+  // remaining scheduler descriptors to prove that the readiness watchdog cancels a wait before
+  // admission without touching Head.
   std::function<void()> beforeRollingPreparedScratchAdmissionForTesting;
-  // Observes a rolling-slot native validation after its finished future has
-  // been retired from the coordinator queue, before its result is handled.
-  // This is notification-only and exists to prove that a slow device-head
-  // cannot prevent later completed work from being consumed.
+  // Observes a native validation after its finished future left the coordinator queue and before
+  // the result is handled. Notification only, to prove that a slow first entry on a device doesn't
+  // block later finished work.
   std::function<void(qint64, const QString&)> observeRollingSlotValidationRetiredForTesting;
   std::function<void(const QString&)> observeBufferedIdentityValidationForTesting;
   std::function<void(qint64)> observeRollingProducerWaitForTesting;
-  // Test-only seam invoked by the first Prepared worker immediately before it
-  // publishes its readiness signal. The worker has started actual metadata
-  // validation or content hashing; queue admission alone does not invoke it.
-  // It is used with the timeout override below to deterministically exercise
-  // local Prepared-slot return without touching the shared ScanControl.
+  // Called by the first Prepared worker right before it signals readiness. That worker has already
+  // started validating or hashing, and queue admission alone doesn't call this. Used with the
+  // timeout override below to test the local Prepared-slot return without touching the shared
+  // ScanControl.
   std::function<void()> beforeRollingPreparedValidationStartedForTesting;
-  // A positive value replaces the production bounded Prepared readiness
-  // grace. Production composition leaves this at zero. The grace is kept
-  // deliberately longer than a normal Head commit so a slow, but healthy,
-  // Prepared bootstrap is not mistaken for a failed successor.
+  // Positive values replace the production readiness grace for Prepared. That grace is longer than
+  // a normal Head commit so that a slow but healthy start isn't taken for a failed successor.
   qint64 rollingPreparedReadinessTimeoutMsOverrideForTesting = 0;
-  // Test-only seam immediately before the operation folds terminal plan
-  // telemetry into a bounded page. Production leaves this empty. It allows
-  // generation replacement to be exercised without depending on timing
-  // between Head and Prepared callbacks.
+  // Runs right before the operation folds final plan telemetry into a page. Lets tests replace the
+  // generation without depending on Head/Prepared timing.
   std::function<void(ScanResult&)> beforeTerminalPlanTelemetryFoldForTesting;
-  // Test-only seam immediately after a bounded page returns from the worker
-  // pipeline and before the operation-level baseline guard copies its latched
-  // prefix. Production leaves this empty. It makes a late page from a
-  // different generation observable without introducing a database query or
-  // relying on Prepared scheduling.
+  // Runs right after a page returns from the pipeline and before the baseline guard copies its
+  // latched prefix. Lets tests see a late page from another generation without a database query or
+  // Prepared scheduling.
   std::function<void(ScanResult&)> beforeReturnedPageBaselineGuardForTesting;
-  // Test-only seam immediately before a Prepared progress packet is merged
-  // with its sealed Head snapshot. Production leaves this empty. It lets the
-  // generation-boundary merge be tested without making the result depend on
-  // scheduler timing or an external restart race.
+  // Runs right before a Prepared progress packet is merged with its sealed Head snapshot. Lets
+  // tests check the merge across generations without depending on timing or an external restart.
   std::function<void(ScanProgress&)> beforeRollingPreparedProgressMergeForTesting;
   std::function<void()> beforeFileBatchCommitForTesting;
   std::function<void()> beforeJournalPageCommitForTesting;
   std::function<void()> afterJournalPageAppliedBeforeCommitForTesting;
-  // Numeric-only observer for the bounded journal-page WAL guard. `before`
-  // identifies the safe admission/checkpoint boundary and `walBytes` is the
-  // observed allocation at that boundary (before or after the commit).
+  // Observes the WAL guard for journal pages. `before` marks the admission/checkpoint boundary, and
+  // `walBytes` is the size seen there, before or after the commit.
   std::function<void(bool before, qint64 walBytes)>
     observeJournalPageWalBoundaryForTesting;
   std::function<void()> beforeFrontierPruneForTesting;
-  // Small-fixture coverage for the bounded notification queue. Zero uses 4096.
+  // Lets small fixtures fill the notification queue. Zero uses 4096.
   int successfulFilePruneQueueLimitOverrideForTesting = 0;
-  // Observes committed maintenance pages: removed rows, examined rows, queued
-  // directory IDs, and whether this generation coalesced an overflow sweep.
+  // Observes committed maintenance pages: removed rows, examined rows, queued directory IDs and
+  // whether this generation merged in an overflow sweep.
   std::function<void(qint64, qint64, qsizetype, bool)>
     observeSuccessfulFilePrunePageForTesting;
-  // Called only after a WAL admission attempt reports a pinned reader. The
-  // callback must cancel/drain app-owned readers and return without changing
-  // ScanControl. It may report ExternalPinned while a bounded retry window is
-  // still in progress. A missing callback keeps the fail-closed retry path,
-  // which is useful for core tests and older controller composition.
+  // Called only after WAL admission reports a pinned reader. Must cancel and drain the app's own
+  // readers without changing ScanControl. May return ExternalPinned while the retry window is still
+  // open. Without a callback the worker still refuses admission and retries, which suits core tests
+  // and older controllers.
   std::function<RollingReaderBarrierResult(const RollingReaderBarrierRequest&)>
     rollingReaderBarrier;
-  // Paired with rollingReaderBarrier. The controller keeps its read barrier
-  // lease (and therefore closes admission for new long readers) until this
-  // callback is invoked after the checkpoint/admission retry has either
-  // succeeded or reached its bounded terminal outcome.
+  // Paired with rollingReaderBarrier. The controller holds its read barrier, which keeps out new
+  // long readers, until this is called after the checkpoint/admission retry has succeeded or given
+  // up.
   std::function<void(const RollingReaderBarrierRequest&)> rollingReaderBarrierReleased;
   qint64 maximumSpooledDiscoveryFilesOverrideForTesting = 0;
   qint64 resumeSpooledDiscoveryFilesOverrideForTesting = 0;
@@ -980,19 +829,15 @@ struct ScanProgress
 {
   int processed = 0;
   int total = 0;
-  // Number of members in the current durable candidate-plan generation that
-  // were already checked before this user-visible ScanWorker operation began.
-  // This is deliberately separate from `processed`: the latter remains an
-  // operation-local delta for rate/ETA and simple callers.  Consumers that
-  // render an exact "checked of N" value can use the baseline plus processed
-  // without counting a resumed prefix twice.  The baseline is generation
-  // scoped by candidatePlanGeneration and is unknown until a durable progress
-  // snapshot has been accepted.
+  // Files of the current plan generation that were already checked before this ScanWorker operation
+  // began. `processed` counts only this operation, for rate and ETA. Show "checked of N" as this
+  // baseline plus `processed`.
+  // Belongs to candidatePlanGeneration and is unknown until a saved progress snapshot has been
+  // accepted.
   qint64 processedBaseline = 0;
   bool processedBaselineKnown = false;
-  // `total` remains the bounded take total for compatibility.  These
-  // operation-level counters describe the candidate plan without pretending
-  // that discovery is complete before the traversal frontier closes.
+  // `total` is still the total of one take, for compatibility. These operation-level counters
+  // describe the candidate plan, which isn't complete until the traversal frontier closes.
   qint64 discoveredCandidates = 0;
   qint64 plannedTotal = 0;
   qint64 remainingKnown = 0;
@@ -1000,25 +845,19 @@ struct ScanProgress
   qint64 estimatedRemainingMs = -1;
   bool plannedTotalFinal = false;
   bool etaStable = false;
-  // True while plannedTotal is a near-complete durable count that is not yet
-  // final only because enumerated directories await an automatic traversal
-  // retry. Consumers may show it as an approximate total and estimate the
-  // remaining time, but must not treat it as exact. Always false when
-  // plannedTotalFinal is true.
+  // True while plannedTotal is a nearly complete count that waits only for automatic traversal
+  // retries of listed directories. Consumers may show it as approximate and estimate the remaining
+  // time, but must not treat it as exact. Always false when plannedTotalFinal is true.
   bool plannedTotalProvisional = false;
-  // When true, discoveredCandidates/plannedTotal are the durable, session-wide
-  // candidate-plan count.  When false they describe only this bounded take and
-  // the operation wrapper must merge them additively for compatibility.
+  // When true, discoveredCandidates/plannedTotal are the saved count for the whole session. When
+  // false they cover only this take and the operation wrapper must add them up.
   bool candidatePlanCountSessionWide = false;
-  // Durable discovery generation owning the session-wide count. A later
-  // generation starts a new plan phase, so the operation wrapper retains the
-  // already-processed prefix as that phase's denominator offset.
+  // Discovery generation that owns the session-wide count. A later generation starts a new plan
+  // phase, and the operation wrapper keeps the already processed prefix as its denominator offset.
   int candidatePlanGeneration = 0;
-  // The durable membership plan was invalidated during this bounded take.
-  // Consumers must discard cached lower bounds from the superseded plan and
-  // keep only the already-processed prefix until a fresh durable count is
-  // published.  This is intentionally separate from candidatePlanGeneration:
-  // invalidation can happen without changing the scan session generation.
+  // The saved membership plan was invalidated during this take. Consumers must drop cached lower
+  // bounds and keep only the processed prefix until a new count is published. Separate from
+  // candidatePlanGeneration because invalidation can happen without a new generation.
   bool candidatePlanInvalidated = false;
   int skippedCloudFiles = 0;
   int skippedUnreadableFiles = 0;
@@ -1030,35 +869,30 @@ struct ScanProgress
   bool baselineCoverageComplete = false;
   qint64 directoriesCompleted = 0;
   qint64 directoriesPending = 0;
-  // Directory counters are meaningful only when they came from a durable
-  // discovery snapshot.  Validation-only and Prepared packets may carry the
-  // default zero values and must not replace the last accepted frontier.
+  // Directory counters mean something only when they came from a saved discovery snapshot.
+  // Validation-only and Prepared packets may carry zeros and must not replace the last accepted
+  // frontier.
   bool directoriesSnapshotAuthoritative = false;
-  // Operation-wide durable breakdown version. Repeated heartbeats retain the
-  // version so consumers do not mistake an old snapshot for fresh progress.
+  // Version of the operation-wide saved breakdown. Heartbeats repeat it so consumers don't take an
+  // old snapshot for new progress.
   quint64 durableBreakdownRevision = 0;
-  // Committed, generation-scoped unique-membership progress. This is kept
-  // separate from processed/validated event counters; an omitted snapshot is
-  // not the same as an authoritative unknown-count snapshot.
+  // Committed unique-file progress for one generation, separate from the processed/validated event
+  // counters. A missing snapshot is not the same as a snapshot with an unknown count.
   ScanUniqueCheckedSnapshot uniqueChecked;
   QString currentDirectory;
   qint64 currentDirectoryEntriesProcessed = 0;
   qint64 currentDirectoryFilesDiscovered = 0;
   qint64 changedFilesProcessed = 0;
   qint64 changedFilesPending = 0;
-  // Authoritative active directory-issue count for the current session. A
-  // negative value means that this packet does not carry an aggregate and
-  // must not overwrite a previously accepted count.
+  // Active directory issues in the current session. Negative means this packet has no aggregate and
+  // must not overwrite an accepted count.
   qint64 activeDirectoryIssues = -1;
-  // Prepared rolling-slot packets contain local durable snapshots that may
-  // have been captured before the committed Head slot.  They must never
-  // replace the application's live aggregate; only Head/coordinator packets
-  // set this flag.
+  // Prepared packets carry local snapshots that may be older than the committed Head slot, so they
+  // must not replace the live aggregate. Only Head/coordinator packets set this flag.
   bool activeDirectoryIssuesAuthoritative = true;
-  // Cumulative work counters for the current user-visible scan operation. Cached
-  // candidates that pass the complete secure validation path increment both
-  // validatedCandidates and reusedHashes, but do not increment the content-hash
-  // counters. This keeps cache replay distinct from physical content reads.
+  // Cumulative work in the current scan operation. A cached candidate that passes full validation
+  // counts in both validatedCandidates and reusedHashes but not in the content-hash counters, which
+  // cover only physical reads.
   qint64 validatedCandidates = 0;
   qint64 reusedHashes = 0;
   qint64 contentHashedFiles = 0;
@@ -1088,22 +922,18 @@ struct ScanProgress
   qint64 rollingWriterQueueDelayMs = 0;
   qint64 rollingStageWriteDurationMs = 0;
   qint64 rollingCommitDurationMs = 0;
-  // These fields describe the last completed Head commit, not the currently
-  // validating Prepared slot.  The authority marker lets the controller
-  // retain that historical sample when a Prepared packet carries zeroes.
+  // These fields describe the last completed Head commit and not the Prepared slot now validating.
+  // The flag lets the controller keep that sample when a Prepared packet carries zeros.
   bool rollingCommitMetricsAuthoritative = true;
   bool rollingCommitMetricsValid = false;
   qint64 rollingLastCompletedHeadSlotSequence = 0;
-  // Duration of the measured Head commit path covered by actual Prepared
-  // metadata-validation or content-hash worker execution. Producer/FIFO,
-  // scheduler-admission, native-admission, and writer waits are excluded.
+  // Part of the measured Head commit during which Prepared metadata-validation or hash workers were
+  // running. Excludes producer/FIFO, scheduler-admission, native-admission and writer waits.
   qint64 rollingCommitOverlapMs = 0;
   qint64 rollingValidatorIdleMs = 0;
   qint64 rollingAdaptiveTargetCandidates = 4'096;
-  // Rolling diagnostics deliberately distinguish the target for the next
-  // reservation from the size actually reserved by each slot.  The latter is
-  // immutable for the lifetime of that slot and must never be inferred from
-  // the adaptive target after a policy transition.
+  // Size reserved by each slot, fixed for the slot's lifetime. The adaptive target applies to the
+  // next reservation, so don't derive these from it.
   qint64 rollingHeadReservedCandidates = 0;
   qint64 rollingPreparedReservedCandidates = 0;
   double rollingCommittedFilesPerSecond = 0.0;
@@ -1113,12 +943,11 @@ struct ScanProgress
   QVector<ScanScopeProgress> scopeProgress;
   QVector<ScanVolumeProgress> volumeProgress;
   bool committedResultsAvailable = false;
-  // Monotonic within one user-visible scan operation. It advances only after
-  // a new database-backed batch is published, so sticky progress packets do
-  // not trigger redundant duplicate-group reloads.
+  // Only goes up within one scan operation, and only when a new batch is committed to the database.
+  // Repeated progress packets therefore don't reload the duplicate groups.
   quint64 committedResultsGeneration = 0;
-  // Controller delivery provenance, bound once at dispatch rather than
-  // inferred from whatever operation is current when the mailbox drains.
+  // Operation this packet belongs to, set once at dispatch. Don't infer it from whatever operation
+  // is current when the mailbox drains.
   QString operationId;
   quint64 dataEpoch = 0;
 };
@@ -1130,22 +959,18 @@ struct ScanResult
   bool cancelled = false;
   dedup::ScanCancellationOrigin cancellationOrigin = dedup::ScanCancellationOrigin::None;
   dedup::ScanTerminationReason terminationReason = dedup::ScanTerminationReason::None;
-  // Some conservative filesystem fallbacks deliberately close the current
-  // atomic take through the cancellation commit path before a required final
-  // consistency traversal. This is not a user cancellation and must not be
-  // described as one in diagnostics or the UI.
+  // Some conservative filesystem fallbacks close the current take through the cancellation commit
+  // path before a required final consistency traversal. This is not a user cancellation and must
+  // not be shown as one in diagnostics or the UI.
   bool automaticConsistencyContinuation = false;
   int processed = 0;
   int total = 0;
-  // See ScanProgress::processedBaseline.  `processed` remains the work done
-  // by this invocation so existing cancellation and throughput accounting do
-  // not change; the baseline is the durable prefix available to a resumed
-  // user operation.
+  // See ScanProgress::processedBaseline. `processed` still counts only this invocation, and the
+  // baseline is the saved prefix of a resumed operation.
   qint64 processedBaseline = 0;
   bool processedBaselineKnown = false;
-  // Operation-level candidate-plan telemetry.  Simple callers may continue
-  // reading `processed`/`total`; these fields are monotonic across bounded
-  // durable takes and only claim an exact plan after discovery closes.
+  // Candidate plan for the whole operation. Simple callers can keep reading `processed`/`total`.
+  // These fields only grow across takes and claim an exact plan only after discovery closes.
   qint64 discoveredCandidates = 0;
   qint64 plannedTotal = 0;
   qint64 remainingKnown = 0;
@@ -1153,14 +978,12 @@ struct ScanResult
   qint64 estimatedRemainingMs = -1;
   bool plannedTotalFinal = false;
   bool etaStable = false;
-  // See ScanProgress::candidatePlanCountSessionWide.  This marker prevents
-  // the outer continuation loop from summing the same durable ledger count on
-  // every bounded take.
+  // See ScanProgress::candidatePlanCountSessionWide. Keeps the outer loop from adding the same
+  // saved count on every take.
   bool candidatePlanCountSessionWide = false;
   int candidatePlanGeneration = 0;
-  // See ScanProgress::candidatePlanInvalidated.  The outer operation uses this
-  // marker to retire its cached lower bound even when the durable generation
-  // number itself is unchanged.
+  // See ScanProgress::candidatePlanInvalidated. Tells the outer operation to drop its cached lower
+  // bound even when the generation number hasn't changed.
   bool candidatePlanInvalidated = false;
   int skippedCloudFiles = 0;
   int skippedUnreadableFiles = 0;
@@ -1173,20 +996,18 @@ struct ScanResult
   bool baselineCoverageComplete = false;
   qint64 directoriesCompleted = 0;
   qint64 directoriesPending = 0;
-  // See ScanProgress::directoriesSnapshotAuthoritative.  A terminal result
-  // without a durable snapshot must not reset the UI's last known frontier.
+  // See ScanProgress::directoriesSnapshotAuthoritative. A final result without a saved snapshot
+  // must not reset the last frontier the UI knows.
   bool directoriesSnapshotAuthoritative = false;
   quint64 durableBreakdownRevision = 0;
-  // Committed, generation-scoped unique-membership progress. This is kept
-  // separate from processed/validated event counters; an omitted snapshot is
-  // not the same as an authoritative unknown-count snapshot.
+  // Committed unique-file progress for one generation, separate from the processed/validated event
+  // counters. A missing snapshot is not the same as a snapshot with an unknown count.
   ScanUniqueCheckedSnapshot uniqueChecked;
   qint64 changedFilesProcessed = 0;
   qint64 changedFilesPending = 0;
   qint64 activeDirectoryIssues = -1;
-  // Reserved for parity with ScanProgress when a terminal result is forwarded
-  // through a rolling slot.  The controller still treats the terminal result
-  // as authoritative only after its final durable snapshot.
+  // Mirrors ScanProgress for final results forwarded through a rolling slot. The controller trusts
+  // a final result only after its last saved snapshot.
   bool activeDirectoryIssuesAuthoritative = true;
   qint64 validatedCandidates = 0;
   qint64 reusedHashes = 0;
@@ -1220,9 +1041,8 @@ struct ScanResult
   bool rollingCommitMetricsAuthoritative = true;
   bool rollingCommitMetricsValid = false;
   qint64 rollingLastCompletedHeadSlotSequence = 0;
-  // Duration of the measured Head commit path covered by actual Prepared
-  // metadata-validation or content-hash worker execution. Producer/FIFO,
-  // scheduler-admission, native-admission, and writer waits are excluded.
+  // Part of the measured Head commit during which Prepared metadata-validation or hash workers were
+  // running. Excludes producer/FIFO, scheduler-admission, native-admission and writer waits.
   qint64 rollingCommitOverlapMs = 0;
   qint64 rollingValidatorIdleMs = 0;
   qint64 rollingAdaptiveTargetCandidates = 4'096;
@@ -1236,16 +1056,14 @@ struct ScanResult
   QVector<ScanVolumeProgress> volumeProgress;
   bool committedResultsAvailable = false;
   quint64 committedResultsGeneration = 0;
-  // Number of validated file results atomically published during this user operation.
-  // This counts inserts/replacements, not the net number of rows currently in the index.
+  // Validated file results published during this user operation. Counts inserts and replacements,
+  // so it isn't the number of rows in the index.
   qint64 committedFileResults = 0;
-  // Internal continuation signal used by ScanWorker::run to drain bounded
-  // durable-frontier takes without stopping at the 65,536-file backpressure
-  // boundary or requiring another user scan.
+  // Tells ScanWorker::run to go on with the next frontier take. Otherwise the scan would stop at
+  // the 65,536-file limit until the user starts it again.
   bool durableFrontierMorePending = false;
   QByteArray durableFrontierContinuationToken;
-  // Internal continuation signal used by ScanWorker::run to drain bounded
-  // journal pages without requiring another user scan.
+  // Tells ScanWorker::run to go on with the next journal page without another user scan.
   bool journalReconciliationMorePending = false;
   QByteArray journalContinuationToken;
   QString errorMessage;
@@ -1273,9 +1091,8 @@ public:
   ScanControl(const ScanControl&) = delete;
   ScanControl& operator=(const ScanControl&) = delete;
 
-  // Returns false once final publication owns the outcome. Callers must then
-  // treat the operation as finishing, because its atomic commit can no longer
-  // be cancelled without lying about the durable result.
+  // Returns false once final publication owns the outcome. Callers must then treat the operation as
+  // finishing, because its atomic commit can no longer be cancelled.
   [[nodiscard]] bool requestCancellation(
     const dedup::ScanCancellationOrigin origin = dedup::ScanCancellationOrigin::User) noexcept
   {
@@ -1300,9 +1117,8 @@ public:
     return false;
   }
 
-  // Scope/data-epoch mutation and final publication are serialized by the
-  // same state transition. If publication already owns the outcome, the epoch
-  // is deliberately left unchanged.
+  // Scope/epoch changes and final publication go through the same state transition. If publication
+  // already owns the outcome, the epoch is left unchanged.
   [[nodiscard]] bool requestCancellationAndSetAuthorizationEpoch(
     const quint64 authorizationEpoch,
     const dedup::ScanCancellationOrigin origin =
@@ -1359,10 +1175,9 @@ public:
     return false;
   }
 
-  // Orderly application shutdown must not erase an explicit user cancellation
-  // that already won the state transition. A running scan is still aborted.
-  // CancelRequested and PartialCommitOwned have already published their stop
-  // signal; CommitOwned and Finished must remain completely untouched.
+  // Shutdown must not erase a user cancellation that already won. A running scan is still aborted.
+  // CancelRequested and PartialCommitOwned have already sent their stop signal, and CommitOwned and
+  // Finished must not be touched.
   void requestShutdown() noexcept
   {
     State observed = m_state.load(std::memory_order_acquire);
@@ -1408,17 +1223,15 @@ public:
     m_state.store(State::Finished, std::memory_order_release);
   }
 
-  // A scan may finish normally while coverage remains incomplete because a
-  // directory was durably rejected.  Preserve that outcome through the
-  // lifetime guard instead of letting markFinished() relabel it Completed.
+  // A scan can finish normally with incomplete coverage because a directory was rejected. Keep that
+  // outcome so markFinished() doesn't relabel it Completed.
   void markPartialCoverage() noexcept
   {
     setTerminationReasonIfUnset(TerminationReason::PartialCoverage);
   }
 
-  // A checkpoint barrier can stop a scan safely while preserving all already
-  // committed rows. It is not an error and must not enter ScanControl's
-  // cancellation state.
+  // A checkpoint barrier can stop a scan safely and keep all committed rows. That is not an error
+  // and must not put ScanControl into its cancellation state.
   void markPartialCoverageBlocked() noexcept
   {
     setTerminationReasonIfUnset(TerminationReason::PartialCoverageBlocked);
@@ -1533,12 +1346,10 @@ private:
 class ScanWorker
 {
 public:
-  // A bounded replay feeder may have several physical devices with durable
-  // work remaining.  The scheduler credit is the number of additional
-  // metadata tasks that can be queued for that device; inFlight is this
-  // operation's already-admitted validation prefix.  The pure allocator below
-  // uses these values to keep the global validation window work-conserving
-  // without weakening any scheduler/device admission limit.
+  // Input for sharing the validation window between devices that still have replay work. The
+  // scheduler credit is how many more metadata tasks can be queued for the device, and inFlight is
+  // how many validations this operation has already admitted. The allocator below keeps the window
+  // full without exceeding any scheduler or device limit.
   struct MetadataReplayQuotaInput final
   {
     qint64 inFlight = 0;
@@ -1551,47 +1362,40 @@ public:
     qsizetype globalValidationLimit,
     qsizetype replayBatchLimit,
     qsizetype rotationStart);
-  // Hydrate a small prefix while the rest of the admitted validation window
-  // remains available to workers. This changes only refill granularity, not
-  // the reserved scratch capacity or scheduler admission limits.
+  // Load a small prefix while workers use the rest of the admitted validation window. Changes only
+  // the refill size. The reserved scratch capacity and scheduler limits stay the same.
   [[nodiscard]] static qsizetype boundedPreparedReplayRefillLimit(
     qsizetype batchLimit, qsizetype validationWindow, qsizetype metadataLimit) noexcept;
   [[nodiscard]] static bool isCloudPlaceholderPath(const QString& path);
-  // A native content-read race is not automatically evidence that a storage
-  // device is slow or unhealthy. This classifier is public only so the exact
-  // permission/missing/placeholder boundary can be regression-tested without
-  // manufacturing destructive device faults.
+  // A failed native content read doesn't by itself mean the storage device is slow or unhealthy.
+  // Public only so tests can check the permission/missing/placeholder cases without real device
+  // faults.
   [[nodiscard]] static bool
     nativeReadErrorCountsAsDeviceFailure(std::uint32_t nativeError) noexcept;
   [[nodiscard]] static RollingAdaptiveDecision evaluateRollingAdaptiveCommit(
     const RollingAdaptivePolicyState& state,
     const RollingAdaptiveCommitTelemetry& telemetry) noexcept;
-  // WAL-per-row calibration is only representative after a real bounded
-  // rolling commit.  Short startup/metadata-only commits retain the fixed
-  // conservative fallback and must not poison the two-slot admission model.
-  // The logical-full argument is a test-only contract for production-sized
-  // fixtures whose physical lease is intentionally capped; production passes
-  // false and therefore requires actual committed rows.
+  // WAL-per-row calibration needs a real rolling commit. Short startup or metadata-only commits
+  // keep the fixed conservative fallback so they don't skew the two-slot admission model. The
+  // logical-full argument is for production-sized test fixtures with a capped lease. Production
+  // passes false and so needs rows that were really committed.
   [[nodiscard]] static bool isRepresentativeRollingWalSample(
     qint64 committedRows,
     qint64 reservedRows,
     bool logicalFullForTesting) noexcept;
   [[nodiscard]] static qint64 boundedRollingSlotTarget(
     qint64 desiredTargetCandidates, qint64 alreadyReservedCandidates) noexcept;
-  // Returns the bounded per-slot replay scratch descriptor count.  Rolling
-  // scans reserve scratch for both Head and Prepared, and retain enough
-  // global descriptor headroom for each slot's validation tasks plus one
-  // Prepared candidate admission.  Non-rolling callers retain the historical
-  // single-slot calculation.
+  // Replay scratch descriptors per slot. Rolling scans reserve scratch for Head and Prepared and
+  // leave enough global descriptors for each slot's validation tasks plus one Prepared candidate.
+  // Non-rolling callers use the single-slot calculation.
   [[nodiscard]] static std::size_t boundedRollingReplayScratchDescriptorCapacity(
     std::size_t schedulerDescriptorLimit,
     std::size_t maxInFlightTasks,
     bool rollingPipeline) noexcept;
   [[nodiscard]] static RollingRateWindowSnapshot calculateRollingRateWindow(
     const QVector<RollingRateWindowPoint>& samples) noexcept;
-  // Completes an atomic partial merge left unfinished by an accepted user
-  // cancellation before the UI reads cached results. Shutdown cancellation
-  // stops recovery without exposing an unlabelled subset of the staged rows.
+  // Finishes a partial merge left over from an accepted user cancellation, before the UI reads
+  // cached results. Shutdown stops recovery without exposing an unlabelled part of the staged rows.
   [[nodiscard]] static PartialScanPersistenceResult recoverInterruptedPartialResults(
     const std::shared_ptr<DbWriteCoordinator>& writeCoordinator, const std::stop_token& stopToken);
 
@@ -1603,10 +1407,9 @@ public:
 private:
   friend class scan_internal::PipelineSlotRunner;
 
-  // Lifetime is one user-visible ScanWorker::run operation.  Bounded durable
-  // frontier takes are an implementation detail, so they must not repeatedly
-  // reopen every authorized root, rescan the private-spool namespace, or reset
-  // the scheduler's adaptive per-volume state between takes.
+  // Lives for one ScanWorker::run operation, so that successive takes of the durable frontier don't
+  // reopen every authorized root, rescan the private-spool namespace or reset the scheduler's
+  // adaptive per-volume state.
   struct OperationResources;
   [[nodiscard]] static PartialScanPersistenceResult recoverInterruptedStageResults(
     const std::shared_ptr<DbWriteCoordinator>& writeCoordinator,

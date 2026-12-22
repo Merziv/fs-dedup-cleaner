@@ -131,14 +131,10 @@ QStringList AppController::closeGuardReasons() const
   {
     reasons.append(QStringLiteral("Scope or exclusion changes are being applied."));
   }
-  // Automatic cache cleanup is restartable and intentionally remains outside
-  // the close guard.  Once the user confirms shutdown, the coordinator still
-  // drains its reader, but an idle cleanup must not force a warning dialog.
-  // Selected-file/location/group queries, bulk marking, directory-issue
-  // readers, and source-volume health are read-only or restartable.  They are
-  // still named blockers after the user confirms shutdown so their readers
-  // can drain, but they must not make the initial close guard unnecessarily
-  // modal.
+  // Cache cleanup is left out of the close guard because it can restart. The same goes for
+  // selected-file, location and group queries, bulk marking, directory-issue readers and
+  // source-volume health, which are read-only or restartable. After the user confirms shutdown they
+  // still count as blockers until their readers drain.
   if (m_databaseCandidateWatcher.isRunning())
   {
     reasons.append(QStringLiteral("A database-location candidate is being validated."));
@@ -206,10 +202,8 @@ void AppController::requestApplicationExit()
 {
   if (m_shutdownPhase != ShutdownPhase::Idle)
   {
-    // A second close request while the coordinator is already stopping is
-    // intentionally not allowed to enqueue another exit.  The stopping
-    // dialog is kept authoritative by QML and exposes the reversible abort
-    // action while the process still owns all of its resources.
+    // Already stopping, so do not queue another exit. The stopping dialog offers the abort while
+    // the process still owns all its resources.
     emit shutdownStateChanged();
     return;
   }
@@ -229,9 +223,8 @@ void AppController::beginControlledShutdown()
   m_shutdownBlockerDetails.clear();
   m_shutdownElapsedMs = 0;
   m_shutdownElapsedTimer.start();
-  // Retire any in-flight diagnostics result before the shutdown poll starts;
-  // its reader lease is part of the safe drain and its eventual completion
-  // must not republish a snapshot after the close request.
+  // Drop any diagnostics result still in flight. Shutdown waits for its reader lease, but it must
+  // not publish a snapshot after the close request.
   ++m_storageDiagnosticsGeneration;
   m_storageDiagnosticsRefreshPending = false;
   if (m_storageDiagnosticsCancelToken != nullptr)
@@ -262,9 +255,8 @@ void AppController::cancelControlledShutdown()
   m_shutdownWaitOwner = ShutdownWaitOwner::None;
   m_shutdownBlockerDetails.clear();
 
-  // Cancellation requests already sent to workers are deliberately not
-  // undone.  They must finish their normal durable boundaries before a new
-  // scan can be admitted, but the user is free to keep the application open.
+  // Cancellations already sent to workers are not undone. They have to finish before a new scan can
+  // start, but the application can stay open.
   if (m_scanning || m_scanWatcher.isRunning() || m_scanFinishing
       || m_partialPersistenceInProgress)
   {
@@ -297,11 +289,9 @@ void AppController::forceControlledShutdown()
     return;
   }
 
-  // This is deliberately the final, lock-free escape hatch. In particular,
-  // do not log, flush diagnostics, emit signals, close writers, or run QObject
-  // destruction here: any one of those operations may own the exact mutex or
-  // native I/O wait that made controlled shutdown exceed its deadline.
-  // Startup recovery owns WAL, partial-scan, and Trash-journal reconciliation.
+  // Last resort, so take no locks. Do not log, flush diagnostics, emit signals, close writers or
+  // destroy QObjects here: any of them may wait on the mutex or native I/O that made shutdown miss
+  // its deadline. Startup recovery handles the WAL, partial scans and the Trash journal.
   if (m_forceProcessTerminationForTesting)
   {
     m_forceProcessTerminationForTesting();
@@ -601,9 +591,8 @@ void AppController::updateControlledShutdownDiagnostics()
   m_shutdownWaitOwner = owner;
   m_shutdownBlockerDetails = std::move(details);
 
-  // The shutdown timer runs at a finer cadence than the UI needs.  Notify
-  // only when the displayed second, owner, or blocker details change so the
-  // elapsed-time label stays live without causing a QML update storm.
+  // The timer ticks faster than the UI needs. Notify only when the displayed second, the owner or
+  // the blocker details change.
   if (previousElapsedMs / 1000 != m_shutdownElapsedMs / 1000
       || previousOwner != m_shutdownWaitOwner
       || previousDetails != m_shutdownBlockerDetails)
@@ -634,10 +623,8 @@ void AppController::advanceControlledShutdown()
   requestControlledShutdownCancellations();
   updateControlledShutdownDiagnostics();
 
-  // Once the ingress gate has been closed the operation cannot be safely
-  // resumed.  Keep polling only the final writer boundary; importantly, do
-  // not run the pre-close cancellation path again or present the operation as
-  // abortable.
+  // The ingress gate is closed, so there is no way back. Only poll the writer from here: do not
+  // rerun the cancellation path or offer an abort.
   if (m_shuttingDown)
   {
     const qint64 oldElapsedMs = m_shutdownElapsedMs;
@@ -700,9 +687,8 @@ void AppController::advanceControlledShutdown()
     return;
   }
 
-  // Cache-health summaries are read-only and therefore do not trigger the
-  // close guard. Once shutdown has been confirmed, still wait for the
-  // coordinator lease to close before closing the writer/database.
+  // Cache-health summaries are read-only and do not trigger the close guard, but their lease has to
+  // close before the writer and database do.
   if (m_cacheHealthSummaryWatcher.isRunning())
   {
     setShutdownPhase(
@@ -715,8 +701,8 @@ void AppController::advanceControlledShutdown()
     return;
   }
 
-  // No watcher can now enqueue new writer work. Close the asynchronous ingress
-  // before asking the single writer to drain and close its SQLite connection.
+  // Nothing can queue new writer work now. Close the async ingress, then let the writer drain and
+  // close its SQLite connection.
   m_controlledShutdownTimer.stop();
   m_shutdownIrreversible = true;
   setShutdownPhase(

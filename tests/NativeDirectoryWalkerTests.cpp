@@ -382,9 +382,9 @@ public:
     }
     if (RemoveDirectoryW(extendedPath(m_path).c_str()) == FALSE && m_owner != nullptr)
     {
-      // Never let recursive temporary-directory cleanup traverse a junction
-      // whose removal failed. Retaining one small test directory is safer than
-      // risking deletion of the shared build directory it targets.
+      // Never let recursive temp-directory cleanup follow a junction that could not be removed.
+      // Leaving one small test directory is safer than risking the shared build directory it points
+      // to.
       m_owner->disarmCleanup();
     }
   }
@@ -653,17 +653,17 @@ void applicationDirectoryAliasesRemainProtectedAndJunctionsAreNotFollowed()
   {
     throw TestFailure(failure);
   }
-  // Remove the junction before TemporaryDirectory performs recursive cleanup;
-  // the target is the shared build directory and must never be traversed.
+  // Remove the junction before TemporaryDirectory cleans up recursively. Its target is the shared
+  // build directory and must never be traversed.
   const ScopedDirectoryJunction junctionCleanup(junction, &temporary);
   REQUIRE(dedup::isIntrinsicProtectedRootFilesystemPath(junction));
 
   const std::filesystem::path executablePath = std::filesystem::path(
     QDir::toNativeSeparators(QCoreApplication::applicationFilePath()).toStdWString());
   const std::filesystem::path executableName = executablePath.filename();
-  // A persisted exclusion can name a child through the junction rather than
-  // the junction itself. Resolve aliases for this configuration-style check;
-  // the ordinary traversal call remains cheap and no-follow.
+  // A saved exclusion can name a child through the junction instead of the junction itself. Resolve
+  // aliases for this configuration-style check. The ordinary traversal call stays cheap and
+  // no-follow.
   const QString aliasExecutable = QDir(QDir::fromNativeSeparators(
     QString::fromStdWString(junction.wstring()))).filePath(
       QString::fromStdWString(executableName.wstring()));
@@ -692,9 +692,9 @@ void applicationDirectoryAliasesRemainProtectedAndJunctionsAreNotFollowed()
     });
 
   REQUIRE(parentResult.completed());
-  // The intrinsic policy may reject the alias before the generic walker
-  // callback sees it.  Either outcome is safe; the target must never be
-  // traversed and the direct alias must remain non-authorizable.
+  // The intrinsic policy may reject the alias before the generic walker callback sees it. Either
+  // outcome is safe. The target must never be traversed and the direct alias must never be
+  // authorizable.
   REQUIRE(
     parentResult.statistics.reparseDirectoriesSkipped >= 1U
     || parentResult.statistics.intrinsicDirectoriesSkipped >= 1U);
@@ -1859,8 +1859,8 @@ void authorizedTraversalRollsBackEvictedHotRecordsAfterFinalMetadataFailure()
         return true;
       }
       ++failingMetadataQueries;
-      // The start query is followed by one parent case-policy query per child;
-      // the next query is the final post-enumeration metadata check.
+      // The start query is followed by one parent case-policy query per child. The next query is
+      // the final metadata check after enumeration.
       if (failingMetadataQueries == kFinalMetadataQuery)
       {
         error = std::error_code(ERROR_INVALID_DATA, std::system_category());

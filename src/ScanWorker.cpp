@@ -54,10 +54,9 @@ using namespace scan_internal;
 
 namespace {
 
-// On Windows the short polling waits (2 ms) that hand work between the scan
-// pipeline threads otherwise round up to the default ~15.6 ms system tick,
-// which serializes the discovery pipeline on idle gaps. Hold a 1 ms timer
-// resolution only while a scan runs; the OS reference-counts the requests.
+// The scan threads hand work over with 2 ms polling waits, which Windows otherwise rounds up to the
+// default ~15.6 ms tick, leaving the discovery pipeline idle in between. Hold a 1 ms timer
+// resolution only while a scan runs. The OS reference-counts the requests.
 class ScanTimerResolutionGuard final
 {
 public:
@@ -99,9 +98,8 @@ RollingAdaptiveDecision ScanWorker::evaluateRollingAdaptiveCommit(
   decision.state.nextSlotCandidates = qBound<qint64>(
     qint64{2'048}, decision.state.nextSlotCandidates, qint64{8'192});
 
-  // Evaluate the immutable reservation of the slot that just completed.  The
-  // adaptive target is for the *next* reservation and may already have been
-  // changed by the Head while an older Prepared slot was finishing.
+  // Use the size reserved by the slot that just finished. The adaptive target is for the next
+  // reservation, and Head may already have changed it while an older Prepared slot was finishing.
   const qint64 evaluatedReservedSlotCandidates =
     telemetry.reservedSlotCandidates > 0
       ? telemetry.reservedSlotCandidates
@@ -109,10 +107,9 @@ RollingAdaptiveDecision ScanWorker::evaluateRollingAdaptiveCommit(
   const bool actual4096Slot = evaluatedReservedSlotCandidates == 4'096;
   const bool actual8192Slot = evaluatedReservedSlotCandidates >= 8'192;
 
-  // Keep state and target compatible with older callers that only persisted
-  // the numeric target.  New callers use adaptiveState as the authority, but
-  // an observed 2,048 target is always treated as a hard-pressure recovery
-  // state and an observed 8,192 target as a trial.
+  // Older callers saved only the numeric target, so make the state match it. Newer callers set
+  // adaptiveState, which wins, except that a 2,048 target always means hard-pressure recovery and
+  // an 8,192 target a trial.
   if (decision.state.nextSlotCandidates == 2'048
       && decision.state.adaptiveState == RollingAdaptiveState::Normal4096)
   {
@@ -154,10 +151,9 @@ RollingAdaptiveDecision ScanWorker::evaluateRollingAdaptiveCommit(
     return decision;
   }
 
-  // A 2,048 slot is a temporary admission fallback, not a performance mode.
-  // The very next boundary that passes the hard resource gate returns to the
-  // normal 4,096 floor; requiring three successful 2,048 commits was the
-  // source of the sticky small-batch behavior seen in production.
+  // 2,048 is only a temporary fallback. The next boundary that passes the hard resource gate goes
+  // back to the normal 4,096 floor. Waiting for three good 2,048 commits leaves scans stuck on
+  // small batches.
   if (decision.state.adaptiveState == RollingAdaptiveState::HardPressure2048
       || decision.state.nextSlotCandidates == 2'048)
   {
@@ -176,9 +172,8 @@ RollingAdaptiveDecision ScanWorker::evaluateRollingAdaptiveCommit(
     return decision;
   }
 
-  // This cooldown applies only after rejecting an 8,192 performance trial.
-  // It deliberately never lowers the normal floor and is bypassed by a hard
-  // admission failure above.
+  // Applies only after a rejected 8,192 trial. It never lowers the normal floor, and a hard
+  // admission failure above bypasses it.
   if (decision.state.emergencyCooldownCommitsRemaining > 0)
   {
     --decision.state.emergencyCooldownCommitsRemaining;
@@ -218,17 +213,14 @@ RollingAdaptiveDecision ScanWorker::evaluateRollingAdaptiveCommit(
                / static_cast<double>(telemetry.slotDurationMs)
            : 0.0);
 
-  // 8,192 is evaluated against the median rate of the preceding stable 4,096
-  // slots.  A slow 4,096 commit is recorded as telemetry only; it must never
-  // trigger the emergency 2,048 path.
+  // Compare 8,192 with the median rate of the preceding stable 4,096 slots. A slow 4,096 commit is
+  // only recorded as telemetry and must not trigger the 2,048 fallback.
   if (decision.state.nextSlotCandidates == 8'192
       || decision.state.adaptiveState == RollingAdaptiveState::Trial8192
       || decision.state.adaptiveState == RollingAdaptiveState::Preferred8192)
   {
-    // A 4,096 Prepared slot can finish after Head arms the trial.  It is a
-    // valid baseline completion, but it is not evidence for or against the
-    // 8,192 trial.  Keep the trial armed until an actually 8,192-reserved
-    // slot reaches this evaluator.
+    // A 4,096 Prepared slot can finish after Head arms the trial. It counts as a baseline but says
+    // nothing about 8,192, so keep the trial armed until a slot reserved at 8,192 gets here.
     if (!actual8192Slot)
     {
       decision.reason = RollingAdaptiveDecisionReason::TrialAwaitingActualSlot;
@@ -236,9 +228,8 @@ RollingAdaptiveDecision ScanWorker::evaluateRollingAdaptiveCommit(
       return decision;
     }
 
-    // A partially filled 8,192 slot occurs at the end of a frontier or after
-    // a pause.  It cannot provide a fair end-to-end comparison, so leave the
-    // trial armed and do not start rejection cooldown.
+    // An 8,192 slot is only partly filled at the end of a frontier or after a pause. That isn't a
+    // fair comparison, so keep the trial armed and don't start the rejection cooldown.
     if (telemetry.committedSlotCandidates < 8'192)
     {
       decision.reason = RollingAdaptiveDecisionReason::TrialInconclusive;
@@ -248,10 +239,9 @@ RollingAdaptiveDecision ScanWorker::evaluateRollingAdaptiveCommit(
 
     const bool measurableTrial = committedRowsPerSecond > 0.0
                                  && decision.state.trialBaselineRowsPerSecond > 0.0;
-    // The trial decision is intentionally end-to-end: metadata latency and
-    // validation-rate probes are useful diagnostics, but they must not veto a
-    // larger slot that commits at least five percent more rows per second.
-    // Resource admission has already failed closed above.
+    // The trial is judged end to end. Metadata latency and validation rate are useful diagnostics
+    // but must not veto a larger slot that commits at least five percent more rows per second.
+    // Failed resource admission was already handled above.
     const bool trialRegressed =
       (measurableTrial
        && committedRowsPerSecond < decision.state.trialBaselineRowsPerSecond * 1.05)
@@ -278,8 +268,8 @@ RollingAdaptiveDecision ScanWorker::evaluateRollingAdaptiveCommit(
     {
       decision.state.adaptiveState = RollingAdaptiveState::Preferred8192;
       decision.reason = RollingAdaptiveDecisionReason::TrialAccepted;
-      // The numeric target is unchanged, but the state transition is useful
-      // to telemetry consumers and must be visible as a policy change.
+      // The target stays the same but the state changed, and telemetry should show that as a policy
+      // change.
       decision.targetChanged = true;
     }
     else
@@ -298,16 +288,12 @@ RollingAdaptiveDecision ScanWorker::evaluateRollingAdaptiveCommit(
     const bool reuseEligible = telemetry.validatedCandidates > 0
                                && telemetry.reusedHashes * 100
                                     >= telemetry.validatedCandidates * 80;
-    // Commit time and commit-overhead percentage are deliberately excluded
-    // here.  The live 4,096-slot sequence that exposed the sticky fallback
-    // spent roughly 4-5 seconds in each atomic save while validation, writer,
-    // metadata, and cache-reuse health remained stable.  Those slots are a
-    // valid throughput baseline even though they are not "healthy" according
-    // to the stricter latency diagnostic above.
-    // Use the measured rows/second samples themselves to represent metadata
-    // and validation cost. Requiring every p95 sample to remain within ten
-    // percent of the first slot made a healthy cache-heavy replay too noisy to
-    // ever receive an 8,192 trial.
+    // Commit time and commit overhead are left out on purpose. 4,096 slots that spend 4-5 seconds
+    // in each save are still a valid throughput baseline when validation, writer, metadata and
+    // cache reuse are stable, even if the stricter latency check above calls them unhealthy.
+    // The measured rows/second already include metadata and validation cost. Requiring every p95
+    // sample to stay within ten percent of the first slot is too noisy for a cache-heavy replay to
+    // ever get an 8,192 trial.
     stable4096Commit = reuseEligible && telemetry.writerQueueDelayMs < 250
                        && !telemetry.writerBacklog
                        && telemetry.resourceAdmissionAllowed
@@ -332,9 +318,8 @@ RollingAdaptiveDecision ScanWorker::evaluateRollingAdaptiveCommit(
         decision.state.stable4096AccumulatedReusedHashes
           + qMax<qint64>(0, telemetry.reusedHashes));
 
-      // A partial 4K commit is still useful once enough adjacent work has
-      // accumulated to represent one complete baseline sample.  Keep the
-      // sample rate end-to-end across those boundaries.
+      // Partial 4K commits still count once enough of them add up to one full baseline sample. Keep
+      // the rate end to end across those boundaries.
       if (decision.state.stable4096AccumulatedCandidates >= 4'096)
       {
         const double aggregateRate =
@@ -422,10 +407,8 @@ bool ScanWorker::isRepresentativeRollingWalSample(
   const qint64 reservedRows,
   const bool logicalFullForTesting) noexcept
 {
-  // Production calibration must be based on rows that actually crossed the
-  // atomic publication boundary.  The logical-full seam is deliberately
-  // explicit and exists only for production-sized tests that cap the physical
-  // fixture lease while still modelling a full slot.
+  // Calibrate only from rows that were really committed. The logical-full flag is for
+  // production-sized tests that cap the physical lease but still model a full slot.
   if (committedRows <= 0)
   {
     return false;
@@ -478,8 +461,8 @@ QVector<qsizetype> ScanWorker::allocateMetadataReplayQuotas(
     const MetadataReplayQuotaInput& device = devices.at(index);
     if (device.inFlight < 0)
     {
-      // Invalid scheduler accounting must fail closed. Treating it as zero
-      // would manufacture spare admission capacity for the replay feeder.
+      // Refuse invalid scheduler accounting. Treating it as zero would invent spare capacity for
+      // the replay feeder.
       return QVector<qsizetype>(devices.size(), 0);
     }
     const qsizetype safeInFlight = qMax<qsizetype>(0, device.inFlight);
@@ -511,15 +494,11 @@ QVector<qsizetype> ScanWorker::allocateMetadataReplayQuotas(
     return eligible.at((normalizedRotation + offset) % eligible.size());
   };
 
-  // Allocate one validation slot at a time to the device with the shallowest
-  // admitted depth.  A simple equal share based only on the aggregate
-  // in-flight count is not sufficient: a slow device can already own half of
-  // the global window while a healthy device is empty, and would otherwise
-  // keep receiving the same share on every refill.  The bounded window makes
-  // this water-fill pass at most 64 allocation iterations; each scans the
-  // configured eligible devices so a device beyond the first 64 cannot be
-  // stranded by an arbitrary vector-order cap.  The rotated scan is the
-  // deterministic tie-breaker.
+  // Hand out one validation slot at a time to the device with the fewest admitted. An equal share
+  // of the total in-flight count isn't enough: a slow device can own half the window while a
+  // healthy one is empty, and it would get the same share on every refill.
+  // At most 64 iterations, each over all eligible devices so that none past the first 64 is
+  // stranded. The rotated order breaks ties.
   while (remaining > 0)
   {
     qsizetype selectedDevice = -1;
@@ -558,8 +537,8 @@ qsizetype ScanWorker::boundedPreparedReplayRefillLimit(
     return 0;
   }
   const qsizetype halfWindow = qMax<qsizetype>(1, validationWindow / 2);
-  // Saturate before multiplication so even invalidly large policy inputs
-  // cannot overflow and manufacture a larger refill/admission window.
+  // Clamp before multiplying so huge policy inputs can't overflow and produce a larger
+  // refill/admission window.
   const qsizetype metadataQuantum =
     metadataLimit > halfWindow / 4 ? halfWindow : metadataLimit * 4;
   return qMin(batchLimit, metadataQuantum);
@@ -586,9 +565,8 @@ std::size_t ScanWorker::boundedRollingReplayScratchDescriptorCapacity(
              : left + right;
   };
 
-  // A candidate validation owns one descriptor and its eventual hash/native
-  // read headroom owns another.  Keep the existing safety clamp for tiny
-  // scheduler budgets before multiplying by the number of rolling slots.
+  // A candidate needs one descriptor for validation and one for its later hash/read headroom. Apply
+  // the safety clamp for tiny scheduler budgets before multiplying by the number of rolling slots.
   const std::size_t perSlotTaskHeadroom = std::min(
     schedulerDescriptorLimit > 2 ? schedulerDescriptorLimit - 2 : std::size_t{0},
     saturatingMultiply(
@@ -596,9 +574,8 @@ std::size_t ScanWorker::boundedRollingReplayScratchDescriptorCapacity(
       kReplayCandidateDescriptorCount + kReplayHashHeadroomDescriptorCount));
   if (!rollingPipeline)
   {
-    // Preserve the established single-slot budget exactly.  In particular,
-    // small test schedulers and automatic cleanup do not inherit the rolling
-    // two-slot reservation policy.
+    // Keep the single-slot budget unchanged. Small test schedulers and automatic cleanup don't get
+    // the rolling two-slot reservation.
     const std::size_t reserved = saturatingAdd(
       kReplayScratchControlDescriptorCount, perSlotTaskHeadroom);
     return schedulerDescriptorLimit > reserved
@@ -610,10 +587,8 @@ std::size_t ScanWorker::boundedRollingReplayScratchDescriptorCapacity(
   const std::size_t allSlotTaskHeadroom = std::min(
     schedulerDescriptorLimit,
     saturatingMultiply(perSlotTaskHeadroom, kRollingSlotCount));
-  // Leave one complete candidate admission available after both scratch
-  // leases and both slots' task headroom have been accounted for.  This is
-  // what lets a saturated Head still wake Prepared readiness without waiting
-  // for Head to release work.
+  // After both scratch leases and both slots' task headroom, leave room to admit one more
+  // candidate. That lets a saturated Head still wake Prepared without releasing work first.
   const std::size_t firstPreparedAdmission =
     kReplayCandidateDescriptorCount + kReplayHashHeadroomDescriptorCount;
   const std::size_t fixedReservation = saturatingAdd(
@@ -624,11 +599,10 @@ std::size_t ScanWorker::boundedRollingReplayScratchDescriptorCapacity(
   }
   const std::size_t perSlotBudget =
     (schedulerDescriptorLimit - fixedReservation) / kRollingSlotCount;
-  // The scratch lease accounts for each replay row's schedule storage, but
-  // materializing that row also acquires its validation and hash-headroom
-  // descriptors before the page can be submitted. Reserve all three here.
-  // Otherwise a full page consumes the headroom intended to keep the prior
-  // page's validators running, forcing a short flush after the queues drain.
+  // The scratch lease covers each replay row's schedule storage, but loading the row also takes its
+  // validation and hash-headroom descriptors before the page can be submitted. Reserve all three
+  // here. Otherwise a full page eats the headroom that keeps the previous page's validators running
+  // and forces a short flush after the queues drain.
   constexpr std::size_t kMaterializedReplayRowDescriptors =
     1 + kReplayCandidateDescriptorCount + kReplayHashHeadroomDescriptorCount;
   return perSlotBudget > kReplayScratchControlDescriptorCount
@@ -648,10 +622,9 @@ RollingRateWindowSnapshot ScanWorker::calculateRollingRateWindow(
     return snapshot;
   }
   const RollingRateWindowPoint& newest = samples.constLast();
-  // Keep the advertised validation rate on the same 60-second horizon as the
-  // operation ETA.  A short window makes a commit or native-open pause look
-  // like a sudden throughput collapse and lets a newly promoted rolling slot
-  // discard the useful history from the preceding slot.
+  // The validation rate uses the same 60-second window as the ETA. With a shorter one, a commit or
+  // a slow native open looks like a collapse, and a newly promoted slot loses the history of the
+  // previous one.
   const qint64 cutoff = qMax<qint64>(0, newest.elapsedMs - 60'000);
   const RollingRateWindowPoint* base = &samples.constFirst();
   for (const RollingRateWindowPoint& sample : samples)
@@ -693,11 +666,10 @@ ScanResult ScanWorker::run(
       scanControl->markFinished();
     }
   });
-  // Only one foreground operation may own recovery/publication for a cache
-  // in this process. Prepared work uses runPipelineSlot directly and shares
-  // that owner's lifetime; it never takes a second admission. Include both
-  // canonical location and existing physical identity so junction/hardlink
-  // spellings cannot make a live marker look abandoned to another run.
+  // Only one foreground operation in this process may own recovery and publication for a cache.
+  // Prepared work calls runPipelineSlot directly under that owner and never takes a second
+  // admission. The key has both the canonical location and the physical identity, so a junction or
+  // hard-link spelling can't make a live marker look abandoned to another run.
   static std::mutex admissionMutex;
   static QSet<QString> activeCacheKeys;
   const QFileInfo cacheInfo(request.databasePath);
@@ -761,19 +733,16 @@ ScanResult ScanWorker::run(
   qint64 discoveredCandidatesAcrossDurableTakes = 0;
   qint64 plannedTotalAcrossDurableTakes = 0;
   bool plannedTotalFinalAcrossDurableTakes = false;
-  // Once a foreground take has exposed the durable candidate membership
-  // ledger, all subsequent bounded takes in this operation must merge its
-  // absolute count by maximum.  A later take can begin with an empty local
-  // spool (and therefore omit the per-packet marker) even though its count is
-  // still a snapshot of the same session-wide plan.
+  // Once a take has exposed the saved candidate ledger, later takes in this operation merge its
+  // absolute count by maximum. A later take can start with an empty local spool and so no
+  // per-packet marker, even though its count still describes the same session-wide plan.
   bool candidatePlanCountSessionWideAcrossDurableTakes = false;
   int candidatePlanGenerationAcrossDurableTakes = 0;
   int processedBeforeCandidatePlanGenerationAcrossDurableTakes = 0;
   int processedInCandidatePlanGenerationAcrossDurableTakes = 0;
-  // `processed` remains an operation-local delta for rate/ETA compatibility.
-  // This separate field is the durable checked prefix present when the
-  // current plan generation was first observed, so a resumed operation can
-  // render an exact checked count without counting that prefix twice.
+  // `processed` counts only this operation, for rate and ETA. This is the number already checked
+  // when the current plan generation was first seen, so a resumed operation can show an exact
+  // checked count without counting that prefix twice.
   qint64 processedBaselineAcrossDurableTakes = 0;
   int processedBaselineGenerationAcrossDurableTakes = 0;
   bool processedBaselineKnownAcrossDurableTakes = false;
@@ -782,13 +751,10 @@ ScanResult ScanWorker::run(
   int skippedDirectoriesAcrossDurableTakes = 0;
   int skippedInvalidEntriesAcrossDurableTakes = 0;
   int skippedScopesAcrossDurableTakes = 0;
-  // Progress packets are deliberately latest-only at the controller
-  // boundary, but the terminal ScanResult is produced from the local take.
-  // Keep a small operation-level plan snapshot so a cancellation/failure
-  // cannot replace a larger discovery high-water mark that was already
-  // reported by an adjusted progress callback.  This state is generation
-  // aware: an explicit plan invalidation resets it instead of resurrecting a
-  // retired membership count.
+  // The controller keeps only the latest progress packet, but the final ScanResult comes from the
+  // local take. This operation-level plan snapshot keeps a cancel or failure from replacing a
+  // larger discovery total that was already reported. An explicit plan invalidation resets it, so
+  // an old membership count doesn't come back.
   struct TerminalPlanTelemetry final
   {
     std::mutex mutex;
@@ -796,10 +762,9 @@ ScanResult ScanWorker::run(
     qint64 plannedTotal = 0;
     int candidatePlanGeneration = 0;
     bool candidatePlanCountSessionWide = false;
-    // Once an exact membership fence has been accepted for a generation, its
-    // denominator is authoritative for the remainder of this operation.
-    // Prepared/open packets can arrive after that fence; they may advance the
-    // discovered high-water, but must not inflate or reopen the exact plan.
+    // Once an exact membership fence is accepted for a generation, its total is fixed for the rest
+    // of the operation. Later Prepared/open packets may raise the discovered high-water mark but
+    // must not enlarge or reopen the exact plan.
     bool plannedTotalFinal = false;
     bool invalidated = false;
     bool initialized = false;
@@ -816,10 +781,9 @@ ScanResult ScanWorker::run(
       }
       if (progress.candidatePlanInvalidated)
       {
-        // Keep the last known generation when the invalidation packet itself
-        // does not carry one.  Prepared callbacks can be in flight from that
-        // generation; forgetting the barrier would let one of those late
-        // packets restore the retired high-water mark.
+        // Keep the last known generation when the invalidation packet has none. Prepared callbacks
+        // from it may still be in flight, and without this barrier a late one could restore the old
+        // high-water mark.
         const int invalidationGeneration = qMax(
           generation, terminalPlanTelemetry->candidatePlanGeneration);
         terminalPlanTelemetry->discoveredCandidates = qMax<qint64>(
@@ -836,10 +800,9 @@ ScanResult ScanWorker::run(
       }
       if (terminalPlanTelemetry->invalidated)
       {
-        // Until a strictly newer generation is observed, only local/non-plan
-        // progress can be folded.  Session-wide packets from the retired
-        // generation are stale even if they arrive after the invalidation
-        // marker (for example from a timed-out Prepared slot).
+        // Until a newer generation is seen, accept only local, non-plan progress. Session-wide
+        // packets from the old generation are stale even when they arrive after the invalidation
+        // marker, for example from a timed-out Prepared slot.
         const bool newerGeneration =
           generation > 0
           && (terminalPlanTelemetry->candidatePlanGeneration == 0
@@ -860,8 +823,8 @@ ScanResult ScanWorker::run(
         && terminalPlanTelemetry->candidatePlanGeneration > 0
         && generation < terminalPlanTelemetry->candidatePlanGeneration)
       {
-        // A late Prepared packet from a superseded generation cannot restore
-        // the old discovery lower bound after an invalidation boundary.
+        // A late Prepared packet from an older generation must not restore the old discovery lower
+        // bound after an invalidation.
         return;
       }
       if (
@@ -906,8 +869,8 @@ ScanResult ScanWorker::run(
     [terminalPlanTelemetry](ScanResult& page) {
       if (page.candidatePlanInvalidated)
       {
-        // The returned page is the authoritative invalidation boundary.  Its
-        // lower bound must not be replaced with the superseded high-water.
+        // The returned page is where the plan was invalidated. Don't replace its lower bound with
+        // the old high-water mark.
         return;
       }
       std::lock_guard lock(terminalPlanTelemetry->mutex);
@@ -923,8 +886,8 @@ ScanResult ScanWorker::run(
             || page.candidatePlanGeneration
                  <= terminalPlanTelemetry->candidatePlanGeneration))
       {
-        // Do not let a terminal local page carrying an older Prepared
-        // snapshot revive a plan retired earlier in this operation.
+        // A final local page with an older Prepared snapshot must not revive a plan dropped earlier
+        // in this operation.
         return;
       }
       if (
@@ -946,12 +909,10 @@ ScanResult ScanWorker::run(
         && page.candidatePlanGeneration > terminalPlanTelemetry->candidatePlanGeneration;
       if (startsNewPlanGeneration)
       {
-        // A terminal page can be the first observable packet from a
-        // replacement generation (for example when the Prepared successor
-        // finishes after its progress callback was retired).  It is a new
-        // snapshot, not another bounded take in the old one.  Replace every
-        // operation-level field instead of carrying the old discovered
-        // high-water, exact latch, or session-wide marker into the new plan.
+        // The final page can be the first packet seen from a new generation, for example when the
+        // Prepared successor finishes after its progress callback was dropped. Treat it as a new
+        // snapshot and replace every operation-level field, so the old high-water mark, exact latch
+        // and session-wide marker don't carry over.
         terminalPlanTelemetry->discoveredCandidates = qMax<qint64>(
           0, page.discoveredCandidates);
         terminalPlanTelemetry->plannedTotal = qMax<qint64>(
@@ -980,11 +941,9 @@ ScanResult ScanWorker::run(
         || page.candidatePlanGeneration == terminalPlanTelemetry->candidatePlanGeneration;
       if (terminalPlanTelemetry->plannedTotalFinal && samePlanGeneration)
       {
-        // A final fence observed through an adjusted progress callback is
-        // authoritative even when the terminal local page carries a stale
-        // lower final value.  Preserve the first exact denominator for this
-        // generation rather than allowing a later Prepared/open snapshot to
-        // rewrite it.
+        // A final fence seen in an adjusted progress callback wins even if the final local page has
+        // a stale lower value. Keep the first exact total for this generation so a later
+        // Prepared/open snapshot can't rewrite it.
         page.plannedTotal = terminalPlanTelemetry->plannedTotal;
         page.plannedTotalFinal = true;
       }
@@ -1006,9 +965,9 @@ ScanResult ScanWorker::run(
         page.plannedTotalFinal,
         page.candidatePlanCountSessionWide, page.uniqueChecked);
     };
-  // Head and Prepared rolling callbacks can arrive concurrently.  Keep the
-  // last aggregate in an atomic snapshot; publication eligibility is carried
-  // separately on ScanProgress so a Prepared snapshot cannot overwrite it.
+  // Head and Prepared callbacks can arrive at the same time, so the last aggregate is atomic.
+  // ScanProgress says separately whether it may be published, which keeps a Prepared snapshot from
+  // overwriting it.
   std::atomic<qint64> activeDirectoryIssuesAcrossDurableTakes{-1};
   const auto saturatedAdd = [](const int left, const int right) {
     return right > std::numeric_limits<int>::max() - left
@@ -1028,8 +987,8 @@ ScanResult ScanWorker::run(
   QByteArray previousDurableFrontierContinuationToken;
   bool havePreviousDurableFrontierContinuation = false;
   int repeatedDurableFrontierContinuationCount = 0;
-  // Bounded re-arms of a repeated empty durable boundary whose frontier still
-  // contains a leasable directory. Reset whenever the token advances.
+  // Retries for an empty saved boundary whose frontier still has a leasable directory. Limited, and
+  // reset whenever the token advances.
   int leasableFrontierRearmCount = 0;
   constexpr int kMaximumLeasableFrontierRearms = 3;
   quint64 previousDurableDiscoveryProgressRevision = 0;
@@ -1127,9 +1086,8 @@ ScanResult ScanWorker::run(
                 QSqlDatabase& writeDatabase) {
                 if (beforeReturnCurrentTakeFileLeasesForTesting)
                 {
-                  // This is the same exact-return boundary as the Prepared
-                  // pass. Tests use it to prove the outer retry, while
-                  // production leaves the hook empty.
+                  // Same return point as in the Prepared pass. Tests use it to prove the outer
+                  // retry.
                   beforeReturnCurrentTakeFileLeasesForTesting(true);
                 }
                 const std::optional<PreparedLeaseRecoverySnapshot> proof = pendingSnapshot;
@@ -1138,8 +1096,8 @@ ScanResult ScanWorker::run(
             .get();
         if (error.isEmpty())
         {
-          // The exact update is durable.  Only now may the recovery latch be
-          // cleared; a failed or thrown writer task remains retryable.
+          // The update is saved, so the recovery latch can be cleared now. A failed or thrown
+          // writer task stays retryable.
           recovery->clear();
           return true;
         }
@@ -1210,9 +1168,8 @@ ScanResult ScanWorker::run(
                                : dedup::ScanTerminationReason::None;
       if (controlReason == dedup::ScanTerminationReason::None)
       {
-        // Cancellation without an origin is a broken termination contract.
-        // Fail closed instead of presenting it as a user Cancel, which would
-        // incorrectly promise that partial persistence completed normally.
+        // Cancellation without an origin is a bug. Report an internal abort, because showing it as
+        // a user Cancel would promise that partial results were saved normally.
         value.terminationReason = dedup::ScanTerminationReason::InternalAbort;
         if (value.errorMessage.isEmpty())
         {
@@ -1237,13 +1194,10 @@ ScanResult ScanWorker::run(
                                 ? dedup::ScanTerminationReason::Completed
                                 : dedup::ScanTerminationReason::PartialCoverage;
   };
-  // The per-take pipeline overlays the durable breakdown when it publishes a
-  // progress packet, but a direct caller is allowed to omit a progress
-  // callback altogether.  In that case the writer can commit a membership
-  // receipt after the local ScanResult was constructed, leaving the terminal
-  // result with an omitted/older uniqueChecked snapshot.  Apply the shared,
-  // commit-only snapshot at the outer operation boundary, after all Prepared
-  // work has been settled and immediately before returning the page.
+  // The pipeline adds the saved breakdown when it publishes progress, but a caller may pass no
+  // progress callback. The writer can then commit a membership receipt after the local ScanResult
+  // was built, which leaves uniqueChecked missing or old. Apply the shared committed snapshot here,
+  // after all Prepared work has finished and right before returning the page.
   const auto overlayDurableBreakdownForReturn = [&](ScanResult& value) {
     if (operationResources.durableBreakdown)
     {
@@ -1261,18 +1215,14 @@ ScanResult ScanWorker::run(
         : operationResources.completedPreparedSlotSequence;
     if (!preparedCleanupError.isEmpty())
     {
-      // The exact run/lease recovery proof is intentionally retained for the
-      // next serialized retry. Do not detach it a second time from the
-      // retirement guard after a terminal cleanup failure has been latched.
+      // Keep the run/lease recovery proof for the next retry on the writer. Don't detach it from
+      // the retirement guard a second time once a final cleanup failure has been latched.
       return;
     }
-    // A normal Prepared successor can still be validating after its Head has
-    // published and returned a durable continuation.  Terminal operation
-    // paths must settle that helper before inspecting/deleting its reserved
-    // run: otherwise the helper can race the DELETE below, retain leased
-    // candidates, or outlive OperationResources.  This wait is deliberately
-    // confined to operation retirement; the Head commit path remains fully
-    // asynchronous.
+    // A Prepared successor can still be validating after its Head has published and returned a
+    // continuation. Wait for it before inspecting or deleting its reserved run, otherwise it can
+    // race the DELETE below, keep leased candidates or outlive OperationResources. We wait only
+    // here, when the operation ends. The Head commit path stays asynchronous.
     if (operationResources.rollingPreparedFuture.valid())
     {
       const std::shared_ptr<OperationResources> preparedResources =
@@ -1300,10 +1250,9 @@ ScanResult ScanWorker::run(
           << QStringLiteral("Prepared rolling slot failed while settling the operation.");
       }
       operationResources.rollingPreparedFuture = {};
-      // The readiness watchdog is signalled by the same abort above.  Drain
-      // its tiny coordinator task before releasing the last gate reference;
-      // this keeps cancellation/terminal teardown deterministic without ever
-      // waiting for Prepared validation itself on the Head commit path.
+      // The abort above also signals the readiness watchdog. Drain its small task before releasing
+      // the last gate reference so teardown is deterministic. The Head commit path still never
+      // waits for Prepared validation.
       if (operationResources.rollingPreparedReadinessWatchdog.valid())
       {
         operationResources.rollingPreparedReadinessWatchdog.wait();
@@ -1318,8 +1267,8 @@ ScanResult ScanWorker::run(
           || settledPrepared->committedFileResults > 0;
         if (committedPreparedWork)
         {
-          // The helper already crossed its atomic publication boundary.  Its
-          // run is durable operation history, not an empty reservation.
+          // The helper has already published. Its run is saved history and no longer an empty
+          // reservation.
           operationResources.preparedRunId = 0;
         }
         if (!settledPrepared->errorMessage.isEmpty() && !settledPrepared->cancelled)
@@ -1365,9 +1314,9 @@ ScanResult ScanWorker::run(
       operationResources.rollingPreparedSlotState = QStringLiteral("returning");
     }
 
-    // Detach the handoff even when the current Prepared run already committed.
-    // Otherwise its resource -> handoff -> queued resource cycle retains the
-    // writer after cancellation and bypasses exact successor retirement.
+    // Detach the handoff even if the current Prepared run already committed. Otherwise the cycle
+    // resource -> handoff -> queued resource keeps the writer alive after cancellation and skips
+    // the successor cleanup.
     std::shared_ptr<OperationResources::RollingPreparedHandoff::QueuedSlot> queuedSlot;
     if (operationResources.rollingPreparedHandoff)
     {
@@ -1388,11 +1337,9 @@ ScanResult ScanWorker::run(
           "Prepared lease/run cleanup could not finish; retry the scan to recover its "
           "saved boundary. %1").arg(detail);
       };
-    // A readiness-timeout slot may still be finishing its cooperative return
-    // while this Head reaches a terminal boundary.  Reap it before dropping
-    // the operation coordinator so the reserved run cannot leak into startup
-    // recovery.  This is intentionally after Head publication, never on the
-    // readiness-deadline branch itself.
+    // A slot that hit the readiness timeout may still be returning when this Head finishes. Reap it
+    // before dropping the operation coordinator so its reserved run doesn't leak into startup
+    // recovery. Do this after Head has published, never on the readiness-deadline branch.
     for (const auto& retired : retiredSlots)
     {
       bool retiredCleanupSucceeded = true;
@@ -1431,8 +1378,8 @@ ScanResult ScanWorker::run(
       bool retiredCleanupComplete = false;
       if (retired->cleanupFuture.valid())
       {
-        // A non-terminal boundary may already have queued the cleanup.  Drain
-        // that exact future here instead of submitting a second DELETE task.
+        // An earlier boundary may already have queued the cleanup. Wait for that future instead of
+        // submitting a second DELETE.
         retired->cleanupFuture.wait();
         try
         {
@@ -1531,10 +1478,9 @@ ScanResult ScanWorker::run(
         request.observeRollingSlotForTesting(retired->sequence, QStringLiteral("returned"));
       }
     }
-    // All active/completed/retired Prepared futures have been settled by this
-    // point. Retry the exact IDs once on the serialized writer before the
-    // parent drops its slot resources. A failed retry intentionally leaves the
-    // shared latch populated for startup recovery; Head is never reset here.
+    // All active, completed and retired Prepared futures have finished by now. Retry the exact IDs
+    // once on the writer before the parent drops its slot resources. If that fails, the shared
+    // latch stays set for startup recovery. Head is never reset here.
     if (!retryPreparedLeaseRecovery(
           operationResources.preparedLeaseRecovery, operationResources.writeCoordinator))
     {
@@ -1544,8 +1490,8 @@ ScanResult ScanWorker::run(
       retainPreparedCleanupFailure(cleanupError);
     }
     const qint64 preparedRunId = std::exchange(operationResources.preparedRunId, 0);
-    // Absence of an empty current reservation does not imply absence of an
-    // admitted successor. Always continue to the handoff drain below.
+    // No empty current reservation doesn't mean there is no admitted successor, so always go on to
+    // the handoff drain below.
     if (preparedRunId > 0 && operationResources.writeCoordinator)
     try
     {
@@ -1602,11 +1548,10 @@ ScanResult ScanWorker::run(
       operationResources.preparedRunId = preparedRunId;
       retainPreparedCleanupFailure(cleanupError);
     }
-    // A completed Prepared future can already have been consumed by
-    // runPipelineSlot (notably for PreparedSlotTimeout), so neither of the
-    // future/result branches above necessarily released these fields.  They
-    // are safe to drop only after the exact lease retry and reserved-run
-    // cleanup attempt have both crossed their writer boundary.
+    // runPipelineSlot may already have consumed a finished Prepared future (for example for
+    // PreparedSlotTimeout), so the branches above may not have released these fields. They are safe
+    // to drop only after both the lease retry and the reserved-run cleanup have been attempted on
+    // the writer.
     operationResources.rollingPreparedResources.reset();
     operationResources.rollingPreparedReservedCandidates = 0;
     operationResources.rollingReservedTargetCandidates = 0;
@@ -1716,32 +1661,28 @@ ScanResult ScanWorker::run(
     operationResources.candidatePlanFence->stopAndJoin();
     operationResources.journalMaterializer->stopAndJoin();
     returnPreparedRollingSlot();
-    // A failed Prepared exact cleanup is a hard ownership boundary: the
-    // saved run/lease proof remains the recovery authority, so do not perform
-    // a whole-session Head reset underneath it. The producer may still be
-    // stopped below, but its durable session stays untouched for retry.
+    // If the exact Prepared cleanup failed, recovery will use the saved run/lease proof, so don't
+    // reset the whole session's Head leases underneath it. The producer may still be stopped below,
+    // but its saved session stays as it is for the retry.
     const bool preparedCleanupBlocked = !preparedCleanupError.isEmpty();
-    // A cancellation can arrive after the last foreground pass returned.
-    // Its per-pass guard has already run, and Prepared never owns directory
-    // leases. The operation's retained producer therefore needs a final
-    // retirement fence too. This runs once per operation, not per slot.
+    // Cancellation can arrive after the last foreground pass returned and its guard has run, and
+    // Prepared never owns directory leases. So the producer needs one more cleanup here, once per
+    // operation.
     const auto producer = operationResources.durableDiscoveryProducer;
     const auto writer = operationResources.writeCoordinator;
     if (!producer)
     {
       return;
     }
-    // Capture ownership before joins can consume a completion-only boundary
-    // or discard a detached native result. The post-join continuation is not
-    // sufficient proof of the lease that was retained at retirement entry.
+    // Capture ownership before the joins, which can consume a completion-only boundary or discard a
+    // detached native result. What is left after them doesn't prove which lease was held on entry.
     const DurableDiscoveryProducer::ProducerSnapshot preRetirementSnapshot =
       producer->snapshot();
     const qint64 producerSessionId = producer->inputs().sessionId;
 
-    // The service actor may still own a bounded command after the last
-    // foreground page returned. Join every producer actor before reading or
-    // resetting its continuation; otherwise this late operation fence races
-    // lease/completion/native state owned by the actor.
+    // The service actor may still own a command after the last foreground page returned. Join every
+    // producer actor before reading or resetting its continuation, otherwise this races with lease,
+    // completion and native state the actor owns.
     producer->stopAndJoinServiceActor();
     producer->stopAndJoinNativeAdvanceActor();
     producer->stopAndJoinNativeAdmissionActor();
@@ -1764,19 +1705,16 @@ ScanResult ScanWorker::run(
     {
       sessions.insert(continuation->pendingDirectoryLeaseSessionId);
     }
-    // The producer can have no directory pointer after a completed command
-    // even though the session still owns durable work. Preserve the explicit
-    // deferred identity captured by the Head guard instead of treating an
-    // empty producer snapshot as proof that no recovery is required.
+    // After a finished command the producer may have no directory pointer while the session still
+    // owns saved work. Use the deferred identity captured by the Head guard. An empty producer
+    // snapshot doesn't prove that nothing needs recovery.
     if (operationResources.deferredDurableLeaseRecoverySessionId > 0)
     {
       sessions.insert(operationResources.deferredDurableLeaseRecoverySessionId);
     }
-    // clearCurrentDirectory() intentionally drops leasedDirectory after a
-    // finish transaction is queued.  The immutable producer session is still
-    // needed when that completion future/context is the only retained work;
-    // otherwise late cancellation can strand the in-progress lease because
-    // the field-based session set is empty.
+    // clearCurrentDirectory() drops leasedDirectory once a finish transaction is queued. When that
+    // completion is the only work left we still need the producer's session, otherwise a late
+    // cancellation can strand the in-progress lease because the field-based session set is empty.
     if ((preRetirementSnapshot.hasPendingWork || producer->hasPendingWork())
         && producerSessionId > 0)
     {
@@ -1800,9 +1738,8 @@ ScanResult ScanWorker::run(
     sessions.remove(operationResources.partialPersistenceLeaseOwnerSessionId);
     if (sessions.isEmpty())
     {
-      // The terminal partial pump returns these leases atomically with its
-      // staged prefix. Waiting on another writer task behind it would turn
-      // asynchronous partial persistence into a synchronous cancellation wait.
+      // The final partial pump returns these leases together with its staged prefix. Waiting for
+      // another writer task behind it would make cancellation block on saving the partial results.
       return;
     }
     if (request.beforeOperationRetirementDurableLeaseRecoveryForTesting)
@@ -1839,12 +1776,10 @@ ScanResult ScanWorker::run(
     }
   });
 
-  // A durable frontier continuation is still part of the same user-visible
-  // scan.  Do not immediately start another bounded pass while the user has
-  // paused the operation: the normal per-pass pause gate lives below the
-  // worker setup, so this small gate protects the hand-off between passes as
-  // well.  Cancellation deliberately falls through to runSinglePass(), which
-  // owns the crash-safe partial-persistence path.
+  // A frontier continuation is still the same scan for the user, so don't start another pass while
+  // it is paused. The normal pause gate sits below the worker setup, and this one covers the gap
+  // between passes. Cancellation falls through to runSinglePass(), which saves partial results
+  // crash-safely.
   QElapsedTimer operationPauseStatusTimer;
   operationPauseStatusTimer.start();
   quint64 operationPauseAdmissionToken = 0;
@@ -1890,9 +1825,8 @@ ScanResult ScanWorker::run(
       }
       if (!pauseAcknowledged && operationResources.preparedProgressPublicationFence)
       {
-        // This is the publication boundary for the shared pause. Prepared
-        // native work/results are intentionally not cancelled here; only a
-        // callback which has not already crossed admission is suppressed.
+        // The shared pause is published here. Prepared native work and results are not cancelled.
+        // Only a callback that hasn't been admitted yet is suppressed.
         operationResources.preparedProgressPublicationFence->acknowledgePause();
         pauseAcknowledged = true;
         if (scanControl->cancellationRequested())
@@ -1955,9 +1889,8 @@ ScanResult ScanWorker::run(
             operationResources.rollingCoordinator->currentRate();
           paused.validationFilesPerSecond = rate.validationFilesPerSecond;
           paused.hashMiBPerSecond = rate.hashMiBPerSecond;
-          // A paused scan has no meaningful time-to-completion estimate.  Keep
-          // the warm rate samples so Resume can recover an estimate without
-          // pretending that the paused interval is productive work.
+          // A paused scan has no meaningful ETA. Keep the rate samples so Resume can estimate again
+          // without counting the pause as working time.
           paused.estimatedRemainingMs = -1;
           paused.etaStable = false;
         }
@@ -1969,11 +1902,9 @@ ScanResult ScanWorker::run(
           paused.remainingKnown,
           paused.plannedTotalFinal,
           paused.candidatePlanCountSessionWide, paused.uniqueChecked);
-        // The pause acknowledgement is emitted directly from the operation
-        // coordinator rather than through the per-take adjusted callback.
-        // Fold it into the terminal snapshot as well, so cancelling while a
-        // scan is paused cannot lose the latest durable discovery high-water
-        // that the UI has already seen.
+        // The pause packet comes straight from the coordinator and skips the per-take adjusted
+        // callback. Fold it into the final snapshot too, so cancelling while paused doesn't lose
+        // the discovery high-water mark the UI already showed.
         mergeTerminalPlanTelemetry(paused);
         progressCallback(paused);
         operationPauseStatusTimer.restart();
@@ -2014,9 +1945,8 @@ ScanResult ScanWorker::run(
       overlayDurableBreakdownForReturn(failed);
       return failed;
     }
-    // Ignore the return value here.  If cancellation arrived while paused,
-    // runSinglePass() must still run so it can return leases and persist the
-    // validated Head prefix atomically.
+    // Ignore the return value. If the scan was cancelled while paused, runSinglePass() still has to
+    // run so it can return leases and save the validated Head prefix atomically.
     static_cast<void>(waitForOperationResume());
     const int filesBeforeThisTake = completedFilesAcrossDurableTakes;
     const qint64 discoveredBeforeThisTake = discoveredCandidatesAcrossDurableTakes;
@@ -2033,21 +1963,14 @@ ScanResult ScanWorker::run(
       processedBaselineGenerationAcrossDurableTakes;
     const bool processedBaselineKnownBeforeThisTake =
       processedBaselineKnownAcrossDurableTakes;
-    // The foreground and Prepared rolling callbacks can both forward through
-    // this lambda.  Use an atomic latch rather than allowing those callbacks
-    // to race while upgrading the operation from local to session-wide plan
-    // telemetry.
-    // A timed-out Prepared slot is retired and reaped asynchronously. Its
-    // progress callback can therefore outlive this loop iteration; keep the
-    // per-take plan latch heap-owned with the callback instead of capturing a
-    // stack atomic by reference.
+    // Head and Prepared callbacks both go through this lambda, so the switch from local to
+    // session-wide plan telemetry is an atomic latch. It lives on the heap because a timed-out
+    // Prepared slot is reaped asynchronously and its callback can outlive this loop iteration.
     const auto candidatePlanCountSessionWideThisTake =
       std::make_shared<std::atomic_bool>(candidatePlanCountSessionWideAcrossDurableTakes);
-    // Keep the invalidation boundary sticky for the remainder of this
-    // bounded take even though the low-level marker is intentionally emitted
-    // only once. This prevents a later replacement-plan packet from
-    // reintroducing the superseded take's discovered/planned bases or exact
-    // latch.
+    // The low-level invalidation marker is sent only once, so remember it for the rest of this
+    // take. Otherwise a later packet from the new plan could bring back the old discovered/planned
+    // bases or exact latch.
     const auto candidatePlanInvalidatedThisTake = std::make_shared<std::atomic_bool>(false);
     if (!operationResources.rollingProgressSink)
     {
@@ -2121,9 +2044,8 @@ ScanResult ScanWorker::run(
                       && processedBaselineGenerationBeforeThisTake <= 0));
             if (planWasInvalidated)
             {
-              // An invalidated plan must not inherit the previous generation's
-              // checked prefix. A later packet will establish a replacement
-              // baseline through the normal generation-aware branch.
+              // An invalidated plan must not inherit the previous generation's checked prefix. A
+              // later packet sets a new baseline through the normal generation branch.
               adjusted.processedBaseline = 0;
               adjusted.processedBaselineKnown = false;
             }
@@ -2134,9 +2056,8 @@ ScanResult ScanWorker::run(
             }
             else if (startsNewPlanGeneration)
             {
-              // A replacement generation with no accepted durable snapshot
-              // yet is intentionally unknown; carrying the older prefix would
-              // make the new denominator appear already checked.
+              // A new generation without an accepted saved snapshot has an unknown baseline.
+              // Keeping the older prefix would make the new total look already checked.
               adjusted.processedBaseline = 0;
               adjusted.processedBaselineKnown = false;
             }
@@ -2147,10 +2068,9 @@ ScanResult ScanWorker::run(
             }
             if (sessionWidePlan && startsNewPlanGeneration)
             {
-              // A replacement discovery generation revalidates an absolute
-              // membership snapshot.  Its local processed count overlaps the
-              // preceding generation, so merge by maximum instead of
-              // reporting the same files as newly checked a second time.
+              // A new discovery generation revalidates an absolute membership snapshot, so its
+              // local count overlaps the previous one. Merge by maximum so the same files aren't
+              // reported as newly checked twice.
               adjusted.processed = qMax(filesBeforeThisTake, progress.processed);
               adjusted.total = qMax(filesBeforeThisTake, progress.total);
             }
@@ -2178,16 +2098,13 @@ ScanResult ScanWorker::run(
             }
             if (sessionWidePlan)
             {
-              // Durable candidate-plan counters are absolute snapshots for
-              // their discovery session generation.  They already include
-              // candidates processed by earlier bounded takes, so adding the
-              // processed prefix (including when a replacement generation is
-              // first observed) would count the same membership twice.
-              // A same-generation Prepared/open snapshot can be older than
-              // the last Head snapshot (for example when a successor was
-              // admitted before the previous discovery envelope committed).
-              // Keep the operation high-water in that case; only an explicit
-              // generation rollover may legitimately lower the count.
+              // Saved candidate-plan counters are absolute for their session generation and already
+              // include earlier takes. Adding the processed prefix would count the same files
+              // twice, also when a new generation is first seen.
+              // A Prepared/open snapshot from the same generation can be older than the last Head
+              // snapshot, for example when the successor was admitted before the previous discovery
+              // envelope committed. Keep the high-water mark then. Only a new generation or an
+              // invalidated plan may lower the count.
               adjusted.discoveredCandidates = startsNewPlanGeneration || planWasInvalidated
                                                 ? progress.discoveredCandidates
                                                 : qMax(
@@ -2233,13 +2150,10 @@ ScanResult ScanWorker::run(
              adjusted.candidatePlanCountSessionWide, adjusted.uniqueChecked);
            if (sessionWidePlan)
            {
-             // The durable membership ledger is already an operation-wide
-             // upper bound.  Do not add the processed prefix a second time
-             // through the int `total` field when a bounded take resumes,
-             // but also do not turn historical membership from an earlier
-             // user operation into new work.  The int total is
-             // therefore clamped by the session-wide plan rather than
-             // replaced by it.
+             // The saved membership ledger is already an upper bound for the whole operation. Clamp
+             // the int `total` to it. Adding the processed prefix again would double count when a
+             // take resumes, and replacing `total` would turn members from an earlier user
+             // operation into new work.
              adjusted.total = static_cast<int>(qMin<qint64>(
                std::numeric_limits<int>::max(),
                qMax<qint64>(
@@ -2254,22 +2168,19 @@ ScanResult ScanWorker::run(
             contentHashedFilesAcrossDurableTakes, progress.contentHashedFiles);
           adjusted.contentHashedBytes = saturatedAdd64(
             contentHashedBytesAcrossDurableTakes, progress.contentHashedBytes);
-          // Consistency generations can revalidate members of the same
-          // operation-wide plan. Keep user-facing candidate/rate counters
-          // bounded by the unique checked prefix instead of counting that
-          // internal proof pass as a second set of files.
+          // Consistency generations can revalidate files of the same plan. Cap the visible
+          // candidate and rate counters at the unique checked prefix so that pass isn't counted as
+          // a second set of files.
           adjusted.validatedCandidates = qMin<qint64>(
             adjusted.validatedCandidates, adjusted.processed);
           adjusted.reusedHashes = qMin(
             adjusted.reusedHashes, adjusted.validatedCandidates);
            adjusted.contentHashedFiles = qMin(
              adjusted.contentHashedFiles, adjusted.validatedCandidates);
-           // The visible generation-bound counters describe unique checked
-           // members. A fallback consistency generation may securely reuse a
-           // file that this same operation already content-hashed; keep the
-           // two categories a partition instead of reporting both for one
-           // visible member. Physical read totals remain available through
-           // contentHashedBytes and the advanced stage diagnostics.
+           // These counters describe unique checked files. A fallback consistency generation may
+           // reuse a file this operation already hashed, so count it in only one category. Physical
+           // read totals are still available in contentHashedBytes and the advanced stage
+           // diagnostics.
            adjusted.reusedHashes = qMin(
              adjusted.reusedHashes,
              qMax<qint64>(0, adjusted.validatedCandidates - adjusted.contentHashedFiles));
@@ -2297,9 +2208,8 @@ ScanResult ScanWorker::run(
               const qint64 elapsedMs = qMax<qint64>(
                 1, rollingCoordinator->monotonicMilliseconds(rollingClock));
               adjusted.elapsedMs = elapsedMs;
-              // In-slot pause packets retain their processing phase and have
-              // no database wait reason. Do not recompute a positive ETA on
-              // top of that pause acknowledgement.
+              // Pause packets sent inside a slot keep their processing phase and have no database
+              // wait reason. Don't put a positive ETA back on them.
               const bool etaAllowed =
                 (scanControl == nullptr
                  || (!scanControl->cancellationRequested()
@@ -2367,8 +2277,8 @@ ScanResult ScanWorker::run(
       operationResources.rollingProgressSink->dataEpoch = request.context.dataEpoch;
       operationResources.rollingProgressSink->finalCallback =
         [progressCallback, mergeTerminalPlanTelemetry](const ScanProgress& packet) {
-          // Discovery-only notifications bypass the additive take wrapper,
-          // but remain authoritative for cancellation/error result counts.
+          // Discovery-only notifications bypass the additive take wrapper but still count for the
+          // totals of a cancelled or failed result.
           mergeTerminalPlanTelemetry(packet);
           if (progressCallback)
           {
@@ -2379,18 +2289,15 @@ ScanResult ScanWorker::run(
     if (operationResources.rollingPreparedResources
         && operationResources.rollingPreparedResources->rollingTelemetrySuppressed)
     {
-      // Promotion rebased the slot's telemetry base while it was still
-      // hidden.  Release it only after the sink above points at this take's
-      // adjusted callback, so no packet can use a predecessor wrapper with a
-      // successor base.
+      // Promotion changed the slot's telemetry base while it was hidden. Release it only after the
+      // sink above points at this take's adjusted callback, so no packet combines the old wrapper
+      // with the new base.
       operationResources.rollingPreparedResources->rollingTelemetrySuppressed->store(
         false, std::memory_order_release);
     }
-    // A generation rollover can happen inside the slot (journal
-    // reconciliation may restart a scope after the slot has already checked
-    // part of the old snapshot).  Let the slot's baseline calculation know
-    // how much operation-local work is already represented by prior bounded
-    // pages so the new durable snapshot cannot become a second baseline.
+    // A generation change can happen inside the slot, since journal reconciliation may restart a
+    // scope after part of the old snapshot was checked. Pass in how much work earlier pages already
+    // cover, so the slot doesn't take the new snapshot as a second baseline.
     operationResources.processedBeforeCurrentPass = qMax<qint64>(0, filesBeforeThisTake);
     ScanResult page = runSinglePass(
       request, adjustedProgressCallback, scanControl, &operationResources);
@@ -2398,15 +2305,12 @@ ScanResult ScanWorker::run(
     {
       request.beforeReturnedPageBaselineGuardForTesting(page);
     }
-    // runPipelineSlot may return a page from a Prepared/terminal path after
-    // the last progress callback. Re-apply the operation's latched baseline
-    // without changing the page's operation-local processed delta.
-    // A slot can finish after a localized candidate-plan restart.  In that
-    // case its terminal page belongs to the replacement generation and must
-    // retain the page's own baseline; copying the older operation latch here
-    // would make the new generation inherit a stale checked prefix.  Pages
-    // without a generation match only when the operation also has no
-    // generation marker.
+    // runPipelineSlot may return a page from a Prepared or final path after the last progress
+    // callback, so apply the operation's baseline again. The page's own processed count doesn't
+    // change.
+    // A slot that finishes after a candidate-plan restart belongs to the new generation and keeps
+    // its own baseline, because copying the old one would give the new generation a stale checked
+    // prefix. A page without a generation matches only when the operation has none either.
     const int returnedPageBaselineGeneration = qMax(0, page.candidatePlanGeneration);
     const bool returnedPageBaselineGenerationMatches =
       returnedPageBaselineGeneration == operationResources.processedBaselineGeneration
@@ -2522,11 +2426,9 @@ ScanResult ScanWorker::run(
      if (!page.candidatePlanInvalidated && !startsNewPlanGeneration
          && plannedTotalFinalBeforeThisTake)
      {
-       // The operation accumulator already accepted an exact fence for this
-       // generation.  A later open/local page must not replace that frozen
-       // denominator with its bounded-take lower bound (or a stale Prepared
-       // snapshot). Validation events can include a consistency revisit, so
-       // they must not enlarge this generation's unique membership fence.
+       // The operation already accepted an exact fence for this generation. A later open or local
+       // page must not replace that total with its own lower bound or a stale Prepared snapshot.
+       // Validation events can include a consistency revisit, so they must not enlarge it either.
        page.plannedTotal = plannedTotalAcrossDurableTakes;
        page.plannedTotalFinal = true;
      }
@@ -2542,10 +2444,9 @@ ScanResult ScanWorker::run(
       page.remainingKnown,
       page.plannedTotalFinal,
       page.candidatePlanCountSessionWide, page.uniqueChecked);
-    // `mergeTerminalPlanTelemetry()` observes operation-level values from the
-    // adjusted progress callback.  Fold those values only after converting
-    // this local page to operation coordinates; doing it before the
-    // (non-session-wide) offset is applied would add the prior take twice.
+    // `mergeTerminalPlanTelemetry()` works with operation-level values from the adjusted callback.
+    // Convert this local page to operation totals first, otherwise the previous take is added twice
+    // when the count isn't session-wide.
     if (request.beforeTerminalPlanTelemetryFoldForTesting)
     {
       request.beforeTerminalPlanTelemetryFoldForTesting(page);
@@ -2554,9 +2455,8 @@ ScanResult ScanWorker::run(
     const int pageBaselineGeneration = qMax(0, page.candidatePlanGeneration);
     if (page.candidatePlanInvalidated)
     {
-      // The invalidation marker retires the old prefix even when the durable
-      // generation number is reused. Wait for the replacement snapshot before
-      // exposing a baseline again.
+      // The invalidation marker drops the old prefix even when the generation number is reused.
+      // Wait for the new snapshot before showing a baseline again.
       processedBaselineAcrossDurableTakes = 0;
       processedBaselineGenerationAcrossDurableTakes = pageBaselineGeneration;
       processedBaselineKnownAcrossDurableTakes = false;
@@ -2585,9 +2485,8 @@ ScanResult ScanWorker::run(
       processedBaselineKnownAcrossDurableTakes
       && pageBaselineGeneration > processedBaselineGenerationAcrossDurableTakes)
     {
-      // A replacement generation has appeared without a durable progress
-      // snapshot yet. Do not carry the old generation's checked prefix into
-      // its denominator.
+      // A new generation has appeared without a saved progress snapshot. Don't carry the old
+      // checked prefix into its total.
       processedBaselineAcrossDurableTakes = 0;
       processedBaselineGenerationAcrossDurableTakes = pageBaselineGeneration;
       processedBaselineKnownAcrossDurableTakes = false;
@@ -2598,9 +2497,8 @@ ScanResult ScanWorker::run(
           && processedBaselineGenerationAcrossDurableTakes == 0);
     if (processedBaselineKnownAcrossDurableTakes && pageBaselineGenerationMatches)
     {
-      // Same-generation packets must use the originally latched value. In
-      // particular, a late Prepared snapshot after Head commits is not a new
-      // resume baseline.
+      // Packets from the same generation use the value latched first. A late Prepared snapshot
+      // after a Head commit is not a new resume baseline.
       page.processedBaseline = processedBaselineAcrossDurableTakes;
       page.processedBaselineKnown = true;
     }
@@ -2653,9 +2551,9 @@ ScanResult ScanWorker::run(
         page.etaStable = false;
       }
     }
-    // `page` may be the prepared result promoted after the Head commit.  Its
-    // local durable snapshot is not an ordering point for the live badge; use
-    // only the aggregate published by authoritative Head progress callbacks.
+    // `page` may be the Prepared result promoted after the Head commit, and its local snapshot says
+    // nothing about order. For the live badge use only the aggregate published by Head progress
+    // callbacks.
     page.activeDirectoryIssues =
       activeDirectoryIssuesAcrossDurableTakes.load(std::memory_order_acquire);
     latestTotalAcrossDurableTakes = qMax(latestTotalAcrossDurableTakes, page.total);
@@ -2734,15 +2632,13 @@ ScanResult ScanWorker::run(
     {
       const bool hadPreviousPlanGeneration =
         candidatePlanGenerationAcrossDurableTakes > 0;
-      // A new durable membership generation is a new snapshot phase. Do not
-      // carry the previous phase's lower bound into its absolute plan fields:
-      // journal reconciliation may have removed candidates. The processed
-      // snapshot is normalized above, without adding that prefix twice.
+      // A new membership generation is a new snapshot phase. Don't carry the previous lower bound
+      // into its absolute plan fields, because journal reconciliation may have removed candidates.
+      // The processed count was already normalized above without adding that prefix twice.
       candidatePlanGenerationAcrossDurableTakes = page.candidatePlanGeneration;
-      // A replacement generation revalidates the existing snapshot, so its
-      // local prefix must not be added to the already-counted operation total.
-      // The first generation is part of this operation and seeds the
-      // accumulator so later bounded takes can add their local work.
+      // A new generation revalidates the existing snapshot, so its local prefix must not be added
+      // to the operation total again. The first generation belongs to this operation and seeds the
+      // accumulator for later takes.
       processedBeforeCandidatePlanGenerationAcrossDurableTakes =
         hadPreviousPlanGeneration ? page.processed : 0;
       processedInCandidatePlanGenerationAcrossDurableTakes =
@@ -2784,12 +2680,10 @@ ScanResult ScanWorker::run(
         && !(scanControl != nullptr && scanControl->cancellationRequested())
         && !(scanControl == nullptr && request.context.cancellationRequested()))
     {
-      // A Prepared timeout is a recoverable successor boundary, never a
-      // terminal Head result.  Head counters above are already merged into
-      // the operation accumulators; retire the timed-out slot only after that
-      // boundary, then start a normal Head continuation from durable state.
-      // Clear continuation guards so the timeout's stale token cannot trip
-      // the no-progress detector on the next pass.
+      // A Prepared timeout is recoverable and never the final result of a Head. Head's counters are
+      // already merged above, so drop the timed-out slot now and continue with a normal Head from
+      // saved state. Clear the continuation guards, or the timeout's stale token trips the
+      // no-progress detector on the next pass.
       returnPreparedRollingSlot();
       havePreviousDurableFrontierContinuation = false;
       previousDurableFrontierContinuationToken.clear();
@@ -2835,9 +2729,8 @@ ScanResult ScanWorker::run(
               && operationResources.cloudRediscoveryRequested->exchange(
                 false, std::memory_order_acq_rel))
           {
-            // No slot or native producer owns the frontier now. Pending
-            // cloud jobs may remain parked; restartScope preserves their
-            // retry markers while the next Head rediscovers replacements.
+            // No slot or native producer owns the frontier now. Pending cloud jobs may stay parked:
+            // restartScope keeps their retry markers while the next Head rediscovers replacements.
             operationResources.cacheValidationRequeueOperationPrepared = false;
             operationResources.rollingTerminalFinalizationPending = false;
             havePreviousDurableFrontierContinuation = false;
@@ -2863,20 +2756,17 @@ ScanResult ScanWorker::run(
     }
     if (!page.durableFrontierMorePending && !page.journalReconciliationMorePending)
     {
-      // Reaching the end of this bounded take is not, by itself, proof that
-      // discovery has closed.  A candidate plan may already be exact (the
-      // durable membership ledger has latched it), but terminal processing
-      // must never manufacture exactness from the absence of another local
-      // frontier page.  The plan-closure boundary is emitted by
-      // runPipelineSlot after its authoritative discovery fence succeeds.
+      // The end of this take doesn't prove that discovery is finished. The plan may already be
+      // exact because the saved membership ledger latched it, but a missing next frontier page must
+      // not make it exact. runPipelineSlot reports plan closure after its discovery fence succeeds.
       returnPreparedRollingSlot();
       if (page.baselineCoverageComplete && !page.cancelled && page.errorMessage.isEmpty()
           && !operationResources.cacheValidationRequeueDiscoveryScopes.isEmpty()
           && operationResources.writeCoordinator)
       {
-        // Successful full traversal of these roots proves absence without
-        // another source open. Observed/unresolved members and parked cloud
-        // attempts retain their findings; only exact absent locators retire.
+        // A full traversal of these roots proves a file is absent without opening it again.
+        // Observed or unresolved members and parked cloud attempts keep their findings. Only
+        // locators known to be absent are dropped.
         QByteArray cursor = QByteArrayLiteral("");
         while (!(scanControl != nullptr && scanControl->cancellationRequested())
                && !(scanControl == nullptr && request.context.cancellationRequested()))
@@ -3017,9 +2907,9 @@ ScanResult ScanWorker::run(
       || (scanControl != nullptr && scanControl->cancellationRequested())
       || (scanControl == nullptr && request.context.cancellationRequested()))
     {
-      // A failed durable cleanup is an error even when Cancel initiated it.
-      // Do not resurrect an ordinary cancellation after the slot wrapper has
-      // observed a terminal recovery failure outside its scope guards.
+      // A failed cleanup is an error even when Cancel started it. Don't turn it back into an
+      // ordinary cancellation once the slot wrapper has seen a recovery failure outside its scope
+      // guards.
       if (page.terminationReason != dedup::ScanTerminationReason::Error)
       {
         page.cancelled =
@@ -3036,11 +2926,10 @@ ScanResult ScanWorker::run(
       page.terminationReason == dedup::ScanTerminationReason::PartialCoverage
       || page.terminationReason == dedup::ScanTerminationReason::PartialCoverageBlocked)
     {
-      // Resource admission intentionally leaves a resumable durable frontier.
-      // Do not immediately launch another bounded take in the same user
-      // operation: that would retry the identical low-space/pinned-reader
-      // boundary, overwrite the actionable termination, and can turn an
-      // uncommitted directory prefix into a generic no-progress error.
+      // Resource admission leaves a frontier that can be resumed later. Don't start another take in
+      // the same operation: it would hit the same low-space or pinned-reader limit, overwrite the
+      // useful stop reason and could turn an uncommitted directory prefix into a generic
+      // no-progress error.
       returnPreparedRollingSlot();
       finalizeTerminationReason(page);
       overlayDurableBreakdownForReturn(page);
@@ -3052,10 +2941,9 @@ ScanResult ScanWorker::run(
           && page.durableFrontierContinuationToken.startsWith(
             QByteArrayLiteral("rolling-paused-prepared:")))
       {
-        // A pause is a control boundary, not a durable frontier attempt.
-        // Resume may be followed by another Pause before this same future
-        // settles; its unchanged handoff token is not stalled discovery and
-        // must not trigger frontier repair or retire the retained successor.
+        // A pause is not an attempt at the frontier. The user may pause again before this future
+        // finishes, so an unchanged handoff token doesn't mean discovery has stalled. Don't repair
+        // the frontier or drop the successor because of it.
         continue;
       }
       const std::shared_ptr<DurableDiscoveryProducer> discoveryProducer =
@@ -3085,11 +2973,10 @@ ScanResult ScanWorker::run(
       {
         if (operationResources.rollingRetiredPrepared)
         {
-          // Other Head work has exhausted the currently available frontier
-          // while the timed-out Prepared slot still owns leased candidates.
-          // This is the first boundary where waiting cannot hide useful Head
-          // validation, so settle that return and retry the frontier instead
-          // of misreporting its temporary lease as a no-progress failure.
+          // Head has used up the available frontier while the timed-out Prepared slot still owns
+          // leased candidates. Only now does waiting not hold up useful Head work, so finish that
+          // return and retry the frontier. Otherwise the temporary lease would be reported as a
+          // no-progress failure.
           returnPreparedRollingSlot();
           havePreviousDurableFrontierContinuation = false;
           previousDurableFrontierContinuationToken.clear();
@@ -3122,12 +3009,10 @@ ScanResult ScanWorker::run(
           && (discoveryAdvanced || repeatedDurableFrontierContinuationCount == 0
               || directoryCompletionInFlight || nativeDiscoveryInFlight))
         {
-          // An empty Prepared result can occupy one continuation boundary while
-          // the foreground producer still owns a suspended native walker. Give
-          // that producer one foreground turn; after that, require its monotonic
-          // revision to move on every repeated durable cursor. This permits
-          // arbitrarily large directories (including directories with no media)
-          // without turning a truly motionless producer into an endless loop.
+          // An empty Prepared result can take up one continuation while the foreground producer
+          // still has a suspended native walker. Give the producer one turn, then require its
+          // revision to move each time the same cursor comes back. Huge directories work, even
+          // without media, and a stuck producer can't loop forever.
           repeatedDurableFrontierContinuationCount =
             discoveryAdvanced ? 0 : repeatedDurableFrontierContinuationCount + 1;
           previousDurableDiscoveryProgressRevision = discoveryProgressRevision;
@@ -3139,20 +3024,16 @@ ScanResult ScanWorker::run(
           skippedScopesAcrossDurableTakes = page.skippedScopes;
           if ((directoryCompletionInFlight || nativeDiscoveryInFlight) && !discoveryAdvanced)
           {
-            // A native producer or deferred completion still owns a real
-            // boundary. Avoid manufacturing empty slots in a busy loop while
-            // it advances; cancellation remains checked on every iteration.
+            // A native producer or deferred completion is still working. Sleep briefly so we don't
+            // create empty slots in a busy loop. Cancellation is checked on every iteration.
             std::this_thread::sleep_for(std::chrono::milliseconds{5});
           }
           continue;
         }
-        // A crash or interrupted writer can leave the final state-2,
-        // pending-zero directory without its completion-queue edge.  That
-        // durable row produces the same empty continuation token forever even
-        // though there is no file work to validate.  Before declaring the
-        // frontier motionless, run the existing bounded repair/drain
-        // transaction once.  Ordinary scan commits never pay for this
-        // fail-closed recovery path.
+        // A crash or interrupted writer can leave the last state-2, pending-zero directory without
+        // its completion-queue edge. That row then returns the same empty continuation token
+        // forever with no files to validate. Run the repair/drain transaction once before declaring
+        // the frontier stuck. Ordinary commits don't pay for this.
         bool repairedFrontierBoundary = false;
         if (
           operationResources.writeCoordinator
@@ -3172,9 +3053,9 @@ ScanResult ScanWorker::run(
             if (pendingCloud.first->files > 0 || pendingCloud.first->directories > 0)
             {
               const auto pending = *pendingCloud.first;
-              // Only enter this wait after other ready discovery/validation
-              // has drained. A parked cloud item is neither completion nor a
-              // stalled volume; retry it indefinitely through the same leases.
+              // Wait here only after all other ready discovery and validation has drained. A parked
+              // cloud item is neither finished nor a stalled volume, so keep retrying it through
+              // the same leases with no limit.
               const qint64 retryAt = qMax(QDateTime::currentMSecsSinceEpoch() + 100,
                                          pending.nextRetryMs);
               QElapsedTimer status;
@@ -3287,11 +3168,9 @@ ScanResult ScanWorker::run(
           repeatedDurableFrontierContinuationCount = 0;
           continue;
         }
-        // A FrontierDrained verdict is an in-memory observation that a later
-        // take can consume after the frontier has grown again. The durable rows
-        // are the authority: if a directory is leasable right now, run one more
-        // take (its pump submits a fresh lease) instead of failing. Bounded,
-        // and reset on any real token progress below.
+        // FrontierDrained is only an in-memory observation, and the frontier may have grown since.
+        // Trust the saved rows: if a directory can be leased now, run one more take, whose pump
+        // submits a fresh lease. The number of retries is limited and resets when the token moves.
         if (!discoveryWorkPending
             && operationResources.writeCoordinator
             && operationResources.durableSession.sessionId > 0
@@ -3522,9 +3401,9 @@ ScanResult ScanWorker::runPipelineSlot(
   OperationResources* const operationResources,
   const ScanPassRole role)
 {
-  // Slot guards run after its return value has been moved. Keep cleanup
-  // failure outside that value and inspect it only after all workers and
-  // stage writers have drained, for both Head and Prepared callers.
+  // Slot guards run after the return value has been moved, so cleanup failures are kept outside it.
+  // Inspect this only after all workers and stage writers have drained, for both Head and Prepared
+  // callers.
   QString journalCleanupError;
   ScanResult result = runPipelineSlotOwned(
     request, progressCallback, scanControl, operationResources, role, journalCleanupError);

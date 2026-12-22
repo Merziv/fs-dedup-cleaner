@@ -52,11 +52,10 @@ struct StagedFileRecord final
   bool cloudVerified = false;
 };
 
-// A Prepared successor may continue validating while Head owns the SQLite
-// writer.  Keep the extra in-memory stage capacity explicitly accounted for
-// until every writer callable that can retain it has returned.  The regular
-// 256-row pending/in-flight buffers remain on their existing bounded path;
-// this reservation covers only the optional Prepared backlog.
+// A Prepared successor may keep validating while Head owns the SQLite writer. Its extra in-memory
+// stage capacity stays accounted for until every writer callable that can hold it has returned.
+// This covers only the optional Prepared backlog. The regular 256-row pending/in-flight buffers
+// have their own limit.
 struct PreparedStageBufferBudget final
 {
   dedup::ResourceGovernor::Permit permit;
@@ -254,9 +253,8 @@ public:
 
   void bind(const qint64 sessionId, const int generation) noexcept;
 
-  // Receipts are supplied only after their owning publication commits. The
-  // continuation is an independent FIFO write, so pruning failure cannot turn
-  // a successfully published scan batch into a failed publication.
+  // Pass receipts only after the publication that owns them has committed. Pruning is a separate
+  // FIFO write, so its failure doesn't affect the published scan batch.
   void completed(const qint64 sessionId, const QVector<qint64>& directoryIds) noexcept;
 
   void nudge() noexcept;

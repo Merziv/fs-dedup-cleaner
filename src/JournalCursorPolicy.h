@@ -21,9 +21,8 @@ struct JournalFallbackScopeCandidate final
   bool includedAndEnabled = false;
 };
 
-// A queried journal fence is not a processed cursor. Only pages whose records
-// were completely resolved and accepted by the delta pipeline may contribute
-// a durable cursor.
+// A queried journal fence doesn't mean the records were processed. Only pages whose records were
+// all resolved and accepted by the delta pipeline may contribute a saved cursor.
 [[nodiscard]] inline QHash<QByteArray, qint64>
   acceptedJournalCursors(const QVector<JournalCursorCandidate>& candidates)
 {
@@ -41,9 +40,8 @@ struct JournalFallbackScopeCandidate final
   return accepted;
 }
 
-// Journal failure is volume-local. Every enabled root on an affected volume
-// must fall back, while roots on healthy journal volumes retain their cursor
-// and delta work.
+// Journal failures are per volume. Every enabled root on an affected volume must fall back. Roots
+// on healthy volumes keep their cursor and delta work.
 [[nodiscard]] inline QSet<int> affectedJournalFallbackScopes(
   const QVector<JournalFallbackScopeCandidate>& scopes,
   const QSet<QByteArray>& fallbackVolumeKeys)

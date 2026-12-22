@@ -20,10 +20,9 @@ namespace dedup {
 class MaintenanceService final
 {
 public:
-  // AutomaticSlice deliberately retains the existing small, low-priority
-  // maintenance quantum. ManualFull is a resumable foreground coordinator;
-  // it uses the same secure helper proof but is allowed to stream a larger
-  // bounded slice before yielding back to the event loop.
+  // AutomaticSlice is the small low-priority maintenance step. ManualFull is a resumable foreground
+  // run with the same secure helper check, but it may stream a larger slice before returning to the
+  // event loop.
   enum class CacheVerificationMode : std::uint8_t
   {
     AutomaticSlice = 0,
@@ -42,13 +41,12 @@ public:
     Paused = 1,
     Cancelled = 2,
     Failed = 3,
-    // The bounded verifier reached a safe boundary but could not admit the
-    // next publication because an application-owned reader/WAL checkpoint is
-    // still in the way.  The durable cursor is safe to retry.
+    // The verifier stopped cleanly but couldn't publish, because one of our own readers or a WAL
+    // checkpoint is in the way. Safe to retry from the saved cursor.
     WaitingForResources = 4,
-    // The database volume cannot retain the configured reserve (or the WAL
-    // cannot be brought below its hard ceiling).  No uncommitted work is
-    // discarded; the run remains resumable with partial coverage.
+    // Publishing would eat into the configured free-space reserve, or the WAL can't be brought
+    // below its hard limit. No uncommitted work is thrown away. The run can resume and has partial
+    // coverage until then.
     PartialCoverageBlocked = 5,
   };
 
@@ -75,10 +73,9 @@ public:
 
   using ProgressCallback = std::function<void(const ProgressUpdate& update)>;
 
-  // Retired discovery sessions retain a small provenance row, but their
-  // frontier tables can be much larger.  The durable GC advances a cursor in
-  // bounded, resumable pages and reports admission blockers instead of
-  // pretending that the whole session was reclaimed.
+  // A retired discovery session keeps a small provenance row, but its frontier tables can be much
+  // larger. GC works through them in limited pages with a saved cursor and reports what blocked it,
+  // so a half-collected session isn't shown as reclaimed.
   struct StorageSessionGcResult final
   {
     bool attempted = false;
@@ -99,8 +96,8 @@ public:
     SupersededSessionGcContinuation gc;
     bool retiredComplete = false;
     bool gcComplete = false;
-    // Dedicated reclamation may finish its eligible sweep while retaining
-    // held rows. This is not GC completion and never permits full compaction.
+    // Dedicated reclamation can finish its sweep of eligible rows while held rows are still there.
+    // That doesn't mean GC is complete, and it never allows full compaction.
     bool eligibleSweepExhausted = false;
     QString retainedBlocker;
     qint64 lastVacuumMs = 0;
@@ -112,22 +109,19 @@ public:
   {
     QString databasePath;
     std::shared_ptr<DbWriteCoordinator> writeCoordinator;
-    // Optional application-wide reader registration.  When supplied, the
-    // lease covers the read connection and is released before any WAL
-    // checkpoint; a reader barrier can cancel this low-priority verifier.
+    // Optional. Registers this reader application-wide. The lease covers the read connection and is
+    // released before any WAL checkpoint. A reader barrier can cancel this low-priority verifier.
     std::shared_ptr<DatabaseReadCoordinator> readCoordinator;
-    // Rows under configured included scopes are removed only by a successful
-    // scope-bound scan publication. Idle probing must not erase an index merely
-    // because a removable or permission-limited root is temporarily offline.
+    // Rows under configured included scopes are removed only when a scan of that scope publishes
+    // successfully. Idle probing must not drop them just because a removable or restricted root is
+    // offline for a while.
     QStringList protectedScopes;
-    // All configured included scopes, including scopes currently disabled for
-    // foreground scanning.  Idle verification uses this list so disabling a
-    // scope does not make its cached rows permanently unverifiable.  When it
-    // is empty, protectedScopes is used instead.
+    // All configured included scopes, also the ones turned off for scanning. Idle verification uses
+    // this list so that rows of a disabled scope can still be verified. If it is empty,
+    // protectedScopes is used.
     QStringList configuredScopes;
-    // All enabled skipped folders. Both the disposable query-helper verifier and
-    // the in-process verifier refuse a cached row under one of them by
-    // normalized path text before opening the file and report it with
+    // All enabled skipped folders. The helper verifier and the in-process verifier both check
+    // cached rows against them by normalized path before opening the file. A match is reported as
     // FindingReason::Excluded so the row leaves the cache.
     QStringList lexicalExcludedScopes;
     QString resumeAfterPathKey;
@@ -135,10 +129,9 @@ public:
     qint64 maxElapsedMs = 1500;
     int invalidRowBatchSize = 32;
     int deleteChunkSize = 64;
-    // Production cache verification runs each bounded scope page in the
-    // disposable database-query helper so a non-cooperative filesystem open
-    // cannot pin the UI worker or the database indefinitely.  Unit callers
-    // may leave this disabled to exercise the in-process verifier directly.
+    // In production each scope page is verified in the disposable database-query helper, so a
+    // filesystem open that hangs can't block the UI worker or the database forever. Unit tests can
+    // leave this off to run the in-process verifier.
     bool useQueryHelper = false;
     bool storageMaintenanceOnly = false;
     bool attachedStorageMaintenanceAllowed = true;
@@ -149,9 +142,9 @@ public:
     qint64 verificationRunId = 0;
     quint64 targetScanGeneration = 0;
     bool prioritizeOldest = false;
-    // Durable manual-run lane/cursor tuple.  The controller advances these
-    // per-scope values in the order Untracked -> NeverSuccessfullyVerified
-    // -> SuccessfullyVerified; automatic cleanup leaves the canonical lane.
+    // Saved lane and cursor of a manual run. The controller moves each scope through Untracked ->
+    // NeverSuccessfullyVerified -> SuccessfullyVerified. Automatic cleanup leaves this at the
+    // canonical lane.
     DatabaseManager::CacheValidationOrderingLane orderingLane{
       DatabaseManager::CacheValidationOrderingLane::Untracked};
     DatabaseManager::CacheValidationTimestampLane timestampLane{
@@ -175,25 +168,21 @@ public:
     quint64 targetScanGeneration = 0;
     CacheVerificationTermination termination = CacheVerificationTermination::Completed;
     bool streamedRowsCommitted = false;
-    // A scan/checkpoint reader barrier temporarily closed admission. This is
-    // a retryable wait, not a failed verification slice.
+    // A scan or checkpoint has closed reader admission for now. Wait and retry. The slice didn't
+    // fail.
     bool readerAdmissionDeferred = false;
-    // Storage/WAL admission is separate from the reader barrier.  Keeping it
-    // typed prevents callers from presenting a full verification as complete
-    // merely because a bounded publication had to stop at a safe boundary.
+    // Storage or the WAL stopped a publication. Separate from the reader barrier above, so callers
+    // don't show a full verification as complete when it only stopped at a safe point.
     bool resourceAdmissionDeferred = false;
     bool partialCoverageBlocked = false;
     QString resourceWaitReason;
-    // Idle maintenance also retires cached rows below an intrinsically
-    // protected Windows root.  Keep this separate from the
-    // ordinary stale/missing counters so callers can explain the policy
-    // cleanup without changing the cache-verification result semantics.
+    // Cached rows below a protected Windows root that idle maintenance removed. Counted apart from
+    // stale and missing rows so callers can explain them without changing the verification result.
     int intrinsicProtectedRowsRemoved = 0;
     bool intrinsicProtectedRowsMoreRemaining = false;
-    // Ordinary idle cleanup performs bounded superseded-session GC or an
-    // incremental vacuum in separate slices after its existing row work
-    // reaches a safe writer boundary. These fields are telemetry; storage maintenance
-    // must not turn a successful cache-verification slice into a failure.
+    // After its row work, ordinary idle cleanup may also run GC of superseded sessions or an
+    // incremental vacuum, in separate slices. These fields are telemetry. A storage maintenance
+    // error must not turn a successful verification slice into a failure.
     StorageSessionGcResult sessionGc;
     DatabaseManager::IncrementalVacuumResult incrementalVacuum;
     QString storageMaintenanceError;
@@ -211,9 +200,9 @@ public:
     CacheVerificationOrder order = CacheVerificationOrder::OldestFirst;
     qint64 runId = 0;
     quint64 targetScanGeneration = 0;
-    // A manual slice is bounded by both rows and wall time.  The coordinator
-    // persists its cursor after each call and invokes this again immediately
-    // (through the caller's event loop) while moreRemaining is true.
+    // Limits for one manual slice, in rows and wall time. While moreRemaining is true the
+    // coordinator saves its cursor after each call and calls again right away through the caller's
+    // event loop.
     int sliceRows = 4096;
     qint64 sliceElapsedMs = 2000;
     bool prioritizeOldest = true;
@@ -247,10 +236,9 @@ public:
     std::optional<OperationError> error;
   };
 
-  // Storage inspection is deliberately represented by DatabaseManager's
-  // value type.  Keeping the service as the asynchronous boundary means the
-  // controller never opens a cache connection on the GUI thread while the
-  // DatabaseManager remains the owner of SQLite/schema details.
+  // Storage inspection returns DatabaseManager's own value type. The controller goes through this
+  // asynchronous service and never opens a cache connection on the GUI thread. DatabaseManager
+  // still owns the SQLite and schema details.
   using StorageDiagnostics = DatabaseManager::StorageDiagnostics;
 
   struct StorageDiagnosticsRequest final

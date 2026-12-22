@@ -83,9 +83,8 @@ DurableDiscoveryHandleAdmissionGate::Budget::AcquireResult DurableDiscoveryHandl
     return {Budget::AcquireOutcome::InvalidRequest, {}};
   }
   QMutexLocker locker(&m_state->mutex);
-  // Reaching this boundary means the previous producer lease has already
-  // been released (or its continuation was detached). Do not carry its
-  // logical headroom into the next directory admission.
+  // By now the previous producer lease has been released or its continuation detached. Don't carry
+  // its headroom into the next directory admission.
   m_state->producerHeadroom = 0;
   m_state->pendingProducerDemand = requested;
   Budget::AcquireResult result = budget->tryAcquire(requested);
@@ -120,10 +119,9 @@ DurableDiscoveryHandleAdmissionGate::Budget::AcquireResult DurableDiscoveryHandl
     return {Budget::AcquireOutcome::WouldBlock, {}};
   }
 
-  // A sequential candidate is allowed to borrow headroom only when no
-  // earlier candidate still owns a reservation. This keeps the established
-  // exact-one-candidate budget usable after each release, while a queued
-  // burst must leave the complete producer request available.
+  // A candidate may borrow headroom only when no earlier candidate holds a reservation. A budget
+  // for one candidate then stays usable after each release, but a queued burst has to leave room
+  // for the full producer request.
   if (m_state->activeCandidateReservations > 0)
   {
     const Budget::Telemetry telemetry = budget->telemetry();
@@ -361,9 +359,8 @@ std::future<DurableDiscoveryEnumerationFinishResult> DurableDiscoveryWriterConte
               : cloudDeferredReason, &outcome.error, 0, cloudIdentityInvalidated);
           if (postponed)
           {
-            // Keep the old frontier and cached children until a safe Head
-            // restarts this scope and fresh traversal establishes coverage.
-            // The durable marker survives a crash before this wake-up.
+            // Keep the old frontier and cached children until a safe Head restarts this scope and a
+            // new traversal covers it. The saved marker survives a crash before this wake-up.
             if (cloudIdentityInvalidated && inputs->cloudRediscoveryRequested)
               inputs->cloudRediscoveryRequested->store(true, std::memory_order_release);
             outcome.traversalRetryScheduled = true;
@@ -565,9 +562,8 @@ std::future<QString> DurableDiscoveryWriterContext::requeueReplaced(
 }
 
 std::future<bool> DurableDiscoveryWriterContext::returnOutstandingLeases() const{
-  // Recovery follows every already-submitted command on the same writer.
-  // It must not inherit the cancelled admission token, or a stopped producer
-  // could strand the very leases that this terminal boundary must return.
+  // Runs on the same writer after every command already submitted. Don't pass the cancelled
+  // admission token here, or a stopped producer could strand the leases this step has to return.
   return m_writer->submit([inputs = m_inputs](QSqlDatabase& database) {
     const dedup::diagnostics::OperationScope operation(inputs->operationId);
     QString error;
@@ -576,11 +572,9 @@ std::future<bool> DurableDiscoveryWriterContext::returnOutstandingLeases() const
 }
 
 bool DurableDiscoveryContinuation::active() const noexcept{
-  // A terminal walker may have released its native handles while the
-  // copied durable-completion boundary is still pending.  Keep the
-  // continuation active until that boundary is reaped so the next pump
-  // enters the terminal completion path instead of leasing/repeating the
-  // same durable frontier.
+  // A finished walker may have released its native handles while the saved completion is still
+  // pending. Stay active until that is reaped, so the next pump goes to the completion path and
+  // doesn't lease the same frontier again.
   return leasedDirectory.has_value()
     && (nativeAdvancePending.load(std::memory_order_acquire)
         || walker != nullptr || directoryEnumerationCompleted);
@@ -645,10 +639,9 @@ void DurableDiscoveryContinuation::clearCurrentDirectory(){
 }
 
 bool DurableDiscoveryContinuation::releaseDormantNativeHandles() noexcept{
-  // Do not detach a walker while its final buffered entries or append
-  // transaction are still pending.  Those buffers are part of the same
-  // directory boundary and must be published before the completion record
-  // can be allowed to proceed in the writer FIFO.
+  // Don't let go of the walker while its last entries or an append transaction are pending. They
+  // belong to the same directory and must be published before its completion record goes through
+  // the writer FIFO.
   if (
     !directoryEnumerationCompleted || !childDirectories.isEmpty()
     || !fileCandidates.isEmpty() || !pendingEnumerationWrites.empty())
@@ -665,9 +658,8 @@ bool DurableDiscoveryContinuation::releaseDormantNativeHandles() noexcept{
 }
 
 void DurableDiscoveryContinuation::clear(){
-  // Callers drain this queue before clearing a completed directory. The
-  // futures are nevertheless explicitly released here so the continuation
-  // owns all writer work if a cancellation path reaches cleanup.
+  // Callers empty this queue before clearing a completed directory. Release the futures here
+  // anyway, so the continuation owns all writer work when a cancel gets here.
   pendingEnumerationWrites.clear();
   pendingDirectoryCompletion = {};
   pendingDirectoryCompletionContext.reset();
@@ -687,9 +679,8 @@ DurableDiscoveryProducer::DurableDiscoveryProducer(Inputs inputs): m_inputs(std:
 {}
 
 DurableDiscoveryProducer::~DurableDiscoveryProducer(){
-  // Successful completion can leave an idle admission thread even when
-  // every durable directory lease has already settled. A jthread stop
-  // request alone cannot wake its ordinary condition_variable wait.
+  // After a successful run an admission thread can still be idle even though every directory lease
+  // is finished. A jthread stop request alone can't wake its ordinary condition_variable wait.
   stopAndJoinServiceActor();
   stopAndJoinNativeAdvanceActor();
   stopAndJoinNativeAdmissionActor();
@@ -771,16 +762,14 @@ void DurableDiscoveryProducer::syncNativeAdmissionPauseLocked() noexcept{
   if (m_nativeAdmissionInputs->scanControl->pauseRequested.load(
         std::memory_order_acquire))
   {
-    // The shared operation pause remains authoritative even if an older
-    // local owner already released its token during a Prepared handoff.
+    // The shared operation pause still counts, even if an older local owner already released its
+    // token during a Prepared handoff.
     m_admissionPauseRequested = true;
     return;
   }
-  // Reconciliation invalidates the old owner tokens below. Reopen the
-  // stream gate here, while the shared ScanControl says Resume, rather
-  // than relying on releaseNativeAdmissionPause() finding a token that
-  // this function has already removed. Otherwise its native producer
-  // stays parked forever after an otherwise successful pause.
+  // Reopen the stream gate here, while the shared ScanControl says Resume. The code below drops the
+  // old owner tokens, so releaseNativeAdmissionPause() won't find one to release and the native
+  // producer would stay parked forever.
   {
     const std::scoped_lock pauseLock(*m_nativePauseMutex);
     m_nativePauseRequested->store(false, std::memory_order_release);
@@ -836,11 +825,9 @@ DurableDiscoveryProducer::NativeAdmissionEnqueueStatus DurableDiscoveryProducer:
       }
       catch (...)
       {
-        // Thread creation can fail after both the command and its result
-        // future have been published.  Roll back the whole ticket while
-        // still under the admission mutex; otherwise the next slot would
-        // observe a permanently occupied producer window with no actor to
-        // settle its future.
+        // Thread creation can fail after the command and its result future are published. Roll both
+        // back while still holding the admission mutex. Otherwise the next slot sees a producer
+        // window that is always occupied and no actor to finish its future.
         if (!m_admissionCommands.empty())
         {
           m_admissionCommands.pop_back();
@@ -875,9 +862,8 @@ DurableDiscoveryProducer::NativeAdmissionPoll DurableDiscoveryProducer::pollNati
       return {};
     }
     std::future<NativeAdmissionResult>& pending = m_admissionResults.front();
-    // Release the mailbox lock while waiting. The actor needs that same
-    // lock to dequeue this command; holding it would force every healthy
-    // handoff to consume the entire timeout before work can even start.
+    // Release the mailbox lock while waiting. The actor needs it to take this command off the
+    // queue, so holding it would use up the whole timeout before work can start.
     const auto ready = [&]() {
       return pending.wait_for(std::chrono::milliseconds{0}) == std::future_status::ready;
     };
@@ -1011,18 +997,16 @@ bool DurableDiscoveryProducer::enqueueNativeAdvance() noexcept{
   bool commandAdded = false;
   try
   {
-    // Start the actor before detaching the continuation.  If thread
-    // creation fails, the coordinator still owns the complete state and no
-    // rollback can strand a walker or descriptor lease.
+    // Start the actor before detaching the continuation. If thread creation fails, the coordinator
+    // still owns the whole state and no walker or descriptor lease is stranded.
     if (!m_nativeAdvanceActor.joinable())
     {
       m_nativeAdvanceActor = std::jthread(
         [this](std::stop_token stopToken) { nativeAdvanceActorLoop(stopToken); });
     }
 
-    // Publish ownership before moving any field out of the coordinator
-    // shell.  Raw telemetry/retirement readers then take the fail-closed
-    // pending path instead of observing a partially detached continuation.
+    // Set this before moving any field out of the coordinator's shell. Telemetry and retirement
+    // readers then take the pending path and never see a half-detached continuation.
     m_continuation->nativeAdvancePending = true;
     state = takeNativeAdvanceState();
     std::promise<NativeAdvanceResult> completion;
@@ -1117,9 +1101,9 @@ void DurableDiscoveryProducer::stopAndJoinNativeAdvanceActor() noexcept{
   if (m_nativeAdvanceActor.joinable())
   {
 #ifdef Q_OS_WIN
-    // The stream provider may be blocked in a synchronous filesystem call.
-    // Interrupt it before joining, then destroy its typed result only after
-    // the actor has returned so native state remains operation-owned.
+    // The stream provider may be blocked in a synchronous filesystem call. Interrupt it before
+    // joining. Destroy its result only after the actor has returned, so the operation still owns
+    // the native state.
     static_cast<void>(CancelSynchronousIo(m_nativeAdvanceActor.native_handle()));
 #endif
     m_nativeAdvanceActor.join();
@@ -1134,9 +1118,8 @@ void DurableDiscoveryProducer::stopAndJoinNativeAdvanceActor() noexcept{
     commands.swap(m_nativeAdvanceCommands);
     m_nativeAdvanceOutstanding = false;
   }
-  // A defensive queued command owns the promise. Break it before waiting
-  // on the result future, otherwise a stopped actor could leave teardown
-  // blocked forever on an unfulfilled command.
+  // A command left in the queue owns its promise. Break it before waiting on the result future, or
+  // a stopped actor could block teardown forever.
   commands.clear();
   if (result.has_value() && result->valid())
   {
@@ -1149,8 +1132,8 @@ void DurableDiscoveryProducer::stopAndJoinNativeAdvanceActor() noexcept{
     {
     }
   }
-  // The actor has been joined and any detached state has either been
-  // reaped by the caller or deliberately discarded by terminal recovery.
+  // The actor has been joined. Any detached state was either reaped by the caller or discarded by
+  // terminal recovery.
   m_continuation->nativeAdvancePending = false;
 }
 
@@ -1227,8 +1210,8 @@ void DurableDiscoveryProducer::nativeAdvanceActorLoop(const std::stop_token stop
     }
     catch (...)
     {
-      // The coordinator owns the corresponding future. A broken promise is
-      // handled by pollNativeAdvance() as a producer failure.
+      // The coordinator owns the matching future. pollNativeAdvance() treats a broken promise as a
+      // producer failure.
     }
     m_nativeAdvanceCondition.notify_all();
   }
@@ -1248,18 +1231,16 @@ void DurableDiscoveryProducer::stopAndJoinNativeAdmissionActor() noexcept{
   if (m_admissionActor.joinable())
   {
 #ifdef Q_OS_WIN
-    // No-follow native opens can be blocked in a filesystem provider.
-    // Interrupt that operation before joining; retain its leases until
-    // the admission actor has actually returned.
+    // A no-follow open can be blocked in a filesystem provider. Interrupt it before joining, and
+    // keep its leases until the admission actor has returned.
     static_cast<void>(CancelSynchronousIo(m_admissionActor.native_handle()));
 #endif
     m_admissionActor.join();
   }
 
-  // The actor normally settles every command before returning.  Drain the
-  // result queue defensively as well so a retirement path cannot leave a
-  // native descriptor/handle lease owned only by a discarded future.  Do
-  // not hold the mutex while waiting or destroying move-only results.
+  // The actor normally finishes every command before it returns. Drain the results anyway, so no
+  // descriptor or handle lease is left owned only by a discarded future. Don't hold the mutex while
+  // waiting or while destroying move-only results.
   std::deque<std::future<NativeAdmissionResult>> results;
   std::deque<NativeAdmissionCommand> commands;
   {
@@ -1269,9 +1250,8 @@ void DurableDiscoveryProducer::stopAndJoinNativeAdmissionActor() noexcept{
     m_admissionOutstanding = 0;
     m_nativeAdmissionInputs.reset();
   }
-  // Break any defensive leftovers before waiting on their corresponding
-  // futures; otherwise a promise owned by a queued command would keep the
-  // future permanently pending after the actor has exited.
+  // Break leftover promises before waiting on their futures. Once the actor has exited, a promise
+  // in a queued command would keep its future pending forever.
   commands.clear();
   for (auto& result : results)
   {
@@ -1286,8 +1266,8 @@ void DurableDiscoveryProducer::stopAndJoinNativeAdmissionActor() noexcept{
     }
     catch (...)
     {
-      // A broken promise has no native leases to release; the operation's
-      // terminal recovery path handles the corresponding directory lease.
+      // A broken promise has no native leases to release. The operation's terminal recovery handles
+      // the directory lease.
     }
   }
 }
@@ -1360,9 +1340,8 @@ void DurableDiscoveryProducer::releaseNativeAdmissionPause(const quint64 token) 
       --m_admissionPauseTokenCount;
       if (m_admissionPauseTokenCount == 0)
       {
-        // A local owner may leave while another pause handoff has already
-        // acknowledged the shared operation pause.  Do not reopen native
-        // admission until ScanControl itself resumes.
+        // A local owner may leave after another pause handoff has acknowledged the shared pause.
+        // Keep native admission closed until ScanControl itself resumes.
         m_admissionPauseRequested =
           m_nativeAdmissionInputs.has_value()
           && m_nativeAdmissionInputs->scanControl
@@ -1470,8 +1449,8 @@ DurableDiscoveryProducer::NativeAdmissionResult DurableDiscoveryProducer::admitN
   result.directory->cloudBacked = cloudDirectory;
   if (cloudDirectory)
   {
-    // The helper duplicates only the already-authorized root in this process.
-    // It alone opens descendants or starts cloud-backed directory traversal.
+    // This process only duplicates the authorized root for the helper. Opening descendants and
+    // starting cloud-backed traversal happens in the helper alone.
     result.requestedHandleCount = 1;
     result.openedHandleCount = 1;
   }
@@ -1603,9 +1582,9 @@ DurableDiscoveryProducer::NativeAdmissionResult DurableDiscoveryProducer::admitN
           return result;
         }
       }
-      // A cancelled native open is not evidence that the directory is
-      // permanently inaccessible. Return its lease for resume rather than
-      // committing an issue/rejection (including CancelSynchronousIo errors).
+      // A cancelled native open (including CancelSynchronousIo errors) doesn't mean the directory
+      // is inaccessible for good. Return its lease for resume and don't record an issue or
+      // rejection.
       if (cancelled())
       {
         result.status = NativeAdmissionStatus::Cancelled;
@@ -1688,9 +1667,8 @@ DurableDiscoveryProducer::NativeAdmissionResult DurableDiscoveryProducer::admitN
 
 void DurableDiscoveryProducer::admissionActorLoop(const std::stop_token stopToken) noexcept{
 #ifdef Q_OS_WIN
-  // Native admission is an operation-owned feeder, not a foreground scan
-  // worker.  Keep its scheduling below normal just like the stream producer
-  // so a burst of directory opens cannot displace validation/UI work.
+  // Native admission only feeds the scan. Run it below normal priority like the stream producer, so
+  // a burst of directory opens can't push aside validation or the UI.
   if (::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) == FALSE)
   {
     qCWarning(dedup::diagnostics::scheduler).noquote()
@@ -1698,10 +1676,9 @@ void DurableDiscoveryProducer::admissionActorLoop(const std::stop_token stopToke
            .arg(::GetLastError());
   }
 #endif
-  // The actor's mailbox waits also observe context-only cancellation.  A
-  // paused actor may have no queued command to drive another native check;
-  // in that case cancellation must terminate the empty loop, not spin on
-  // the still-set pause gate until its owner reaches destruction.
+  // Mailbox waits also have to notice a cancel that comes only through the context. A paused actor
+  // may have no queued command to trigger another native check, and would then spin on the pause
+  // gate until its owner is destroyed.
   const auto admissionCancelledLocked = [this, stopToken]() noexcept {
     return stopToken.stop_requested()
       || m_admissionStopRequested.load(std::memory_order_acquire)
@@ -1894,10 +1871,9 @@ void DurableDiscoveryProducer::admissionActorLoop(const std::stop_token stopToke
           break;
         }
         command.request.directory = std::move(*result.directory);
-        // admitNativeDirectory consumes the request by value on every
-        // retry. Restore all immutable metadata along with the durable row;
-        // otherwise a child blocked once on memory/handles would be retried
-        // with an empty relative path and could be misclassified as a root.
+        // admitNativeDirectory takes the request by value on every retry, so restore the metadata
+        // along with the saved row. Otherwise a child that waited once for memory or handles would
+        // be retried with an empty relative path and could be taken for a root.
         command.request.scopeIndex = result.scopeIndex;
         command.request.relativeDirectory = result.relativeDirectory;
         command.request.isRootDirectory = result.isRootDirectory;
@@ -1928,9 +1904,8 @@ void DurableDiscoveryProducer::admissionActorLoop(const std::stop_token stopToke
     }
     catch (...)
     {
-      // The corresponding future is retained in m_admissionResults. A
-      // broken promise is preferable to leaving the actor's command loop
-      // alive while a caller waits on a result that can never settle.
+      // The matching future is in m_admissionResults. A broken promise is better than keeping the
+      // command loop alive while a caller waits for a result that never comes.
     }
     m_admissionCondition.notify_all();
   }
@@ -2160,17 +2135,15 @@ DurableDiscoveryProducer::NativeAdvanceResult DurableDiscoveryProducer::advanceN
       .status = NativeAdvanceStatus::Failed,
       .error = QStringLiteral("The native discovery stream failed unexpectedly.")};
   }
-  // Observe the finished flag exactly once.  FinishedWithoutBatch is only
-  // valid when that observation precedes the final empty tryTake().
-  // Re-reading finished() after an empty take is a TOCTOU race: the
-  // producer can publish its terminal batch and finalize between the two reads.
+  // Read the finished flag once, before the last empty tryTake(). FinishedWithoutBatch is only
+  // valid in that order. Reading finished() again after an empty take is a TOCTOU race, because the
+  // producer can publish its last batch and finish between the two reads.
   const bool finishedObserved =
     !nativeBatch.has_value() && continuation.walker->finished();
   if (finishedObserved)
   {
-    // The stream publishes its terminal batch before the finished flag's
-    // release boundary.  Recheck once after observing that flag rather
-    // than converting a valid terminal batch into a false recovery error.
+    // The stream publishes its last batch before it sets the finished flag. Check once more after
+    // seeing the flag, so a valid last batch isn't turned into a false recovery error.
     try
     {
       nativeBatch = continuation.walker->tryTake();
@@ -2200,10 +2173,9 @@ DurableDiscoveryProducer::NativeAdvanceResult DurableDiscoveryProducer::advanceN
            .arg(static_cast<qulonglong>(continuation.walker->publishedEntries()));
     if (terminalConsumed)
     {
-      // The terminal boundary was already consumed by an earlier quantum
-      // that did not record completion.  Complete conservatively as an
-      // incomplete traversal (the same durable path as a failed native
-      // walk) instead of failing the whole scan.
+      // An earlier quantum already consumed the end of the stream but didn't record completion.
+      // Finish this as an incomplete traversal, the same way as a failed native walk, so the whole
+      // scan doesn't fail.
       continuation.directoryEnumerationCompleted = true;
       continuation.enumerationTraversalIncomplete = true;
       return NativeAdvanceResult{.status = NativeAdvanceStatus::Batch};
@@ -2734,9 +2706,8 @@ DurableDiscoveryProducer::CommandResult DurableDiscoveryProducer::submitEnumerat
   continuation.fileCandidates.reserve(4'096);
   try
   {
-    // Reserve the deque node before submitting the writer command. If node
-    // allocation failed after append() had returned a future, the writer
-    // ticket would otherwise be orphaned outside the continuation FIFO.
+    // Reserve the deque node before submitting the writer command. If the allocation failed after
+    // append() had returned a future, the continuation would lose track of that write.
     continuation.pendingEnumerationWrites.emplace_back();
     std::future<DurableDiscoveryEnumerationAppendResult> appendFuture =
       continuation.writerContext->append(
@@ -2876,9 +2847,8 @@ DurableDiscoveryProducer::CommandResult DurableDiscoveryProducer::queueDirectory
       || !continuation.childDirectories.isEmpty()
       || !continuation.fileCandidates.isEmpty())
   {
-    // Completion counts are a durable snapshot. Do not let an independently
-    // woken producer publish a finish boundary before every append ticket and
-    // buffered envelope has been acknowledged.
+    // Completion counts are a saved snapshot. Don't publish the finish until every append and
+    // buffered envelope is acknowledged, even if the producer was woken separately.
     command.status = PollStatus::Waiting;
     return command;
   }
@@ -2895,8 +2865,8 @@ DurableDiscoveryProducer::CommandResult DurableDiscoveryProducer::queueDirectory
       *continuation.leasedDirectory, containsInvalidEntries, traversalIncomplete,
       continuation.cloudAttemptToken, continuation.cloudDeferredReason,
       continuation.cloudIdentityInvalidated);
-    // Writer FIFO: an already-submitted lease executes before this finish and
-    // therefore cannot observe the children this directory just published.
+    // The writer is FIFO: a lease that was already submitted runs before this finish, so it can't
+    // see the children this directory just published.
     continuation.pendingDirectoryLeasePrecedesCompletion =
       continuation.pendingDirectoryLease.valid();
     continuation.pendingDirectoryCompletionContext = DurableDirectoryCompletionContext{
@@ -3159,9 +3129,8 @@ bool DurableDiscoveryProducer::serviceRunning() const noexcept{
 
 bool DurableDiscoveryProducer::pauseBoundaryQuiescent() const noexcept{
   {
-    // The stream and the coordinator share this mutex with the native
-    // activity claim.  Closing the gate while holding it prevents a new
-    // native quantum (or its final queue push) from starting after the
+    // The stream and the coordinator share this mutex with the native activity claim. Closing the
+    // gate under it keeps a new native quantum, or its last queue push, from starting after the
     // quiescence check.
     const std::scoped_lock pauseLock(*m_nativePauseMutex);
     m_nativePauseRequested->store(true, std::memory_order_release);
@@ -3172,10 +3141,8 @@ bool DurableDiscoveryProducer::pauseBoundaryQuiescent() const noexcept{
   }
   {
     std::scoped_lock lock(m_serviceMutex);
-    // An outstanding result may already be ready and merely await polling
-    // by the coordinator; it does not imply that the actor can still
-    // enumerate.  Only an executing or queued command is a live producer
-    // boundary here.
+    // An outstanding result may already be ready and only waiting for the coordinator to poll it.
+    // The actor can still enumerate only if a command is running or queued.
     if (m_serviceRunning || !m_serviceCommands.empty())
     {
       return false;
@@ -3191,17 +3158,14 @@ bool DurableDiscoveryProducer::pauseBoundaryQuiescent() const noexcept{
       return false;
     }
   }
-  // Native admission owns the directory-open/identity proof separately
-  // from the walker actor.  A pause may acknowledge a ready result (the
-  // coordinator can reap it on resume), but never while a command or an
-  // unresolved admission future can still open a directory.
+  // Native admission opens directories and checks their identity separately from the walker actor.
+  // A pause may acknowledge a ready result, which the coordinator can reap on resume, but never
+  // while a command or an unresolved admission future can still open a directory.
   {
     std::scoped_lock admissionLock(m_admissionMutex);
-    // A pressure-blocked request may retain its immutable directory ticket
-    // while validation is paused.  Once the actor has entered its explicit
-    // pause gate it cannot open or retry a directory; leave its future for
-    // resume instead of deadlocking on a permit paused validation will not
-    // release.
+    // A request blocked by pressure may keep its directory ticket while validation is paused. Once
+    // the actor is in its pause gate it can't open or retry a directory, so leave its future for
+    // resume. Waiting for it would deadlock on a permit that paused validation won't release.
     if (m_admissionPauseRequested && m_admissionActorPaused)
     {
       return true;
@@ -3221,9 +3185,8 @@ bool DurableDiscoveryProducer::pauseBoundaryQuiescent() const noexcept{
     }
     if (m_admissionOutstanding != 0 && m_admissionResults.empty())
     {
-      // pollNativeAdmission() may briefly own the future outside the
-      // mailbox lock. Fail closed across that hand-off; the next pause
-      // check will observe its settled result.
+      // pollNativeAdmission() may hold the future outside the mailbox lock for a moment. Say no for
+      // now. The next pause check will see the finished result.
       return false;
     }
   }
@@ -3284,9 +3247,8 @@ DurableDiscoveryProducer::AdvanceGuard DurableDiscoveryProducer::beginAdvance(co
   const quint64 sequence = ++m_advanceSequence;
   if (!publishLocked(AdvanceStarted{.sequence = sequence, .request = request}))
   {
-    // The initial event is part of the same bounded admission boundary as
-    // the advance itself. Do not leave the producer looking busy when the
-    // mailbox has already failed closed.
+    // The initial event is part of the same admission step as the advance. If the mailbox has
+    // already failed, don't leave the producer looking busy.
     m_advancing = false;
     return AdvanceGuard(nullptr, sequence, true);
   }
@@ -3300,10 +3262,9 @@ bool DurableDiscoveryProducer::advancing() const noexcept{
     directAdvancing = m_advancing;
   }
   std::scoped_lock lock(m_serviceMutex);
-  // A completed promise still counts against mailbox capacity until the
-  // coordinator polls it, but it is not an executing advance. Reporting it
-  // as active prevents writer-wait callbacks from polling the very result
-  // which would clear the outstanding ticket.
+  // A completed promise counts against mailbox capacity until the coordinator polls it, but it
+  // isn't a running advance. Reporting it as active would keep writer-wait callbacks from polling
+  // the result that clears the ticket.
   return directAdvancing || m_serviceRunning || !m_serviceCommands.empty();
 }
 
@@ -3345,10 +3306,9 @@ bool DurableDiscoveryProducer::eventContractFailed() const noexcept{
 bool DurableDiscoveryProducer::active() const noexcept{ return m_continuation->active(); }
 
 bool DurableDiscoveryProducer::hasPendingWork() const noexcept{
-  // Once the service context is bound, the actor is the sole owner of the
-  // continuation.  Use its immutable snapshot instead of peeking through
-  // continuationOwner(); that path is retained only for pre-service setup
-  // and terminal recovery after the actor has been joined.
+  // Once the service context is bound, only the actor owns the continuation, so read its immutable
+  // snapshot. continuationOwner() is only for setup before that and for terminal recovery after the
+  // actor has been joined.
   bool serviceConfigured = false;
   {
     std::scoped_lock lock(m_serviceMutex);
@@ -3356,14 +3316,12 @@ bool DurableDiscoveryProducer::hasPendingWork() const noexcept{
   }
   if (serviceConfigured)
   {
-    // Do not hold m_serviceMutex while snapshot() takes the other producer
-    // locks.  The service actor never calls this compatibility method while
-    // holding its mailbox mutex.
+    // Don't hold m_serviceMutex here, because snapshot() takes the other producer locks. The
+    // service actor never calls this method while holding its mailbox mutex.
     return snapshot().hasPendingWork;
   }
-  // Check actor ownership before touching the unsynchronized continuation.
-  // A pending native quantum may be mutating the walker/envelope on the
-  // producer thread, so the coordinator must treat the producer as busy
+  // Check who owns the continuation before touching it, because it isn't synchronized. A pending
+  // native quantum may be changing the walker or envelope on the producer thread, so report busy
   // without reading those fields.
   if (nativeAdvancePending() || nativeAdmissionPending())
   {
@@ -3397,9 +3355,8 @@ bool DurableDiscoveryProducer::nativeWorkInFlight() const noexcept{
 }
 
 bool DurableDiscoveryProducer::releaseDormantNativeHandles() noexcept{
-  // The service actor owns this transition once configured.  It already
-  // releases dormant native handles when the terminal envelope is queued;
-  // returning false here keeps a validation thread from racing that actor.
+  // Once configured, the service actor does this itself when the last envelope is queued. Return
+  // false so a validation thread doesn't race it.
   {
     std::scoped_lock lock(m_serviceMutex);
     if (m_serviceInputs.has_value())
@@ -3407,10 +3364,9 @@ bool DurableDiscoveryProducer::releaseDormantNativeHandles() noexcept{
       return false;
     }
   }
-  // The native advance actor owns the walker and its paired leases until
-  // its typed result is reaped.  A scheduler/telemetry path may ask for
-  // dormant-handle reclamation while the actor is still running; fail
-  // closed rather than touching the coordinator's now-empty shell.
+  // The native advance actor owns the walker and its leases until its result is reaped. Scheduler
+  // or telemetry code may ask to release dormant handles while it is still running. Refuse, because
+  // the coordinator's shell is empty now.
   if (nativeAdvancePending())
   {
     return false;
@@ -3472,9 +3428,8 @@ void DurableDiscoveryProducer::refreshProducerSnapshot() const noexcept{
   }
   else
   {
-    // The detached NativeAdvanceState owns the walker and filtered vectors.
-    // The shell remains intentionally opaque until the typed result is
-    // reaped; atomics still make the in-flight boundary visible.
+    // The detached NativeAdvanceState owns the walker and the filtered vectors, so the shell shows
+    // nothing until the result is reaped. The atomics still show that work is in flight.
     next.hasPendingWork = true;
     next.currentDirectoryActive = true;
   }
@@ -3488,9 +3443,9 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
   const AdvanceRequest& request,
   const quint64 sequence,
   const bool emitStart) noexcept{
-  // Only the actor may inspect mutable continuation state. Publish its
-  // snapshot on every exit, including early admission/observer failures;
-  // the coordinator must not re-read it while a queued successor runs.
+  // Only the actor may read the mutable continuation state. Publish its snapshot on every exit,
+  // including early admission and observer failures, because the coordinator must not read the
+  // state while a queued successor runs.
   const auto snapshotGuard = qScopeGuard([&]() { refreshProducerSnapshot(); });
   ServiceResult result{
     .status = ServiceStatus::Idle,
@@ -3605,9 +3560,9 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
     }
   };
 
-  // Every transition below happens on the service actor.  A native advance
-  // may temporarily own the move-only state, but no service return path
-  // examines the continuation until that typed result has been reaped.
+  // Every transition below happens on the service actor. A native advance may own the move-only
+  // state for a while, and no return path here looks at the continuation until that result has been
+  // reaped.
   while (!serviceDeadlineReached())
   {
     if (serviceCancelled(inputs))
@@ -3615,10 +3570,9 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
       cancel();
       break;
     }
-    // Leave headroom for the native Progress plus the append/finish events
-    // produced by one bounded transition.  A slow coordinator drains the
-    // mailbox on its next poll; the producer yields instead of converting a
-    // healthy backpressure boundary into a terminal mailbox failure.
+    // Leave room for the native Progress event plus the append and finish events of one transition.
+    // A slow coordinator drains the mailbox on its next poll, so yield here and don't let ordinary
+    // backpressure become a terminal mailbox failure.
     {
       std::scoped_lock eventLock(m_mutex);
       if (m_events.size() >= kMaximumEvents - 4)
@@ -3628,9 +3582,8 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
       }
     }
 
-    // Reap a native quantum before honoring a pause/reserved-prefetch
-    // boundary.  Otherwise a ready terminal result could be abandoned with
-    // its final envelope still detached from the producer shell.
+    // Reap a native quantum before acting on a pause or reserved prefetch. Otherwise a ready last
+    // result could be abandoned with its envelope still detached from the producer shell.
     if (m_continuation->nativeAdvancePending.load(std::memory_order_acquire))
     {
       NativeAdvancePoll advancePoll = pollNativeAdvance(false, 2);
@@ -3654,9 +3607,9 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
       if (advanceResult.sessionId != m_inputs->sessionId
           || advanceResult.authorizationEpoch != m_inputs->authorizationEpoch)
       {
-        // Discarding the actor-owned state invokes its ordered destructor,
-        // releasing walker handles before the paired budgets.  The durable
-        // directory lease remains recoverable through the terminal fence.
+        // Dropping the actor-owned state runs its ordered destructor, which releases the walker
+        // handles before their budgets. The directory lease can still be recovered through the
+        // terminal fence.
         fail(QStringLiteral(
           "The native discovery advance result does not match the producer identity."));
         break;
@@ -3697,8 +3650,8 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
         }
         if (!serviceDeadlineReached())
         {
-          // Wake when the native stream publishes, instead of paying an
-          // unconditional Windows timer quantum at every directory hop.
+          // Wake when the native stream publishes. A plain sleep would cost a Windows timer tick at
+          // every directory.
           static_cast<void>(m_continuation->walker->waitForData(
             std::chrono::milliseconds{2}));
           continue;
@@ -3725,12 +3678,10 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
       }
     }
 
-    // A foreground pause is a cooperative boundary too.  Stop before
-    // leasing/admitting a successor (or opening another native quantum),
-    // but leave every existing future in place for the next service
-    // command.  This check intentionally follows native-advance reaping:
-    // returning first would let the coordinator publish a paused snapshot
-    // while the producer actor was still enumerating a 512-entry quantum.
+    // A foreground pause stops here, before leasing or admitting a successor or opening another
+    // native quantum. Existing futures stay in place for the next service command. The check has to
+    // come after reaping the native advance: returning earlier would let the coordinator publish a
+    // paused snapshot while the producer actor was still enumerating a 512-entry quantum.
     // Cancellation still wins through serviceCancelled above.
     if (inputs.scanControl != nullptr
         && inputs.scanControl->pauseRequested.load(std::memory_order_acquire))
@@ -3739,9 +3690,8 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
       break;
     }
 
-    // Disposition writes are ordered through the same writer FIFO as
-    // append/finish.  They retain the leased row until the future is
-    // acknowledged, so cancellation cannot lose a rejection lease.
+    // Disposition writes go through the same writer FIFO as append and finish. The leased row is
+    // kept until the future is acknowledged, so a cancel can't lose a rejection lease.
     if (m_continuation->pendingDirectoryDispositionContext.has_value())
     {
       auto& pending = m_continuation->pendingDirectoryDisposition;
@@ -3804,10 +3754,9 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
       continue;
     }
 
-    // Poll an existing completion before servicing a successor.  A
-    // prefetched successor may continue its native admission while this
-    // older completion drains, but the successor cannot queue its own
-    // completion until this writer boundary has settled.
+    // Poll an existing completion before working on a successor. A prefetched successor may go on
+    // with native admission in the meantime, but it can't queue its own completion until this one
+    // is done.
     if (m_continuation->pendingDirectoryCompletionContext.has_value())
     {
       if (inputs.settleDetachedCompletionBeforePoll
@@ -3851,9 +3800,8 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
           break;
         }
         progressed = true;
-        // The current native handles were released when the completion was
-        // queued.  A retained successor lives in prefetchedDirectory and
-        // is deliberately not cleared here.
+        // The current native handles were released when the completion was queued. A successor in
+        // prefetchedDirectory is kept, so don't clear it here.
         const bool detached = completionPoll.context.has_value()
           && completionPoll.context->detached;
         if (!detached)
@@ -3878,10 +3826,8 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
       break;
     }
 
-    // A ready admission result installs the authorized stream.  The
-    // admission actor performs all descriptor/handle reservation and
-    // identity checks; this service boundary never retries those checks via
-    // a slot-local drain callback.
+    // A ready admission result installs the authorized stream. The admission actor does all
+    // descriptor and handle reservations and identity checks, and this step never retries them.
     if (m_continuation->nativeStreamAdmissionPending)
     {
       NativeAdmissionPoll admissionPoll = pollNativeAdmission(false, 2);
@@ -4075,9 +4021,8 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
       continue;
     }
 
-    // Drain the oldest append without waiting.  The continuation can hold
-    // one active and one successor append, but no service path submits a
-    // third writer transaction.
+    // Take the oldest append without waiting. The continuation can hold one active and one waiting
+    // append, and nothing in the service submits a third.
     if (!m_continuation->pendingEnumerationWrites.empty())
     {
       const EnumerationAppendPoll appendPoll = pollEnumerationWrite(false, 2);
@@ -4132,8 +4077,8 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
       continue;
     }
 
-    // If the native walk has reached its terminal batch, publish any final
-    // envelope and then queue completion strictly after all append writes.
+    // After the last native batch, publish any final envelope. Queue completion only when all
+    // append writes are done.
     if (m_continuation->directoryEnumerationCompleted)
     {
       if (!m_continuation->childDirectories.isEmpty()
@@ -4182,8 +4127,8 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
       }
       if (waitingForDetachedCompletion)
       {
-        // A successor may be native-active, but cannot queue its finish
-        // until the preceding completion is acknowledged.
+        // A successor may be active natively but can't queue its finish until the previous
+        // completion is acknowledged.
         if (!serviceDeadlineReached())
         {
           continue;
@@ -4215,9 +4160,8 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
           if (!enqueueDirectoryLease(
                 true, &successorLeaseError, &successorLeaseCancelled))
           {
-            // The writer can reject this speculative successor with a
-            // cancellation after the service-loop entry check. That is a clean
-            // cancelled scan, not a durable-service failure.
+            // The writer can still reject this speculative successor because of a cancel that came
+            // after the check at loop entry. Treat that as a cleanly cancelled scan.
             if (successorLeaseCancelled || serviceCancelled(inputs))
             {
               cancel();
@@ -4248,9 +4192,9 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
           stopFor(ServiceStatus::WaitingForWriter);
           break;
         }
-        // The completion transaction owns a copied directory. Release
-        // native handles before servicing the successor, while retaining
-        // the completion context and successor lease ticket.
+        // The completion transaction has its own copy of the directory. Release the native handles
+        // before moving to the successor, but keep the completion context and the successor's lease
+        // ticket.
         m_continuation->clearCurrentDirectory();
         progressed = true;
         continue;
@@ -4259,9 +4203,8 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
       break;
     }
 
-    // A detached completion belongs to the predecessor.  Its successor is
-    // allowed to enter native admission while that writer future drains;
-    // only the successor's own completion is held behind the predecessor.
+    // A detached completion belongs to the previous directory. Its successor may enter native
+    // admission while that write is pending. Only the successor's own completion has to wait.
     if (m_continuation->prefetchedDirectory.has_value())
     {
       const dedup::DiscoveryDirectory& directory = *m_continuation->prefetchedDirectory;
@@ -4278,9 +4221,9 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
         isRootDirectory
           ? dedup::nativePath(inputs.scanScopes.at(scopeIndex))
           : dedup::nativePath(inputs.scanScopes.at(scopeIndex)) / relativeDirectory;
-      // A frontier row under an exclusion is retired unopened: the add's text
-      // retire folds ASCII only, so a non-ASCII letter in another case can
-      // leave its row behind. Scan location roots keep their own handling.
+      // Drop a frontier row under an exclusion without opening it. Adding the exclusion matched
+      // rows by text and folded only ASCII, so a row that differs in the case of a non-ASCII letter
+      // can be left behind. Scan location roots are handled separately.
       if (dedup::isIntrinsicProtectedRootFilesystemPath(lexicalDirectory)
           || (!isRootDirectory
               && directoryUnderAnyScope(
@@ -4380,15 +4323,13 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
     if (!m_continuation->active()
         && !m_continuation->prefetchedDirectory.has_value())
     {
-      // Admission and settlement are separate transitions. A lease which
-      // was queued by an earlier quantum must still be polled; guarding
-      // this whole branch with !pendingDirectoryLease stranded every
-      // first asynchronous lease after its initial Waiting result.
+      // Submitting and polling a lease are separate steps. A lease queued by an earlier quantum
+      // must still be polled, so don't guard this whole branch with !pendingDirectoryLease. That
+      // would strand every first asynchronous lease after its initial Waiting result.
       if (!m_continuation->pendingDirectoryLease.valid())
       {
-        // A completion without a reserved successor must settle before a
-        // fresh lease is submitted.  A detached completion may continue
-        // only with the one lease ticket that was queued before it.
+        // Without a reserved successor, a completion must finish before a new lease is submitted. A
+        // detached completion may continue only with the one lease queued before it.
         if (m_continuation->pendingDirectoryCompletionContext.has_value())
         {
           if (!serviceDeadlineReached())
@@ -4449,28 +4390,25 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
       {
         if (m_continuation->pendingDirectoryCompletionContext.has_value())
         {
-          // A speculative lease cannot close discovery ahead of the
-          // predecessor's durable completion acknowledgement.
+          // A speculative lease can't end discovery before the previous directory's completion is
+          // acknowledged.
           stopFor(ServiceStatus::WaitingForWriter);
           break;
         }
         if (leasePoll.capacityReached)
         {
-          // No directory was leased because the bounded candidate queue
-          // is full, not because its discovery producers have closed.
-          // Validation must consume that prefix before the next lease.
+          // Nothing was leased because the candidate queue is full. The discovery producers haven't
+          // closed, so validation must consume some candidates before the next lease.
           result.status = ServiceStatus::NeedValidationLease;
           break;
         }
         if (leasePoll.precededCompletion)
         {
-          // The empty answer was computed before the predecessor's finish
-          // committed (FIFO: speculative lease, then finish), while the
-          // predecessor was still state=1 and its children were ineligible.
-          // The guard above proves that completion is now acknowledged, so
-          // ask the durable frontier again instead of closing discovery.
-          // The re-lease is submitted with no completion context, so it is
-          // never flagged: a second empty answer is a genuine drain.
+          // This empty answer was computed before the previous directory's finish committed (FIFO:
+          // speculative lease, then finish), when that directory was still state=1 and its children
+          // couldn't be leased. The guard above shows that the completion is acknowledged now, so
+          // ask the frontier again before closing discovery. The new lease has no completion
+          // context and is never flagged, so a second empty answer really means drained.
           continue;
         }
         if (inputs.observeFrontierDrained)
@@ -4543,12 +4481,10 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
           break;
         }
       }
-      // The native stream returns quanta of up to 512 entries, but the
-      // durable envelope may contain a short prior quantum followed by a
-      // full one.  Flush with enough headroom for the next quantum; checking
-      // only `bufferedEntries >= 4096` after restoring it could admit a
-      // 4080-row prefix, append another 512 rows, and fail the writer-side
-      // 4096-row envelope contract before the next service iteration.
+      // The native stream returns up to 512 entries at a time, and the envelope may already hold
+      // some from a shorter quantum. Flush early enough to fit the next one. Checking only
+      // `bufferedEntries >= 4096` could let 4080 rows through, append another 512 and break the
+      // writer's 4096-row limit.
       constexpr qsizetype kMaximumDiscoveryEnvelopeEntries = 4'096;
       constexpr qsizetype kMaximumNativeQuantumEntries = 512;
       const bool envelopeReady = bufferedEntries >=
@@ -4604,8 +4540,8 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
       break;
     }
 
-    // Defensive fall-through: a continuation with no active walker and no
-    // lease ticket cannot make progress without a fresh lease.
+    // Fallback: with no active walker and no lease ticket, the continuation needs a new lease
+    // before it can make progress.
     result.status = progressed ? ServiceStatus::Progressed : ServiceStatus::Idle;
     break;
   }
@@ -4663,13 +4599,10 @@ void DurableDiscoveryProducer::serviceActorLoop(const std::stop_token stopToken)
       const quint64 sequence = ++m_completedServiceSequence;
       result = runServiceCore(command.request, sequence, true);
 
-      // A default service command is a durable continuation, not a single
-      // coordinator-sized probe.  Keep the command (and its owned
-      // continuation) on this actor while a writer/native/admission ticket
-      // is settling.  The coordinator may be blocked in Head/validation;
-      // readiness therefore must not require another enqueue.  Explicitly
-      // bounded commands are used by pause/detached-prefetch paths and
-      // retain their existing one-quantum semantics.
+      // By default a service command keeps running on this actor while a writer, native or
+      // admission ticket is pending. The coordinator may be blocked in Head or validation, so going
+      // on must not depend on another enqueue. Commands with an explicit limit, used for pause and
+      // detached prefetch, run one quantum.
       const auto retryable = [](const ServiceStatus status) noexcept {
         return status == ServiceStatus::WaitingForWriter
           || status == ServiceStatus::WaitingForNative

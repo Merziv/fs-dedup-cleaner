@@ -93,9 +93,8 @@ void TrayController::prepareForClose()
 
 bool TrayController::hideToTray()
 {
-  // Explorer can restart or lose its notification area after this value was
-  // last observed. Recheck at the close boundary so a window is never hidden
-  // without a usable way to restore it.
+  // Explorer may have restarted or lost its notification area since the last check. Check again
+  // before closing, so the window is never hidden without a way to get it back.
   refreshTrayAvailability();
   if (!m_minimizeToTray || !m_trayAvailable || m_window.isNull())
   {
@@ -133,8 +132,8 @@ void TrayController::refreshTrayAvailability()
   updateTrayIconVisibility();
   emit trayAvailableChanged();
 
-  // If Explorer disappears while the window is hidden, make the application
-  // reachable again instead of leaving it stranded without a tray icon.
+  // If Explorer goes away while the window is hidden, make the app reachable again. Without a tray
+  // icon the user has no way back to it.
   if (!m_trayAvailable && m_windowHiddenToTray)
   {
     restoreWindow();

@@ -331,11 +331,10 @@ bool createDetachedPhysicalV8Fixture(const QString& path, QString* errorMessage)
   return true;
 }
 
-// The fixture is tagged with one finished Trash journal entry whose
-// original_path is `trashTag`. The Trash journal is the only content a clean
-// reset carries into the fresh cache, so recovery tests can tell which file
-// became authoritative: a promoted replacement keeps its own tag, while a
-// reset from an incompatible cache carries that source's journal instead.
+// The fixture carries one finished Trash journal entry whose original_path is `trashTag`. A clean
+// reset copies only the Trash journal into the fresh cache, so recovery tests can tell which file
+// won: a promoted replacement keeps its own tag, while a reset from an incompatible cache carries
+// that source's journal.
 bool createCurrentFixture(const QString& path, const QString& trashTag, QString* errorMessage)
 {
   ScopedDatabase fixture(path);
@@ -1565,10 +1564,9 @@ void DatabaseSchemaResetTests::storageManifestRoutesCleanAndExistingInstalls()
   const QString existingLocal = directory.filePath(QStringLiteral("existing/local"));
   QVERIFY(QDir().mkpath(existingRoaming));
   QVERIFY(QDir().mkpath(existingLocal));
-  // A Roaming database is never adopted without a manifest selecting it, and
-  // it is never silently abandoned either: it may hold the only Recycle Bin
-  // recovery journal. Resolution fails closed and records no manifest, so the
-  // user must choose the database explicitly.
+  // A Roaming database is never adopted without a manifest that selects it. It is never silently
+  // abandoned either, because it may hold the only Recycle Bin recovery journal. Resolution fails
+  // and records no manifest, so the user must choose the database explicitly.
   const QString roamingDatabasePath =
     QDir(existingRoaming).filePath(QStringLiteral("dedup_cache_safe.sqlite"));
   QFile roamingDatabase(roamingDatabasePath);
@@ -1770,7 +1768,7 @@ void DatabaseSchemaResetTests::
     dedup::DatabaseStorageManifest::clearPendingRelocation(*location, pending.operationId);
   if (!location) QFAIL(qPrintable(location.error()));
 
-  // A pending record without durable identities is rejected outright.
+  // A pending record without saved identities is rejected.
   QFile manifest(location->manifestPath);
   QVERIFY(manifest.open(QIODevice::WriteOnly | QIODevice::Truncate));
   const QByteArray unboundJson =
@@ -1874,9 +1872,8 @@ void DatabaseSchemaResetTests::activeDatabaseRetainsIdentityLeaseAgainstPathRepl
   QString error;
   QVERIFY2(manager.initialize(&error), qPrintable(error));
 
-  // A validated QSQLITE connection must retain the exact file and parent
-  // namespace for its lifetime. A path-based replacement is therefore
-  // rejected while the connection is active.
+  // A validated QSQLITE connection holds the same file and parent namespace while it is open, so
+  // replacing the file by path is refused.
   QVERIFY(!QFile::rename(databasePath, movedPath));
   QVERIFY(QFileInfo::exists(databasePath));
   QVERIFY(!QFileInfo::exists(movedPath));
@@ -1910,8 +1907,8 @@ void DatabaseSchemaResetTests::activeDatabaseRejectsMultiplyLinkedLeafBeforeOpen
   QVERIFY2(
     error.contains(QStringLiteral("multiply linked"), Qt::CaseInsensitive), qPrintable(error));
 
-  // The rejected connection must not retain a delete/rename lease or leave the
-  // caller unable to recover the original object by its own identity.
+  // The rejected connection must not keep a delete/rename lease, and the caller must still be able
+  // to recover the original object by its own identity.
   const QString movedPath = directory.filePath(QStringLiteral("multiply-linked-moved.sqlite"));
   QVERIFY(QFile::rename(databasePath, movedPath));
   QVERIFY(QFileInfo::exists(hardLinkPath));
@@ -2061,8 +2058,8 @@ void DatabaseSchemaResetTests::emptyDatabaseCreatesSchemaV7AndDurableFrontier()
     QVERIFY(exists.exec());
     QVERIFY2(exists.next(), qPrintable(table));
   }
-  // Configuration lives only in the separate profile store; the scan cache
-  // must not carry its own copy that could diverge from the profile.
+  // Configuration lives only in the separate profile store. A copy in the scan cache could drift
+  // from the profile.
   QCOMPARE(
     scalarInt(
       database.database,
@@ -2087,8 +2084,8 @@ void DatabaseSchemaResetTests::emptyDatabaseCreatesSchemaV7AndDurableFrontier()
     QVERIFY2(found, qPrintable(table));
   }
 
-  // Startup schema repair returns a crash-abandoned verifier to the queued
-  // state while preserving its cursor and counters.
+  // Startup schema repair puts a verifier abandoned by a crash back in the queue with its cursor
+  // and counters intact.
   QSqlQuery abandoned(database.database);
   QVERIFY(abandoned.exec(QStringLiteral(
     "INSERT INTO cache_validation_sweeps(" \
@@ -2192,10 +2189,10 @@ void DatabaseSchemaResetTests::completionQueueDirectoryForeignKeyIndexSupportsCa
     {
       details += plan.value(3).toString() + QLatin1Char('\n');
     }
-    // On a single-session fixture SQLite may choose an equally bounded
-    // primary-key skip-scan after ANALYZE. Require an indexed directory lookup,
-    // not one cost-equivalent index name; the leading-column assertion above
-    // separately proves the child-FK index exists before and after upgrade.
+    // After ANALYZE, SQLite may pick a primary-key skip-scan that costs the same on a
+    // single-session fixture. So require an indexed directory lookup without naming the index. The
+    // leading-column assertion above proves that the child-FK index exists before and after the
+    // upgrade.
     QVERIFY2(
       details.contains(QStringLiteral("SEARCH scan_directory_completion_queue"))
         && details.contains(QStringLiteral("directory_id=?")),
@@ -2206,8 +2203,8 @@ void DatabaseSchemaResetTests::completionQueueDirectoryForeignKeyIndexSupportsCa
   };
   assertDirectoryLookupUsesIndex();
 
-  // Existing v9 databases may have been opened before this child-FK index was
-  // introduced. The normal idempotent schema pass must recreate it.
+  // An existing v9 database may have been opened before this child-FK index existed. The normal
+  // idempotent schema pass must recreate it.
   QVERIFY2(
     setup.exec(QStringLiteral("DROP INDEX idx_scan_directory_completion_queue_directory")),
     qPrintable(setup.lastError().text()));
@@ -2237,11 +2234,10 @@ void DatabaseSchemaResetTests::completionQueueDirectoryForeignKeyIndexSupportsCa
 
 void DatabaseSchemaResetTests::compactDiscoveryRowsUseAtLeastThirtyPercentLessSpaceThanV8()
 {
-  // Compare allocated page growth rather than compressed file sizes.  The
-  // fixture uses the same metadata and scheduler indexes on both sides; only
-  // the v8 repeated full relative/path keys and the v9 directory+leaf layout
-  // differ.  Twenty thousand rows are large enough to make page rounding
-  // immaterial while keeping this production storage gate inexpensive.
+  // Compares allocated page growth instead of compressed file sizes. Both sides have the same
+  // metadata and scheduler indexes. Only the layout differs: v8 repeats full relative/path keys, v9
+  // stores directory+leaf. Twenty thousand rows make page rounding irrelevant and still keep this
+  // storage gate cheap.
   constexpr int kRowCount = 20'000;
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
@@ -2394,11 +2390,10 @@ void DatabaseSchemaResetTests::compactDiscoveryRowsUseAtLeastThirtyPercentLessSp
 
 void DatabaseSchemaResetTests::productionQueryP95StaysWithinTenPercentOfV8Fixture()
 {
-  // This is a bounded, read-only Release gate.  Both databases contain the
-  // same canonical rows and validation state; only the v8 text/hex layout and
-  // the v9 integer/BLOB layout differ.  Each sample executes the complete
-  // production index manifest repeatedly, alternating database order so a
-  // one-sided OS page-cache effect cannot consistently favor either schema.
+  // Read-only Release gate. Both databases hold the same canonical rows and validation state and
+  // differ only in layout (v8 text/hex, v9 integer/BLOB). Each sample runs the whole production
+  // index manifest repeatedly and alternates the database order, so the OS page cache can't keep
+  // favoring one schema.
   constexpr int kRowCount = 12'000;
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
@@ -2557,8 +2552,8 @@ void DatabaseSchemaResetTests::productionQueryPlansUsePathKeyAndGroupIndexes()
   QVERIFY2(database.database.open(), qPrintable(database.database.lastError().text()));
   QString error;
   QVERIFY2(dedup::initializeEmptyDatabaseSchema(database.database, &error), qPrintable(error));
-  // Production never runs ANALYZE, so these are the plans users get; the rows
-  // only guard against an empty-table fixture hiding a planner edge case.
+  // Production never runs ANALYZE, so these are the plans users get. The rows are here because an
+  // empty table could hide a planner edge case.
   constexpr int kRowCount = 512;
   QVERIFY2(
     seedProductionQueryRows(database.database, true, kRowCount, &error), qPrintable(error));
@@ -2644,7 +2639,7 @@ void DatabaseSchemaResetTests::trashValidationQueriesUseIndexesAtProductionBatch
       }
     }
 
-    // Production never runs ANALYZE; populate rows so plans reflect real unanalyzed statistics.
+    // Production never runs ANALYZE. Add rows so the plans reflect real unanalyzed statistics.
     constexpr int kRowCount = 512;
     QVERIFY2(
       seedProductionQueryRows(database.database, true, kRowCount, &error), qPrintable(error));
@@ -2874,8 +2869,8 @@ void DatabaseSchemaResetTests::startupMissingRunPreflightSeeksDistinctRuns()
   QVERIFY2(oraclePlan.contains(QStringLiteral("SCAN files")), qPrintable(oraclePlan));
   QVERIFY2(!preflightPlan.contains(QStringLiteral("TEMP B-TREE")), qPrintable(preflightPlan));
 
-  // Dense contiguous run ids (e.g. per-file sequential runs) must skip the entire
-  // contiguous range in one jump rather than seeking once per distinct run id.
+  // A dense range of consecutive run ids (e.g. per-file sequential runs) must be skipped in one
+  // jump, without a seek per run id.
   QVERIFY2(executeSchemaQuery(database.database, QStringLiteral("DELETE FROM files"), &error),
            qPrintable(error));
   QVERIFY2(executeSchemaQuery(database.database, QStringLiteral("DELETE FROM scan_runs"), &error),
@@ -2936,10 +2931,8 @@ void DatabaseSchemaResetTests::schemaV9EnablesIncrementalVacuumAndDropsUnusedVal
         "'idx_cache_validation_file_state_manual')")),
     0);
 
-  // Keep the production index contract executable. Each manifest shape is
-  // prepared through SQLite's planner and must still use its named index on a
-  // fresh v9 database. This is a schema-level gate so an index can only be
-  // retired together with a reviewed replacement.
+  // Each manifest shape goes through SQLite's planner and must still use its named index on a fresh
+  // v9 database. Dropping an index without a replacement fails here.
   for (const test_support::ProductionQueryIndexManifestEntry& entry :
        test_support::productionQueryIndexManifest())
   {
@@ -2985,8 +2978,8 @@ void DatabaseSchemaResetTests::schemaV9EnablesIncrementalVacuumAndDropsUnusedVal
       qPrintable(entry.queryName + QStringLiteral(": ") + plan));
   }
 
-  // A baseline cache written before the scoped group-load pair was retired
-  // still carries it; the idempotent pass drops it instead of resetting.
+  // A baseline cache from before the scoped group-load pair was dropped still has it. The
+  // idempotent pass removes the pair without a reset.
   QVERIFY2(
     executeSchemaQuery(
       database.database,
@@ -2994,8 +2987,8 @@ void DatabaseSchemaResetTests::schemaV9EnablesIncrementalVacuumAndDropsUnusedVal
       &error),
     qPrintable(error));
 
-  // Current-schema initialization remains idempotent and the shape detector
-  // continues to accept the compact layout after rows and trigger state exist.
+  // Once rows and trigger state exist, initializing the current schema again is still idempotent
+  // and the shape detector still accepts the compact layout.
   dedup::SchemaMaintenanceStatus status;
   QVERIFY2(!dedup::databaseSchemaRequiresCleanReset(database.database, nullptr, &error), qPrintable(error));
   QVERIFY2(dedup::ensureDatabaseSchema(database.database, &error, &status), qPrintable(error));
@@ -3009,9 +3002,8 @@ void DatabaseSchemaResetTests::schemaV9EnablesIncrementalVacuumAndDropsUnusedVal
         "'idx_scan_publish_scope_duplicate_group_load')")),
     0);
 
-  // The baseline has no additive column upgrades: a baseline-stamped cache
-  // missing a staging column fails the strict layout gate and is offered a
-  // clean reset instead of being repaired in place.
+  // The baseline has no additive column upgrades. A baseline-stamped cache with a missing staging
+  // column fails the strict layout gate and is offered a clean reset, with no repair in place.
   QSqlQuery alter(database.database);
   QVERIFY2(alter.exec(QStringLiteral("ALTER TABLE scan_stage_files DROP COLUMN cloud_verified")),
            qPrintable(alter.lastError().text()));
@@ -3049,8 +3041,8 @@ void DatabaseSchemaResetTests::legacyV9PhysicalLayoutRequiresResetWithoutMutatio
     QVERIFY2(create.exec(QStringLiteral(
                "CREATE TABLE cache_validation_file_state(path_key BLOB PRIMARY KEY) WITHOUT ROWID")),
              qPrintable(create.lastError().text()));
-    // Stamped with the baseline version so only the strict physical layout
-    // gate, not the version check, can demand the reset.
+    // Stamped with the baseline version, so the version check passes and only the strict physical
+    // layout gate can demand the reset.
     QVERIFY2(
       create.exec(
         QStringLiteral("PRAGMA user_version=%1").arg(dedup::kCurrentDatabaseSchemaVersion)),
@@ -3201,8 +3193,7 @@ void DatabaseSchemaResetTests::storageDiagnosticsToleratesOptionalDbstat()
           || object.name == QStringLiteral("files");
         if (!hasPrecomputedCount)
         {
-          // A bounded rowid estimate must never be presented as an exact
-          // table row count.
+          // A rowid estimate must never be shown as an exact table row count.
           QVERIFY2(object.rows == qint64{-1}, qPrintable(object.name));
         }
       }
@@ -3210,8 +3201,8 @@ void DatabaseSchemaResetTests::storageDiagnosticsToleratesOptionalDbstat()
   }
   if (sawPortableEstimate)
   {
-    // The deployed Qt SQLite plugin does not provide dbstat.  The bounded
-    // fallback must still return useful, explicitly labelled object sizes.
+    // The deployed Qt SQLite plugin has no dbstat. The fallback must still return useful object
+    // sizes with an explicit label.
     QVERIFY(diagnostics.largestObjects.size() <= 3);
   }
   bool dbstatAvailable = false;
@@ -3351,8 +3342,8 @@ void DatabaseSchemaResetTests::incrementalVacuumCapsPagesAndRejectsNonIncrementa
     QCOMPARE(followUp.value(0).toLongLong(), result.freelistPagesAfter);
     followUp.finish();
 
-    // A caller-owned transaction is never committed or rolled back by this
-    // safe-boundary helper. This marker must still be present until we undo it.
+    // This helper never commits or rolls back the caller's transaction. The marker must still be
+    // there until we undo it.
     QVERIFY(database.database.transaction());
     QVERIFY(create.exec(QStringLiteral("INSERT INTO vacuum_payload(payload) VALUES(X'01')")));
     const auto held = DatabaseManager::incrementalVacuumAtSafeBoundary(database.database, 8);
@@ -3457,9 +3448,8 @@ void DatabaseSchemaResetTests::compactScanCacheUpgradesLegacyAutoVacuumMode()
     QVERIFY2(
       dedup::initializeEmptyDatabaseSchema(database.database, &error), qPrintable(error));
 
-    // A v9 cache created before the incremental-vacuum policy can still carry
-    // the default NONE mode. Rebuild this fixture into that legacy state so
-    // VACUUM INTO must establish the requested mode on its output.
+    // A v9 cache from before the incremental-vacuum policy can still have the default NONE mode.
+    // Put the fixture into that state so VACUUM INTO has to set the requested mode on its output.
     QSqlQuery mode(database.database);
     QVERIFY2(
       mode.exec(QStringLiteral("PRAGMA auto_vacuum = NONE")), qPrintable(mode.lastError().text()));
@@ -3815,8 +3805,8 @@ void DatabaseSchemaResetTests::cacheValidationUsesCanonicalCursorAndAtomicOutcom
   insertFile(missingPath, 3);
   insertFile(unavailablePath, 4);
 
-  // The verifier drives each untracked page from idx_file_directories_dir_key
-  // and idx_files_dir_leaf_unique rather than starting at last_seen_run.
+  // The verifier reaches each untracked page through idx_file_directories_dir_key and
+  // idx_files_dir_leaf_unique. It must not start at last_seen_run.
   QSqlQuery plan(database.database);
   QVERIFY(plan.exec(QStringLiteral(
     "EXPLAIN QUERY PLAN SELECT files.file_id,dir.dir_key,files.leaf_name "
@@ -4031,9 +4021,9 @@ void DatabaseSchemaResetTests::invalidCacheCleanupUsesPartialIndexAndRemainsBoun
     QStringLiteral("length(hash) <> 32"),
   };
 
-  // Each individual term implies the OR-connected partial-index predicate.
-  // SQLite can therefore use the bounded anomaly index without scanning the
-  // multi-million-row files table or rejecting INDEXED BY as unsatisfiable.
+  // Each term on its own implies the OR-connected partial-index predicate, so SQLite can use the
+  // anomaly index. It doesn't have to scan the multi-million-row files table or reject INDEXED BY
+  // as unsatisfiable.
   for (const QString& predicate : invalidPredicates)
   {
     QSqlQuery plan(database.database);
@@ -4141,8 +4131,8 @@ void DatabaseSchemaResetTests::intrinsicProtectedSqlFilterUsesExactRootComponent
     seedIntrinsicDuplicateGroupFixture(database.database, fixture, duplicateHash, 42, &error),
     qPrintable(error));
 
-  // The root component is protected, but a same-named directory below the
-  // share/user root is ordinary user data and must remain queryable.
+  // The root component is protected, but a directory with the same name below the share/user root
+  // is ordinary user data and must stay queryable.
   const QStringList issuePaths{
     QStringLiteral("//server/share/Windows"),
     QStringLiteral("//server/share/users/Windows"),
@@ -4239,9 +4229,8 @@ void DatabaseSchemaResetTests::intrinsicProtectedSqlFilterUsesExactRootComponent
     }
   }
 
-  // Legacy protected rows are retired in small writer quanta.  The first
-  // page must select protected candidates directly rather than consuming a
-  // page of ordinary rows and filtering it in C++.
+  // Legacy protected rows are removed in small writer quanta. The first page must select protected
+  // candidates directly. Filtering in C++ would use the page up on ordinary rows.
   QString pruneError;
   const auto firstPrune = DatabaseManager::pruneIntrinsicProtectedRowsFromDatabase(
     database.database, 1, &pruneError);
@@ -4273,9 +4262,8 @@ void DatabaseSchemaResetTests::intrinsicProtectedSqlFilterLegacyFallbackPreserve
   QVERIFY2(
     dedup::initializeEmptyDatabaseSchema(database.database, &error), qPrintable(error));
 
-  // Simulate a legacy cache without the additive validation tables. Keep the
-  // current files/hash layout so this isolates the validation-filter fallback,
-  // rather than claiming to exercise an entire legacy schema migration.
+  // Simulates a legacy cache without the additive validation tables. The current files/hash layout
+  // stays, so this covers only the validation-filter fallback and no full legacy schema migration.
   QSqlQuery drop(database.database);
   QVERIFY2(
     drop.exec(QStringLiteral("DROP TABLE IF EXISTS cache_validation_findings")),
@@ -4402,10 +4390,9 @@ void DatabaseSchemaResetTests::intrinsicProtectedSqlFilterFailsClosedForDotAlias
     visiblePaths.push_back(visible.value(0).toString());
   }
 
-  // Dot aliases are not canonical persisted locators.  Excluding them from
-  // SQL bounded readers is intentional: it prevents an alias of a protected
-  // root (or the process directory) from becoming actionable before native
-  // authorization can prove its component stack.
+  // Dot aliases are not canonical saved locators, so the SQL readers leave them out on purpose.
+  // Otherwise an alias of a protected root (or the process directory) could become actionable
+  // before native authorization can prove its component stack.
   const QStringList expectedVisiblePaths{
     QStringLiteral("C:/Users/Windows/visible-nested.jpg"),
     QStringLiteral("C:/ordinary/visible.jpg")};
@@ -4529,9 +4516,8 @@ void DatabaseSchemaResetTests::intrinsicProtectedPruneUsesBoundedRowidPagesAndHo
   QVERIFY2(insert.exec(), qPrintable(insert.lastError().text()));
   insert.finish();
 
-  // The first page contains only ordinary rows.  It must return after four
-  // rowid reads instead of evaluating the protected-path expression across
-  // the entire table to find the late legacy row.
+  // The first page holds only ordinary rows. It must return after four rowid reads and not run the
+  // protected-path expression over the whole table to find the late legacy row.
   QString pruneError;
   const auto first = DatabaseManager::pruneIntrinsicProtectedRowsFromDatabase(
     database.database, 4, &pruneError);
@@ -4545,9 +4531,8 @@ void DatabaseSchemaResetTests::intrinsicProtectedPruneUsesBoundedRowidPagesAndHo
     4);
   QCOMPARE(scalarInt(database.database, QStringLiteral("SELECT COUNT(*) FROM files")), ordinaryRows + 1);
 
-  // A cancellation before the next page is admitted is harmless and leaves
-  // the durable cursor untouched, so a later maintenance pass can resume at
-  // the same bounded boundary.
+  // Cancelling before the next page is admitted does no harm and leaves the saved cursor alone, so
+  // a later maintenance pass can resume at the same boundary.
   std::atomic_bool cancelled{true};
   const auto cancelledResult = DatabaseManager::pruneIntrinsicProtectedRowsFromDatabase(
     database.database, 64, &pruneError, &cancelled);
@@ -4810,9 +4795,8 @@ void DatabaseSchemaResetTests::cacheValidationRunExcludesHandledRowsAndCountsRem
   insertFile(firstPath, *firstKey, 1);
   insertFile(secondPath, *secondKey, 2);
 
-  // The first row is a successful validation and the second is an unresolved
-  // outcome.  Both must be stamped with the same manual run id atomically so
-  // a continuation cannot count either one again.
+  // The first row validated and the second ended unresolved. Both must get the same manual run id
+  // atomically so a continuation can't count either one again.
   DatabaseManager::CacheCleanupResult applied;
   applied.validationRunId = 77;
   applied.verifiedPathKeys = {firstPath};
@@ -4876,9 +4860,9 @@ void DatabaseSchemaResetTests::cacheValidationRunExcludesHandledRowsAndCountsRem
   timestamped.validationRunId = 78;
   QCOMPARE(remainingRows(timestamped), 1);
 
-  // Canonical target preparation must also exclude state rows stamped by the
-  // resumed run, otherwise the controller's total is larger than its true
-  // remaining work and is counted again after every continuation.
+  // Canonical target preparation must also skip state rows stamped by the resumed run. Otherwise
+  // the controller's total is larger than the work left and is counted again after every
+  // continuation.
   DatabaseManager::CacheValidationCountRequest canonicalCount;
   canonicalCount.runId = 77;
   canonicalCount.lane = DatabaseManager::CacheValidationOrderingLane::Untracked;
@@ -5164,8 +5148,8 @@ void DatabaseSchemaResetTests::cacheValidationManualVolumeMismatchUsesSameEligib
   insert.bindValue(5, 8);
   QVERIFY2(insert.exec(), qPrintable(insert.lastError().text()));
 
-  // Reservation happens before the helper binds the run scope to its current
-  // physical root. Its volume-agnostic lane union still counts this row once.
+  // The reservation happens before the helper binds the run scope to its current physical root. The
+  // volume-agnostic lane union still counts this row once.
   DatabaseManager::CacheValidationCountRequest reservationLegacy;
   reservationLegacy.runId = 77;
   reservationLegacy.targetGeneration = 1;
@@ -5190,9 +5174,9 @@ void DatabaseSchemaResetTests::cacheValidationManualVolumeMismatchUsesSameEligib
   QCOMPARE(timestampedReserved.count, qint64{1});
   const qint64 reservedTotal = legacyReserved.count + timestampedReserved.count;
 
-  // Once the helper authorizes root volume 7, the stale volume-8 row moves
-  // into the canonical legacy lane. The volume-7 timestamp lane stays an
-  // equality lookup, preserving the validation-age index order.
+  // Once the helper authorizes root volume 7, the stale volume-8 row moves into the canonical
+  // legacy lane. The volume-7 timestamp lane stays an equality lookup and keeps the validation-age
+  // index order.
   DatabaseManager::CacheValidationCountRequest helperLegacy = reservationLegacy;
   helperLegacy.volumeSerial = 7;
   const auto legacyEligible = DatabaseManager::countCacheValidationEligibleRowsFromDatabase(
@@ -5264,8 +5248,8 @@ void DatabaseSchemaResetTests::discoverySessionUniqueCheckedDefaultsUnknownForLe
   QVERIFY2(
     dedup::initializeEmptyDatabaseSchema(fixture.database, &error), qPrintable(error));
 
-  // This uses only the columns known by the old durable writer.  The additive
-  // columns must remain unknown rather than fabricating a known empty count.
+  // Uses only the columns the old writer knew. The additive columns must stay unknown and not turn
+  // into a known empty count.
   QSqlQuery insert(fixture.database);
   QVERIFY2(insert.prepare(QStringLiteral(
              "INSERT INTO scan_discovery_sessions("
@@ -5326,8 +5310,8 @@ void DatabaseSchemaResetTests::cacheValidationFileStateAndRunPersistence()
   insert.bindValue(4, 1);
   QVERIFY2(insert.exec(), qPrintable(insert.lastError().text()));
 
-  // Fresh files default validation timestamps to unknown; no historical date
-  // is fabricated from scan_runs.started_ms.
+  // Fresh files start with unknown validation timestamps. No date is made up from
+  // scan_runs.started_ms.
   auto state = loadCacheValidationFileState(
     database.database, *pathKey, &error);
   QVERIFY2(state.has_value(), qPrintable(error));
@@ -5339,8 +5323,8 @@ void DatabaseSchemaResetTests::cacheValidationFileStateAndRunPersistence()
   state = loadCacheValidationFileState(
     database.database, *pathKey, &error);
   QVERIFY2(state.has_value(), qPrintable(error));
-  // A legacy row has no known insertion time.  Verification records its
-  // attempt/success but must not fabricate firstIndexedMs.
+  // A legacy row has no known insertion time. Verification records its attempt/success but must not
+  // make up firstIndexedMs.
   QCOMPARE(state->firstIndexedMs, qint64{0});
   QCOMPARE(state->lastSuccessfulMs, qint64{500});
   QSqlQuery setStateVolume(database.database);
@@ -5429,9 +5413,9 @@ void DatabaseSchemaResetTests::cacheValidationFileStateAndRunPersistence()
     !timestampedPlanText.contains(QStringLiteral("TEMP B-TREE"), Qt::CaseInsensitive),
     qPrintable(timestampedPlanText));
 
-  // Publication records a real insertion time only for a new/replaced
-  // physical row.  A republished row with unchanged identity keeps unknown
-  // firstIndexedMs (0) via scan_publish_files comparison.
+  // Publication records an insertion time only for a new or replaced physical row. A republished
+  // row with the same identity keeps unknown firstIndexedMs (0), found by comparing with
+  // scan_publish_files.
   const QByteArray originalFileId(16, '\x03');
   const QByteArray replacementFileId(16, '\x04');
   const qint64 canonicalFileId =
@@ -5561,9 +5545,9 @@ void DatabaseSchemaResetTests::cacheValidationFileStateAndRunPersistence()
   pendingIdentityScope.runId = runId;
   pendingIdentityScope.scopePathKey = QByteArrayLiteral("zz-pending-scope");
   pendingIdentityScope.scopeLocator = QStringLiteral("D:/pending");
-  // Initial run reservation happens before per-scope authorization has
-  // captured a physical root identity.  The database layer must persist a
-  // fixed-width zero identity rather than binding an invalid empty BLOB.
+  // The first run reservation happens before per-scope authorization has captured a physical root
+  // identity. The database layer must save a fixed-width zero identity here, because an empty BLOB
+  // is invalid.
   QVERIFY2(
     DatabaseManager::upsertCacheValidationRunScopeToDatabase(
       database.database, pendingIdentityScope, &error),
@@ -5847,8 +5831,7 @@ void DatabaseSchemaResetTests::cacheValidationMetadataSurvivesVacuum()
     scopesAfter.constFirst().state, DatabaseManager::CacheValidationRunState::Paused);
   QCOMPARE(scopesAfter.constFirst().lastError, QStringLiteral("scope detail"));
 
-  // A post-VACUUM update must still use the durable run identity rather than
-  // any rowid that VACUUM may have reassigned.
+  // VACUUM may reassign rowids, so an update after it must still use the saved run identity.
   auto resumed = *runAfter;
   resumed.state = DatabaseManager::CacheValidationRunState::Running;
   resumed.updatedMs = 400;
@@ -5947,9 +5930,9 @@ void DatabaseSchemaResetTests::directoryIssuePagesFilterExclusionsAndClearHistor
   QCOMPARE(history.matchingCount, qint64{1});
   QCOMPARE(history.rows.constFirst().sessionId, qint64{1});
 
-  // The badge uses the aggregate path rather than the sorted page query.  It
-  // must report the same current-session active count, including exclusion
-  // filtering, without materializing any issue rows.
+  // The badge uses the aggregate path instead of the sorted page query. It must report the same
+  // active count for the current session, with exclusions filtered, without materializing any issue
+  // rows.
   const DatabaseManager::DirectoryIssueCounts aggregate =
     DatabaseManager::countDirectoryIssuesFromDatabase(
       database.database, 2, enabledExcludedScopes);
@@ -5965,9 +5948,8 @@ void DatabaseSchemaResetTests::directoryIssuePagesFilterExclusionsAndClearHistor
   QCOMPARE(aggregateFromPath.totalHistoryCount, qint64{5});
   QVERIFY(aggregateFromPath.historyCountIncluded);
 
-  // The live badge must be able to refresh without paying for the full
-  // history archive. A lazy result reports the active count but explicitly
-  // distinguishes an unmeasured history total from a measured zero.
+  // The live badge must refresh without paying for the full history archive. A lazy result reports
+  // the active count and marks the history total as unmeasured, which is different from zero.
   const DatabaseManager::DirectoryIssueCounts activeOnly =
     DatabaseManager::countDirectoryIssuesFromDatabase(
       database.database, 2, enabledExcludedScopes, false);
@@ -6058,8 +6040,8 @@ void DatabaseSchemaResetTests::cancelledDirectoryIssueHistoryClearRollsBackAtomi
     scalarInt(database.database, QStringLiteral("SELECT COUNT(*) FROM scan_directory_issues")),
     before);
 
-  // The writer connection remains usable after the owned transaction was
-  // rolled back at the cancellation boundary.
+  // The writer connection still works after the owned transaction was rolled back at the
+  // cancellation boundary.
   cancelled.store(false, std::memory_order_release);
   QVERIFY2(
     DatabaseManager::clearDirectoryIssueHistoryFromDatabase(
@@ -6121,8 +6103,8 @@ void DatabaseSchemaResetTests::physicalV7SchemaIsDetectedWithoutMutation()
           "SELECT COUNT(*) FROM pragma_table_info('files') WHERE name='hash'")),
       0);
   }
-  // The startup probe must be read-only for a physical v7 cache; reset is a
-  // separate explicit operation.
+  // The startup probe must not write to a physical v7 cache. Reset is a separate explicit
+  // operation.
   QCOMPARE(fileHash(path), before);
 
   DatabaseManager::CleanResetResult reset;
@@ -6208,8 +6190,8 @@ void DatabaseSchemaResetTests::confirmedResetPreservesConfigurationAndTrashJourn
     dedup::kCurrentDatabaseSchemaVersion);
   QCOMPARE(scalarInt(database.database, QStringLiteral("SELECT COUNT(*) FROM files")), 0);
   QCOMPARE(scalarInt(database.database, QStringLiteral("SELECT COUNT(*) FROM scan_runs")), 0);
-  // Legacy cache-side configuration tables are not carried into the fresh
-  // cache; the profile store owns configuration.
+  // Old configuration tables in the cache are not carried into the fresh one. The profile store
+  // owns configuration.
   QCOMPARE(
     scalarInt(
       database.database,
@@ -6367,8 +6349,8 @@ void DatabaseSchemaResetTests::currentCacheResetRequiresConfirmationAndResetsCac
   QVERIFY(!QFileInfo::exists(path + QStringLiteral(".scan-cache-reset-new")));
   QVERIFY(!QFileInfo::exists(path + QStringLiteral(".scan-cache-reset-backup")));
 
-  // Reopening after publication must finalize a leftover backup without
-  // validating the discarded tables or requiring another reset.
+  // Reopening after publication must finish off a leftover backup without validating the discarded
+  // tables or asking for another reset.
   const QString backupPath = path + QStringLiteral(".scan-cache-reset-backup");
   QVERIFY(QFile::rename(interruptedBackup, backupPath));
   {
@@ -6473,9 +6455,9 @@ void DatabaseSchemaResetTests::resetFinalizationPreservesReplacedBackupOnIdentit
 
 void DatabaseSchemaResetTests::interruptedResetRecoveryCoversEveryReplacementBoundary()
 {
-  // A reset from the incompatible fixture yields a fresh baseline cache that
-  // holds exactly that source's Trash journal entry (C:/photos/a.jpg); a
-  // promoted replacement keeps its own createCurrentFixture tag.
+  // A reset from the incompatible fixture gives a fresh baseline cache with only that source's
+  // Trash journal entry (C:/photos/a.jpg). A promoted replacement keeps its own
+  // createCurrentFixture tag.
   const QString incompatibleSourceTrash = QStringLiteral("C:/photos/a.jpg");
   const auto verifyCurrentDatabase = [](const QString& path, const QString& expectedTrashTag) {
     ScopedDatabase database(path);
@@ -6503,8 +6485,8 @@ void DatabaseSchemaResetTests::interruptedResetRecoveryCoversEveryReplacementBou
   };
 
   {
-    // Crash before the old main is renamed: the valid legacy main remains
-    // authoritative and the merely prepared replacement is discarded.
+    // Crash before the old main is renamed: the valid legacy main still wins and the prepared
+    // replacement is discarded.
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     const QString path = directory.filePath(QStringLiteral("before-backup.sqlite"));
@@ -6539,8 +6521,8 @@ void DatabaseSchemaResetTests::interruptedResetRecoveryCoversEveryReplacementBou
       createCurrentFixture(
         path + QStringLiteral(".scan-cache-reset-new"), QStringLiteral("Z:/replacement"), &error),
       qPrintable(error));
-    // The recovered main is a valid baseline cache, so the confirmed reset
-    // then proceeds; it carries only the winner's Trash journal forward.
+    // The recovered main is a valid baseline cache, so the confirmed reset goes ahead and carries
+    // over only the winner's Trash journal.
     DatabaseManager::CleanResetResult result;
     QVERIFY2(
       DatabaseManager::resetScanCacheAtPath(
@@ -6549,15 +6531,14 @@ void DatabaseSchemaResetTests::interruptedResetRecoveryCoversEveryReplacementBou
     QVERIFY(result.resetPerformed);
     verifyCurrentDatabase(path, QStringLiteral("Z:/replacement"));
     QVERIFY(!QFileInfo::exists(path + QStringLiteral(".scan-cache-reset-new")));
-    // A delete-pending backup can remain visibly named until the last native
-    // validation handle closes. Recovery is still complete because the
-    // authoritative main is the validated replacement and the backup cannot
-    // be reopened for mutation.
+    // A delete-pending backup can still show its name until the last native validation handle
+    // closes. Recovery is complete anyway: the main is the validated replacement and the backup
+    // can't be reopened for mutation.
   }
 
   {
-    // A valid legacy main is authoritative if a redundant backup artifact is
-    // present. Recovery removes that artifact and the reset can proceed.
+    // A valid legacy main wins over a redundant backup. Recovery removes the backup and the reset
+    // can proceed.
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     const QString path = directory.filePath(QStringLiteral("legacy-main-with-backup.sqlite"));
@@ -6580,8 +6561,8 @@ void DatabaseSchemaResetTests::interruptedResetRecoveryCoversEveryReplacementBou
   }
 
   {
-    // Crash after publication but before backup cleanup: the current main is
-    // retained and the short-lived legacy backup is removed.
+    // Crash after publication but before backup cleanup: the current main stays and the short-lived
+    // legacy backup is removed.
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     const QString path = directory.filePath(QStringLiteral("after-publication.sqlite"));
@@ -6590,8 +6571,8 @@ void DatabaseSchemaResetTests::interruptedResetRecoveryCoversEveryReplacementBou
     QVERIFY2(
       createLegacyFixture(path + QStringLiteral(".scan-cache-reset-backup"), false, &error),
       qPrintable(error));
-    // The recovered main is a valid baseline cache, so the confirmed reset
-    // then proceeds; it carries only the winner's Trash journal forward.
+    // The recovered main is a valid baseline cache, so the confirmed reset goes ahead and carries
+    // over only the winner's Trash journal.
     DatabaseManager::CleanResetResult result;
     QVERIFY2(
       DatabaseManager::resetScanCacheAtPath(
@@ -6603,8 +6584,8 @@ void DatabaseSchemaResetTests::interruptedResetRecoveryCoversEveryReplacementBou
   }
 
   {
-    // If publication never produced a replacement, the independently
-    // validated backup is restored and the reset can safely run again.
+    // If publication never produced a replacement, the separately validated backup is restored and
+    // the reset can safely run again.
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     const QString path = directory.filePath(QStringLiteral("backup-only.sqlite"));
@@ -6623,8 +6604,8 @@ void DatabaseSchemaResetTests::interruptedResetRecoveryCoversEveryReplacementBou
   }
 
   {
-    // An invalid main is replaced only after the sibling replacement has
-    // independently passed schema and integrity validation.
+    // An invalid main is replaced only after the sibling replacement has passed its own schema and
+    // integrity validation.
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     const QString path = directory.filePath(QStringLiteral("invalid-main.sqlite"));
@@ -6639,8 +6620,8 @@ void DatabaseSchemaResetTests::interruptedResetRecoveryCoversEveryReplacementBou
         QStringLiteral("Z:/validated-replacement"),
         &error),
       qPrintable(error));
-    // The recovered main is a valid baseline cache, so the confirmed reset
-    // then proceeds; it carries only the winner's Trash journal forward.
+    // The recovered main is a valid baseline cache, so the confirmed reset goes ahead and carries
+    // over only the winner's Trash journal.
     DatabaseManager::CleanResetResult result;
     QVERIFY2(
       DatabaseManager::resetScanCacheAtPath(
@@ -6870,9 +6851,9 @@ void DatabaseSchemaResetTests::resultsRevisionEnsureFailureDoesNotBlockOpen()
       qPrintable(error));
   }
 
-  // A busy lock is not tested: it would fail the existing writes earlier in ensureDatabaseSchema
-  // first, and production runs WAL, where a reader never blocks the repair's COMMIT.
-  // A later ensure repairs once the blocker is gone.
+  // A busy lock is not tested. It would fail the existing writes in ensureDatabaseSchema first, and
+  // production runs WAL, where a reader never blocks the repair's COMMIT. A later ensure repairs
+  // once the blocker is gone.
   {
     ScopedDatabase database(path);
     QVERIFY2(database.database.open(), qPrintable(database.database.lastError().text()));
@@ -7130,7 +7111,7 @@ void DatabaseSchemaResetTests::resultsRevisionTriggersCoverStatementForms_data()
   QTest::newRow("finding delete resolved")
     << QStringLiteral("DELETE FROM cache_validation_findings WHERE path_key=X'A2'") << false;
 
-  // Sweeps have no trigger: their availability rows are part of the durable view key.
+  // Sweeps have no trigger: their availability rows are part of the saved view key.
   QTest::newRow("sweep availability")
     << QStringLiteral("UPDATE cache_validation_sweeps SET availability=1") << false;
 }
@@ -7611,8 +7592,7 @@ void DatabaseSchemaResetTests::initializeEmptyDatabaseSchemaCreatesIntrinsicProt
   QCOMPARE(
     scalarInt(database.database, QStringLiteral("PRAGMA schema_version")), schemaVersionBefore);
 
-  // Legacy databases that predate intrinsic_protected_prune_state must still
-  // self-heal cleanly when pruned.
+  // Legacy databases from before intrinsic_protected_prune_state must still self-heal when pruned.
   QVERIFY2(
     executeSchemaQuery(
       database.database, QStringLiteral("DROP TABLE intrinsic_protected_prune_state"), &error),
@@ -7773,8 +7753,8 @@ void DatabaseSchemaResetTests::
       &error),
     qPrintable(error));
 
-  // 2. Transient offline probe under preserveUncertainRows keeps Complete state
-  //    and prior availability/timestamps intact.
+  // 2. A transient offline probe under preserveUncertainRows keeps the Complete state and the
+  //   earlier availability/timestamps.
   DatabaseManager::CacheCleanupResult transientOffline;
   transientOffline.preserveUncertainRows = true;
   transientOffline.sweepSeeds.push_back(
@@ -7821,8 +7801,8 @@ void DatabaseSchemaResetTests::
   QCOMPARE(snap.state, static_cast<int>(DatabaseManager::CacheValidationSweepState::Running));
   QCOMPARE(snap.lastStartedMs, qint64{5000});
 
-  // 5. Completing pass 2 clears cursor and advances last_completed_ms while
-  //    preserving last_started_ms.
+  // 5. Completing pass 2 clears the cursor and advances last_completed_ms but keeps
+  //   last_started_ms.
   QVERIFY2(
     DatabaseManager::applyCacheValidationResultToDatabase(
       database.database, initialComplete, &error),

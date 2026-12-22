@@ -1,8 +1,5 @@
-# Run one disjoint, runtime-discovered partition of the CoreLogic QtTest suite.
-#
-# The executable remains the source of truth for its test function list.  This
-# keeps the CTest split valid when tests are added or removed without making a
-# second, manually maintained allow-list of all CoreLogic functions.
+# Runs one partition of the CoreLogic QtTest suite.
+# The test functions come from the executable itself, so there is no full list to maintain here.
 
 if(NOT DEFINED CORE_TEST_EXE OR NOT EXISTS "${CORE_TEST_EXE}")
     message(FATAL_ERROR "CORE_TEST_EXE must name an existing CoreLogic test executable")
@@ -16,8 +13,7 @@ if(NOT DEFINED CORE_TEST_OUTPUT_BASENAME OR CORE_TEST_OUTPUT_BASENAME STREQUAL "
     message(FATAL_ERROR "CORE_TEST_OUTPUT_BASENAME is required")
 endif()
 if(NOT DEFINED CORE_TEST_TIMEOUT_SECONDS)
-    # Keep direct invocations and already-configured CTest trees bounded too.
-    # Newly generated CTest commands always pass the configuration-specific value.
+    # Limit for direct runs and older CTest trees. New CTest commands always pass their own value.
     set(CORE_TEST_TIMEOUT_SECONDS 850)
 endif()
 if(NOT "${CORE_TEST_TIMEOUT_SECONDS}" MATCHES "^[1-9][0-9]*$")
@@ -25,10 +21,8 @@ if(NOT "${CORE_TEST_TIMEOUT_SECONDS}" MATCHES "^[1-9][0-9]*$")
         "CORE_TEST_TIMEOUT_SECONDS must be a positive integer, got '${CORE_TEST_TIMEOUT_SECONDS}'")
 endif()
 
-# These are deliberately explicit: they are the tests whose large synthetic
-# fixtures or sustained throughput gates should not delay the ordinary safety
-# corpus.  A new expensive test must be added here deliberately; it cannot be
-# silently omitted because the runtime inventory below checks every function.
+# Tests with large synthetic fixtures or long throughput checks, kept out of the routine partition.
+# New expensive tests have to be added here by hand.
 set(_heavy_function_names
     databaseSchemaDefersLargeIncompleteRunRecovery
     databaseDuplicateGroupLoadCapsPersistedGroupsUnderPressure
@@ -60,9 +54,8 @@ if(NOT "${_list_result}" STREQUAL "0")
         "CoreLogic -functions enumeration failed (${_list_result}): ${_list_error}")
 endif()
 
-# QtTest prints one function per line, followed by ().  Validate every
-# nonempty line: a permissive substring match could silently drop a new
-# output format and incorrectly claim that the partitions are complete.
+# QtTest prints one function per line, followed by (). Check every nonempty line, because a loose
+# match could skip a new output format and still report complete partitions.
 string(REPLACE "\r" "" _list_output "${_list_output}")
 string(REPLACE "\n" ";" _function_rows "${_list_output}")
 if(NOT _function_rows)
@@ -149,9 +142,8 @@ set(_native_output "${CORE_TEST_OUTPUT_BASENAME}.txt")
 set(_junit_output "${CORE_TEST_OUTPUT_BASENAME}.junit.xml")
 execute_process(
     COMMAND "${CORE_TEST_EXE}"
-        # The full partition intentionally exercises thousands of bounded
-        # scan/publication events. Keep diagnostic assertions and failure
-        # evidence visible beyond QtTest's small default message budget.
+        # The full partition goes through thousands of scan/publication events, and QtTest's small
+        # default message limit would hide the failure output.
         -maxwarnings 100000
         -o "${_native_output},txt"
         -o "${_junit_output},junitxml"

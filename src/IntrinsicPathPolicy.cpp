@@ -169,10 +169,9 @@ constexpr std::array<std::wstring_view, 10> kStaticProtectedNames{
   return normalizedComparablePath(std::wstring_view(buffer.data(), written));
 }
 
-// This probe is classification only. It deliberately follows a candidate
-// reparse point to compare its final directory with the application directory;
-// callers still use the no-follow authorization/traversal APIs and must never
-// use this result as an authorization grant.
+// Only for classification. It follows reparse points to compare the final directory with the
+// application directory, so never treat the result as authorization. Callers still use the
+// no-follow authorization and traversal APIs.
 [[nodiscard]] QString finalPathForApplicationAlias(const std::wstring_view path)
 {
   const QString nativePath = QDir::toNativeSeparators(
@@ -221,9 +220,9 @@ constexpr std::array<std::wstring_view, 10> kStaticProtectedNames{
 
 [[nodiscard]] bool pathMayBeApplicationAlias(const std::wstring_view path)
 {
-  // Reparse aliases need a final-path probe. A short-name alias normally
-  // contains '~'; complete short spellings are also installed as prefixes,
-  // so this avoids a filesystem open for ordinary scan entries.
+  // Reparse aliases need a final-path lookup. Short-name aliases normally contain '~', and complete
+  // short spellings are already in the prefix list, so ordinary scan entries don't need a
+  // filesystem open.
   const QString nativePath = QDir::toNativeSeparators(
     QString::fromWCharArray(path.data(), static_cast<qsizetype>(path.size())));
   const DWORD attributes = GetFileAttributesW(
@@ -425,9 +424,8 @@ void skipSeparators(std::wstring_view& path) noexcept
     return std::nullopt;
   }
 
-  // Parse namespace prefixes without changing the caller's authorization
-  // locator. Both Win32 extended namespaces are accepted because the walker
-  // may receive either spelling from a persisted canonical locator.
+  // Parse the namespace prefix without changing the path the caller was authorized for. Accept both
+  // Win32 extended forms, because a saved path may use either.
   if (path.size() >= 4U && separator(path[0]) && separator(path[1])
       && (path[2] == L'?' || path[2] == L'.') && separator(path[3]))
   {
@@ -444,10 +442,9 @@ void skipSeparators(std::wstring_view& path) noexcept
       return path;
     }
 
-    // Extended volume GUID roots have no drive letter. Keep validation
-    // intentionally structural: the subsequent no-follow authorization is
-    // still responsible for proving that the volume exists and is the one
-    // configured by the user.
+    // Volume GUID roots have no drive letter. Only check the shape here. The no-follow
+    // authorization that comes next has to prove that the volume exists and is the one the user
+    // configured.
     const std::size_t rootEnd = path.find_first_of(L"\\/");
     const std::wstring_view rootName = path.substr(0U, rootEnd);
     if (rootName.size() > 8U && startsWithInsensitive(rootName, L"Volume{")
@@ -507,10 +504,8 @@ const QStringList& intrinsicApplicationDirectoryPrefixes()
 {
   static QStringList directories;
   static std::once_flag initialized;
-  // Policy helpers are also used by low-level tests and schema utilities that
-  // may run before a QCoreApplication exists.  Do not consume the one-shot
-  // initialization in that state; the real application directory becomes
-  // available once startup constructs the application object.
+  // Low-level tests and schema tools can get here before a QCoreApplication exists. Don't use up
+  // the one-time initialization then, because the application directory isn't known yet.
   if (QCoreApplication::instance() == nullptr)
   {
     return directories;
@@ -536,10 +531,9 @@ const QStringList& intrinsicApplicationDirectoryPrefixes()
     appendUnique(applicationDirectory.canonicalFilePath());
 #ifdef _WIN32
     appendUnique(finalApplicationDirectoryPath(applicationDirectory.absoluteFilePath()));
-    // Persisted scopes can use a DOS 8.3 spelling even when the normal
-    // application locator is long-form. Keep the generated aliases in the
-    // policy set so mixed slash/case/short-path variants are hidden without
-    // asking authorization to open them.
+    // A saved scope can use a DOS 8.3 path even when the application path is long-form. Add the
+    // short aliases so mixed slash, case and short-path spellings are hidden without asking
+    // authorization to open them.
     appendUnique(shortApplicationDirectoryPath(applicationDirectory.absoluteFilePath()));
     appendUnique(shortApplicationDirectoryPath(applicationDirectory.canonicalFilePath()));
     appendUnique(shortApplicationDirectoryPath(
@@ -573,9 +567,9 @@ QByteArray intrinsicPathPolicyCompatibilityIdentity()
 QString intrinsicProtectedPathSqlClause(
   const QString& pathExpression, const QStringList& applicationDirectoryPrefixes)
 {
-  // Letter-free tests (separators, ':', '}', dot aliases, instr positions) read
-  // the unlowered spelling: lower() without ICU maps only ASCII A-Z and keeps
-  // every position, so results match with fewer per-row lower() calls.
+  // Tests that don't involve letters (separators, ':', '}', dot aliases, instr positions) read the
+  // original spelling. Without ICU, lower() maps only ASCII A-Z and keeps every position, so the
+  // results match with fewer lower() calls per row.
   const QString raw = QStringLiteral("replace(%1,char(92),'/')").arg(pathExpression);
   const QString normalized = QStringLiteral("lower(%1)").arg(raw);
   const QString serverRelative = QStringLiteral("instr(substr(%1,3),'/')").arg(raw);
@@ -595,9 +589,8 @@ QString intrinsicProtectedPathSqlClause(
   // extended spelling is //?/C:/name/... (component starts at 8).
   const QString driveComponent = firstComponent(QStringLiteral("4"));
   const QString extendedDriveComponent = firstComponent(QStringLiteral("8"));
-  // An ordinary UNC locator is //server/share/name/... .  The first child
-  // starts immediately after the second separator; the arithmetic stays in
-  // SQLite so the expression remains independent of server/share lengths.
+  // An ordinary UNC path is //server/share/name/... and the first child starts right after the
+  // second separator. The arithmetic is done in SQLite so it works for any server and share length.
   const QString uncComponent = firstComponent(
     QStringLiteral("(3+%1+%2)").arg(serverRelative, shareRelative));
   // The extended UNC spelling is //?/UNC/server/share/name/... .
@@ -611,11 +604,10 @@ QString intrinsicProtectedPathSqlClause(
   const QString extendedUncComponent = firstComponent(
     QStringLiteral("(9+%1+%2)")
       .arg(extendedUncServerRelative, extendedUncShareRelative));
-  // Extended volume GUID locators use //?/Volume{GUID}/... (or the
-  // equivalent //./ spelling).  Unlike an extended drive locator, the first
-  // user-visible component starts after the variable-length Volume{GUID}
-  // component.  Keep the extraction structural so a nested directory named
-  // System Volume Information is not mistaken for an intrinsic root.
+  // Volume GUID paths look like //?/Volume{GUID}/... (or the same with //./), so the first
+  // component the user sees starts after the variable-length Volume{GUID} part. Go by structure
+  // here, or a nested folder named System Volume Information would be mistaken for the protected
+  // root folder.
   const QString extendedVolumeRootRelative =
     QStringLiteral("instr(substr(%1,5),'/')").arg(raw);
   const QString extendedVolumeComponent =
@@ -646,14 +638,10 @@ QString intrinsicProtectedPathSqlClause(
                                    uncComponent,
                                    raw);
   QStringList protectedPredicates;
-  // Scan publication stores the parser's canonical spelling, but a persisted
-  // row is not trusted to be canonical here: SQLite has no portable recursive
-  // path-component normalizer available to this expression.  Treat an
-  // explicit "." or ".." component as an ambiguous locator alias and exclude
-  // it from bounded readers/actions.
-  // This is deliberately fail-closed: native authorization still performs
-  // the complete component-stack normalization for user supplied paths, while
-  // a persisted alias can never expose a protected root before that proof.
+  // Scan publication stores canonical paths, but don't trust saved rows here: SQLite has no
+  // portable way to resolve "." and ".." components. Treat a path with either one as ambiguous and
+  // leave it out of readers and actions, so a saved alias can't expose a protected root. Paths
+  // supplied by the user still get full normalization during native authorization.
   const QString dotAliasScan = QStringLiteral(
     "CASE WHEN substr(%1,1,4)='//./' THEN substr(%1,5) ELSE %1 END").arg(raw);
   protectedPredicates.push_back(
@@ -725,8 +713,7 @@ bool isIntrinsicProtectedRootDirectoryName(const std::wstring_view name) noexcep
   }
   catch (...)
   {
-    // Allocation failure while initializing the known-folder set must never
-    // turn a potentially protected locator into actionable work.
+    // If memory ran out while building the known-folder set, treat the path as protected.
     return true;
   }
 }
@@ -744,8 +731,7 @@ bool isIntrinsicProtectedRootPath(
   }
   catch (...)
   {
-    // Fail closed when the process-local protection boundary cannot be
-    // normalized safely.
+    // If the protection boundary can't be normalized safely, treat the path as protected.
     return true;
   }
   const std::optional<std::wstring_view> remainder = rootRelativeRemainder(absolutePath);

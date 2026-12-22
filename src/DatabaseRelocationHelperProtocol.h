@@ -59,9 +59,9 @@ struct DatabaseRelocationHelperResourceBudget
   qint64 cancellationGraceMs = kDatabaseRelocationHelperCancellationGraceMs;
 };
 
-// A helper operation may be resumed from a durable relocation manifest.  The
-// paths remain useful locators, but these optional identities make the helper
-// reject a replacement object before it reauthorizes or publishes it.
+// An operation may resume from a saved relocation manifest. The paths still locate the files, and
+// these optional identities make the helper reject a replaced object before it authorizes or
+// publishes it.
 struct DatabaseRelocationHelperIdentityAuthorization
 {
   std::optional<DatabaseStoragePhysicalIdentity> sourceDatabaseIdentity;

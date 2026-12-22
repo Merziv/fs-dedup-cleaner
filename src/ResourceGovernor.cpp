@@ -80,9 +80,9 @@ void saturatingIncrement(std::uint64_t& value) noexcept
     return 0;
   }
 
-  // Compute floor(elapsed * 2^20 / bytes) without overflowing elapsed *
-  // 2^20. The integer part is shifted directly; the remainder is converted
-  // one binary digit at a time, keeping every intermediate below bytesRead.
+  // floor(elapsed * 2^20 / bytes) without overflowing elapsed * 2^20. Shift the integer part
+  // directly and convert the remainder one binary digit at a time, which keeps every intermediate
+  // below bytesRead.
   const std::uint64_t wholeNanosecondsPerByte = elapsedNanoseconds / bytesRead;
   if (wholeNanosecondsPerByte > std::numeric_limits<std::uint64_t>::max() / BytesPerMiB)
   {
@@ -548,11 +548,9 @@ struct ResourceGovernor::State : std::enable_shared_from_this<ResourceGovernor::
     std::uint64_t previousSaturatedBytesPerSecond = 0;
     std::uint64_t previousSaturatedP95NanosecondsPerMiB = 0;
     std::uint32_t consecutiveSaturatedWindows = 0;
-    // A single noisy read window must not make the governor bounce back to a
-    // higher concurrency immediately after it reduced load.  Keep both a
-    // sample and a wall-clock floor: the former makes the policy deterministic
-    // in tests and the latter protects fast devices whose samples arrive very
-    // quickly in production.
+    // One noisy read window must not push concurrency back up right after a reduction. There is a
+    // limit in samples and one in wall-clock time. The first makes tests deterministic, and the
+    // second protects fast devices whose samples arrive very quickly.
     std::uint64_t increaseBlockedUntilSample = 0;
     std::chrono::steady_clock::time_point increaseBlockedUntil;
     std::uint32_t consecutiveRegressedWindows = 0;
@@ -590,10 +588,9 @@ struct ResourceGovernor::State : std::enable_shared_from_this<ResourceGovernor::
     const std::chrono::steady_clock::time_point observedAt,
     const std::uint64_t observedSampleCount) noexcept
   {
-    // Four adaptation intervals and eight seconds provide enough fresh I/O
-    // evidence for a transient latency spike to leave the window.  Reader
-    // failures still downshift immediately; this only delays a speculative
-    // increase back into a failing state.
+    // Four adaptation intervals and eight seconds give a short latency spike time to leave the
+    // window. Reader failures still reduce concurrency immediately. This only delays going back up
+    // into a failing state.
     constexpr std::uint64_t kCooldownSamples = 4U * 16U;
     constexpr auto kCooldown = std::chrono::seconds(8);
     volume.increaseBlockedUntilSample = saturatingAdd(observedSampleCount, kCooldownSamples);
@@ -795,9 +792,8 @@ struct ResourceGovernor::State : std::enable_shared_from_this<ResourceGovernor::
       normalizedLatencies.push_back(recordedSample.nanosecondsPerMiB);
     }
     std::sort(normalizedLatencies.begin(), normalizedLatencies.end());
-    // Use the empirical nearest-rank percentile.  With the 32-sample window,
-    // p95 is the 31st ordered sample (zero-based index 30); interpolating via
-    // floor(0.95 * (n - 1)) would select only the 30th sample and could hide a
+    // Nearest-rank percentile. With the 32-sample window p95 is the 31st ordered sample (zero-based
+    // index 30). Interpolating with floor(0.95 * (n - 1)) would pick the 30th and could hide a
     // latency regression from the reader-adaptation gates.
     const std::size_t p95Rank =
       normalizedLatencies.empty() ? 0U : (95U * normalizedLatencies.size() + 99U) / 100U;
@@ -886,9 +882,9 @@ struct ResourceGovernor::State : std::enable_shared_from_this<ResourceGovernor::
       return currentResult();
     }
 
-    // Exact native-read intervals can overlap with sibling readers and have
-    // CPU hashing gaps between them. Their union counts overlap once while
-    // excluding non-I/O gaps, yielding aggregate device read throughput.
+    // Read intervals can overlap with other readers and have gaps while the CPU is hashing. Their
+    // union counts overlaps once and leaves out the gaps, which gives the total read throughput of
+    // the device.
     const std::uint64_t windowBytesPerSecond = volume.recentReadBytesPerSecond;
 
     const bool saturated = volume.activeReaders >= volume.readerLimit || volume.waitingReaders > 0;
@@ -906,9 +902,8 @@ struct ResourceGovernor::State : std::enable_shared_from_this<ResourceGovernor::
       }
       if (!allowReaderIncrease)
       {
-        // Do not accumulate evidence while a post-change cooldown is active.
-        // Once it expires, the next two complete windows must be fresh and
-        // mutually stable before another trial is admitted.
+        // Don't collect evidence during the cooldown after a change. Once it ends, the next two
+        // full windows must be new and agree with each other before another trial.
         volume.consecutiveSaturatedWindows = 0;
         volume.previousSaturatedBytesPerSecond = 0;
         volume.previousSaturatedP95NanosecondsPerMiB = 0;
@@ -955,8 +950,8 @@ struct ResourceGovernor::State : std::enable_shared_from_this<ResourceGovernor::
       const bool latencyWithinTenPercent =
         static_cast<long double>(volume.p95NanosecondsPerMiB)
         <= static_cast<long double>(volume.trialBaselineP95NanosecondsPerMiB) * 1.10L;
-      // An increase is retained only when it proves a material gain. Neutral,
-      // noisy, and regressed trials all return to the known-safe reader count.
+      // Keep an increase only if it brought a clear gain. Neutral, noisy and worse trials all go
+      // back to the last safe reader count.
       if (!throughputImproved || !latencyWithinTenPercent)
       {
         volume.readerLimit = volume.trialPreviousReaderLimit;
@@ -1034,10 +1029,9 @@ struct ResourceGovernor::State : std::enable_shared_from_this<ResourceGovernor::
     {
       return;
     }
-    // A failure is a new observation, so the wall-clock cooldown must begin
-    // when the failure is recorded.  Reusing the last successful sample's
-    // timestamp can make a long-idle volume's cooldown expire immediately and
-    // allow a speculative reader increase straight back into the failing I/O.
+    // Start the cooldown when the failure is recorded. With the last successful sample's timestamp,
+    // the cooldown of a long-idle volume could expire at once and let a reader increase go straight
+    // back into the failing I/O.
     const std::chrono::steady_clock::time_point cooldownOrigin =
       std::chrono::steady_clock::now();
     if (volume.readerIncreaseTrial)
@@ -1052,8 +1046,8 @@ struct ResourceGovernor::State : std::enable_shared_from_this<ResourceGovernor::
     }
     else
     {
-      // Even at the floor, keep speculative increases out of the next few
-      // windows after an I/O failure.
+      // Even at the lowest reader count, hold off increases for the next few windows after an I/O
+      // failure.
       armReaderIncreaseCooldown(volume, cooldownOrigin, volume.readSampleCount);
     }
     resetAdaptiveBaselines(volume);

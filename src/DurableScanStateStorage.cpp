@@ -30,11 +30,10 @@ std::atomic<qint64> configuredDatabaseFreeSpaceReserveBytes{kDatabaseFreeSpaceRe
 #ifdef FS_DEDUP_TESTING_STORAGE_RESERVE
 thread_local std::optional<qint64> storageAvailableBytesForTesting;
 #else
-// A QStorageInfo probe costs several volume-management syscalls, and the
-// discovery writer reserves space before every committed chunk.  A recent
-// probe is reused only while its free space, debited by every growth estimate
-// admitted since, still clears the requirement by a wide margin; near the
-// threshold (or once the probe ages out) every call probes the volume again.
+// A QStorageInfo probe costs several volume-management syscalls, and the discovery writer reserves
+// space before every committed chunk. Reuse a recent probe while its free space, minus all growth
+// admitted since, is still well above the requirement. Near the threshold, or once the probe is too
+// old, every call probes again.
 struct StorageProbeCache final
 {
   QMutex mutex;
@@ -176,10 +175,9 @@ bool checkpointWalFully(
 
 [[nodiscard]] bool walCheckpointIndicatesReaderContention(const QString& errorMessage)
 {
-  // SQLite reports the same reader-boundary condition in two ways.  An
-  // ordinary WAL reader returns the checkpoint busy tuple, while a shared-
-  // cache cursor on the writer connection can surface SQLITE_LOCKED/BUSY as
-  // text before that tuple is available.  Both are safe, bounded retry cases.
+  // SQLite reports a reader in the way in two forms. An ordinary WAL reader gives the checkpoint
+  // busy tuple, but a shared-cache cursor on the writer connection can raise SQLITE_LOCKED/BUSY as
+  // text before that tuple is available. Both are safe to retry a limited number of times.
   return errorMessage.contains(QStringLiteral("pinned"), Qt::CaseInsensitive)
          || errorMessage.contains(QStringLiteral("locked"), Qt::CaseInsensitive)
          || errorMessage.contains(QStringLiteral("busy"), Qt::CaseInsensitive);
@@ -194,9 +192,9 @@ struct StorageAdmission final
   [[nodiscard]] bool admitted() const noexcept { return volumeReady && available >= required; }
 };
 
-// Probes free space on the database volume and checks that `growthBytes`
-// can be written while keeping `floorBytes` free. The probe cache is shared
-// by every caller, so a scan and an idle cleanup debit the same estimate.
+// Probes free space on the database volume and checks that `growthBytes` fits while `floorBytes`
+// stay free. All callers share the probe cache, so a scan and an idle cleanup debit the same
+// estimate.
 StorageAdmission admitStorageGrowth(
   [[maybe_unused]] const QString& databasePath, const qint64 growthBytes, const qint64 floorBytes)
 {
@@ -736,8 +734,8 @@ std::optional<SuccessfulFilePrunePageResult> DurableScanState::pruneSuccessfulFi
     && session.value(1).toInt() == expectedGeneration
     && session.value(2).toBool() && session.value(3).toBool();
   session.finish();
-  // Invalidated sessions still use terminal frontier rows for their
-  // lower bound. Never reconstruct or silently weaken that proof here.
+  // Invalidated sessions still use finished frontier rows for their lower bound. Don't rebuild or
+  // weaken that proof here.
   if (!result.eligible || next.complete)
     return commit();
 
@@ -836,8 +834,8 @@ std::optional<SuccessfulFilePrunePageResult> DurableScanState::pruneSuccessfulFi
         nextDirectory.finish();
       }
     }
-    // The raw state-3 seek is bounded before any eligibility predicate. A
-    // long run of rejected directories therefore cannot hide an unbounded scan.
+    // The state-3 seek is limited before any eligibility check, so a long run of rejected
+    // directories can't turn into a full scan.
     ++result.directoriesExamined;
     directory.bindValue(0, next.directoryId);
     directory.bindValue(1, sessionId);
@@ -974,8 +972,8 @@ std::optional<SuccessfulFilePrunePageResult> DurableScanState::pruneSuccessfulFi
         projectedWal = saturatingAdd(projectedWal, charge);
         deletable.push_back(candidate.id);
       }
-      // Protected candidates advance too; they must not pin this sweep in
-      // front of unrelated successful work further along the directory.
+      // Advance past protected candidates too, or they would hold the sweep in front of finished
+      // work further along the directory.
       next.afterFileId = candidate.id;
     }
     qint64 removed = 0;
@@ -1068,9 +1066,9 @@ std::optional<SupersededSessionGcResult> DurableScanState::pruneCompletedSession
     result.blockedByDependencies = true;
     return commit();
   }
-  // A state-5 marker is not sufficient to justify destroying live ownership.
-  // These are indexed existence probes, including the journal active-path
-  // partial index; they do not scan/sort terminal frontier rows.
+  // State 5 alone isn't enough to delete rows that may have live owners. These are indexed
+  // existence probes, including the journal active-path partial index, and they don't scan/sort
+  // finished frontier rows.
   QSqlQuery active(database);
   if (!active.prepare(completedSessionActiveWorkSql()))
   {
@@ -1092,9 +1090,9 @@ std::optional<SupersededSessionGcResult> DurableScanState::pruneCompletedSession
     result.blockedByDependencies = true;
     return commit();
   }
-  // Change rows have no volume foreign key. Audit their distinct volume keys
-  // with range seeks too, so an orphan pending queue cannot be mistaken for a
-  // completed plan. Bound metadata work before starting any deletion.
+  // Change rows have no foreign key to a volume. Check their distinct volume keys with range seeks
+  // too, so an orphan pending queue isn't taken for a completed plan. Limit this metadata work
+  // before any deletion starts.
   if (!sweep.completedChangeAuditComplete)
   {
     QSqlQuery nextVolume(database);
@@ -1328,8 +1326,8 @@ std::optional<SupersededSessionGcResult> DurableScanState::pruneCompletedSession
     {
       const QString table = sweep.completedPhase == 0 ? QStringLiteral("scan_discovery_files")
         : QStringLiteral("scan_discovery_journal_candidates");
-      // Every candidate was proven terminal above. Starting at the first
-      // remaining index entry keeps this bounded and restart-idempotent.
+      // Every candidate was proven finished above. Starting at the first remaining index entry
+      // keeps the work limited and safe to repeat.
       const auto page = selectSupersededSessionNumericPage(
         database, table, QStringLiteral("id"), sessionId, 0, limit, {}, false, errorMessage);
       if (!page.has_value())
@@ -1496,10 +1494,9 @@ bool DurableScanState::maintainRollingSlotStorageReserve(
   {
     return fail(QStringLiteral("The rolling slot target must be positive."), errorMessage);
   }
-  // A checkpoint can copy the uncheckpointed WAL into the main database while
-  // the WAL file is still allocated. Reserve that temporary high-water in
-  // addition to the main database, staging, publication, and both-slot WAL
-  // projections before admitting more work.
+  // A checkpoint can copy the WAL into the main database while the WAL file is still allocated.
+  // Reserve that temporary peak on top of the main database, staging, publication and both-slot WAL
+  // estimates.
   const qint64 checkpointAllowance = qMax<qint64>(0, currentWalBytes);
   const qint64 requiredGrowth = saturatingAddNonNegative(
     admission.projectedStorageGrowthBytes, checkpointAllowance);
@@ -1550,12 +1547,10 @@ RollingWalPreparationResult DurableScanState::prepareWalForRollingCommitDetailed
   if (!checkpointWalFully(database, true, &checkpointError))
   {
     result.errorMessage = checkpointError;
-    // SQLite shared-cache readers can report SQLITE_LOCKED as
-    // "database table is locked" instead of returning the normal nonzero
-    // wal_checkpoint busy tuple.  It is the same retryable reader-boundary
-    // condition: let the controller drain app readers and retry for the
-    // bounded ten-second window rather than terminating a scan as generic
-    // partial coverage on its first slot.
+    // Shared-cache readers can make SQLite report SQLITE_LOCKED as "database table is locked" where
+    // the wal_checkpoint busy tuple is expected. Both mean a reader is in the way and the call can
+    // be retried. The controller drains the app's readers and retries for up to ten seconds, so the
+    // scan doesn't end as partial coverage on its first slot.
     const bool readerContention = walCheckpointIndicatesReaderContention(checkpointError);
     result.status = readerContention ? RollingWalPreparationStatus::PinnedReader
                                      : RollingWalPreparationStatus::Failed;
@@ -1710,10 +1705,9 @@ RollingStoragePressureReliefResult DurableScanState::relieveRollingSlotStoragePr
     std::clamp<qint64>(freelistBefore, 0, maximumVacuumPages);
   if (result.incrementalVacuumPagesRequested > 0)
   {
-    // Deletions are first copied from WAL into the main database.  The
-    // bounded vacuum can then move/truncate at most 4,096 pages (16 MiB for
-    // the production 4 KiB page size); the final checkpoint publishes that
-    // truncation before the filesystem reserve is re-evaluated.
+    // The checkpoint first copies the deletions from the WAL into the main database. The vacuum can
+    // then move/truncate at most 4,096 pages (16 MiB at the 4 KiB page size used in production).
+    // The final checkpoint publishes that before free space is checked again.
     checkpointError.clear();
     if (!checkpointWalFully(database, true, &checkpointError))
     {
@@ -1920,9 +1914,8 @@ bool DurableScanState::maintainWalAtHeadBoundary(
     return true;
   }
 
-  // PASSIVE checkpoints copy frames but deliberately retain the file's
-  // allocation. At this safe slot boundary TRUNCATE releases it before the
-  // hard ceiling can be crossed by the next commit.
+  // A PASSIVE checkpoint copies frames but keeps the file's size. TRUNCATE is safe at this slot
+  // boundary and frees the space before the next commit can cross the hard limit.
   if (!checkpointWalFully(database, false, errorMessage))
   {
     return false;

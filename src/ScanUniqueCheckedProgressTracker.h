@@ -17,9 +17,8 @@
 
 namespace dedup {
 
-// The operation-owned identity carried by every live unique-progress update.
-// It is deliberately independent from filesystem paths and performs no path
-// or database work; callers must provide an already canonical path key.
+// Identity carried by every live unique-progress update. It is independent of filesystem paths and
+// does no path or database work, so callers must pass a canonical path key.
 struct ScanUniqueCheckedContext final
 {
   qint64 sessionId = 0;
@@ -34,9 +33,8 @@ struct ScanUniqueCheckedContext final
   bool operator==(const ScanUniqueCheckedContext&) const = default;
 };
 
-// Immutable lease-time facts. Missing or unknown facts are intentionally not
-// guessed: a candidate contributes to live unique progress only when all
-// three checks are explicitly true and it belongs to the current context.
+// Facts known when the lease was taken. Missing ones are not guessed: a candidate counts toward
+// live unique progress only when all three checks are true and it belongs to the current context.
 struct ScanUniqueCheckedLeaseHint final
 {
   ScanUniqueCheckedContext context;
@@ -64,11 +62,9 @@ enum class ScanUniqueCheckedRecordResult : std::uint8_t
   CapacityReached,
 };
 
-// Bounded, thread-safe operation-owned tracker for a live unique-membership
-// prefix. It stores at most 8192 canonical keys and at most two active slot
-// ownership sets. Durable receipts and their exact committed keys are applied
-// under one lock, so a writer boundary cannot expose a count that still
-// includes the same key as provisional work.
+// Thread-safe tracker for the live count of unique checked files, owned by the operation. Holds at
+// most 8192 canonical keys and at most two active slots. Saved receipts and their committed keys
+// are applied under one lock, so a key is never counted both as committed and as provisional.
 class ScanUniqueCheckedProgressTracker final
 {
 public:
@@ -80,10 +76,9 @@ public:
   ScanUniqueCheckedProgressTracker(const ScanUniqueCheckedProgressTracker&) = delete;
   ScanUniqueCheckedProgressTracker& operator=(const ScanUniqueCheckedProgressTracker&) = delete;
 
-  // Binds a new operation context. Identity moves monotonically by epoch,
-  // session, then generation. Rebinding an older context is rejected; binding
-  // the same invalidated context is also rejected until an explicit seed is
-  // accepted, preserving the invalidation tombstone.
+  // Binds a new operation context. Identity only moves forward, by epoch, session, then generation,
+  // and an older context is rejected. An invalidated context is also rejected until an explicit
+  // seed is accepted.
   bool bindContext(const ScanUniqueCheckedContext& context)
   {
     if (!context.isValid())
@@ -123,11 +118,9 @@ public:
     return m_invalidated;
   }
 
-  // Seeds an authoritative durable count and, when available, a bounded exact
-  // key set. An explicit seed is the only same-context operation that reopens
-  // receipt admission after invalidate(). A same-context observation preserves
-  // active slots and provisional ownership; only an explicit writer
-  // reconciliation may remove exact keys.
+  // Seeds the saved count and, when available, a limited set of exact keys. After invalidate(),
+  // only an explicit seed lets the same context accept receipts again. Observing the same context
+  // keeps active slots and their provisional keys. Only reconcileCommitted() may remove exact keys.
   bool seedDurable(
     const ScanUniqueCheckedSnapshot& durable,
     const QVector<QByteArray>& exactCommittedKeys = {})
@@ -140,8 +133,8 @@ public:
     const bool reopeningInvalidated = m_invalidated;
     if (!exactCommittedKeys.isEmpty() && pendingSlotCountLocked() != 0)
     {
-      // Exact-key removal belongs to reconcileCommitted(), not a progress
-      // query that may have raced an active validation slot.
+      // Only reconcileCommitted() removes exact keys. A progress query may have raced an active
+      // validation slot.
       return false;
     }
     if (!reopeningInvalidated && m_snapshot.authoritative && m_snapshot.known
@@ -200,9 +193,8 @@ public:
     return seedDurable(durable);
   }
 
-  // Invalidates the current plan without releasing its identity tombstone.
-  // Every existing slot token becomes stale and all uncommitted/known-key
-  // state is dropped. A later callback for the same identity cannot reopen it.
+  // Invalidates the current plan but remembers its identity, so a late callback for it can't reopen
+  // it. All slot tokens become stale, and uncommitted and known keys are dropped.
   bool invalidate(const ScanUniqueCheckedContext& context)
   {
     std::lock_guard lock(m_mutex);
@@ -277,9 +269,8 @@ public:
     const auto committed = m_committedKeys.constFind(canonicalPathKey);
     if (committed != m_committedKeys.cend() && token.slotId <= committed.value())
     {
-      // Older callbacks are suppressed by the commit boundary. A newer slot
-      // may legitimately observe the same path again and will be reconciled
-      // against the next absolute durable receipt.
+      // The commit boundary drops older callbacks. A newer slot may see the same path again and is
+      // reconciled against the next saved receipt.
       return ScanUniqueCheckedRecordResult::Duplicate;
     }
     if (m_activeSlots[token.slotId].isEmpty()
@@ -301,9 +292,8 @@ public:
     return ScanUniqueCheckedRecordResult::Recorded;
   }
 
-  // Atomically reconciles a durable writer receipt and the exact canonical
-  // keys committed by that writer. Keys are removed from the slot's
-  // provisional ownership before entering the bounded committed set.
+  // Applies a saved writer receipt and the canonical keys it committed in one atomic step. Keys
+  // leave the slot's provisional set before they enter the size-limited committed set.
   bool reconcileCommitted(
     const ScanUniqueCheckedSlotToken& token,
     const ScanUniqueCheckedSnapshot& durable,
@@ -379,8 +369,8 @@ public:
     return true;
   }
 
-  // Closes only an empty slot. A non-empty slot must either be reconciled or
-  // explicitly abandoned so a caller cannot silently lose a provisional key.
+  // Closes an empty slot only. A non-empty slot must be reconciled or abandoned first, so no
+  // provisional key is lost silently.
   bool closeSlot(const ScanUniqueCheckedSlotToken& token)
   {
     std::lock_guard lock(m_mutex);
@@ -408,8 +398,8 @@ public:
     return closeSlot(token);
   }
 
-  // Drops only the slot's uncommitted keys. A stale callback is a no-op and
-  // cannot retract a newer slot's key with a reused path.
+  // Drops only the slot's uncommitted keys. A stale call does nothing and can't remove a newer
+  // slot's key for the same path.
   bool abandonSlot(const ScanUniqueCheckedSlotToken& token)
   {
     std::lock_guard lock(m_mutex);

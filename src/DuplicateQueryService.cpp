@@ -66,8 +66,8 @@ qint64 sortableTimestamp(const qint64 value)
   return value > 0 ? value : kMissingTimestampSortValue;
 }
 
-// What the unified Both summary filters on; every summary key and file name
-// hashes scopes and exclusions (ignoring MediaMode, which filters at query time).
+// Filter input of the unified Both summary. Every summary key and file name hashes scopes and
+// exclusions but ignores MediaMode, which is applied at query time.
 QByteArray summaryViewBytes(
   const QStringList& scopes, const QStringList& excludedScopes)
 {
@@ -80,8 +80,8 @@ QByteArray summaryViewBytes(
   return bytes;
 }
 
-// snapshotState caches the source identity and availability rows read in the
-// current snapshot, so keys derived inside one transaction read them once.
+// snapshotState caches the source identity and availability rows, so several keys built in one
+// transaction read them once.
 QString groupsSummaryKey(
   const DuplicateQueryService::GroupsRequest& request, const QSqlDatabase& database,
   const bool ownSnapshot = true, QByteArray* snapshotState = nullptr)
@@ -101,9 +101,9 @@ QString groupsSummaryKey(
       return {};
     QDataStream stream(&state, QIODevice::WriteOnly);
     stream << QDir::cleanPath(request.databasePath) << identity->volumeSerial << identity->fileId;
-    // Availability can hide whole scopes without a file publication, so it stays
-    // in the key. Findings are per-file and their writers report the affected
-    // groups, which are patched instead of rebuilt.
+    // Availability can hide a whole scope without a file publication, so it is part of the key.
+    // Findings are per file and their writers report the affected groups, which get patched without
+    // a rebuild.
     bool sweepsPresent = false;
     {
       QSqlQuery query(database);
@@ -137,8 +137,8 @@ QString groupsSummaryKey(
     if (snapshotState != nullptr)
       *snapshotState = state;
   }
-  // Data epoch and result generation bumps are always followed by a summary
-  // revision bump, so the revision alone versions the source data.
+  // The revision alone is enough here: a data epoch or result generation bump is always followed by
+  // a summary revision bump.
   QByteArray bytes;
   QDataStream stream(&bytes, QIODevice::WriteOnly);
   stream << QStringLiteral("duplicate-groups-summary-v3") << request.groupsSummaryRevision
@@ -151,12 +151,12 @@ QString groupsSummaryKey(
   return key;
 }
 
-// Another session may adopt a file only when the view key matches exactly (the
-// unified Both scope view, not its media filter or sort; the source identity
-// and sweeps read in snapshotState; the results lineage; the summary SQL with
-// its bound patterns) and its stored revision is this one or chains to it
-// through the logged Recycle Bin prunes; every other covered write is unlogged,
-// breaks the chain and forces a rebuild.
+// Another session may reuse a summary file only if the view key matches and the stored revision is
+// this one or chains to it through the logged Recycle Bin prunes. Any other covered write is
+// unlogged, breaks the chain and forces a rebuild.
+// The view key covers the unified Both scope view (without its media filter or sort), the source
+// identity and sweeps from snapshotState, the results lineage, and the summary SQL with its bound
+// patterns.
 DatabaseManager::GroupsSummaryStamp groupsSummaryStamp(
   const DuplicateQueryService::GroupsRequest& request, const QSqlDatabase& database,
   const QByteArray& snapshotState)
@@ -279,8 +279,8 @@ bool configureConnection(
   }
   *connectionName = connectionPrefix + QUuid::createUuid().toString(QUuid::Id128);
   *database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), *connectionName);
-  // URI mode=ro protects the source while allowing a writable disposable
-  // attachment. SQLITE_OPEN_READONLY would also make that attachment read-only.
+  // mode=ro protects the source but still lets us attach a writable scratch database.
+  // SQLITE_OPEN_READONLY would make the attachment read-only too.
   database->setDatabaseName(allowSummaryAttachment
     ? QString::fromUtf8(QUrl::fromLocalFile(databasePath).toEncoded()) + QStringLiteral("?mode=ro")
     : databasePath);
@@ -456,8 +456,8 @@ struct GroupsLoad final
     closeConnection(&database, connectionName);
     result.groupsSummaryCacheHit = true;
     result.groupsLoadPhaseTimings = phaseTimings();
-    // The completed summary is immutable. Cancelling a page read must not
-    // discard it when the next request only changes the minimum copy count.
+    // Keep the finished summary even if this page read was cancelled. The next request may only
+    // change the minimum copy count.
     qCInfo(dedup::diagnostics::database) << "Duplicate group summary cache hit" << result.groups.size()
                                          << "in" << elapsed.elapsed() << "ms";
     return true;
@@ -468,9 +468,9 @@ struct GroupsLoad final
     if (cacheKey.isEmpty() || !QFileInfo(request.groupsSummaryPath).isFile()
         || request.context.cancellationRequested())
       return false;
-    // Adopt a file whose durable stamp matches or chains to the current token
-    // (recomputing the logged groups), or recompute only a small, known change
-    // set. Any mismatch leaves the summary unchanged and the build below replaces it.
+    // Reuse the file if its saved stamp matches or chains to the current token (recomputing the
+    // logged groups), or if only a small, known set of groups changed. On any mismatch the summary
+    // is left alone and the build below replaces it.
     const bool patchRequested = request.groupsSummaryPatchBaseRevision != 0
                                 && request.groupsSummaryPatchBaseRevision < request.groupsSummaryRevision
                                 && !request.groupsSummaryPatchGroupKeys.isEmpty();
@@ -826,8 +826,7 @@ DuplicateQueryService::LocationIndexResult DuplicateQueryService::buildLocationI
           insert.bindValue(13, static_cast<int>(file.mediaType));
           insert.bindValue(14, file.belongsToPartialResult ? 1 : 0);
           insert.bindValue(15, markedPathKeys.contains(*pathKey) ? 1 : 0);
-          // Keep the placeholder in the prepared statement explicit; ranking
-          // is filled set-wise after streaming completes.
+          // Placeholder. Ranks are filled in set-wise once streaming is done.
           insert.bindValue(16, 0);
           if (!insert.exec())
           {

@@ -53,12 +53,10 @@ constexpr qint64 supersededSessionGcWalBytesPerRow(
       return 32LL * 1024LL;
     case SupersededSessionGcPhase::FileSpool:
     case SupersededSessionGcPhase::DiscoveryFiles:
-      // A full-path frontier row may carry both a very long relative path
-      // and its binary path key.  Deleting it dirties the table and the
-      // full-path/compact uniqueness indexes, so keep the per-row charge
-      // above the usual small-row estimate.  This is deliberately conservative
-      // because WAL admission must fail closed before a large path fan-out can
-      // breach the 16 MiB transaction budget.
+      // A full-path row can hold a very long relative path plus its binary key, and deleting it
+      // dirties the table and the full-path/compact uniqueness indexes. Charge more than for a
+      // small row, so WAL admission refuses before a large batch of paths exceeds the 16 MiB
+      // transaction budget.
       return 1LL * 1024LL * 1024LL;
     default:
       return kSupersededSessionGcWalBytesPerRow;
@@ -1426,10 +1424,9 @@ bool retireExcludedWorkPageInTransaction(
     return true;
   };
 
-  // Step A: Retire excluded discovery-file and spool rows before deleting
-  // directories or debiting membership, so compact rows can materialize their
-  // path against their parent directory and every retired file is proven
-  // covered by a current-generation membership entry (or fails closed).
+  // Step A: remove excluded discovery-file and spool rows before deleting directories or lowering
+  // the membership count. Compact rows need their parent directory to rebuild their path, and every
+  // removed file has to be covered by a current-generation membership row, or the step fails.
   for (const AddedExclusionWork& work : std::as_const(addedExclusions))
   {
     for (const ExcludedRelativeTarget& target : std::as_const(work.relativeTargets))
@@ -1697,9 +1694,8 @@ bool retireExcludedWorkPageInTransaction(
     }
   }
 
-  // Step B: Retire excluded frontier directories leaf-by-leaf in bounded pages,
-  // queuing any non-excluded parent that was waiting only for the retired
-  // folder before deleting its child.
+  // Step B: remove excluded frontier directories from the leaves up, in pages. Before deleting a
+  // child, queue any parent that isn't excluded and was waiting only for it.
   for (const AddedExclusionWork& work : std::as_const(addedExclusions))
   {
     for (const ExcludedRelativeTarget& target : std::as_const(work.relativeTargets))
@@ -1819,10 +1815,9 @@ bool retireExcludedWorkPageInTransaction(
     }
   }
 
-  // Step C: Debit and delete excluded candidate-membership rows (case-blind
-  // across all matching prefix spellings) and prune empty prefix rows so the
-  // exact plan total stays accurate and interrupted recovery cannot resurrect
-  // excluded members.
+  // Step C: delete excluded membership rows, subtract them from the count and prune empty prefixes,
+  // ignoring case across all prefix spellings. This keeps the exact plan total right and stops
+  // interrupted recovery from bringing excluded members back.
   const auto pruneEmptyPrefix = [&](const qint64 prefixId) {
     QSqlQuery prune(database);
     if (!prune.prepare(QStringLiteral(
@@ -2000,8 +1995,8 @@ bool retireExcludedWorkPageInTransaction(
     }
   }
 
-  // Step D: Prune cached index rows (files, cache_validation_findings,
-  // cache_validation_requeue) case-blind in bounded pages.
+  // Step D: prune cached index rows (files, cache_validation_findings, cache_validation_requeue) in
+  // pages, ignoring case.
   for (CachedLocatorPruneState& state : cachePrunes)
   {
     if (
@@ -2096,9 +2091,8 @@ bool sessionRetirementBlockers(
         "UNION ALL SELECT 1 FROM scan_discovery_files WHERE session_id=? AND state=1 "
         "UNION ALL SELECT 1 FROM scan_discovery_journal_candidates "
         "WHERE session_id=? AND state=1 "
-        // A non-journal state=1 row is the durable fallback-pass marker, not
-        // an ownership lease. Journal state=1 is different: it is the active
-        // fence/cursor and must continue to block retirement.
+        // State=1 on a non-journal volume only marks the fallback pass and is not a lease. On a
+        // journal volume it is the active fence/cursor and must keep blocking retirement.
         "UNION ALL SELECT 1 FROM scan_discovery_volumes "
         "WHERE session_id=? AND journal_supported=1 AND state=1)")))
   {
@@ -2119,9 +2113,9 @@ bool sessionRetirementBlockers(
   leaseQuery.finish();
   if (unresolvedDirectoryIssue != nullptr)
   {
-    // Superseded issue rows are historical evidence. They block retirement
-    // only when their scope is still covered by the next scan's included
-    // contract. Intrinsic policy paths are always safe skips.
+    // Superseded issue rows are history. They block retirement only while their scope is still
+    // covered by the next scan's included locations. Intrinsic policy paths are always safe to
+    // skip.
     QSqlQuery issueQuery(database);
     QString issueSql = QStringLiteral(
           "SELECT scope_locator,directory_locator FROM scan_directory_issues "
@@ -2152,12 +2146,9 @@ bool sessionRetirementBlockers(
       {
         continue;
       }
-      // An unresolved row below an enabled physical exclusion is intentionally
-      // non-actionable for the next baseline.  Treat it like an intrinsic
-      // policy skip for retirement purposes, but keep the row in the archive
-      // so the user can still inspect its historical provenance.  This is
-      // deliberately exact path containment; unrelated nested lookalikes do
-      // not get hidden.
+      // An open issue below an enabled physical exclusion needs no action in the next baseline, so
+      // it doesn't block retirement. The row stays in the archive for the user. Only real path
+      // containment counts, so unrelated paths that look similar aren't hidden.
       if (
         activeExcludedScopeLocators != nullptr
         && std::ranges::any_of(
@@ -2172,8 +2163,7 @@ bool sessionRetirementBlockers(
       {
         const QString normalizedIssueScope = normalizePathForCompare(scopeLocator);
         const QString normalizedIssueDirectory = normalizePathForCompare(directoryLocator);
-        // A malformed historical locator cannot be safely associated with the
-        // current contract. Keep the conservative blocker in that case.
+        // A malformed old locator can't be matched to the current contract, so keep blocking.
         if (normalizedIssueScope.isEmpty() && normalizedIssueDirectory.isEmpty())
         {
           *unresolvedDirectoryIssue = true;
@@ -2416,9 +2406,8 @@ bool markSupersededSessionsInTransaction(
   }
   QSqlQuery retireCompleted(database);
   if (!retireCompleted.prepare(QStringLiteral(
-        // Completed sessions retain their state/coverage/completion timestamp
-        // as compact provenance.  The independent GC cursor makes this row
-        // non-resumable without overwriting its diagnostic error text.
+        // Completed sessions keep their state, coverage and completion time. The separate GC cursor
+        // makes the row non-resumable without overwriting its error text.
         "UPDATE scan_discovery_sessions SET updated_ms=? "
         "WHERE id=? AND state=5")))
   {
@@ -2484,8 +2473,8 @@ bool markSupersededSessionsInTransaction(
       }
       continue;
     }
-    // Archived issues retain their own evidence. Only live ownership, not
-    // historical failures, requires this superseded work queue to survive.
+    // Archived issues keep their own evidence. Only live ownership keeps this superseded work queue
+    // alive.
     QSqlQuery& retire = sessionState == 5 ? retireCompleted : retirePartial;
     retire.bindValue(0, nowMs());
     retire.bindValue(1, sessionId);
@@ -2693,8 +2682,8 @@ std::optional<GcCursorRepairPage> repairLateGcCursorPage(
     return true;
   };
   QSqlQuery page(database);
-  // Limit metadata rows before filtering phases: a million finished cursors
-  // must not turn a nominally bounded repair probe into a complete scan.
+  // Limit the metadata rows before filtering phases, or a million finished cursors would turn this
+  // small repair check into a full scan.
   if (!page.prepare(QStringLiteral(
         "SELECT gc.session_id,gc.phase,session.state FROM scan_discovery_gc_cursor AS gc "
         "JOIN scan_discovery_sessions AS session ON session.id=gc.session_id "
@@ -2727,9 +2716,8 @@ std::optional<GcCursorRepairPage> repairLateGcCursorPage(
     if (candidate.id != currentSessionId && candidate.phase >= 0 && candidate.phase <= 10
         && (candidate.state == 5 || candidate.state == 6))
     {
-      // Completion work can exist again after phase 0 drained it. Rewind only
-      // retired sessions; the normal eligibility checks still run before any
-      // queue or frontier row is deleted.
+      // Completion work can appear again after phase 0 drained it. Rewind only retired sessions.
+      // The normal eligibility checks still run before any queue or frontier row is deleted.
       bool completionRows = false;
       bool childRows = false;
       bool counterRows = false;
@@ -2885,9 +2873,8 @@ std::optional<GcSpoolPage> selectBudgetedGcSpoolPage(
   return page;
 }
 
-// Drain these children explicitly before deleting a volume/witness. A cascade
-// could otherwise delete an unbounded number of variable-length rows in one
-// nominally small volume page. Every selection follows an existing PK/UNIQUE.
+// Delete these children before their volume/witness. A cascade could delete any number of
+// variable-length rows in one small volume page. Every selection follows an existing PK/UNIQUE.
 std::optional<qint64> deleteGcJournalChildPage(
   QSqlDatabase& database, const qint64 sessionId, const int maximumRows,
   bool* childrenPresent, QString* errorMessage)
@@ -3255,8 +3242,8 @@ std::optional<qint64> deleteSupersededSessionCounterPair(
     }
   }
 
-  // The marker is one additional row. Remove it only after all per-volume
-  // counters are gone, and only if the bounded page still has capacity.
+  // The marker is one more row. Delete it only after all per-volume counters are gone, and only if
+  // the page still has room.
   if (countStateTableExists && removed < maximumRows)
   {
     bool countsRemain = false;
@@ -3489,9 +3476,9 @@ bool DurableScanState::rebindCompatibleSessionAuthorization(
   }
   session.finish();
 
-  // A resumed materializer retains its fixed endpoint, durable cursor and
-  // dispositions. Transfer only witnesses of the exact previous owner so a
-  // stale or mismatched witness cannot be made authoritative by this handoff.
+  // A resumed materializer keeps its fixed endpoint, saved cursor and dispositions. Transfer only
+  // the witnesses of the previous owner, so this handoff can't make a stale or mismatched one
+  // valid.
   QSqlQuery witnesses(database);
   if (!witnesses.prepare(QStringLiteral(
         "UPDATE scan_discovery_journal_materialization_witness SET authorization_epoch=? "
@@ -3659,8 +3646,8 @@ std::optional<StorageRetentionPage> DurableScanState::inspectStorageRetention(
   page.measuredAtMs = nowMs();
   qint64 currentSessionId = 0;
   QSqlQuery current(database);
-  // Match the cleanup owner's selection, including a newer completed scan
-  // coexisting with an older still-resumable generation.
+  // Same selection as the cleanup, including a newer completed scan next to an older generation
+  // that can still be resumed.
   if (!current.exec(QStringLiteral(
         "SELECT id FROM scan_discovery_sessions WHERE state<>6 "
         "ORDER BY CASE WHEN state BETWEEN 0 AND 4 THEN 0 ELSE 1 END, generation DESC, id DESC "
@@ -3966,9 +3953,8 @@ std::optional<SupersededSessionGcResult> DurableScanState::retireSupersededSessi
         ? QStringLiteral("The database WAL size is unavailable for bounded cleanup.")
         : walInspectionError);
   }
-  // Measure before changing session metadata.  Retiring a large collection of
-  // configurations is itself WAL-producing work and must share the same
-  // projected growth-budget/512 MiB admission as child-frontier deletion.
+  // Measure before changing session metadata. Retiring many configurations writes WAL too, so it
+  // shares the growth-budget/512 MiB admission with frontier deletion.
   const qint64 walCap = maximumWalBytes > 0
                           ? maximumWalBytes
                           : (walBytes.has_value()
@@ -4077,11 +4063,9 @@ std::optional<SupersededSessionGcResult> DurableScanState::retireSupersededSessi
   result.sessionsRetired = sessionsRetired;
   sweep.sawBlockedByLease = sweep.sawBlockedByLease || blockedByLease;
 
-  // An explicit cap is an absolute caller-provided limit (the tests use a
-  // tiny value to exercise the admission stop).  Otherwise keep each
-  // maintenance transaction to a 16 MiB projected growth budget, while
-  // retaining the existing global passive-checkpoint ceiling as a hard upper
-  // bound when a large WAL is already present.
+  // An explicit cap is an absolute limit from the caller (the tests use a tiny one to trigger the
+  // admission stop). Otherwise each maintenance transaction gets a 16 MiB projected growth budget,
+  // and the global passive-checkpoint limit still applies when the WAL is already large.
   if (walBytes.has_value())
   {
     projectedWalBytes = saturatingAdd(
@@ -4161,7 +4145,7 @@ std::optional<SupersededSessionGcResult> DurableScanState::retireSupersededSessi
     if (activeLease)
       continue;
     selected = values;
-    // Keep locality on this session until its bounded page is blocked or done.
+    // Stay on this session until its page is blocked or done.
     sweep.afterSessionId = sessionId - 1;
     eligibilityMore = index + 1 < retiredPage.size();
     break;
@@ -4278,9 +4262,9 @@ std::optional<SupersededSessionGcResult> DurableScanState::retireSupersededSessi
       result.moreRemaining = true;
       break;
     }
-    // Eligibility was checked when this cursor was selected in this same
-    // transaction. No other writer can add a lease/issue between its pages;
-    // repeating the scope/lease probes here adds work without extra safety.
+    // Eligibility was checked when this cursor was selected in this same transaction. No other
+    // writer can add a lease/issue between its pages, so the scope/lease probes don't need to run
+    // again.
     const int pageLimit = availableRows(cursor.phase);
     if (pageLimit <= 0)
     {
@@ -4331,8 +4315,8 @@ std::optional<SupersededSessionGcResult> DurableScanState::retireSupersededSessi
           database.rollback();
           return std::nullopt;
         }
-        // Revisit the first remaining key: completion repair could insert
-        // completion rows below a persisted numeric cursor between operations.
+        // Start again at the first remaining key. Completion repair may have inserted rows below a
+        // saved numeric cursor between operations.
         cursor.numeric = 0;
         result.cursor = cursor.numeric;
         recordRemoval(removed);
@@ -4591,9 +4575,9 @@ std::optional<SupersededSessionGcResult> DurableScanState::retireSupersededSessi
       }
       case SupersededSessionGcPhase::Directories:
       {
-        // Numeric key is the last examined id, not merely the last deletion.
-        // Blob records whether a complete sweep began at zero and made any
-        // progress. A mid-sweep cursor without that marker needs one fresh sweep after wrap.
+        // The numeric key is the last examined id, which may be past the last deletion. The blob
+        // records whether a full sweep started at zero and made progress. A mid-sweep cursor
+        // without that marker needs one fresh sweep after the wrap.
         const QByteArray noProgress = QByteArrayLiteral("directory-gc-v1:0");
         const QByteArray madeProgress = QByteArrayLiteral("directory-gc-v1:1");
         if (cursor.numeric == 0 && cursor.blob.isEmpty())
@@ -4770,8 +4754,8 @@ std::optional<SupersededSessionGcResult> DurableScanState::retireSupersededSessi
       }
       case SupersededSessionGcPhase::Scopes:
       {
-        // A Scopes-phase cursor may have been selected before the bounded
-        // operation-wide repair audit reaches it. Never finish over children.
+        // A Scopes-phase cursor may be selected before the operation-wide repair audit reaches it.
+        // Never finish while children are left.
         bool childrenPresent = false;
         if (!deleteGcJournalChildPage(database, result.sessionId, 0, &childrenPresent, errorMessage))
         {
@@ -4811,9 +4795,9 @@ std::optional<SupersededSessionGcResult> DurableScanState::retireSupersededSessi
           recordRemoval(*activeCounterRowsRemoved);
           if (activeCounterRowsRemain)
           {
-            // The existing Scopes phase has no key cursor, but the deletion
-            // is idempotently ordered from the first remaining volume key.
-            // Keep the phase durable and continue in the next bounded pass.
+            // This phase has no key cursor, but deletion always starts at the first remaining
+            // volume key, so it is safe to repeat. Keep the phase saved and continue in the next
+            // pass.
             result.moreRemaining = true;
             break;
           }
@@ -4944,12 +4928,10 @@ std::optional<DiscoveryProgress> DurableScanState::closeCandidatePlanIfDiscovery
   const bool uniqueCheckedCountValid = session.value(8).toBool();
   session.finish();
 
-  // Check the caller's plan identity before the idempotent Closed fast path
-  // as well as before any mutation. A delayed closure from an earlier
-  // authorization/configuration generation must not manufacture an exact
-  // result from a row that has since been repurposed. This is an optimistic
-  // concurrency check, not a SQL error: roll back and explicitly distinguish
-  // this stale response from an ordinary open/non-authoritative snapshot.
+  // Check the caller's plan identity before the Closed fast path and before any change. A late
+  // closure from an earlier authorization/configuration generation must not get an exact result
+  // from a row that was reused since. This is not an SQL error, so roll back and report the
+  // response as stale, which the caller can tell from an ordinary open plan.
   if (
     expectedIdentity != nullptr
     && (expectedIdentity->generation != generation
@@ -4979,10 +4961,9 @@ std::optional<DiscoveryProgress> DurableScanState::closeCandidatePlanIfDiscovery
     return snapshot;
   }
 
-  // An invalidated session that is already normalized to Partial with an
-  // invalid zero checked count can never close in this plan generation.
-  // Return immediately without running the discovery fence probes or writing
-  // a redundant row update on every poll.
+  // An invalidated session that is already Partial with an invalid zero checked count can't close
+  // in this plan generation. Return now, so polling doesn't run the fence probes or rewrite the row
+  // each time.
   if (
     !countValid && planState == DiscoveryCandidatePlanState::Partial
     && uniqueCheckedCount == 0 && !uniqueCheckedCountValid)
@@ -5002,16 +4983,13 @@ std::optional<DiscoveryProgress> DurableScanState::closeCandidatePlanIfDiscovery
     return snapshot;
   }
 
-  // This is the discovery-side closure fence. Pending active/spooled file
-  // rows are deliberately omitted: they are already members of the plan and
-  // can continue through validation while the exact target is displayed.
+  // Closure fence for discovery. Pending active/spooled files are left out because they are already
+  // in the plan and can still be validated while the exact target is shown.
   QSqlQuery fence(database);
   if (!fence.prepare(QStringLiteral(
-        // Materialized witnesses are small (one row per journal volume), so
-        // materialize the immutable ready set once and let both the pending
-        // queue and volume fences reuse it.  The two queue probes below are
-        // bounded range EXISTS statements over the pending queue index; they
-        // never scan the already-owned interval.
+        // There is one witness row per journal volume, so build the ready set once and use it for
+        // both the pending queue and volume fences. The two queue probes below are range EXISTS
+        // checks on the pending queue index and never scan the interval that is already owned.
         "WITH ready_journal AS ("
         "SELECT witness.session_id,witness.volume_key,witness.initial_cursor_usn,"
         "witness.fixed_fence_usn "
@@ -5026,13 +5004,10 @@ std::optional<DiscoveryProgress> DurableScanState::closeCandidatePlanIfDiscovery
         "AND witness.initial_cursor_usn>=0 AND witness.all_obligations_owned=1 "
         "AND witness.materialized_cursor_usn=witness.fixed_fence_usn) "
         "SELECT "
-        // Only enabled included scopes are discovery producers.  A session
-        // can retain a disabled or exclusion-only frontier row after
-        // configuration reconciliation; those rows have no producer
-        // that can ever settle them and must not hold the candidate-plan
-        // closure fence open.  Match the volume as well because scope
-        // ordinals are scoped by kind and may be shared with an excluded
-        // root.
+        // Only enabled included scopes produce discovery work. After reconciliation a session can
+        // still have frontier rows of disabled or excluded scopes. Nothing will ever finish those,
+        // so they must not hold the closure fence open. Match the volume too, because ordinals are
+        // per scope kind and an excluded root may have the same one.
         "EXISTS(SELECT 1 FROM scan_discovery_dirs AS directory "
         "JOIN scan_discovery_scopes AS scope "
         "ON scope.session_id=directory.session_id "
@@ -5041,9 +5016,8 @@ std::optional<DiscoveryProgress> DurableScanState::closeCandidatePlanIfDiscovery
         "AND scope.scope_kind=0 AND scope.enabled=1 "
         "WHERE directory.session_id=? "
         "AND (directory.state IN (0,1) OR directory.error<>'')),"
-        // Journal changes are keyed by volume rather than scope.  They are
-        // relevant only when that volume still has an enabled included scope;
-        // an orphaned/exclusion-only queue must not block exact closure.
+        // Journal changes are keyed by volume. They count only while that volume has an enabled
+        // included scope, so an orphaned queue can't block closing the plan.
         "EXISTS(SELECT 1 FROM scan_discovery_volumes AS volume "
         "LEFT JOIN ready_journal AS ready "
         "ON ready.session_id=volume.session_id AND ready.volume_key=volume.volume_key "
@@ -5051,10 +5025,9 @@ std::optional<DiscoveryProgress> DurableScanState::closeCandidatePlanIfDiscovery
         "SELECT 1 FROM scan_discovery_scopes AS scope "
         "WHERE scope.session_id=volume.session_id AND scope.volume_key=volume.volume_key "
         "AND scope.scope_kind=0 AND scope.enabled=1) "
-        // A ready witness owns the queue interval it has durably resolved.
-        // Rows before its initial cursor or at/after its fixed fence remain
-        // outside the proof and are each tested through the covering pending
-        // index.  Without a ready witness, any pending row is still a fence.
+        // A ready witness owns the queue interval it has resolved. Rows before its initial cursor
+        // or at/after its fixed fence are outside that proof and are checked separately through the
+        // covering pending index. Without a ready witness any pending row blocks.
         "AND ((ready.session_id IS NULL AND EXISTS("
         "SELECT 1 FROM scan_change_queue AS change "
         "INDEXED BY idx_scan_change_queue_pending "
@@ -5070,10 +5043,8 @@ std::optional<DiscoveryProgress> DurableScanState::closeCandidatePlanIfDiscovery
         "WHERE after_change.session_id=volume.session_id "
         "AND after_change.volume_key=volume.volume_key AND after_change.state=0 "
         "AND after_change.usn>=ready.fixed_fence_usn))))),"
-        // A discovery volume is meaningful only when it has an enabled
-        // included scope. A volume reached solely through an excluded root
-        // has no producer/frontier and must not hold the candidate-plan
-        // fence open forever.
+        // A volume counts only if it has an enabled included scope. One reached only through an
+        // excluded root has no producer and would hold the fence open forever.
         "EXISTS(SELECT 1 FROM scan_discovery_volumes AS volume "
         "WHERE volume.session_id=? AND volume.error<>'' AND EXISTS("
         "SELECT 1 FROM scan_discovery_scopes AS scope "
@@ -5087,9 +5058,8 @@ std::optional<DiscoveryProgress> DurableScanState::closeCandidatePlanIfDiscovery
         "WHERE scope.session_id=volume.session_id AND scope.volume_key=volume.volume_key "
         "AND scope.scope_kind=0 AND scope.enabled=1) "
         "AND (volume.state IN (0,1) OR volume.fence_usn=0 OR volume.cursor_usn<>volume.fence_usn) "
-        // A fully materialized witness is a stronger, immutable closure
-        // proof than the mutable applied-cursor state.  It permits the
-        // validation lane to remain active while discovery is closed.
+        // A fully materialized witness is stronger proof than the applied cursor, which can still
+        // change. It lets validation stay active while discovery is closed.
         "AND ready.session_id IS NULL),"
         "EXISTS(SELECT 1 FROM scan_discovery_volumes AS volume WHERE volume.session_id=? "
         "AND volume.journal_supported=0 AND volume.state IN (0,1) AND EXISTS("
@@ -5128,19 +5098,14 @@ std::optional<DiscoveryProgress> DurableScanState::closeCandidatePlanIfDiscovery
   const bool deferred = fence.value(5).toBool();
   fence.finish();
 
-  // A non-journal volume normally stays Active until its final consistency
-  // traversal reaches the terminal publication boundary. Once every
-  // directory producer has settled, that Active flag is no longer an open
-  // discovery source: all candidate keys are durably present in the
-  // membership ledger and file validation may continue against the closed
-  // plan. The explicit barrier argument is supplied only after the caller has
-  // joined traversal and revalidated the included roots; that proof is also
-  // valid for a newly-created baseline whose session state has not yet been
-  // advanced to FallbackTraversal. Do not require the historical session
-  // label here: doing so leaves the exact plan open until a later validation
-  // boundary even though discovery has already closed.
-  // Journal-backed volumes keep their stronger cursor/fence proof in every
-  // phase.
+  // A non-journal volume normally stays Active until its final consistency traversal is published.
+  // Once every directory producer is done it can't add candidates: all keys are in the membership
+  // ledger, and files can still be validated against the closed plan.
+  // The barrier argument is set only after the caller has joined traversal and revalidated the
+  // included roots. That also holds for a new baseline whose session state hasn't moved to
+  // FallbackTraversal yet. Don't require that state here, or the plan stays open until a later
+  // validation boundary.
+  // Journal-backed volumes need their cursor/fence proof in every phase.
   const bool finalNonJournalTraversalSettled =
     revalidatedFallbackTraversalBarrier
     && !frontierPending;
@@ -5152,11 +5117,9 @@ std::optional<DiscoveryProgress> DurableScanState::closeCandidatePlanIfDiscovery
   if (
     sessionNeedsRecovery || frontierPending || changesPending || volumesPending || deferred)
   {
-    // The plan remains open, but when the only unsettled producers are
-    // already-enumerated directories awaiting their automatic traversal
-    // retry, nearly every member is already counted. Report that as a
-    // provisional total so progress can show an approximate remainder
-    // instead of waiting for the retry to reach the end of the queue.
+    // If only directories waiting for their automatic traversal retry keep the plan open, nearly
+    // every member is already counted. Report a provisional total so progress can show an
+    // approximate remainder without waiting for the retry at the end of the queue.
     bool provisional = false;
     if (countValid && frontierPending && !sessionNeedsRecovery && !changesPending
         && !volumeError && !journalVolumesPending && !deferred
@@ -5272,15 +5235,13 @@ std::optional<DiscoveryProgress> DurableScanState::closeCandidatePlanIfDiscovery
     return snapshot;
   }
 
-  // The membership counter is maintained transactionally at every
-  // discovery/journal boundary.  The completed-file count below is only a
-  // lower-bound repair for an inconsistent session, so it must run
-  // after the discovery fence has settled.  Running it before the fence made
-  // every polling call scan all completed rows while enumeration was still
-  // producing candidates.  Scope the repair through the enabled included
-  // scope contract: retained directories from an older generation can still
-  // contain valid candidates after an unaffected-scope recovery, while
-  // disabled and exclusion-only frontier rows must never inflate this plan.
+  // The membership counter is updated in the same transaction at every discovery/journal boundary.
+  // The completed-file count below only repairs the lower bound of an inconsistent session. Run it
+  // after the discovery fence, because before it every poll would scan all completed rows while
+  // enumeration is still adding candidates.
+  // Count only enabled included scopes. Directories kept from an older generation can still have
+  // valid candidates after an unaffected-scope recovery, but disabled and exclusion-only rows must
+  // not inflate the plan.
   qint64 completedCandidateLowerBound = 0;
   QElapsedTimer completedCandidateTimer;
   completedCandidateTimer.start();
@@ -5346,9 +5307,8 @@ std::optional<DiscoveryProgress> DurableScanState::closeCandidatePlanIfDiscovery
     }
   }
 
-  // No producers remain and the durable membership counter is valid.  The
-  // final repair above is intentionally paid only at this exact-plan
-  // boundary; subsequent calls take the Closed fast path at the top.
+  // No producers are left and the membership counter is valid. The repair above runs only at this
+  // point, and later calls take the Closed fast path at the top.
 
   QSqlQuery close(database);
   if (!close.prepare(QStringLiteral(
@@ -5532,10 +5492,9 @@ std::optional<DiscoveryConfigurationStatus> DurableScanState::classifyConfigurat
     destination.insert(scope.pathKey, scope);
   }
 
-  // Locator-only exclusions deliberately have no physical target identity.
-  // Exact digests resume normally above; any other transition involving one
-  // is classified as an affected restart.  reconcileIncludedScopes keeps the
-  // session for a pure exclusion add and replaces it for everything else.
+  // Locator-only exclusions have no physical target identity. Matching digests resume above, and
+  // any other change involving one is classified as an affected restart. reconcileIncludedScopes
+  // keeps the session when an exclusion is only added and replaces it for everything else.
   if (
     std::ranges::any_of(
       desiredExcluded, [](const DiscoveryScopeSeed& scope) { return scope.locatorOnly; })
@@ -5816,9 +5775,8 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
     }
   }
 
-  // Only shift frontier directory rows for retained included scopes whose
-  // ordinal actually changed, so pure exclusion adds and unchanged roots never
-  // rewrite scan_discovery_dirs.
+  // Rewrite frontier rows only for kept included scopes whose ordinal changed. Adding an exclusion
+  // or keeping a root as it is never touches scan_discovery_dirs.
   QVector<ExistingScope> removedIncluded;
   QSet<int> shiftedIncludedOrdinals;
   for (auto cursor = existingIncluded.cbegin(); cursor != existingIncluded.cend(); ++cursor)
@@ -6277,8 +6235,8 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
     rollback(database, updateSession, errorMessage);
     return std::nullopt;
   }
-  // Scopes now carry their final ordinals.  Keep archived issues joinable
-  // (and close those whose location was removed) in the same transaction.
+  // Scopes have their final ordinals now. In the same transaction, keep archived issues joinable
+  // and close those whose location was removed.
   if (!normalizeDirectoryIssuesInTransaction(database, latest->id, errorMessage))
   {
     database.rollback();
@@ -6333,9 +6291,8 @@ std::optional<DiscoverySession> DurableScanState::reconcileIncludedScopes(
     }
     else if (moreRemaining)
     {
-      // Crash/cancellation safety: while multi-page retirement is still in
-      // flight, keep the stored candidate plan fail-closed until the final
-      // page commits the exact debited totals.
+      // Removal can take several pages. Keep the stored candidate plan invalid until the last page
+      // commits the reduced totals, in case of a crash or cancel in between.
       if (!invalidateDiscoveryCandidatePlanInTransaction(database, latest->id, errorMessage))
       {
         database.rollback();
@@ -6525,9 +6482,8 @@ std::optional<ExcludedWorkRepairResult> DurableScanState::repairExcludedWork(
     return std::nullopt;
   }
 
-  // Resolve the newest generation without allowing a tie to be selected by
-  // an arbitrary row id.  A second compatible session at the same generation
-  // is ambiguous and must not be mutated by a repair operation.
+  // Find the newest generation without letting a row id break a tie. Two compatible sessions at the
+  // same generation are ambiguous, and repair must not change either.
   QSqlQuery newestGeneration(database);
   newestGeneration.prepare(QStringLiteral(
     "SELECT MAX(generation) FROM scan_discovery_sessions "
@@ -6710,9 +6666,8 @@ std::optional<ExcludedWorkRepairResult> DurableScanState::repairExcludedWork(
             *upperKey});
         }
       };
-      // Frontier and file_directories keys preserve component case, while older
-      // callers/fixtures may store lowercased keys; seek both indexed ranges
-      // (deduplicated when identical).
+      // Frontier and file_directories keys keep the case of each component, but older
+      // callers/fixtures may store lowercased keys. Seek both ranges, or one if they are identical.
       appendCanonicalContainment(casePreservingAbsolute);
       appendCanonicalContainment(effectiveAbsolute);
     }
@@ -6728,21 +6683,18 @@ std::optional<ExcludedWorkRepairResult> DurableScanState::repairExcludedWork(
     return ExcludedWorkRepairResult{};
   }
 
-  // The normal frontier path key is the canonical absolute locator key.  Scope
-  // root rows carry the X'00' sentinel instead, which sorts below every
-  // canonical WL01 key, so they are matched on a separate lane by their
-  // relative path.  Keeping that lane apart means the textual check never
-  // forces canonical rows through replace()/LIKE scans.  Binding
+  // Normal frontier rows use the canonical absolute locator key. Scope roots have the X'00'
+  // sentinel, which sorts below every canonical WL01 key, so they are matched by relative path in a
+  // separate lane. That keeps canonical rows out of replace()/LIKE scans. Binding
   // session/scope/generation lets SQLite seek the frontier UNIQUE index first.
   const QString canonicalDirectoryKeyPredicate = QStringLiteral(
     "length(d.relative_path_key)>=10 AND "
     "d.relative_path_key>=X'574C0101' AND d.relative_path_key<X'574C0103'");
   const QString rootSentinelKeyLane = QStringLiteral("d.relative_path_key < X'574C0101'");
-  // A session can retain journal-backed frontier rows from an older
-  // generation while a sibling volume is rebuilt. Enumerate the small set of
-  // generations per affected scope, then bind each one in the existing
-  // (session,scope,generation,path_key) unique index. This preserves the
-  // bounded path-range seek without adding a large replacement index.
+  // A session can keep journal-backed frontier rows from an older generation while another volume
+  // is rebuilt. List the few generations per affected scope and bind each one in the
+  // (session,scope,generation,path_key) unique index. This keeps the path-range seek without
+  // another large index.
   QSet<int> affectedDirectoryScopeOrdinals;
   for (const CanonicalContainment& keys : std::as_const(changePathKeys))
   {
@@ -6801,17 +6753,16 @@ std::optional<ExcludedWorkRepairResult> DurableScanState::repairExcludedWork(
       firstGeneration = false;
     }
   }
-  // Keep canonical keys and non-canonical keys on separate query lanes so
-  // canonical rows use directory/leaf index seeks without evaluating LIKE.
+  // Canonical and non-canonical keys get separate queries, so canonical rows use directory/leaf
+  // index seeks without LIKE.
   const QString malformedDirKeyPredicate = QStringLiteral(
     "((d.dir_key<X'574C01' OR d.dir_key=X'574C01' OR d.dir_key>=X'574C02') "
     "AND (typeof(d.dir_key)<>'blob' OR length(d.dir_key)<4 "
     "OR substr(d.dir_key,1,3)<>X'574C01'))");
 
-  // scan_stage_files is keyed by (last_seen_run,dir_id,leaf_name).  Walk its distinct
-  // leading-key values with loose MIN seeks.  This includes orphan
-  // stage rows (which an INNER JOIN to scan_runs would silently omit) without
-  // scanning the whole stage index or materializing its path rows.
+  // scan_stage_files is keyed by (last_seen_run,dir_id,leaf_name). Step through the distinct run
+  // ids with MIN seeks, so the whole stage index isn't scanned. This also finds orphan stage rows,
+  // which an INNER JOIN to scan_runs would silently miss.
   QVector<qint64> stageRunIds;
   bool firstStageRun = true;
   qint64 lastStageRun = 0;
@@ -6871,11 +6822,10 @@ std::optional<ExcludedWorkRepairResult> DurableScanState::repairExcludedWork(
   ExcludedWorkRepairResult result;
   int remainingRows = rowLimit;
 
-  // Canonical frontier rows carry the full absolute locator key in
-  // relative_path_key. Materialize only a bounded page of affected directory
-  // IDs, then drive all child-file/spool work from that page. This keeps the
-  // common path independent of the total frontier size. Scope-root rows with
-  // the sentinel key are added through the separate indexed lane below.
+  // Canonical frontier rows have the full absolute locator key in relative_path_key. Collect one
+  // page of affected directory IDs and do all child-file/spool work from it, so the usual cost
+  // doesn't depend on the frontier size. Scope roots with the sentinel key are added by the
+  // separate indexed query below.
   QSqlQuery directoryIdsScratch(database);
   if (!directoryIdsScratch.exec(QStringLiteral(
         "CREATE TEMP TABLE IF NOT EXISTS dedup_excluded_directory_ids("
@@ -7105,9 +7055,8 @@ std::optional<ExcludedWorkRepairResult> DurableScanState::repairExcludedWork(
       return retireLane(0, predicate, bindPredicate);
     };
 
-    // Exact and descendant canonical keys are intentionally separate
-    // statements.  An OR between them prevents SQLite from using the
-    // composite index for the directory-range seek.
+    // Separate statements for exact and descendant keys. An OR between them stops SQLite from using
+    // the composite index for the range seek.
     for (const CanonicalContainment& keys : std::as_const(changePathKeys))
     {
       if (const auto splitExact = dedup::splitBinaryPathKey(keys.exactKey))
@@ -7207,10 +7156,9 @@ std::optional<ExcludedWorkRepairResult> DurableScanState::repairExcludedWork(
   if (remainingRows > 0
       && (!relativeExclusions.isEmpty() || !changePathKeys.isEmpty()))
   {
-    // Materialize one bounded leaf page and use it for both parent enqueue and
-    // deletion.  Independent LIMIT queries can otherwise choose different
-    // leaves after removing the depth sort, leaving a queued parent unrelated
-    // to the child that was actually retired.
+    // Use the same leaf page for queuing parents and for deleting. Two separate LIMIT queries could
+    // pick different leaves, and a queued parent would then have nothing to do with the deleted
+    // child.
     QSqlQuery scratch(database);
     if (!scratch.exec(QStringLiteral(
           "CREATE TEMP TABLE IF NOT EXISTS dedup_excluded_directory_page("
@@ -7273,10 +7221,9 @@ std::optional<ExcludedWorkRepairResult> DurableScanState::repairExcludedWork(
 
       QSqlQuery retireDirectories(database);
       if (!retireDirectories.prepare(QStringLiteral(
-            // The page was populated from this session and carries the
-            // durable directory primary keys.  Let SQLite use the rowid
-            // lookup directly; adding session_id here makes it choose the
-            // broad session frontier index before consulting the bounded page.
+            // The page came from this session and holds directory primary keys, so let SQLite use
+            // the rowid lookup. Adding session_id makes it pick the broad session frontier index
+            // first.
             "DELETE FROM scan_discovery_dirs WHERE id IN("
             "SELECT directory_id FROM temp.dedup_excluded_directory_page)")))
       {
@@ -7294,8 +7241,8 @@ std::optional<ExcludedWorkRepairResult> DurableScanState::repairExcludedWork(
     }
   }
 
-  // A retired excluded child can make a previously enumerated parent
-  // complete. Propagate that state before the next lease is selected.
+  // Removing an excluded child can complete a parent that was already enumerated. Pass that on
+  // before the next lease is selected.
   if (!drainDirectoryCompletionQueueInTransaction(
          database, sessionId, kDirectoryCompletionBatchSize, errorMessage)
          .has_value())
@@ -7658,9 +7605,8 @@ std::optional<DiscoverySession> DurableScanState::createJournalSuccessorSession(
     return failSuccessor(QStringLiteral("The discovery generation cannot be advanced."));
   }
 
-  // A successor must be based on the newest compatible snapshot.  Otherwise a
-  // delayed journal callback could fork a stale generation and later win the
-  // compatibility lookup by id ordering.
+  // Base a successor only on the newest compatible snapshot. Otherwise a late journal callback
+  // could fork a stale generation and later win the compatibility lookup by id order.
   QSqlQuery newer(database);
   if (!newer.prepare(QStringLiteral(
         "SELECT EXISTS(SELECT 1 FROM scan_discovery_sessions "
@@ -7687,13 +7633,11 @@ std::optional<DiscoverySession> DurableScanState::createJournalSuccessorSession(
   }
   newer.finish();
 
-  // completeSession() is the atomic proof for the old boundary: it refuses
-  // to publish state=Complete while directory/file/journal work or unresolved
-  // issues remain. Do not re-scan the completed frontier here; this successor
-  // is intentionally an O(1)-with-respect-to-frontier operation.
-  // An invalidated ledger has Partial/invalid counting metadata even when
-  // that boundary completed safely. Its unknown membership stays untouched;
-  // only the NEW, empty journal generation starts with a valid count.
+  // completeSession() refuses state=Complete while directory/file/journal work or unresolved issues
+  // are left, so don't scan the completed frontier again. The cost here must not depend on its
+  // size.
+  // An invalidated ledger has Partial/invalid counts even when that session completed safely. Leave
+  // its unknown membership alone. Only the new, empty journal generation starts with a valid count.
 
   const int successorGeneration = generation + 1;
   const qint64 timestamp = nowMs();
@@ -7759,13 +7703,11 @@ std::optional<DiscoverySession> DurableScanState::createJournalSuccessorSession(
     return failSuccessor(copyVolumes.lastError().text());
   }
 
-  // A successor starts from the completed snapshot's cursor, but its journal
-  // interval must be fenced at the caller's already-captured J1.  Install
-  // those fences in this same transaction as the successor rows so a crash
-  // cannot leave a new session with an ambiguous cursor/fence pair.  An
-  // omitted entry is intentionally allowed for compatibility with older
-  // callers; every entry that is supplied must bind to one copied, journal-
-  // supported volume and must not regress its cursor or existing fence.
+  // A successor starts from the completed snapshot's cursor, but its journal interval has to end at
+  // the J1 the caller already captured. Install the fences in the same transaction as the successor
+  // rows, so a crash can't leave a session with an ambiguous cursor/fence pair. Volumes without an
+  // entry are allowed. Each entry has to match one copied volume with journal support and must not
+  // move its cursor or existing fence back.
   for (auto fence = capturedVolumeFences.cbegin();
        fence != capturedVolumeFences.cend();
        ++fence)
@@ -7917,16 +7859,13 @@ std::optional<DiscoverySession> DurableScanState::createBaselineSession(
   }
   const qint64 sessionId = sessionQuery.lastInsertId().toLongLong();
 
-  // A baseline is the only path that creates a new resumable configuration.
-  // Retire older partial/fallback sessions in the same transaction so a
-  // committed baseline can never coexist with another resumable frontier.
-  // A fresh baseline may logically retire a no-lease session even when its
-  // issue is unresolved; the independent archive preserves its evidence
-  // while the GC cursor reclaims the superseded frontier in bounded pages.
-  // Completed sessions with a leftover frontier remain state 5 and keep their
-  // coverage/provenance fields. Session-row retirement is separate from the
-  // frontier GC row budget: enumerate every old session here so the invariant
-  // is exact even after repeated interrupted startup attempts.
+  // Only a baseline creates a new resumable configuration. Retire older partial/fallback sessions
+  // in the same transaction, so it never coexists with another resumable frontier. A session
+  // without leases may be retired even if its issue is unresolved, because the archive keeps the
+  // evidence while the GC cursor clears the old frontier in pages. Completed sessions with a
+  // leftover frontier stay in state 5 and keep their coverage/provenance fields.
+  // The GC row budget doesn't apply here. Go through every old session, since interrupted startups
+  // may have left several.
   bool supersededLeaseBlocked = false;
   if (!markSupersededSessionsInTransaction(
         database,

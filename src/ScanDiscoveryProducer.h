@@ -1,7 +1,7 @@
 #pragma once
 
-// Operation-owned durable discovery producer, native handle-admission gate,
-// discovery writer context, and resumable native directory continuation.
+// Discovery producer owned by the operation, with its native handle admission gate, writer context
+// and resumable directory continuation.
 
 #include "CloudFileWorkerClient.h"
 #include "DbWriteCoordinator.h"
@@ -144,8 +144,8 @@ struct DurableDiscoveryEnumerationFinishResult final
   QString error;
   quint64 mutationSequence = 0;
   bool storageBlocked = false;
-  // The failed walk was queued for an automatic retry: the directory is
-  // pending again (not skipped, not completed) and no issue was recorded.
+  // The failed walk will be retried automatically. The directory is pending again (not skipped, not
+  // completed) and no issue was recorded.
   bool traversalRetryScheduled = false;
 };
 
@@ -207,17 +207,17 @@ public:
   [[nodiscard]] std::future<QString> retireIntrinsic(
     dedup::DiscoveryDirectory directory, quint64* mutationSequenceOut = nullptr) const;
 
-  // A directory deleted or moved away since its parent was listed.  The caller
-  // has proven the miss is authoritative (component not found beneath a live
-  // scope anchor); retiring it is an ordinary filesystem change, not an issue.
+  // For a directory deleted or moved away since its parent was listed. The caller has proven that
+  // it is missing (component not found under a live scope anchor), so dropping it is an ordinary
+  // filesystem change and no issue is recorded.
   [[nodiscard]] std::future<QString> retireVanished(
     dedup::DiscoveryDirectory directory,
     dedup::DirectoryIssueFailureDetails details,
     quint64* mutationSequenceOut = nullptr) const;
 
-  // The leased path now names a different directory.  Requeue it under the
-  // observed identity (dropping the old path's issues and cached files); the
-  // replacement is then traversed with the ordinary no-follow proofs.
+  // The leased path now names a different directory. Requeue it under the identity we found and
+  // drop the old path's issues and cached files. The replacement is then walked with the usual
+  // no-follow checks.
   [[nodiscard]] std::future<QString> requeueReplaced(
     dedup::DiscoveryDirectory directory,
     QByteArray observedFileId,
@@ -242,8 +242,8 @@ private:
   };
 
   const std::shared_ptr<DbWriteCoordinator> m_writer;
-  // Queued commands retain inputs only, not the coordinator object. This
-  // avoids a writer -> command -> writer ownership cycle during shutdown.
+  // Queued commands keep only the inputs. Holding the coordinator object would create a writer ->
+  // command -> writer ownership cycle at shutdown.
   const std::shared_ptr<const Inputs> m_inputs;
   mutable std::mutex m_submissionMutex;
   mutable quint64 m_submittedAppendSequence = 0;
@@ -254,8 +254,8 @@ struct DurableDirectoryCompletionContext final
 {
   int scopeIndex = -1;
   bool traversalIncomplete = false;
-  // Set once the completion commits: the failed walk will be retried, so the
-  // directory is still pending rather than skipped or completed.
+  // Set once the completion commits. The failed walk will be retried, so the directory is still
+  // pending.
   bool traversalRetryScheduled = false;
   qint64 committedChildDirectoryCount = 0;
   qint64 committedFileCandidateCount = 0;
@@ -279,22 +279,19 @@ struct DurableDiscoveryContinuation final
   bool cloudIdentityInvalidated = false;
   std::shared_ptr<const DurableDiscoveryWriterContext> writerContext;
   std::optional<dedup::DiscoveryDirectory> leasedDirectory;
-  // The authorized directory inspection retains the root and every ancestor
-  // handle while the native walker is suspended. Keep the matching budget
-  // lease with those handles across a bounded yield; otherwise the next
-  // validation admission can spend the same reservation a second time.
+  // The directory inspection holds the root and all ancestor handles while the native walker is
+  // suspended. Keep their budget lease with them across a yield, or the next validation admission
+  // can spend the same reservation again.
   dedup::OperationHandleBudget::Lease openedDirectoryHandleBudget;
   std::optional<dedup::InspectedFile> openedDirectory;
   dedup::WorkScheduler::DescriptorLease nativeStreamMemory;
   bool nativeStreamAdmissionPending = false;
-  // The operation-owned producer may advance this native continuation on its
-  // feeder actor while the coordinator drains validation/Head work.  While
-  // this is set the coordinator must not inspect or mutate the continuation;
-  // ownership returns only when the corresponding typed result is reaped.
+  // The producer may advance this continuation on its feeder actor while the coordinator handles
+  // validation and Head work. While this is set the coordinator must not read or change the
+  // continuation. It gets ownership back only when the matching result is reaped.
   std::atomic_bool nativeAdvancePending = false;
-  // Native enumeration has one independent owner. Only immutable bounded
-  // entry batches cross back to this coordinator; SQLite writes, leases and
-  // scan counters remain coordinator-owned.
+  // Native enumeration has its own owner. Only immutable, limited batches of entries come back to
+  // this coordinator, which keeps SQLite writes, leases and scan counters to itself.
   std::unique_ptr<dedup::DirectoryDiscoveryStream> walker;
   int scopeIndex = -1;
   bool isRootDirectory = false;
@@ -302,61 +299,47 @@ struct DurableDiscoveryContinuation final
   std::filesystem::path lexicalDirectory;
   QVector<dedup::DiscoveryChildDirectory> childDirectories;
   QVector<dedup::DiscoveryFileCandidate> fileCandidates;
-  // The envelope age must survive a bounded pump yield.  The vectors above
-  // live in this operation-scope continuation, so a timer local to one pump
-  // would restart while the same partial publication remained buffered.
+  // The envelope's age has to survive a pump yield. The vectors above outlive one pump, so a timer
+  // local to a pump would restart while the same entries were still buffered.
   std::optional<SteadyClock::time_point> discoveryEnvelopeStartedAt;
   bool enumerationContainsInvalidEntries = false;
   bool enumerationTraversalIncomplete = false;
   qint64 committedChildDirectoryCount = 0;
   qint64 committedFileCandidateCount = 0;
-  // Monotonic in-memory proof that the retained native producer advanced even
-  // when it has not yet crossed a durable directory/candidate boundary.  The
-  // operation wrapper uses this to distinguish a large, still-enumerating
-  // directory from a genuinely stuck repeated durable cursor.
+  // Goes up whenever the native producer advances, even before it reaches a saved directory or
+  // candidate. The operation wrapper uses it to tell a large directory that is still being listed
+  // from a cursor that is stuck. In memory only.
   quint64 progressRevision = 0;
-  // Keep one publication in the writer and one bounded successor queued.  A
-  // deque is used instead of a single future so native enumeration can keep
-  // filling the successor envelope while the first SQLite transaction is
-  // committing, without allowing an unbounded writer backlog.
+  // One append in the writer and one successor waiting. With a deque, native enumeration can fill
+  // the successor while the first SQLite transaction commits, and the writer backlog stays limited.
   std::deque<std::future<DurableDiscoveryEnumerationAppendResult>>
     pendingEnumerationWrites;
-  // Directory completion includes the bounded completion-queue drain and can
-  // be much slower than publishing the already-enumerated candidates.  Keep
-  // it behind the candidate lease boundary so validation can start while the
-  // single writer settles the directory.  The future is always ordered after
-  // the append futures and is reaped before another directory is leased.
+  // Completing a directory includes draining the completion queue and can be much slower than
+  // publishing its candidates. Keep it behind the candidate lease so validation can start while the
+  // single writer works on the directory. The future always comes after the append futures and is
+  // reaped before another directory is leased.
   std::future<DurableDiscoveryEnumerationFinishResult> pendingDirectoryCompletion;
   std::optional<DurableDirectoryCompletionContext> pendingDirectoryCompletionContext;
-  // At most one next directory is leased ahead of the completion transaction.
-  // The speculative successor lease is submitted before the old directory's
-  // finish, so it runs first in writer FIFO and cannot see that directory's
-  // children; pendingDirectoryLeasePrecedesCompletion records that case.
+  // At most one directory is leased ahead of the completion transaction. That lease is submitted
+  // before the old directory's finish, so it runs first in the writer FIFO and can't see that
+  // directory's children. pendingDirectoryLeasePrecedesCompletion records that case.
   std::optional<dedup::DiscoveryDirectory> prefetchedDirectory;
-  // Leasing is writer work too. Retain exactly one immutable request across
-  // feeder quanta/rolling slots instead of synchronously draining validation
-  // queues while SQLite admits the next directory. The session id remains
-  // available before the future returns so terminal recovery owns this lease
-  // even if cancellation arrives before its directory record is delivered.
+  // Leasing is writer work too. Keep the one request across quanta and slots, so nobody has to
+  // drain validation queues synchronously while SQLite admits the next directory. The session id is
+  // available before the future returns, so terminal recovery owns this lease even if a cancel
+  // comes before the directory record arrives.
   std::future<DurableDiscoveryDirectoryLeaseResult> pendingDirectoryLease;
   qint64 pendingDirectoryLeaseSessionId = 0;
   bool pendingDirectoryLeasePrefetch = false;
   bool spoolBackpressureActive = false;
-  // True when pendingDirectoryLease entered the writer FIFO before the current
-  // directory's finish transaction. That lease ran while the finishing
-  // directory was still state=1, so its children were not yet leasable: an
-  // empty answer is not proof of a drained frontier.
+  // True when pendingDirectoryLease entered the writer FIFO before the current directory's finish
+  // transaction. That directory was still state=1 when the lease ran and its children couldn't be
+  // leased yet, so an empty answer doesn't prove the frontier is drained.
   bool pendingDirectoryLeasePrecedesCompletion = false;
   std::future<QString> pendingDirectoryDisposition;
   std::optional<DurableDirectoryDispositionContext>
     pendingDirectoryDispositionContext;
   bool directoryEnumerationCompleted = false;
-  // The first completed, candidate-bearing directory boundary yields once
-  // before its finalization write is submitted.  That lets the ordinary file
-  // lease transaction enter the single-writer FIFO first, so validation can
-  // start while directory completion drains behind it.  A later discovery
-  // quantum submits/reaps the completion future before another directory is
-  // leased.
 
   [[nodiscard]] bool active() const noexcept;
 
@@ -368,14 +351,11 @@ struct DurableDiscoveryContinuation final
 
   void clearCurrentDirectory();
 
-  // A completed native walk can remain in the operation continuation while
-  // its durable completion transaction is waiting in the single-writer FIFO.
-  // The database completion owns only the copied lease record, so retaining
-  // the no-follow walker and opened parent chain during candidate replay
-  // needlessly consumes the operation's native-handle budget.  Release those
-  // handles only after the walker has reached its terminal boundary; keep the
-  // durable lease, completion future, and metadata until the writer settles
-  // them normally.
+  // A finished walk can stay in the continuation while its completion transaction waits in the
+  // writer FIFO. That transaction has its own copy of the lease record, so keeping the walker and
+  // the open parent chain during candidate replay only wastes the operation's handle budget.
+  // Release the handles only after the walker has finished. Keep the lease, completion future and
+  // metadata until the writer is done with them.
   [[nodiscard]] bool releaseDormantNativeHandles() noexcept;
 
   void clear();
@@ -401,12 +381,9 @@ public:
     qint64 resumeSpooledDiscoveryFiles = dedup::kResumeSpooledDiscoveryFiles;
   };
 
-  // Immutable native-side inputs.  The producer copies these once at
-  // operation admission; no ScanResult, rolling-slot callback, or mutable
-  // coordinator lambda is retained by the native stream.  This is the first
-  // extraction boundary for the independently wakeable producer: native
-  // admission/stream/filtering can now be advanced by a producer-owned
-  // command without borrowing a slot's stack state.
+  // Immutable inputs of the native side, copied once when the operation is admitted. The native
+  // stream never holds a ScanResult, a rolling-slot callback or a mutable coordinator lambda, so a
+  // producer command can advance it without borrowing a slot's stack state.
   struct NativeInputs final
   {
     std::shared_ptr<ScanControl> scanControl;
@@ -420,11 +397,9 @@ public:
     std::function<void(qint64, qint64, quint64)> observeNativeAdvance;
   };
 
-  // Mutable native stream state is transferred as a move-only value between
-  // the coordinator and the producer actor.  Keeping the walker, its
-  // descriptor lease, and the filtered envelope in one handoff object is
-  // important: a coordinator-side retirement/telemetry path must not observe
-  // half of an advance while the actor is still mutating the other half.
+  // Mutable native stream state, moved as one value between the coordinator and the producer actor.
+  // The walker, its descriptor lease and the filtered envelope have to travel together, so
+  // retirement or telemetry code in the coordinator never sees half of an advance.
   struct NativeAdvanceState final
   {
     bool cloudBacked = false;
@@ -458,9 +433,9 @@ public:
 
     ~NativeAdvanceState() noexcept
     {
-      // The walker owns the live traversal session.  Tear it down before
-      // releasing the ancestor/descriptor reservations that justify that
-      // session; reverse member destruction would release those budgets first.
+      // The walker owns the live traversal session. Destroy it before releasing the ancestor and
+      // descriptor reservations that cover it. Reverse member destruction would release those
+      // first.
       walker.reset();
       openedDirectory.reset();
       openedDirectoryHandleBudget.release();
@@ -489,10 +464,9 @@ public:
     QString error;
   };
 
-  // Native/filter advancement is handed to the same operation-owned producer
-  // boundary as admission.  The command carries no ScanResult, slot callback,
-  // or mutable coordinator state; the actor temporarily owns the continuation
-  // until this result is consumed.
+  // Native advance and filtering go to the same operation-owned producer as admission. The command
+  // carries no ScanResult, slot callback or mutable coordinator state. The actor owns the
+  // continuation until this result is consumed.
   struct NativeAdvanceCommand final
   {
     std::unique_ptr<NativeAdvanceState> state;
@@ -549,11 +523,11 @@ public:
     std::size_t streamMaxBufferedEntries = 1;
     std::size_t streamMaxBufferedBytes = 1;
     std::optional<dedup::DirectoryIssueFailureDetails> issueDetails;
-    // The directory is absent beneath a live scope anchor (deleted or moved
-    // away since its parent was listed); retire it instead of rejecting it.
+    // The directory is missing under a live scope anchor (deleted or moved away since its parent
+    // was listed). Drop it, don't reject it.
     bool vanished = false;
-    // A different directory now has this path; requeue the lease under the
-    // observed identity instead of rejecting it.
+    // A different directory now has this path. Requeue the lease under the identity we found, don't
+    // reject it.
     bool replaced = false;
     QByteArray replacementFileId;
     QString error;
@@ -567,11 +541,9 @@ public:
     bool isRootDirectory = false;
   };
 
-  // Everything needed by the durable service loop is copied at operation
-  // admission.  In particular, these hooks are never captured from the
-  // rolling-slot stack by a producer command.  The values are deliberately
-  // operation-owned (shared controls/snapshots and immutable test seams), so
-  // the service actor can outlive the slot which requested a quantum.
+  // Everything the service loop needs, copied when the operation is admitted. The values belong to
+  // the operation (shared controls and snapshots, hooks for tests) and are never captured from a
+  // slot's stack, so the service actor can outlive the slot that asked for a quantum.
   struct ServiceInputs final
   {
     std::shared_ptr<ScanControl> scanControl;
@@ -649,9 +621,9 @@ public:
     QString error;
   };
 
-  // A stable, immutable view used by the coordinator's watchdog/retirement
-  // paths.  It is updated by the service actor at command boundaries; callers
-  // never inspect the mutable continuation or native walker directly.
+  // Stable, immutable view for the coordinator's watchdog and retirement code. The service actor
+  // updates it between commands. Callers never look at the mutable continuation or the native
+  // walker directly.
   struct ProducerSnapshot final
   {
     qint64 sessionId = 0;
@@ -891,37 +863,29 @@ public:
 
   [[nodiscard]] const Inputs& inputs() const noexcept;
 
-  // Bind the immutable native side of the producer once per operation.  The
-  // continuation and writer endpoint may survive rolling-slot promotion, but
-  // neither is allowed to retain a slot-local callback or ScanResult.  The
-  // copied controls below are operation-owned and remain valid until the
-  // producer is retired.
+  // Binds the immutable native inputs once per operation. The continuation and writer endpoint may
+  // outlive a rolling slot, so neither may keep a slot-local callback or ScanResult. The copied
+  // controls belong to the operation and stay valid until the producer is retired.
   [[nodiscard]] bool configureNativeInputs(NativeInputs inputs) noexcept;
 
-  // Bind the resource owners used by native admission separately from the
-  // filtering inputs above.  The actor only receives shared immutable
-  // operation state; it never receives a ScanResult or a slot-local drain
-  // callback.  Rebinding is intentionally idempotent for rolling slots.
+  // Binds the resource owners for native admission, separate from the filter inputs above. The
+  // actor only gets shared immutable operation state, never a ScanResult or a slot-local drain
+  // callback. Rolling slots can safely bind again.
   [[nodiscard]] bool configureNativeAdmissionInputs(
     NativeAdmissionInputs inputs) noexcept;
 
-  // Bind the complete durable service context once.  Unlike the old pump
-  // lambda, the service loop receives no ScanResult, completion callback, or
-  // reference to a rolling slot.  The copied hooks below are operation-owned
-  // seams and may therefore be invoked by the producer actor after the slot
-  // which requested a service quantum has returned.
+  // Binds the service context once. The service loop gets no ScanResult, completion callback or
+  // reference to a rolling slot. The copied hooks belong to the operation, so the producer actor
+  // may call them after the slot that asked for the quantum has returned.
   [[nodiscard]] bool configureServiceInputs(ServiceInputs inputs) noexcept;
 
-  // A Prepared wrapper can leave its local pause lambda through a handoff
-  // path rather than the common waitIfPaused() resume path.  The operation's
-  // shared ScanControl is the authority for that case; reconcile the local
-  // admission-owner bookkeeping before accepting another pause owner.
+  // A Prepared wrapper can leave its local pause through a handoff and skip the usual
+  // waitIfPaused() resume. The shared ScanControl decides in that case. Bring the local
+  // admission-owner bookkeeping in line with it before accepting another pause owner.
   void syncNativeAdmissionPauseLocked() noexcept;
 
-  // Submit a nonblocking producer-owned admission command.  The queue is
-  // deliberately limited to one active command and one queued successor;
-  // a third request must be retried by the coordinator after it consumes an
-  // event, never accumulated in an unbounded native backlog.
+  // Submits an admission command without blocking. The queue holds one active command and one
+  // successor. The coordinator has to consume an event before it can retry a third.
   enum class NativeAdmissionEnqueueStatus
   {
     Accepted,
@@ -936,10 +900,9 @@ public:
   [[nodiscard]] NativeAdmissionPoll pollNativeAdmission(
     const bool waitForReady = false, const qint64 boundedWaitMs = 0) noexcept;
 
-  // Submit exactly one bounded native/filter quantum to the operation-owned
-  // producer.  The coordinator must set continuation.nativeAdvancePending
-  // only after this returns true; from that point until pollNativeAdvance()
-  // settles, no coordinator path may inspect or mutate the continuation.
+  // Submits one native/filter quantum to the producer. The coordinator must set
+  // continuation.nativeAdvancePending only after this returns true. From then until
+  // pollNativeAdvance() has the result, no coordinator code may read or change the continuation.
   [[nodiscard]] std::unique_ptr<NativeAdvanceState> takeNativeAdvanceState();
 
   void restoreNativeAdvanceState(std::unique_ptr<NativeAdvanceState> state) noexcept;
@@ -953,9 +916,9 @@ public:
 
   void nativeAdvanceActorLoop(const std::stop_token stopToken) noexcept;
 
-  // Stop and join only at operation retirement/cancellation.  A normal
-  // bounded slot leaves this actor alive in OperationResources so a later
-  // slot can continue the same producer without recreating native state.
+  // Stop and join only when the operation retires or is cancelled. After a normal slot the actor
+  // stays alive in OperationResources, so a later slot can continue with the same producer and
+  // native state.
   void stopAndJoinNativeAdmissionActor() noexcept;
 
   [[nodiscard]] bool nativeAdmissionPending() const noexcept;
@@ -964,16 +927,15 @@ public:
 
   [[nodiscard]] bool nativeAdmissionHandlePressure() const noexcept;
 
-  // Called by the coordinator after a validator/hash/proof completion or
-  // mailbox drain.  The actor also uses a short bounded wait as a safety net
-  // for native providers that release capacity without a scheduler callback.
+  // The coordinator calls this after a validator, hash or proof completes and after draining the
+  // mailbox. The actor also wakes up on a short timeout, in case a native provider frees capacity
+  // without a scheduler callback.
   void notifyNativeAdmissionWake() noexcept;
 
-  // Close native admission at a cooperative pause boundary.  This is a gate,
-  // not cancellation: the actor retains its immutable directory ticket and
-  // unresolved future, then resumes the same request when the scan resumes.
-  // Return a generation token so an old Prepared/outer handoff cannot release
-  // a newer pause owner after the shared pause state has been reconciled.
+  // Closes native admission for a pause. Nothing is cancelled: the actor keeps its directory ticket
+  // and unresolved future and continues the same request on resume. The returned generation token
+  // stops an old Prepared or outer handoff from releasing a newer pause owner after the shared
+  // pause state has been reconciled.
   [[nodiscard]] quint64 acquireNativeAdmissionPause() noexcept;
 
   void releaseNativeAdmissionPause(const quint64 token) noexcept;
@@ -992,11 +954,9 @@ public:
     const std::size_t maxBufferedEntries, const std::size_t maxBufferedBytes,
     QString* error);
 
-  // Transfer an admitted authorized session into the producer-owned stream.
-  // Descriptor/handle admission and the no-follow identity proof are already
-  // complete on the operation-owned admission actor; this boundary only
-  // installs the resulting authorized session and its leases into the
-  // producer continuation.
+  // Moves an admitted, authorized session into the producer's stream. The admission actor has
+  // already reserved descriptors and handles and done the no-follow identity check. This only
+  // installs the session and its leases in the producer continuation.
   [[nodiscard]] bool attachNativeStream(
     dedup::DiscoveryDirectory leasedDirectory,
     const int scopeIndex,
@@ -1011,20 +971,15 @@ public:
     const std::size_t maxBufferedBytes,
     QString* error) noexcept;
 
-  // Consume one immutable stream batch and stage its filtered, path-free
-  // durable envelope in the producer continuation.  The coordinator receives
-  // only the typed Progress event; it no longer owns native entry filtering or
-  // stream advancement.  This method is intentionally bounded to one stream
-  // batch so a future producer command loop can call it independently without
-  // extending a rolling slot's stack lifetime.
+  // Takes one stream batch and stages its filtered, path-free envelope in the producer
+  // continuation. The coordinator gets only the typed Progress event. One call handles one batch,
+  // so a command loop can call it without extending a rolling slot's stack lifetime.
   [[nodiscard]] NativeAdvanceResult advanceNative(NativeAdvanceState& continuation);
 
-  // Session recovery may reserve a frozen journal successor after the
-  // operation resources have been assembled.  The producer is deliberately
-  // constructed before that bounded reservation so its lifetime/continuation
-  // can already be owned by OperationResources, but its identity is not
-  // finalized until the successor is known.  No writer, native, event, or
-  // advance work is permitted before this one-shot binding.
+  // Session recovery may reserve a frozen journal successor after the operation resources are
+  // built. The producer is created before that so OperationResources can own it, and gets its
+  // session identity here once the successor is known. Call this once, before any writer, native,
+  // event or advance work.
   [[nodiscard]] bool finalizeSessionIdentity(
     const qint64 sessionId,
     const quint64 authorizationEpoch) noexcept;
@@ -1035,15 +990,14 @@ public:
 
   [[nodiscard]] const DurableDiscoveryContinuation& continuation() const noexcept;
 
-  // The writer endpoint is created after durable session recovery. It is bound
-  // once, before any producer work, and then remains immutable in the
-  // continuation for the lifetime of this operation.
+  // Binds the writer endpoint, which is created after session recovery. Do this once, before any
+  // producer work. It doesn't change for the rest of the operation.
   [[nodiscard]] bool bindWriterContext(
     std::shared_ptr<const DurableDiscoveryWriterContext> writerContext) noexcept;
 
-  // Writer work is owned by the producer rather than by a rolling slot. These
-  // methods only mutate the continuation and publish checked operation events;
-  // ScanResult/progress accounting remains the coordinator's responsibility.
+  // The producer owns the writer work, so it isn't tied to a rolling slot. These methods only
+  // change the continuation and publish checked operation events. ScanResult and progress counts
+  // are the coordinator's job.
   void publishErrorEvent(const QString& message, const bool recoverLeases) noexcept;
 
   void publishCancelledEvent() noexcept;
@@ -1060,10 +1014,9 @@ public:
 
   [[nodiscard]] CommandResult submitEnumerationChunk(const bool cancellationRequested);
 
-  // Bounded writer back-off for the service loop.  Waits on the oldest
-  // outstanding writer ticket instead of sleeping blindly, so the loop wakes
-  // as soon as SQLite acknowledges it.  The bound is unchanged, so pause,
-  // cancellation and deadline checks keep their existing cadence.
+  // Limited wait for the service loop. Waits on the oldest outstanding write so the loop wakes as
+  // soon as SQLite acknowledges it. The limit keeps pause, cancellation and deadline checks on
+  // time.
   void waitForWriterProgress(const std::chrono::milliseconds bound);
 
   [[nodiscard]] EnumerationAppendPoll pollEnumerationWrite(
@@ -1076,11 +1029,9 @@ public:
 
   [[nodiscard]] DirectoryCompletionPoll pollDirectoryCompletion(const qint64 waitMs = 0);
 
-  // Queue one bounded producer service quantum.  The queue is intentionally
-  // independent from the writer/native queues: one command may be executing
-  // and one successor may wait, but an impatient rolling feeder can never
-  // accumulate an unbounded backlog of requests.  The command owns only a
-  // value request and a promise; no slot stack object crosses this boundary.
+  // Queues one producer service quantum. One command may run and one may wait, independently of the
+  // writer and native queues, so an impatient feeder can't build up a backlog. The command holds
+  // only a request value and a promise and no object from a slot's stack.
   [[nodiscard]] bool enqueueService(const AdvanceRequest& request) noexcept;
 
   [[nodiscard]] ServicePoll pollService(const bool waitForReady = false) noexcept;
@@ -1089,13 +1040,11 @@ public:
 
   [[nodiscard]] bool serviceRunning() const noexcept;
 
-  // A pause acknowledgement must not be published while the producer actor
-  // can still advance the native walker.  The service actor normally drains
-  // an in-flight native quantum before returning its pause boundary; the
-  // non-blocking check below also covers bounded service commands whose
-  // result is returned while the native future is merely ready to be reaped.
-  // A ready future owns no live enumeration call, so the continuation can be
-  // safely resumed and reaped on the next service quantum.
+  // Don't acknowledge a pause while the producer actor can still advance the native walker. The
+  // service actor normally drains a running native quantum before it returns for a pause. This
+  // non-blocking check also covers commands that returned while the native future was only waiting
+  // to be reaped. A ready future has no enumeration running, so the continuation can safely resume
+  // and reap it on the next service quantum.
   [[nodiscard]] bool pauseBoundaryQuiescent() const noexcept;
 
   void stopAndJoinServiceActor() noexcept;
@@ -1146,10 +1095,9 @@ private:
       }
       if (m_events.size() >= kMaximumEvents)
       {
-        // A bounded mailbox must fail closed rather than grow with native
-        // enumeration. Preserve events already acknowledged by the producer;
-        // the coordinator converts the false return into a terminal producer
-        // error and returns operation-owned leases.
+        // A full mailbox has to fail, or it would grow with native enumeration. Keep the events the
+        // producer already acknowledged. The coordinator turns the false return into a terminal
+        // producer error and returns the operation's leases.
         m_mailboxFailure = true;
         return false;
       }
@@ -1167,9 +1115,8 @@ private:
     }
     catch (...)
     {
-      // An allocation failure is terminal for this bounded mailbox, but must
-      // not discard earlier committed progress/error events. The coordinator
-      // will drain those events before performing lease recovery.
+      // A failed allocation ends this mailbox but must not lose earlier committed progress or error
+      // events. The coordinator drains those before it recovers leases.
       m_mailboxFailure = true;
       return false;
     }
@@ -1190,10 +1137,9 @@ private:
   bool m_mailboxFailure = false;
   bool m_eventContractFailure = false;
   std::atomic_bool m_identityFinalized = false;
-  // The native/filter actor owns the continuation only between enqueue and
-  // result settlement.  Keep its command/future state separate from native
-  // admission so a waiting handle ticket cannot hold the producer mutex while
-  // a bounded stream quantum is being consumed.
+  // The native/filter actor owns the continuation only from enqueue until its result is handled.
+  // Its command and future state is separate from native admission, so a ticket waiting for handles
+  // can't hold the producer mutex while a stream quantum is consumed.
   mutable std::mutex m_nativeAdvanceMutex;
   std::condition_variable m_nativeAdvanceCondition;
   std::deque<NativeAdvanceCommand> m_nativeAdvanceCommands;
@@ -1206,11 +1152,10 @@ private:
   std::shared_ptr<std::atomic_int> m_nativeActivity =
     std::make_shared<std::atomic_int>(0);
   std::shared_ptr<std::mutex> m_nativePauseMutex = std::make_shared<std::mutex>();
-  // Native admission is deliberately kept separate from the event mailbox:
-  // the admission actor owns at most one active and one queued request, while
-  // the coordinator polls completed results at its normal slot boundary.
-  // Declare the actor last so its destructor joins before the synchronization
-  // objects and request/result queues are destroyed.
+  // Native admission is separate from the event mailbox. The admission actor holds at most one
+  // active and one queued request, and the coordinator polls finished results between slots.
+  // Declare the actor last so its destructor joins before the synchronization objects and the
+  // request and result queues are destroyed.
   mutable std::mutex m_admissionMutex;
   std::condition_variable m_admissionCondition;
   std::optional<NativeAdmissionInputs> m_nativeAdmissionInputs;
@@ -1226,9 +1171,9 @@ private:
   std::atomic_bool m_admissionHandlePressure = false;
   std::atomic_bool m_admissionStopRequested = false;
   std::jthread m_admissionActor;
-  // The service actor owns the lease/native/filter/append/completion state
-  // machine. Its mailbox is bounded to one running command plus one queued
-  // successor, matching the producer's explicit writer/native bounds.
+  // The service actor owns the lease, native, filter, append and completion state machine. Its
+  // mailbox holds one running command and one queued successor, the same limits as for writer and
+  // native work.
   mutable std::mutex m_serviceMutex;
   std::condition_variable m_serviceCondition;
   std::optional<ServiceInputs> m_serviceInputs;

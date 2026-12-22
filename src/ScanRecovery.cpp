@@ -30,10 +30,9 @@ PartialScanPersistenceResult ScanWorker::recoverInterruptedStageResults(
       0, QStringLiteral("Database writer is unavailable for partial scan recovery.")};
   }
 
-  // Each writer task below is one bounded step (a 256-row marker batch, one
-  // owner settlement, the Head promotion, or one merge page) so other writers
-  // interleave and a stop between steps is honoured instead of holding the
-  // single writer for the whole recovery.
+  // Each writer task below is one small step (a 256-row marker batch, one owner, the Head
+  // promotion, or one merge page). Other writers can run in between, and a stop takes effect
+  // between steps.
   enum class Phase : std::uint8_t
   {
     JournalMarkers,
@@ -49,16 +48,16 @@ PartialScanPersistenceResult ScanWorker::recoverInterruptedStageResults(
   {
     while (phase != Phase::Finished)
     {
-      // `next` is written on the writer before the future releases this
-      // thread; a step that does not set it ends the recovery.
+      // The writer sets `next` before the future releases this thread. A step that doesn't set it
+      // ends the recovery.
       next = Phase::Finished;
       auto stepFuture = writeCoordinator->submitCancellable(
         [phase, &next, stopToken, stageOwnersOnly](QSqlDatabase& database) {
           PartialScanPersistenceResult recovered;
-          // Journal page rows have a separate durable owner. A crash before
-          // the atomic page transaction must replay that owner, never publish
-          // its stage prefix through normal Head partial recovery. Retain the
-          // marker until every bounded discard and exact lease return settles.
+          // Journal page rows have their own saved owner. After a crash before the page
+          // transaction, that owner must be replayed. Never publish its staged rows through the
+          // normal partial Head recovery. Keep the marker until every discard and lease return is
+          // done.
           if (phase == Phase::JournalMarkers)
           {
             QSqlQuery nextJournalRun(database);
@@ -123,11 +122,10 @@ PartialScanPersistenceResult ScanWorker::recoverInterruptedStageResults(
             next = Phase::JournalMarkers;
             return recovered;
           }
-          // Ordinary Prepared rows are not partial Head publication. Their
-          // role and exact prefix survive a failed live cancellation drain.
-          // Initial operation admission also settles markers left by a
-          // failed cancellation in this process. Active continuations and
-          // Prepared slots skip admission recovery through stagedRunsResumed.
+          // Ordinary Prepared rows are not a partial Head publication. Their role and prefix
+          // survive if draining a live cancellation fails. The first admission of an operation also
+          // clears markers left by a failed cancellation in this process. Active continuations and
+          // Prepared slots skip this recovery through stagedRunsResumed.
           if (phase == Phase::PreparedMarkers)
           {
             QSqlQuery nextPreparedRun(database);
@@ -183,9 +181,8 @@ PartialScanPersistenceResult ScanWorker::recoverInterruptedStageResults(
             next = Phase::PreparedMarkers;
             return recovered;
           }
-          // Unmarked Head rows retain the existing partial-recovery contract.
-          // Keep the role exclusion in each query even though the bounded
-          // marker drain above normally leaves no outstanding markers.
+          // Unmarked Head rows go through the normal partial recovery. Keep the role exclusion in
+          // each query even though the marker drain above normally leaves none behind.
           if (phase == Phase::PromoteHeads)
           {
             if (!database.transaction())
@@ -228,8 +225,8 @@ PartialScanPersistenceResult ScanWorker::recoverInterruptedStageResults(
             next = Phase::Merge;
             return recovered;
           }
-          // Stay below SQLite's bound-variable ceiling while avoiding thousands
-          // of tiny stage fetch/delete cycles for very large cancelled scans.
+          // Stays below SQLite's bound-variable limit and avoids thousands of tiny stage
+          // fetch/delete rounds for very large cancelled scans.
           constexpr int kRecoveryBatchSize = 8192;
           if (phase == Phase::Merge)
           {

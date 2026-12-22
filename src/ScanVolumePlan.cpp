@@ -168,8 +168,8 @@ public:
     {
       static_cast<void>(::CloseHandle(m_handle));
     }
-    // m_lease is destroyed after the destructor body, so the reservation
-    // remains live through CloseHandle itself.
+    // m_lease is destroyed after the destructor body, so the reservation still holds during
+    // CloseHandle.
   }
 
   BudgetedVolumeHandle(const BudgetedVolumeHandle&) = delete;
@@ -194,9 +194,8 @@ private:
   {
     return std::nullopt;
   }
-  // One active-volume handle and one manual-reset event are the complete
-  // native peak for a topology probe. Classification reuses the event across
-  // its sequential property queries, so the reservation remains exact.
+  // A topology probe needs at most one volume handle and one manual-reset event. Its property
+  // queries run one after another and share the event, so reserving two is enough.
   OperationHandleBudget::AcquireResult admission = probe.handleBudget->tryAcquire(2);
   if (!admission)
   {
@@ -223,8 +222,8 @@ public:
     {
       static_cast<void>(::CloseHandle(m_event));
     }
-    // m_eventLease is destroyed after the destructor body, retaining the
-    // exact event reservation through CloseHandle itself.
+    // m_eventLease is destroyed after the destructor body, so the event reservation still holds
+    // during CloseHandle.
   }
 
   PendingTopologyIo(const PendingTopologyIo&) = delete;
@@ -398,9 +397,8 @@ public:
 
   [[nodiscard]] static TopologyIoQuarantine& instance() noexcept
   {
-    // A genuinely non-completing kernel operation must never lose the storage
-    // referenced by OVERLAPPED. Deliberately retain this one bounded registry
-    // until process teardown; Windows then closes the process handles.
+    // Leaked on purpose: a kernel operation that never completes still needs the storage behind its
+    // OVERLAPPED. There is only this one registry, and Windows closes the handles at process exit.
     static auto* registry = []() noexcept {
       TopologyIoQuarantine* const allocated = new (std::nothrow) TopologyIoQuarantine;
       if (allocated == nullptr)
@@ -466,7 +464,7 @@ private:
   void quarantineOperation(std::unique_ptr<PendingTopologyIo> operation) noexcept
   {
     std::scoped_lock lock(m_mutex);
-    // Reservation serialization guarantees the single bounded slot is empty.
+    // Reservations are serialized, so the single slot is empty here.
     m_quarantined = std::move(operation);
     m_inFlight = false;
   }
@@ -546,11 +544,10 @@ private:
     }
   }
 
-  // CancelIoEx itself is nonblocking. Some third-party storage drivers can
-  // indefinitely delay the cancellation completion, so retain the heap-stable
-  // OVERLAPPED, input/output buffers, event, and exact event lease in the one-
-  // operation quarantine. New topology probes fail conservative until the
-  // event signals; there is no unbounded synchronous cancellation drain.
+  // CancelIoEx itself doesn't block, but some third-party storage drivers can delay the cancelled
+  // completion forever. Keep the heap-allocated OVERLAPPED, buffers, event and event lease in the
+  // one-operation quarantine. New topology probes return the conservative result until the event
+  // signals, and we never wait for the cancellation without a limit.
   static_cast<void>(::CancelIoEx(handle, operation.overlapped()));
   reservation.quarantine(std::move(*operationState));
   return false;
@@ -926,9 +923,8 @@ private:
       classifyPhysicalDrive(disk, scopeIndex, activeVolumeToken, probe);
     if (diskClass == ResourceGovernor::VolumeClass::Unknown)
     {
-      // A multi-extent volume is useful for adaptive scheduling only when
-      // every extent agrees. One failed or unknown extent must not turn a
-      // partial observation into optimistic parallelism.
+      // A multi-extent volume helps adaptive scheduling only if all extents agree. One failed or
+      // unknown extent must not lead to optimistic parallelism.
       return ResourceGovernor::VolumeClass::Unknown;
     }
     if (!resolvedClass.has_value())
@@ -975,9 +971,8 @@ private:
     {
       return volumeClass;
     }
-    // The override models the volume query only. Release its temporary
-    // volume/event reservation before probing extent devices so the fallback
-    // observes the same bounded ownership as production.
+    // The override replaces only the volume query. Release its volume/event reservation before
+    // probing extent devices, so the fallback holds the same handles as in production.
     lease.reset();
     return classifyResolvedPhysicalDrives(
       physicalDiskNumbers, scopeIndex, activeVolumeToken, probe);
@@ -1069,11 +1064,9 @@ private:
         != FALSE
       && remote.Protocol != 0;
   }
-  // Handle metadata is authoritative when it identifies a share. If those
-  // best-effort queries fail, an explicitly UNC authorized locator still must
-  // fall back to the one-reader unknown-network bucket rather than being
-  // misclassified as local. The locator hint is never used to coalesce share
-  // identities; only a handle-derived final name can do that.
+  // Trust the handle's metadata when it identifies a share. If those queries fail, an explicit UNC
+  // locator still has to use the one-reader unknown-network bucket so it isn't treated as local.
+  // The locator never merges share identities. Only a final name read from the handle can do that.
   resolved.network = !share.isEmpty() || remoteProtocol || locatorNetworkHint;
   if (resolved.network)
   {
@@ -1102,9 +1095,8 @@ private:
   resolved.physicalIdentityResolved = !resolved.physicalDiskNumbers.isEmpty();
   if (!resolved.physicalIdentityResolved)
   {
-    // Extent/identity failure is not evidence that two active local volumes
-    // are independent. One conservative bucket prevents optimistic parallel
-    // reads from accidentally targeting the same underlying device.
+    // A failed extent/identity query doesn't prove that two local volumes are independent. Put them
+    // in one conservative bucket so we don't read the same device in parallel by accident.
     resolved.deviceKey = fallbackDeviceKey(false);
     resolved.volumeClass = ResourceGovernor::VolumeClass::Unknown;
     return resolved;
@@ -1212,15 +1204,13 @@ public:
       }
       catch (...)
       {
-        // Topology is a performance hint. Any provider or testing-hook
-        // exception degrades this scope to the conservative bucket.
+        // Topology only helps performance. An exception from a provider or test hook puts this
+        // scope in the conservative bucket.
       }
 
-      // The duplicated authorized handle and its exact lease belong to this
-      // isolated worker. Close the handle before releasing the lease and
-      // before publishing completion. If a defective redirector stalls
-      // CloseHandle, the caller will quarantine this entire task instead of
-      // running provider cleanup on the scan thread.
+      // This worker owns the duplicated handle and its lease. Close the handle, then release the
+      // lease, then publish completion. If a broken redirector stalls CloseHandle, the caller
+      // quarantines this whole task so provider cleanup never runs on the scan thread.
       if (m_handle != nullptr && m_handle != INVALID_HANDLE_VALUE)
       {
         const HANDLE handle = std::exchange(m_handle, INVALID_HANDLE_VALUE);
@@ -1389,10 +1379,9 @@ public:
 
   [[nodiscard]] static ScopeTopologyTaskQuarantine& instance() noexcept
   {
-    // A provider that ignores CancelSynchronousIo must not extend scan
-    // cancellation or leave a duplicated handle without its exact lease.
-    // Retain at most one self-contained worker until it genuinely completes;
-    // the process then owns the pathological final cleanup.
+    // Leaked on purpose: a provider that ignores CancelSynchronousIo must not delay cancellation or
+    // leave a duplicated handle without its lease. At most one worker is kept until it completes,
+    // and process exit cleans up after one that never does.
     static auto* registry = []() noexcept {
       ScopeTopologyTaskQuarantine* const allocated = new (std::nothrow) ScopeTopologyTaskQuarantine;
       if (allocated == nullptr)
@@ -1452,11 +1441,10 @@ private:
   {
     if (retryFailedStart && m_quarantined && m_quarantined->failedStartForTesting())
     {
-      // A later topology-plan attempt owns the retry trigger. The task keeps
-      // its duplicated scope handle and exact lease while a cleanup-only
-      // worker closes them; the caller neither closes nor joins provider
-      // state. A repeated native thread-start failure consumes the single
-      // retry and leaves the one capped quarantine conservative.
+      // A later topology plan triggers the retry. The task keeps its scope handle and lease while a
+      // cleanup-only worker closes them, and the caller neither closes nor joins anything. If the
+      // native thread fails to start again, the single retry is used up and the one quarantine slot
+      // stays occupied.
       static_cast<void>(m_quarantined->retryFailedStartForCleanup());
     }
     if (m_quarantined && m_quarantined->completed())
@@ -1542,9 +1530,8 @@ private:
   catch (...)
   {
     task->markStartFailed();
-    // The task already owns both the duplicated provider handle and its exact
-    // lease. Retain that ownership in the one bounded process-lifetime slot;
-    // destroying it here would run CloseHandle on the scan caller.
+    // The task already owns the duplicated handle and its lease. Move it to the one slot that lives
+    // as long as the process, because destroying it here would run CloseHandle on the scan caller.
     reservation.quarantine(std::move(task));
     return conservative();
   }
@@ -1697,9 +1684,9 @@ ScanVolumePlan ScanVolumePlan::fromAuthorization(
 ScanVolumePlan ScanVolumePlan::fromResolvedScopes(const QVector<ResolvedScope>& scopes)
 {
   ScanVolumePlan plan;
-  // Extent sets can overlap without being identical (for example a spanned
-  // active volume and a partition on one of its disks). Build transitive
-  // components so every overlap shares one conservative reader/memory budget.
+  // Extent sets can overlap without being equal, for example a spanned volume and a partition on
+  // one of its disks. Group them transitively so every overlap shares one conservative
+  // reader/memory budget.
   QVector<qsizetype> parents(scopes.size());
   for (qsizetype index = 0; index < parents.size(); ++index)
   {
@@ -1799,10 +1786,9 @@ ScanVolumePlan ScanVolumePlan::fromResolvedScopes(const QVector<ResolvedScope>& 
       && unknownClassificationComponents.contains(findRoot(scopePosition));
     if (unknownClassification)
     {
-      // A resolved physical identity does not make a failed storage
-      // classification safe to parallelize. Collapse the whole connected
-      // extent component, plus every other unclassified local component, into
-      // the one-reader conservative local bucket.
+      // Knowing the physical identity doesn't make it safe to parallelize when storage
+      // classification failed. Put the whole connected extent component and every other
+      // unclassified local one into the one-reader local bucket.
       key = fallbackDeviceKey(false);
     }
     else if (!network && scope.physicalIdentityAttempted)

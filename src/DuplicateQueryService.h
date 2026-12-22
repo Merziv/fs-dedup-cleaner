@@ -66,9 +66,8 @@ public:
     int maxGroups = -1;
     int offsetGroups = 0;
     int groupSort = 0;
-    // A visible page can be refreshed during an active scan without forcing
-    // SQLite to materialize COUNT(*) OVER() across the whole duplicate set.
-    // The controller retains the last authoritative total until an idle load.
+    // Off when refreshing a visible page during a scan, so SQLite doesn't have to compute COUNT(*)
+    // OVER() across every duplicate. The controller keeps the last real total until an idle load.
     bool includeTotalGroupCount = true;
     dedup::OperationContext context;
     QString groupsSummaryPath;
@@ -171,10 +170,9 @@ public:
   [[nodiscard]] static GroupsResult loadGroups(const GroupsRequest& request);
   [[nodiscard]] static LocationIndexResult buildLocationIndex(const LocationIndexRequest& request);
   [[nodiscard]] static LocationPageResult loadLocationPage(const LocationPageRequest& request);
-  // Persisted summaries live in groupsSummaryDirectory() as
-  // "<cacheTag>-<viewTag>-<nonce>.sqlite" (16 lowercase hex digits each). The
-  // tags are lookup hints; the helper checks each file's stored keys.
-  // Creates the directory; empty when it cannot.
+  // Saved summaries are named "<cacheTag>-<viewTag>-<nonce>.sqlite" (16 lowercase hex digits each).
+  // The tags only help lookup, and the helper checks the keys stored in each file. Creates the
+  // directory and returns an empty string when it can't.
   [[nodiscard]] static QString groupsSummaryDirectory();
   // An empty tag is replaced by random digits. Empty without a directory.
   [[nodiscard]] static QString newGroupsSummaryPath(const QString& cacheTag = {}, const QString& viewTag = {});
@@ -185,9 +183,9 @@ public:
   // The newest existing file for the view that is not retired, else a fresh path.
   [[nodiscard]] static QString groupsSummaryPathForView(
     const QString& cacheTag, const QString& viewTag, const QSet<QString>& retired);
-  // Deletes every summary of another cache and keeps, for this cache, the
-  // paths in keep plus the newest others up to keepCount files; an extra file
-  // stays only while free space covers twice the largest kept one.
+  // Deletes every summary of another cache. For this cache it keeps the paths in keep plus the
+  // newest others up to keepCount files. An extra file stays only while free space covers twice the
+  // largest kept one.
   static void pruneGroupsSummaries(const QString& cacheTag, const QSet<QString>& keep, int keepCount);
   // Structural: the helper has no application name to locate the directory.
   [[nodiscard]] static bool validGroupsSummaryPath(const QString& path);
@@ -298,8 +296,7 @@ inline bool DuplicateQueryService::removeGroupsSummary(const QString& path)
   if (!validGroupsSummaryPath(path))
     return false;
   const QFileInfo database(path);
-  // A rollback journal may be needed to restore the database; delete it only
-  // after the database itself is gone.
+  // Delete the database first. Its rollback journal may still be needed to restore it.
   if (database.isSymLink() || (database.exists() && !QFile::remove(database.absoluteFilePath())))
     return false;
   bool removed = true;

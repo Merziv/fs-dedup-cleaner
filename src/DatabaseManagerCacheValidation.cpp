@@ -23,12 +23,7 @@ using namespace dedup::db_internal;
 
 namespace {
 
-// cache_validation_file_state deliberately has no declared foreign key.  The
-// publisher swaps files and scan_publish_files atomically, and SQLite would
-// retarget a declared FK while those tables are renamed.  Keep the same
-// relational invariant at every state write instead: a state row is accepted
-// only when its canonical file_id resolves to the current files table.  The
-// schema triggers provide the complementary insert/delete lifecycle coverage.
+// Validation state is only written for a file_id that still exists in files.
 std::optional<qint64> lookupCacheValidationFileId(
   const QSqlDatabase& database,
   const qint64 requestedFileId,
@@ -711,10 +706,8 @@ DatabaseManager::CacheCleanupResult DatabaseManager::verifyStaleCacheRowsFromDat
     bool processedPageRow = false;
     for (const CacheValidationRow& row : std::as_const(rows))
     {
-      // A slow query or a slice whose budget expired while SQLite was
-      // preparing the page must still make forward progress.  Allow the
-      // first fetched row through before applying the elapsed/count budget;
-      // otherwise the same cursor is returned with moreRemaining forever.
+      // Always let the first fetched row through. If the budget ran out while SQLite was preparing
+      // the page, we would otherwise return the same cursor with moreRemaining forever.
       if (processedPageRow && budgetExceeded())
       {
         pageExhausted = false;
@@ -815,9 +808,8 @@ DatabaseManager::CacheCleanupResult DatabaseManager::verifyStaleCacheRowsFromDat
       result.cancelled = true;
       break;
     }
-    // A maintenance quantum is only 64 rows.  Report every completed page so
-    // the controller can show cursor movement immediately instead of waiting
-    // for the 256-row reporting interval (which a bounded slice may never reach).
+    // Maintenance works in slices of only 64 rows and may never reach the 256-row reporting
+    // interval, so report after every page.
     if (result.checkedPaths > 0)
     {
       postProgress();
@@ -914,10 +906,8 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
     }
   }
 
-  // Capture the exact signatures and pre-delete occurrence counts while the
-  // publication transaction is open.  This makes the affected-group report
-  // atomic with the row deletion and avoids trying to infer a group's identity
-  // from a path after the row has gone away.
+  // Read the signatures and occurrence counts before the delete, inside the publication
+  // transaction. After the delete a path no longer tells which group it was in.
   struct GroupSignature
   {
     QByteArray hash;
@@ -973,8 +963,8 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
     groupOccurrenceCountQuery.finish();
     return true;
   };
-  // Keyed form for callers that already carry the persisted path_key (e.g.
-  // findings), so the captured group matches exactly the row they upsert.
+  // For callers that already have the stored path_key, such as findings, so the group matches the
+  // row they upsert.
   const auto collectAffectedKey = [&](const QByteArray& key) -> bool {
     if (key.isEmpty())
     {
@@ -1076,10 +1066,9 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
         return rollback(QStringLiteral("Failed to capture deferred duplicate-group identities."));
       }
     }
-    // Findings are not part of the duplicate-group summary key, so every
-    // finding this publication opens or resolves must report its group.  Use
-    // the same key and skip rule as the findings upsert below, which records
-    // only findings with a path key and a complete scope identity.
+    // Findings are not in the group summary key, so report the group of every finding opened or
+    // resolved here. Use the same key and skip rule as the findings upsert below: only findings
+    // with a path key and a complete scope identity.
     for (const CacheCleanupResult::Finding& finding : result.unresolvedFindings)
     {
       if (finding.pathKey.isEmpty() || finding.scopePathKey.isEmpty()
@@ -1150,9 +1139,8 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
     }
     return true;
   };
-  // Content proofs describe the exact cache snapshot that was read before
-  // hashing. Never let their later publication overwrite a scan or a newer
-  // reconciliation that committed while the helper was reading the file.
+  // Content proofs describe the cache snapshot read before hashing. They must not overwrite a scan
+  // or a newer reconciliation that committed while the helper was reading the file.
   const QString recheckGuard = QStringLiteral(
     "file_id=? AND dir_id=(SELECT dir_id FROM file_directories WHERE dir_key=?) AND leaf_name=? "
     "AND hash=? AND size_bytes=? "
@@ -1413,9 +1401,8 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
     }
   }
 
-  // Every completed probe records an attempt on the canonical file row. A
-  // verified row advances both timestamps; an unresolved or deferred row
-  // retains its previous successful timestamp and only advances last_attempt_ms.
+  // Every finished probe sets last_attempt_ms. Only a verified row also moves its last successful
+  // time.
   {
     const qint64 validationNow = QDateTime::currentDateTimeUtc().toMSecsSinceEpoch();
     if (!markCacheValidationPathsVerifiedToDatabase(
@@ -1503,8 +1490,8 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
     return rollback(QStringLiteral("Failed to calculate affected duplicate-group counts."));
   }
 
-  // Keep one durable keyset cursor and aggregate counters per configured
-  // scope.  The baseline schema always creates cache_validation_sweeps.
+  // One saved cursor and one set of counters per configured scope. The baseline schema always
+  // creates cache_validation_sweeps.
   if (!result.sweepSeeds.isEmpty())
   {
     QHash<QByteArray, const CacheCleanupResult::SweepProgress*> progressByScope;
@@ -1529,10 +1516,8 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
       const qint64 unresolved = progress != nullptr ? progress->unresolvedPaths : 0;
       const bool scopeComplete = seed.authorized
                                   && (progress != nullptr ? progress->completed : complete);
-      // A completed pass must release its durable keyset cursor.  Retaining
-      // the last key causes every later idle pass to start beyond the end of
-      // the scope and report zero checked rows forever, so deletes or
-      // replacements made after the first pass are never observed.
+      // Clear the cursor after a complete pass. If the last key stayed, every later pass would
+      // start past the end of the scope, report zero rows and miss later deletes or replacements.
       const QByteArray cursorKey = !scopeComplete && progress != nullptr
                                       && !progress->cursorPathKey.isEmpty()
                                     ? progress->cursorPathKey
@@ -1544,8 +1529,8 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
       const int state = !seed.authorized ? static_cast<int>(CacheValidationSweepState::Idle)
                         : scopeComplete ? static_cast<int>(CacheValidationSweepState::Complete)
                                          : static_cast<int>(CacheValidationSweepState::Running);
-      // A transient automatic probe must not hide every cached member of its
-      // scope. Zero preserves the prior availability without claiming online.
+      // A transient failure in an automatic probe must not hide the whole scope. Zero keeps the
+      // previous availability without claiming it is online.
       const int availability = seed.authorized ? 1 : result.preserveUncertainRows ? 0 : 2;
       const QString lastError = progress != nullptr && !progress->lastError.isEmpty()
                                   ? progress->lastError
@@ -1833,8 +1818,8 @@ bool DatabaseManager::markCacheValidationPathsVerifiedToDatabase(
   };
   QSqlQuery query(db);
   if (!query.prepare(QStringLiteral(
-        // Verification does not establish historical insertion time; keep
-        // first_indexed_ms untouched so only scan publication sets it.
+        // Verification cannot tell when a row was first indexed. Only scan publication sets
+        // first_indexed_ms.
         "UPDATE files SET "
         "last_attempt_ms=MAX(last_attempt_ms,?),"
         "last_successful_ms=MAX(last_successful_ms,?),"
@@ -1931,10 +1916,8 @@ bool DatabaseManager::markCacheValidationScanRunVerifiedToDatabase(
   };
   QSqlQuery query(db);
   if (!query.prepare(QStringLiteral(
-        // Use the retired pre-publication table to distinguish a genuinely
-        // new/replaced identity from a republished row, so the latter keeps
-        // first_indexed_ms unknown instead of fabricating a historical
-        // timestamp.
+        // Compare with the pre-publication table to tell a new or replaced file from a republished
+        // row. A republished row keeps first_indexed_ms unknown.
         "UPDATE files SET "
         "first_indexed_ms=CASE WHEN files.first_indexed_ms=0 "
         "AND NOT EXISTS (SELECT 1 FROM scan_publish_files AS previous "
@@ -1947,7 +1930,7 @@ bool DatabaseManager::markCacheValidationScanRunVerifiedToDatabase(
         "last_attempt_ms=MAX(files.last_attempt_ms,?),"
         "last_successful_ms=MAX(files.last_successful_ms,?),"
         "last_manual_run_id=CASE WHEN ?<>0 THEN ? ELSE files.last_manual_run_id END "
-        // Drive from the bounded stage run rather than scanning all files.
+        // Drive from the stage run so this does not scan all files.
         "WHERE files.file_id IN ("
         "SELECT matched.file_id FROM scan_stage_files AS staged CROSS JOIN files AS matched "
         "ON matched.dir_id=staged.dir_id AND matched.leaf_name=staged.leaf_name "
@@ -2062,10 +2045,9 @@ bool DatabaseManager::upsertCacheValidationRunScopeToDatabase(
     }
     return false;
   }
-  // A newly reserved manual run records scope identity after authorization.
-  // Keep the schema's fixed-width zero identity until that proof is available;
-  // binding an explicit empty BLOB would violate the NOT NULL/16-byte check
-  // and make every initial run reservation fail before its first slice.
+  // A new manual run gets its scope identity only after authorization. Until then use the schema's
+  // 16-byte zero identity. An empty BLOB would fail the NOT NULL/16-byte check and no run could
+  // start.
   QByteArray rootFileId = scope.rootFileId;
   if (rootFileId.isEmpty())
   {
@@ -2219,9 +2201,8 @@ bool DatabaseManager::updateCacheValidationRunToDatabase(
   query.bindValue(14, run.currentScopePathKey);
   query.bindValue(15, run.lastError.isNull() ? QStringLiteral("") : run.lastError);
   query.bindValue(16, run.id);
-  // Controller/helper callbacks can arrive out of order.  Treat an older
-  // snapshot as a benign no-op rather than allowing it to roll a completed
-  // or paused run back to an earlier state.
+  // Callbacks can arrive out of order. An older snapshot is ignored so it cannot move a completed
+  // or paused run back.
   query.bindValue(17, run.updatedMs);
   if (!query.exec())
   {
@@ -2241,8 +2222,8 @@ bool DatabaseManager::updateCacheValidationRunScopeToDatabase(
   QString* errorMessage,
   const bool manageTransaction)
 {
-  // Upsert is safe for a newly-created scope and avoids a race between a
-  // helper's first cursor checkpoint and the controller's durable reservation.
+  // Upsert, because the helper's first cursor checkpoint can arrive before the controller has saved
+  // the scope.
   return upsertCacheValidationRunScopeToDatabase(db, scope, errorMessage, manageTransaction);
 }
 
@@ -2492,8 +2473,7 @@ DatabaseManager::CacheValidationCountResult
     }
     else if (request.runId > 0)
     {
-      // A resumed canonical run may revisit the same path-key range.  Rows
-      // already stamped by this run must not be counted a second time.
+      // A resumed run can revisit the same key range. Do not count rows this run already stamped.
       sql += QStringLiteral(" AND files.last_manual_run_id <> ?");
     }
   }
@@ -2606,13 +2586,10 @@ int DatabaseManager::deleteInvalidCacheRowsFromDatabase(
     return 0;
   }
 
-  // SQLite cannot prove that an OR-connected query predicate implies the
-  // identical OR-connected predicate of a partial index.  Forcing the index
-  // for the combined predicate consequently fails at prepare time with
-  // "no query solution".  Probe each partial-index term independently: every
-  // statement is provably eligible for idx_files_invalid_cache_rows, rows
-  // deleted by an earlier term cannot be counted again, and the total mutation
-  // remains bounded by maxRows without falling back to a full files scan.
+  // SQLite cannot prove that an OR predicate implies the same OR predicate of a partial index, so
+  // forcing the index on the combined predicate fails at prepare with "no query solution". Probe
+  // each term on its own. Each statement can then use idx_files_invalid_cache_rows, a row deleted
+  // by an earlier term is not counted twice, and maxRows still limits the total.
   QString invalidRowsIndexName = dedup::activePublicationIndexName(
     db, QStringLiteral("idx_files_invalid_cache_rows"), errorMessage);
   if (invalidRowsIndexName.isEmpty())
@@ -2686,14 +2663,9 @@ DatabaseManager::IntrinsicProtectedPruneResult
   {
     return result;
   }
-  // The old implementation searched for protected rows with a path
-  // expression in every table.  On a multi-million-row cache a single call
-  // could therefore walk the entire table while holding the writer.  Keep a
-  // tiny durable cursor instead: every invocation examines at most
-  // `maxRows` ordinary rows in rowid/key order, deletes only protected rows
-  // from that page, and advances the cursor in the same transaction.  This
-  // is deliberately independent of display-path ordering and remains safe
-  // when ordinary rows greatly outnumber protected rows.
+  // Each call looks at up to `maxRows` rows in rowid/key order, deletes the protected ones and
+  // advances a saved cursor in the same transaction. Searching by path expression would hold the
+  // writer for a whole table scan on a cache with millions of rows.
   struct PruneTable final
   {
     QString name;
@@ -2846,9 +2818,8 @@ DatabaseManager::IntrinsicProtectedPruneResult
     }
     save.bindValue(0, tableIndex);
     save.bindValue(1, cursorRowId);
-    // Qt's null QByteArray is bound as SQL NULL, while the cursor column is
-    // intentionally NOT NULL.  Preserve an explicit empty BLOB when a
-    // rowid-backed table has no key cursor.
+    // Qt binds a null QByteArray as SQL NULL, but the cursor column is NOT NULL. Bind an empty BLOB
+    // for rowid tables, which have no key cursor.
     save.bindValue(2, cursorKey.isNull() ? QByteArray(0, '\0') : cursorKey);
     if (!save.exec())
     {
@@ -3034,9 +3005,8 @@ DatabaseManager::IntrinsicProtectedPruneResult
       }
       candidate.remove = dedup::isIntrinsicProtectedRootPath(candidate.path.toStdWString());
 
-      // Frontier rows are only safe to remove once their directory has no
-      // remaining child work.  These are indexed existence probes, one per
-      // row in the bounded page, rather than an unbounded SQL subquery.
+      // Remove a directory row only when it has no child work left. These are indexed lookups, one
+      // per row in the page.
       if (candidate.remove && table.directory)
       {
         const qint64 directoryId = candidate.rowId;
@@ -3144,8 +3114,8 @@ DatabaseManager::IntrinsicProtectedPruneResult
         result.cacheRowsRemoved += affected;
     }
 
-    // A full page is conservatively reported as remaining.  The next call
-    // can prove exhaustion without scanning beyond its own page budget.
+    // A full page counts as having more rows. The next call finds out without going over its own
+    // page budget.
     if (fetched < budget + fetched)
     {
       ++tableIndex;

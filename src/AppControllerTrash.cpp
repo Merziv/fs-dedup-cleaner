@@ -73,9 +73,9 @@ bool processIsElevated()
 }
 #endif
 
-// Bounded capability probe; nullopt when it did not complete. The native classifier answers per
-// drive letter (GetDriveTypeW on the root), so a completed answer serves the rest of a bulk call.
-// Unparseable and UNC locators, and an injected resolver, are probed per path as before.
+// Capability probe, nullopt when it did not finish. The native classifier answers per drive letter
+// (GetDriveTypeW on the root), so one finished answer covers the rest of a bulk call. Unparseable
+// and UNC paths, and an injected resolver, are probed per path.
 std::optional<dedup::TrashCapability> boundedTrashCapability(
   const QString& path,
   const dedup::TrashCapabilityResolver& resolver,
@@ -251,9 +251,9 @@ bool AppController::computeCanMoveMarkedToTrash() const
   {
     return false;
   }
-  // Every mark passed canTrashPath on admission, moveMarkedToTrash re-probes
-  // each mark at click time and TrashService repeats the full preflight, so
-  // probing all marks here (one thread spawn each, per notify) only froze the GUI.
+  // Marks are not probed here: one thread per mark on every notify froze the GUI. canTrashPath
+  // checked each mark when it was added, moveMarkedToTrash probes again on click and TrashService
+  // repeats the full preflight.
   return true;
 }
 
@@ -341,9 +341,8 @@ void AppController::setFileMarkedForTrash(const QString& path, bool marked)
   {
     cancelReconciledMarks(m_selectedGroupKey);
   }
-  // Marking is an explicit preparation for recycling and remains available
-  // while scope health is stale. Let it recover a reconnected scope without
-  // making regular scan completion reopen excluded folders.
+  // Marking works even while scope health is stale, so refresh it here to pick up a reconnected
+  // scope. Scan completion does not do this because it would reopen excluded folders.
   if (marked && !m_scopeAuthorizationHealthy)
   {
     refreshScopeAuthorizationHealth();
@@ -358,10 +357,8 @@ void AppController::setFileMarkedForTrash(const QString& path, bool marked)
       setStatus(QStringLiteral("This file can't be safely moved to the Recycle Bin right now."));
       return;
     }
-    // Normal UI marking always originates from a loaded selected-file row.
-    // Keep the invokable's historical path-only behavior for internal callers,
-    // while treating absent metadata as a zero-byte estimate until the mark is
-    // refreshed from a loaded row.
+    // The UI always marks from a loaded row. Internal callers may pass only a path, which counts as
+    // zero bytes until the mark is refreshed from a loaded row.
     const qint64 sizeBytes = cachedFileSizeForMark(path).value_or(0);
     if (!upsertMarkedForTrash(path, sizeBytes))
     {
@@ -535,8 +532,8 @@ void AppController::clearMarkedForTrashEverywhere()
 
   const int removed = m_markedForTrash.size();
   ++m_trashMarksResetGeneration;
-  // Cancel intents while they still identify their reconciliation cursors.
-  // Ordinary bulk loads also need invalidation even without a reconciled intent.
+  // Cancel mark intents while they still match their reconciliation cursors. Ordinary bulk loads
+  // have to be invalidated too, even without an intent.
   cancelReconciledMarks();
   if (m_bulkMarkCancelToken)
     m_bulkMarkCancelToken->store(true, std::memory_order_release);
@@ -603,10 +600,9 @@ void AppController::clearMarkedForTrashInSelection()
     return;
   }
 
-  // A selected-file page is intentionally capped at 300 rows. Bulk marking,
-  // however, authoritatively loads the whole group (up to the 10,000-file
-  // safety limit) and caches all of its paths. Clear against that full cache
-  // so marks outside the visible page cannot remain hidden and actionable.
+  // The visible page stops at 300 rows, but bulk marking caches every path of the group (up to
+  // 10,000 files). Unmark against that full list so no mark outside the page stays hidden and
+  // active.
   QStringList selectedPaths = loadGroupPathsByKey(m_selectedGroupKey);
   if (selectedPaths.isEmpty())
   {
@@ -743,9 +739,8 @@ void AppController::moveMarkedToTrash()
     notifyCanMoveMarkedToTrashDependencyChanged();
     return;
   }
-  // Manual full verification owns the low-priority validation lane.  Never
-  // let destructive work race an in-flight helper or writer boundary: request
-  // a durable pause and make the user retry after the boundary is settled.
+  // Do not recycle while full verification has a helper or writer step in flight. Ask it to pause
+  // and let the user try again once it has stopped.
   if (m_manualCacheVerification
       && (m_cacheVerificationState == CacheVerificationState::Preparing
           || m_cacheVerificationState == CacheVerificationState::Running))
@@ -785,10 +780,8 @@ void AppController::moveMarkedToTrash()
     setStatus(QStringLiteral("An earlier Recycle Bin move needs checking first."));
     return;
   }
-  // A selected-file query may be running for a newly clicked group while the
-  // application-wide marked set still contains fully validated candidates
-  // from another group. That browse blocks new mark edits, but it must not hide
-  // the marked candidates' exact capability/preflight result.
+  // A file query for a newly clicked group blocks new mark edits, but marked files from other
+  // groups are already validated. Do not let the query hide their capability or preflight result.
   if (
     !m_resultsReadyForTrash || m_scanPhase != ScanPhase::Idle || m_scanning || m_scanFinishing
     || m_partialPersistenceInProgress || !m_durableScanRecoveryHealthy)
@@ -829,8 +822,8 @@ void AppController::moveMarkedToTrash()
            .arg(m_markedForTrash.size());
   };
 
-  // Scanning never reopens excluded sources. Refresh the independent,
-  // physical destructive authority only when recycling is explicitly requested.
+  // Scanning never reopens excluded sources, so refresh the physical authorization only when the
+  // user asks to recycle.
   refreshScopeAuthorizationHealth();
   scopeHealthMs = preflightTimer.restart();
   if (!m_scopeAuthorizationHealthy)
@@ -858,11 +851,9 @@ void AppController::moveMarkedToTrash()
   }
   logPreflight();
 
-  // Selected-file and bulk-mark reads may have been requested before the user
-  // pressed Move. Candidate validation and this invalidation are one synchronous
-  // UI-thread transaction, so queued completions cannot run between them. Delay
-  // invalidation until validation succeeds so a rejected launch cannot strand the
-  // selected-file view with no terminal callback available to reload it.
+  // Invalidate selected-file and bulk-mark reads only after validation succeeds: a rejected launch
+  // has no terminal callback to reload the selected-file view. Both steps run in one go on the UI
+  // thread, so queued completions cannot get in between.
   invalidateTrashConflictingLoads();
   auto cancelToken = std::make_shared<std::atomic_bool>(false);
   m_trashMoveCancelToken = cancelToken;
@@ -900,11 +891,9 @@ void AppController::moveMarkedToTrash()
   request.resourceGovernor = m_resourceGovernor;
   request.candidatePaths = candidates;
   request.includedScopes = resultScopes();
-  // TrashService treats these fields as user-owned configuration and rejects
-  // any intrinsic protected locator supplied through them.  The process
-  // policy is enforced independently against every candidate, so pass only
-  // the persisted user exclusions here; otherwise the hidden executable
-  // directory would make every otherwise-safe Trash request fail closed.
+  // Pass only the user's saved exclusions. TrashService rejects intrinsic protected paths in these
+  // fields and applies that policy to every candidate itself, so adding the hidden executable
+  // directory would fail every Trash request.
   request.excludedScopes = m_enabledExcludedScopes;
   request.locatorOnlyExcludedScopes = activeLocatorOnlyExcludedScopes();
   request.context = dedup::OperationContext{m_activeTrashOperationId, m_dataEpoch, cancelToken};
@@ -1501,9 +1490,8 @@ void AppController::onTrashRecoveryFinished()
 
 void AppController::invalidateTrashConflictingLoads()
 {
-  // The duplicate-group summary is not discarded here: the only cache rows a
-  // recycle operation removes are reported by its prune, and its completion
-  // patches exactly those groups (or rebuilds when they are unknown).
+  // Keep the group summary here. The prune reports the only cache rows a recycle removes, and its
+  // completion patches those groups or rebuilds when they are unknown.
   m_preserveStatusForTrashSelectedFilesReload = !m_selectedGroupKey.isEmpty();
   if (m_selectedFilesLoadCancelToken)
   {
@@ -1605,12 +1593,9 @@ bool AppController::canTrashPath(const QString& path, TrashCapabilityMemo* memo)
     return *capability == dedup::TrashCapability::RecycleBin;
   }
 
-  // Capability probes are globally bounded and can transiently report that
-  // another probe owns the worker.  Do not strand an already-marked file in
-  // a permanently disabled UI state solely because that internal admission
-  // was busy.  The mark was accepted only after an eligible result, and the
-  // destructive Trash pipeline independently repeats the bounded capability,
-  // authorization, identity and SHA-256 preflight before moving anything.
+  // The probe may not finish because another one holds the worker. Do not disable a marked file for
+  // that: it was eligible when marked, and the Trash pipeline repeats the capability,
+  // authorization, identity and SHA-256 checks before moving anything.
   const QString pathKey = markKeyForPath(path);
   return !pathKey.isEmpty() && m_markedForTrash.contains(pathKey);
 }
@@ -1637,9 +1622,8 @@ bool AppController::computeCanEditTrashMarks() const
          && !m_trashRecoveryInProgress && !storageMaintenanceInProgress()
          && !m_scanCacheResetDrainActive && !m_scanCacheResetReinitializationPending
          && !m_selectedGroupDetailsLoading
-         // Automatic location counting starts only after the visible file page
-         // has been securely validated.  It is cancellable presentation work
-         // and must not make those already-validated files non-actionable.
+         // Location counting is cancellable display work that starts after the visible page is
+         // validated, so it does not block actions on these files.
          && !selectedFilesUnavailable
          && m_durableScanRecoveryHealthy;
 }
@@ -1802,7 +1786,7 @@ bool AppController::pruneNonTrashableMarks(
   for (const QString& path : paths)
   {
     const QString markKey = markKeyForPath(path);
-    // Each probe spawns a thread; only marked rows can be pruned.
+    // Each probe starts a thread, and only marked rows can be pruned.
     if (markKey.isEmpty() || !m_markedForTrash.contains(markKey) || canTrashPath(path, activeMemo))
     {
       continue;
@@ -2007,9 +1991,8 @@ void AppController::requestBulkMarkLoad(
   {
     return;
   }
-  // The request can outlive the originating control event.  Re-check the
-  // centralized permission here so a scan transition cannot enqueue marks
-  // while saved results are being replaced.
+  // The request can outlive the event that started it. Check again so no marks are added while a
+  // scan is replacing the saved results.
   if (!computeCanEditTrashMarks())
   {
     return;
@@ -2316,11 +2299,8 @@ void AppController::applyBulkMarkResult(const BulkMarkResult& result, const bool
     publish(QStringLiteral("Bulk mark failed: %1").arg(result.errorMessage));
     return;
   }
-  // The helper request includes one overflow sentinel so a group with more
-  // than the safe actionable limit can be rejected without truncating it.
-  // Keep this final guard at the mutation boundary as well: tests and future
-  // resolver implementations may bypass the disposable helper, but must
-  // never bypass the 10,000-file safety limit.
+  // The helper asks for one extra row so that a group over the limit is rejected and not cut short.
+  // Check the 10,000-file limit here too, because tests and other resolvers can bypass the helper.
   if (result.files.size() > kMaxBulkMarkFilesPerGroup)
   {
     publish(QStringLiteral("Bulk mark failed: Group exceeds the safe bulk mark limit of %1 files.")
@@ -2360,7 +2340,7 @@ void AppController::applyBulkMarkResult(const BulkMarkResult& result, const bool
 
     if (shouldMark)
     {
-      // Both callers probe canTrashPath before asking to mark; do not probe twice.
+      // Both callers already checked canTrashPath.
       return upsertMarkedForTrash(path, file.sizeBytes) ? 1 : 0;
     }
 

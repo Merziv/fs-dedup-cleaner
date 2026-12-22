@@ -203,10 +203,9 @@ Result<void>
   return {};
 }
 
-// Restores the connection's previous synchronous level once a journal call
-// has committed. The journal may run on the shared DbWriteCoordinator
-// connection, whose ordinary scan writes deliberately use NORMAL; leaving FULL
-// behind would make every later scan commit fsync as well.
+// Restores the connection's synchronous level after a journal call commits. The journal may share
+// the DbWriteCoordinator connection, whose scan writes use NORMAL. Leaving FULL behind would make
+// every later scan commit fsync too.
 class SynchronousModeRestore final
 {
 public:
@@ -325,10 +324,9 @@ Result<SynchronousModeRestore> configureSafetyCriticalDurability(QSqlDatabase& d
 
 #if defined(FSDC_TRASH_JOURNAL_FUZZ_UNSAFE_SYNC) \
   && defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
-  // The libFuzzer-only target exercises journal parsing/state transitions on a
-  // bounded file-backed WAL without forcing several physical fsyncs per input.
-  // Both target-private macros are required so this cannot be selected by any
-  // product or ordinary test build accidentally.
+  // libFuzzer target only: it runs journal parsing and state changes on a small file-backed WAL
+  // without several physical fsyncs per input. Both macros are required, so a product or normal
+  // test build cannot pick this by accident.
   constexpr int kRequiredSynchronousMode = 0;
   const QString synchronousAssignment = QStringLiteral("PRAGMA synchronous = OFF");
   const QString synchronousDescription = QStringLiteral("fuzzer-only OFF synchronous mode");
@@ -987,11 +985,10 @@ Result<void>
 
 Result<void> reopenInconsistentTerminalOperations(QSqlDatabase& database)
 {
-  // Older journals could hide recoverable children behind a terminal operation
-  // marker. Preserve all durable state and error text, but clear the marker when
-  // the children do not satisfy that operation state's exact invariant. A
-  // historical Failed operation is terminal only when every child is already
-  // reconciled or rolled back; otherwise its recovery decision remains visible.
+  // Older journals could hide recoverable children behind a finished operation marker. Keep all
+  // saved state and error text, but clear the marker when the children don't match that operation
+  // state. An old Failed operation is final only when every child is reconciled or rolled back.
+  // Otherwise its recovery decision stays visible.
   return executePreparedStatement(
     database,
     QStringLiteral(
@@ -1341,8 +1338,8 @@ TrashJournal::Result<void> TrashJournal::ensureSchema(QSqlDatabase& database)
   }
   if (existingVersion->has_value())
   {
-    // A versioned journal is immutable infrastructure. Missing or altered
-    // objects are corruption, not an invitation to silently repair the schema.
+    // A versioned journal's schema is fixed. Missing or altered objects mean corruption, so don't
+    // silently repair them.
     auto transaction = beginTransaction(
       database, QStringLiteral("Failed to begin versioned trash schema validation"));
     if (!transaction) return std::unexpected(transaction.error());
@@ -1355,9 +1352,8 @@ TrashJournal::Result<void> TrashJournal::ensureSchema(QSqlDatabase& database)
       database, QStringLiteral("Failed to commit versioned trash schema validation"));
   }
 
-  // An unversioned journal layout is adopted in place.  The confirmed clean
-  // reset opens the journal of the cache it replaces through this path, and
-  // the Recycle Bin recovery records must survive that reset intact.
+  // An unversioned journal layout is adopted in place. The confirmed clean reset opens the old
+  // cache's journal this way, and its Recycle Bin recovery records have to survive the reset.
   const auto operationsExist =
     schemaObjectExists(database, QStringLiteral("table"), QStringLiteral("trash_operations"));
   const auto itemsExist =
@@ -1680,9 +1676,8 @@ Result<void> prepareItemUpdateQueries(QSqlDatabase& database, PreparedItemUpdate
   return {};
 }
 
-// Applies one validated item update inside the caller's open transaction using
-// pre-prepared statements. Every failure finishes active cursors and rolls back
-// that whole transaction.
+// Applies one validated item update inside the caller's open transaction, using already prepared
+// statements. Any failure finishes the active cursors and rolls back the whole transaction.
 Result<ItemRecord> applyItemUpdateInTransaction(
   QSqlDatabase& database,
   PreparedItemUpdateQueries& queries,

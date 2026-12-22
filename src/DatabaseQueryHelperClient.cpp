@@ -68,11 +68,9 @@ void mergeCacheCleanup(
   destination.duplicateGroupCountDelta += source.duplicateGroupCountDelta;
   destination.affectedDuplicateGroups += source.affectedDuplicateGroups;
   destination.unresolvedFindings += source.unresolvedFindings;
-  // Data frames for VerifyCachePage carry the seed so a helper terminated
-  // between rows still leaves the parent with an authorized/unavailable
-  // scope record.  Treat seeds as a keyed summary rather than appending one
-  // copy per row; otherwise a streamed page would apply the same sweep
-  // counters repeatedly when the result is persisted.
+  // VerifyCachePage Data frames carry the seed, so a helper killed between rows still leaves a
+  // scope record. Merge seeds by key: one copy per row would apply the same sweep counters several
+  // times.
   for (const auto& incoming : source.sweepSeeds)
   {
     auto existing = std::find_if(
@@ -95,11 +93,9 @@ void mergeCacheCleanup(
     if (!incoming.lastError.isEmpty())
       existing->lastError = incoming.lastError;
   }
-  // A cancelled terminal frame often has the default false value because the
-  // helper was stopped while opening the next row.  Never let that frame
-  // overwrite a true value from an earlier streamed Data frame (or make an
-  // empty cancelled page look exhausted).  A normal terminal frame remains
-  // authoritative: an empty lane must still be allowed to transition.
+  // A cancelled final frame often has the default false, because the helper was stopped while
+  // opening the next row. Keep moreRemaining true then, or an empty cancelled page would look
+  // finished. A normal final frame is trusted, since an empty lane has to move on.
   if (source.cancelled)
     destination.moreRemaining = true;
   else
@@ -110,9 +106,8 @@ void mergeCacheCleanup(
   if (!source.resumeAfterPathKeyBlob.isEmpty())
   {
     destination.resumeAfterPathKeyBlob = source.resumeAfterPathKeyBlob;
-    // Timestamped oldest-first lanes use the full tuple as their durable
-    // keyset cursor.  Copy it atomically with the path key, including valid
-    // zero values, so a streamed page cannot resume from the beginning.
+    // Timestamped oldest-first lanes use the whole tuple as their cursor. Copy it together with the
+    // path key, zeros included, or a streamed page would restart from the beginning.
     destination.resumeAfterLastAttemptMs = source.resumeAfterLastAttemptMs;
     destination.resumeAfterLastSuccessfulMs = source.resumeAfterLastSuccessfulMs;
     destination.resumeAfterFirstIndexedMs = source.resumeAfterFirstIndexedMs;
@@ -196,18 +191,16 @@ bool stopProcess(
 {
   if (process == nullptr || process->state() == QProcess::NotRunning)
     return true;
-  // Helpers run no event loop, so terminate() (WM_CLOSE) is never seen; graceMs bounds the reap wait.
+  // Helpers run no event loop and would never see terminate() (WM_CLOSE). graceMs limits the wait
+  // for exit.
   process->kill();
   const qint64 grace = qBound<qint64>(0, graceMs, kDatabaseQueryHelperCancellationGraceMs);
   if (grace > 0 && process->waitForFinished(static_cast<int>(grace)))
     return true;
 
-  // QProcess::kill() only requests termination.  Returning immediately after
-  // that request leaves the QProcess object alive while its native process is
-  // still running and produces "QProcess: Destroyed while process ... is
-  // still running" when the caller unwinds.  This is especially common when
-  // the query helper is blocked in a native filesystem call.  Always reap the
-  // process after the hard kill before allowing QProcess to be destroyed.
+  // kill() only asks for termination. Without this wait QProcess would be destroyed while the
+  // process still runs ("QProcess: Destroyed while process ... is still running"), most often when
+  // the helper is blocked in a native filesystem call.
   if (process->state() != QProcess::NotRunning)
   {
     process->kill();
@@ -216,10 +209,8 @@ bool stopProcess(
       return true;
 
 #ifdef Q_OS_WIN
-    // TerminateProcess is a defensive second request for a process which did
-    // not acknowledge QProcess::kill() within the bounded wait.  The helper is
-    // already confined to a one-process job, so this cannot affect unrelated
-    // processes.  Give Qt one final bounded wait to observe the native exit.
+    // Second try with TerminateProcess when kill() was not confirmed in time. The helper is alone
+    // in its job, so nothing else is affected. Then give Qt one last limited wait to see the exit.
     HANDLE nativeProcess = OpenProcess(
       PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
       FALSE,
@@ -237,9 +228,8 @@ bool stopProcess(
 #ifdef Q_OS_WIN
     if (jobHandle != nullptr)
     {
-      // The helper is confined to this job.  A second job termination closes
-      // the only child even when its stdio thread is wedged.  Keep this reap
-      // bounded so shutdown cannot turn into an unbounded wait.
+      // The job holds only this helper, so terminating it works even when its stdio thread is
+      // stuck. Keep the wait limited so shutdown cannot hang here.
       static_cast<void>(TerminateJobObject(jobHandle, 0xE004U));
     }
     HANDLE finalProcess = OpenProcess(
@@ -256,10 +246,8 @@ bool stopProcess(
       return true;
 #endif
 
-    // TerminateProcess/TerminateJobObject is decisive for the confined
-    // Windows helper in normal operation.  If the OS refuses to report that
-    // exit, return the bounded failure to the caller; never wait forever in a
-    // destructor or cancellation path.
+    // If Windows still reports no exit, return the failure to the caller. Never wait forever in a
+    // destructor or cancel path.
   }
   return process->state() == QProcess::NotRunning;
 }
@@ -356,11 +344,10 @@ Client::Result Client::run(
   const bool boundedAdmission =
     input.operation == DatabaseQueryHelperOperation::InspectStorage
     || input.operation == DatabaseQueryHelperOperation::VerifyDuplicateGroupPage;
-  // A cancelled patch rolls back and a cancelled build removes its own partial
-  // file; a leftover from a killed helper fails the summary-key check later.
-  // Only a genuine failure after request dispatch may discard the file.
-  // The helper blocks in readBoundedRequestFrames() until stdin closes, so it
-  // cannot touch groupsSummaryPath on any earlier error.
+  // Only a real failure after the request was sent may delete the file. A cancelled patch rolls
+  // back, a cancelled build removes its own partial file, and a leftover from a killed helper fails
+  // the key check later. The helper blocks in readBoundedRequestFrames() until stdin closes, so
+  // earlier errors cannot have touched groupsSummaryPath.
   bool helperRequestSent = false;
   const auto removeIncompleteSummary = qScopeGuard([&]() {
     if (helperRequestSent && !result.success && result.errorCode != ErrorCode::Cancelled
@@ -444,9 +431,8 @@ Client::Result Client::run(
 #ifdef Q_OS_WIN
   UniqueHandle job;
 #endif
-  // Install the cleanup guard immediately after start.  waitForStarted() may
-  // time out while the native process is still in Starting, and QProcess must
-  // be reaped on that path as well.
+  // Set up right after start: waitForStarted() may time out while the process is still Starting,
+  // and it has to be reaped then too.
   const auto stopAtReturn = qScopeGuard([&]() {
 #ifdef Q_OS_WIN
     static_cast<void>(stopProcess(&process, boundedGrace(m_options), job.get()));
@@ -533,9 +519,9 @@ Client::Result Client::run(
   int expectedSequence = 0;
   QString currentCachePath;
   QByteArray currentCachePathKey;
-  // A Data frame after the announce means the announced row is done: the helper
-  // emits frames only after a row's probe returns. Rows under a skipped folder
-  // are never announced, so the cursor alone can run past the announced row.
+  // A Data frame after the announcement means that row is done, because the helper sends frames
+  // only after a row's probe returns. Rows under a skipped folder are never announced, so the
+  // cursor alone can be past the announced row.
   bool currentCacheRowDelivered = false;
   QString currentCacheScope;
   qint64 currentCacheRowId = 0;
@@ -628,10 +614,9 @@ Client::Result Client::run(
             : kDatabaseQueryHelperMaxFiles;
         if (fileLoadOperation && result.files.size() > aggregateFileLimit)
         {
-          // LoadBulkFiles deliberately requests one overflow sentinel row,
-          // while ordinary file loads retain the actionable limit.  In both
-          // cases the controller must never receive an unbounded aggregate
-          // assembled from multiple individually valid frames.
+          // LoadBulkFiles asks for one row over the limit. Other file loads keep the normal limit.
+          // Check the total too, since frames that are valid one by one can add up to too many
+          // files.
           result.files.clear();
           protocolFailed = true;
           protocolError = QStringLiteral(
@@ -640,10 +625,8 @@ Client::Result Client::run(
         }
         if (isCacheVerificationOperation(event->operation))
         {
-          // Keep the frame boundary. MaintenanceService uses these immutable
-          // chunks to commit streamed proofs in bounded batches; retaining
-          // only the aggregate would make cancellation after a helper
-          // timeout lose the already-proven prefix.
+          // Keep each frame separate. MaintenanceService commits these chunks in batches, and with
+          // only the aggregate a cancel after a helper timeout would lose the rows already proven.
           result.cacheCleanupChunks.push_back(event->cacheCleanup);
           mergeCacheCleanup(result.cacheCleanup, event->cacheCleanup);
           currentCacheRowDelivered = true;
@@ -699,11 +682,9 @@ Client::Result Client::run(
         {
           result.errorCode = ErrorCode::OperationFailed;
           result.errorMessage = event->errorMessage;
-          // VerifyCachePage emits each completed, root-revalidated row in a
-          // Data frame before its final summary.  A root revalidation failure
-          // after such a frame is a safe partial result: keep those rows and
-          // let the durable cursor retry the outstanding row on the next
-          // quantum instead of making MaintenanceService discard them.
+          // VerifyCachePage sends each finished row in a Data frame before its summary. If the root
+          // check fails after that, keep those rows and let the saved cursor retry the open row in
+          // the next slice.
           if (event->operation == DatabaseQueryHelperOperation::VerifyCachePage
               && result.cacheCleanup.checkedPaths > 0
               && !result.cacheCleanup.cancelled)
@@ -726,15 +707,13 @@ Client::Result Client::run(
     }
   };
 
-  // A VerifyCachePage helper may be killed while a native open is blocked.
-  // Completed Data frames have already passed the helper's root revalidation,
-  // so retain them and turn only the currently outstanding row into an
-  // unavailable finding.  This makes the parent apply a cursor that never
-  // jumps over completed-but-undelivered rows.
+  // A VerifyCachePage helper may be killed while a native open blocks. Rows in its Data frames
+  // already passed the root check, so keep them and mark only the current row as unavailable. The
+  // cursor then never skips rows that were finished but not delivered.
   const auto preserveInterruptedCachePage = [&](const ErrorCode errorCode,
                                                 const QString& errorMessage) {
-    // A foreground group action must terminate on an incomplete row. Never
-    // synthesize an exclusion or a cursor past a timed-out content read.
+    // A foreground group action has to stop at an incomplete row. Do not make up an exclusion or
+    // move the cursor past a content read that timed out.
     if (input.operation == DatabaseQueryHelperOperation::VerifyDuplicateGroupPage)
     {
       result.success = false;
@@ -804,9 +783,8 @@ Client::Result Client::run(
         false,
         true,
         QStringLiteral("%1 Verification will continue after this row.").arg(errorMessage)});
-      // This parent-synthesized outcome is as durable as a helper Data frame.
-      // Retain its boundary so MaintenanceService cannot attach the cursor
-      // beyond this unresolved row to an earlier 256-row publication payload.
+      // This result is saved like a helper Data frame. Keep it as its own chunk so
+      // MaintenanceService cannot attach the cursor past this row to an earlier 256-row batch.
       result.cacheCleanupChunks.push_back(timedOut);
       // Only an undelivered row moves the cursor; a delivered row's cursor would
       // rewind it past later frames.
@@ -829,11 +807,9 @@ Client::Result Client::run(
 #else
       stopProcess(&process, boundedGrace(m_options));
 #endif
-      // The helper streams every completed verification row as a Data frame.
-      // Drain stdout after the kill so the caller can
-      // commit that durable prefix before persisting the cancellation.  Do
-      // not require a terminal result here: the helper may have been killed
-      // while opening the next native path.
+      // Read what is left in stdout after the kill, so the caller can commit the finished rows
+      // before saving the cancellation. There may be no final result if the helper was killed while
+      // opening the next file.
       consume();
       result.cancelled = true;
       result.cacheCleanup.cancelled = true;

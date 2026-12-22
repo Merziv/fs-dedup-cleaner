@@ -27,11 +27,11 @@ private:
 public:
   enum class RunningCancellationPolicy : std::uint8_t
   {
-    // Cancellation requested after the writer starts the callable is observed
-    // by the callable itself; its future is not released until it returns.
+    // If the callable has already started, it has to check for cancellation itself. Its future is
+    // released only when it returns.
     WaitForCompletion,
-    // Audited value-owned callables may release their waiting caller while the
-    // single joinable writer retains and finishes the callable.
+    // For audited callables that own their values: the waiting caller may return early, and the
+    // writer still finishes the callable.
     ReleaseCallerWhenRunning,
   };
 
@@ -42,19 +42,17 @@ public:
     {}
   };
 
-  // A lifetime-independent, non-owning submission endpoint for bounded
-  // continuations that are already running on the writer. It can requeue work
-  // fairly without retaining or calling the DbWriteCoordinator object.
+  // Lets a limited continuation already running on the writer queue more work fairly. Does not own
+  // or call the DbWriteCoordinator, so it does not depend on its lifetime.
   class ContinuationPort final
   {
   public:
     ContinuationPort() = default;
     [[nodiscard]] bool submit(std::function<void(QSqlDatabase&)> function) const;
-    // A separately bounded lane for a terminal continuation whose durable
-    // outcome must be resolved after acceptance, even if orderly coordinator
-    // shutdown begins before the writer can run it. Terminal continuations are
-    // prioritized over ordinary queued writes and are drained before SQLite
-    // closes. Submission is still rejected once shutdown has linearized.
+    // Separate, limited lane for a terminal continuation whose outcome must be resolved once
+    // accepted, even if the coordinator starts shutting down first. These run before ordinary
+    // queued writes and are drained before SQLite closes. Submission is refused once shutdown has
+    // taken effect.
     [[nodiscard]] bool submitTerminal(std::function<void(QSqlDatabase&)> function) const;
 
   private:
@@ -77,8 +75,8 @@ public:
   [[nodiscard]] bool ready() const;
   [[nodiscard]] QString initializationError() const;
   [[nodiscard]] QString databasePath() const;
-  // Independent lifetime-safe shutdown observation for work already executing
-  // on the writer. The token does not retain the coordinator object.
+  // Lets work already running on the writer see the shutdown. The token does not keep the
+  // coordinator alive.
   [[nodiscard]] std::stop_token stopToken() const noexcept;
   [[nodiscard]] ContinuationPort continuationPort() const noexcept;
 
@@ -124,12 +122,11 @@ public:
   }
 
   void requestStop();
-  // Returns whether shutdown met the budget. On timeout the coordinator retains its joinable
-  // worker; a later close(), stopAndJoin(), or destruction performs the join. It never detaches.
+  // Returns whether shutdown finished within the budget. On timeout the worker stays joinable and a
+  // later close(), stopAndJoin() or the destructor joins it. Never detaches.
   [[nodiscard]] bool close(std::chrono::milliseconds waitBudget = std::chrono::milliseconds(500));
-  // For services that create and exclusively own a coordinator. Requests
-  // stop and joins without detaching, so no worker or SQLite handle can
-  // outlive the owning operation.
+  // For services that create and own their coordinator. Requests stop and joins, so no worker or
+  // SQLite handle outlives the operation.
   [[nodiscard]] bool stopAndJoin();
 
 private:
@@ -225,9 +222,8 @@ private:
         }
         catch (...)
         {
-          // The ticket already owns completion and this noexcept boundary has
-          // no further recovery channel. Finish the phase exactly as the
-          // normal fallthrough would, then return without propagating.
+          // The ticket is already claimed, and a noexcept function has no other way to recover.
+          // Finish the phase as the normal path does.
           finish();
           return;
         }
@@ -291,9 +287,8 @@ private:
       }
       catch (...)
       {
-        // Promise publication is best-effort after this ticket has atomically
-        // claimed it; the noexcept arbitration path cannot propagate a second
-        // promise-state failure.
+        // The ticket has already claimed the promise, and this noexcept path cannot report a second
+        // failure.
         return;
       }
     }
@@ -372,8 +367,8 @@ private:
       }
       catch (...)
       {
-        // A callable that throws mid-transaction must not leave the shared
-        // connection inside BEGIN for the next task; a no-op when none is open.
+        // A callable that throws mid-transaction must not leave the shared connection inside BEGIN
+        // for the next task. No-op when none is open.
         static_cast<void>(database.rollback());
         m_ticket->completeException(std::current_exception());
       }
@@ -440,8 +435,8 @@ private:
   static void markStopped(const std::shared_ptr<State>& state);
   static void cancelPending(const std::shared_ptr<State>& state, const std::exception_ptr& error);
 
-  // Deterministic test seam for proving that a slow but healthy SQLite startup
-  // is not converted into a false failure by an elapsed-time deadline.
+  // For tests: proves that a slow but healthy SQLite startup is not turned into a failure by a
+  // deadline.
   DbWriteCoordinator(
     QString databasePath,
     std::stop_token startupStopToken,

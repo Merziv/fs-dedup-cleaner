@@ -286,10 +286,9 @@ bool validateResetDatabaseFile(
   return valid;
 }
 
-// Validate a path while it is still bound to the physical object produced by
-// publication.  The no-delete-sharing lease prevents a namespace replacement
-// during the SQLite reopen; the second identity/content snapshot detects an
-// in-place mutation before any rollback artifact is removed.
+// Validate the path while it still points at the object we published. The no-delete-sharing lease
+// blocks a replacement during the SQLite reopen, and the second identity/content snapshot catches
+// an in-place change before any rollback file is removed.
 bool validateResetDatabaseFileAtExpectedIdentity(
   const QString& databasePath,
   const bool requireCurrentSchema,
@@ -516,12 +515,10 @@ bool removeResetSidecarsIdentityBound(
   return true;
 }
 
-// Remove a reset artifact only after rebinding the path to the identity that
-// this operation created.  VACUUM INTO ownership is not a sufficient delete
-// proof: after the source connection closes, another process can replace the
-// well-known replacement pathname.  Keep the parent namespace lease while
-// opening the exact child for mutation so a replacement is detected and left
-// untouched.
+// Delete a reset file only if the path still has the identity this operation created. After the
+// source connection closes, another process can put its own file at this well-known path, so VACUUM
+// INTO success is not enough proof. The parent lease is held while the child is opened, so a
+// replacement is detected and left alone.
 bool removeResetArtifactIdentityBound(
   const QString& path,
   const dedup::PhysicalFileIdentity& expectedIdentity,
@@ -556,9 +553,8 @@ bool removeResetArtifactIdentityBound(
     return false;
   }
 
-  // Bind the main artifact before touching any sidecars.  If the well-known
-  // pathname was substituted after VACUUM INTO, no artifact beside that path
-  // is trusted for cleanup.
+  // Bind the main file before touching sidecars. If it was swapped after VACUUM INTO, nothing
+  // beside that path is safe to delete.
   auto mutation = dedup::inspectPhysicalChildForMutation(*parentLease, leafName, expectedIdentity);
   if (!mutation)
   {
@@ -570,9 +566,8 @@ bool removeResetArtifactIdentityBound(
     }
     return false;
   }
-  // Sidecars are separate path objects.  Bind and remove only the sidecars
-  // observed under the same held parent; a late or substituted sidecar is
-  // deliberately retained for recovery rather than removed by pathname.
+  // Sidecars are separate files. Remove only the ones seen under this held parent. A late or
+  // swapped sidecar stays for recovery.
   if (!removeResetSidecarsIdentityBound(path, *parentLease, errorMessage))
   {
     return false;
@@ -662,9 +657,8 @@ bool publishResetDatabaseAtomically(
   Q_UNUSED(publishedBackupIdentity);
 #endif
 #ifdef Q_OS_WIN
-  // Keep the parent namespace held while both leaves are opened, validated,
-  // and moved. QSQLITE cannot adopt a native handle, so each path-based
-  // validation is performed while the corresponding identity lease is alive.
+  // Hold the parent while both files are opened, validated and moved. QSQLITE cannot adopt a native
+  // handle, so each validation by path runs while that file's identity lease is alive.
   auto namespaceLease = dedup::inspectPhysicalDirectoryForNamespaceLease(
     std::filesystem::path(QFileInfo(databasePath).absolutePath().toStdWString()), 64U);
   if (!namespaceLease)
@@ -714,8 +708,8 @@ bool publishResetDatabaseAtomically(
         }
         return std::nullopt;
       }
-      // Only the replacement is being accepted as usable data. The old cache
-      // has already supplied its preserved records and is about to be discarded.
+      // Only the replacement has to be usable. The old cache already gave up its preserved records
+      // and is about to be discarded.
       if (validateReplacement && !validateResetDatabaseFile(path, true, errorMessage))
       {
         return std::nullopt;
@@ -765,9 +759,8 @@ bool publishResetDatabaseAtomically(
   {
     return false;
   }
-  // Path-based SQLite validation may leave empty WAL/SHM companions even for
-  // read-only checks. They are path-bound artifacts and must not remain beside
-  // the new main file after the leaf itself is moved.
+  // Even a read-only SQLite check can leave empty WAL/SHM files. They belong to this path and must
+  // not end up beside the new main file after the move.
   if (
     !removeResetSidecarsIdentityBound(databasePath, *namespaceLease, errorMessage)
     || !removeResetSidecarsIdentityBound(replacementPath, *namespaceLease, errorMessage))
@@ -780,21 +773,16 @@ bool publishResetDatabaseAtomically(
           "SQLite sidecars could not be identity-bound before reset publication.");
       }
     }
-    // Do not publish while any companion could not be bound and removed. A
-    // stale or substituted WAL/SHM/journal beside the destination can be
-    // attached by SQLite on the next open and invalidate the new cache.
+    // Stop if any sidecar could not be removed. SQLite could attach a stale or swapped
+    // WAL/SHM/journal at the next open and invalidate the new cache.
     return false;
   }
 
-  // The retained mutation leases keep both validated leaves bound across the
-  // two handle-relative renames below: main -> recovery backup, then
-  // replacement -> main.  The pair is not one atomic filesystem operation.  A
-  // failed second rename tries to restore the backup in-process; a crash
-  // between the two leaves no main, and interrupted-reset recovery then
-  // installs the replacement if it validates, otherwise the backup if that
-  // does.
-  // (The namespace-only lease is released because its directory sharing mode
-  // would reject the same rename operation.)
+  // The mutation leases hold both files across the two renames below: main to recovery backup, then
+  // replacement to main. The pair is not atomic. If the second rename fails we try to restore the
+  // backup. After a crash in between there is no main, and interrupted-reset recovery installs the
+  // replacement if it validates, otherwise the backup if that does.
+  // The namespace lease is released first because its sharing mode would block the renames.
   namespaceLease->handle.reset();
   namespaceLease->ancestorHandles.clear();
   namespaceLease->ancestorIdentities.clear();
@@ -867,14 +855,12 @@ bool publishResetDatabaseAtomically(
   {
     *publishedDatabaseIdentity = *publishedCurrent;
   }
-  // Do not remove the rollback copy here.  The caller must first reopen and
-  // validate the newly published main path, then remove the sibling through
-  // its refreshed physical identity.
+  // The rollback copy stays here. The caller removes it by its refreshed identity after reopening
+  // and validating the new main.
   return true;
 #else
-  // Windows is the deployed platform and publishes with the two identity-bound
-  // handle renames above.  Keep the same two-step order with plain path
-  // renames as the established portable behavior for cross-platform tests.
+  // Windows uses the two identity-bound renames above. This is the same order with plain renames,
+  // for cross-platform tests.
   if (!QFile::rename(databasePath, backupPath))
   {
     if (errorMessage != nullptr)
@@ -896,10 +882,9 @@ bool publishResetDatabaseAtomically(
 #endif
 }
 
-// Publication is deliberately split into two durable phases.  The old main
-// remains at the recovery path while this function opens the new main and
-// runs the same schema/integrity checks used by startup recovery.  Only after
-// that proof succeeds is the rollback copy identity-bound and removed.
+// Publishing has two phases. The old main stays at the recovery path while this function opens the
+// new main and runs the same schema and integrity checks as startup recovery. Only then is the
+// rollback copy bound by identity and removed.
 bool validateAndFinalizePublishedReset(
   const QString& databasePath,
   QString* errorMessage,
@@ -1254,11 +1239,9 @@ bool recoverInterruptedScanCacheResetWindows(
   {
     *completedPublication = false;
   }
-  // Keep the parent namespace fixed while each artifact is inspected and
-  // validated, then retain a delete-authorized handle for every artifact that
-  // will be removed. Release the broad namespace handle before a
-  // handle-relative rename because its sharing mode intentionally denies that
-  // mutation.
+  // Hold the parent while each file is inspected and validated, then keep a handle with delete
+  // access for every file to be removed. Release the parent handle before a rename, because its
+  // sharing mode blocks it.
   auto namespaceLease = dedup::inspectPhysicalDirectoryForNamespaceLease(
     std::filesystem::path(QFileInfo(databasePath).absolutePath().toStdWString()), 64U);
   if (!namespaceLease)
@@ -1277,8 +1260,8 @@ bool recoverInterruptedScanCacheResetWindows(
   {
     return false;
   }
-  // A usable main makes the siblings cleanup artifacts, not recovery inputs.
-  // Reading discarded cache tables here can otherwise block every startup.
+  // With a usable main the siblings only need cleanup. Reading their discarded tables here could
+  // block every startup.
   const auto replacement =
     inspectScanCacheResetArtifact(replacementPath, true, errorMessage, !main->valid);
   if (!replacement)
@@ -1299,11 +1282,9 @@ bool recoverInterruptedScanCacheResetWindows(
     std::optional<dedup::InspectedFile> backupLease;
     const bool retainCompletedBackup =
       main->schemaVersion == dedup::kCurrentDatabaseSchemaVersion && backup->exists;
-    // A replacement sibling together with a current main and a
-    // rollback copy is ambiguous: the replacement->main publication may have
-    // collided with an unrelated file at the destination.  Do not remove
-    // either artifact or allow the later startup finalizer to accept the
-    // pathname as the newly published object.
+    // A replacement next to a current main and a rollback copy is ambiguous: the publish may have
+    // collided with an unrelated file at the destination. Do not remove either file or let the
+    // startup finalizer accept this path as the new database.
     if (retainCompletedBackup && replacement->exists)
     {
       if (errorMessage != nullptr)
@@ -1359,9 +1340,8 @@ bool recoverInterruptedScanCacheResetWindows(
         }
       }
     }
-    // A current main plus a backup is the state left by a completed
-    // publication whose post-publication reopen was interrupted.  Leave that
-    // rollback copy in place for initialize() to validate the main and finalize.
+    // A current main with a backup means the publish finished but the reopen did not. Leave the
+    // rollback copy for initialize(), which validates the main and finishes.
     if (retainCompletedBackup)
     {
       if (completedMainIdentity != nullptr)
@@ -1500,10 +1480,9 @@ bool recoverInterruptedScanCacheReset(
       }
       return false;
     }
-    // A current main database means publication completed. Keep a valid
-    // rollback copy until the caller (or the next full initialize) has
-    // reopened the published database. An older main remains authoritative,
-    // so its redundant backup can be removed immediately.
+    // A current main means the publish finished. Keep a valid rollback copy until the caller or the
+    // next full initialize has reopened the new database. With an older main the backup is
+    // redundant and can go now.
     const bool keepCompletedBackup =
       mainVersion == dedup::kCurrentDatabaseSchemaVersion && backupExists;
     if (backupExists && !keepCompletedBackup && !QFile::remove(backupPath))
@@ -1517,9 +1496,8 @@ bool recoverInterruptedScanCacheReset(
     return true;
   }
 
-  // Never discard the only surviving database merely because integrity
-  // validation failed. Recovery may replace an invalid main file only after a
-  // sibling or backup has independently passed validation.
+  // Never discard the only surviving database because an integrity check failed. Replace an invalid
+  // main only when a sibling or backup has passed validation.
   if (!replacementValid && !backupValid)
   {
     if (errorMessage != nullptr)
@@ -1593,16 +1571,15 @@ QString newestTouchSqlExpr()
 
 using DuplicateGroupsAggregateSource = DatabaseManager::DuplicateGroupsAggregateSource;
 
-// A row is eligible for destructive preflight once its scan run is durably
-// finished.  `is_partial` describes coverage, not whether the stored SHA-256
-// and physical identity are valid.  TrashService still reopens and rehashes
-// both the selected row and an independent survivor immediately before move.
+// A row can enter the Trash preflight once its scan run has finished. `is_partial` is about
+// coverage and says nothing about the stored SHA-256 or identity. TrashService reopens and rehashes
+// the row and a separate survivor right before the move.
 QString destructivelyEligibleFinishedRunWhereClause()
 {
   return dedup::db_internal::completedRunWhereClause();
 }
 
-// (dir_id, leaf_name) via file_directories is the unique canonical identity.
+// A file is unique by (dir_id, leaf_name) through file_directories.
 QString pathTargetCteSql(const int pairCount)
 {
   QStringList valueTuples;
@@ -1667,10 +1644,8 @@ bool tableExists(
   return query.next();
 }
 
-// The schema stores SHA-256 digests as 32-byte SQLite BLOBs.  Keep the
-// public/group-key representation as hexadecimal text, but never allow a
-// text value (or a malformed BLOB) to cross the database boundary as a valid
-// digest.  SQLite's QSQLITE driver reports BLOB values as QByteArray.
+// Digests are stored as 32-byte BLOBs, while group keys and callers use hex text. A text value or a
+// malformed BLOB read from the database is not a valid digest. QSQLITE returns BLOBs as QByteArray.
 std::optional<QByteArray> sha256DigestForDatabase(const QString& hashHex)
 {
   return dedup::sha256DigestFromHex(QStringView(hashHex));
@@ -1859,9 +1834,9 @@ QString duplicateGroupsSummaryEligibleDirsSql(
     }
   }
 
-  // Fail-closed: needs_leaf_check=0 only when dir_path ends with '/', already contains a
-  // complete first component after a drive or extended-drive root, and is not the exact
-  // parent of any intrinsic application prefix.
+  // needs_leaf_check=0 only when dir_path ends with '/', has a complete first component after the
+  // drive or extended-drive root, and is not the direct parent of an intrinsic application prefix.
+  // Everything else gets the leaf check.
   QString safeDirCondition = QStringLiteral(
     "substr(%1,-1,1)='/' AND ("
     "(substr(%1,2,2)=':/' AND length(%1)>3) OR "
@@ -1891,9 +1866,8 @@ QString duplicateGroupsSummaryEligibleDirsSql(
     sql += excludedScopeFilter.clause;
     sql += QStringLiteral(")");
   }
-  // Only reject dir_path on its own when it ends with '/' and is deeper than a bare drive root;
-  // non-canonical rows without a trailing slash and bare roots fall through with
-  // needs_leaf_check=1 for exact full-path evaluation.
+  // Reject dir_path alone only when it ends with '/' and is deeper than a bare drive root. Rows
+  // without the trailing slash and bare roots get needs_leaf_check=1 and a check on the full path.
   sql += QStringLiteral(" AND (substr(%1,-1,1)<>'/' OR length(%2)<=3 OR (%3))")
            .arg(raw, comparableDirPath, intrinsicProtectedPathSqlClause(QStringLiteral("dir.dir_path")));
   if (!cacheValidationFindingsWhereClause(db).isEmpty())
@@ -1991,8 +1965,8 @@ QString duplicateGroupsAggregateSql(
       sql += excludedScopeFilter.clause;
       sql += QStringLiteral(")");
     }
-    // This also supplies intrinsic protection.
-    // Avoid evaluating that complex per-file filter twice for the full aggregate.
+    // This filter also covers the intrinsic protection, so the full aggregate does not evaluate
+    // that twice per file.
     const QString cacheValidationFilter = cacheValidationActiveWhereClause(db);
     if (!cacheValidationFilter.isEmpty())
     {
@@ -2006,8 +1980,8 @@ QString duplicateGroupsAggregateSql(
   return sql;
 }
 
-// The persisted summary's schema and candidate pass. Build and the durable
-// fingerprint share these texts, so a change here can never be adopted.
+// Table and candidate pass of the saved summary. The build and the fingerprint use the same text,
+// so a summary from before a change here is never adopted.
 QString duplicateGroupsSummaryGroupsDdl()
 {
   return QStringLiteral(
@@ -2050,9 +2024,9 @@ QString deleteFilesByPathKeySql(const int pairCount, const bool returnGroupSigna
   {
     return {};
   }
-  // RETURNING reports the exact signatures this transaction removes, so
-  // readers can refresh only those groups without a second scan.
-  // CROSS JOIN keeps targets outer at production batch sizes without ANALYZE.
+  // RETURNING gives the signatures removed by this transaction, so readers refresh only those
+  // groups without a second scan. CROSS JOIN keeps targets as the outer loop at production batch
+  // sizes without ANALYZE.
   return pathTargetCteSql(pairCount)
          + QStringLiteral(
            "DELETE FROM files WHERE file_id IN ("
@@ -2097,9 +2071,8 @@ QString trashCandidateGroupCountSql(
   {
     return {};
   }
-  // Drive from the deduplicated target_signatures CTE via CROSS JOIN so
-  // SQLite probes files's active group index (normal or swapped) instead of
-  // flipping to idx_*_seen on large unanalyzed batches.
+  // CROSS JOIN from target_signatures so SQLite uses the active group index of files (normal or
+  // swapped). On large batches without ANALYZE it would pick idx_*_seen.
   QString sql =
     targetSignatureCteSql(signatureCount)
     + QStringLiteral(
@@ -2163,7 +2136,7 @@ QByteArray DatabaseManager::duplicateGroupsSummaryFingerprint(
   const QSqlDatabase& db, const dedup::MediaMode /*mode*/, const QStringList& scopes,
   const QStringList& excludedScopes)
 {
-  // Persisted summaries always materialize MediaMode::Both; media_type is filtered at query time.
+  // Saved summaries always hold MediaMode::Both. media_type is filtered at query time.
   constexpr dedup::MediaMode summaryMode = dedup::MediaMode::Both;
   QByteArray bytes;
   QDataStream stream(&bytes, QIODevice::WriteOnly);
@@ -2246,9 +2219,8 @@ DatabaseManager::IncrementalVacuumResult DatabaseManager::incrementalVacuumAtSaf
     return result;
   }
   result.freelistPagesAfter = result.freelistPagesBefore;
-  // Keep each incremental-vacuum pass within both retention limits. The
-  // page-count cap alone would exceed the configured reclamation budget on a
-  // cache using a page size larger than 4 KiB.
+  // Stay within both limits. With pages larger than 4 KiB, the page cap alone would exceed the
+  // configured reclamation budget.
   const qint64 effectiveMaxBytes = std::clamp<qint64>(
     options.maximumBytes, 4096LL, 64LL * 1024LL * 1024LL);
   if (result.pageSize > 0)
@@ -2338,8 +2310,8 @@ DatabaseManager::IncrementalVacuumResult DatabaseManager::incrementalVacuumAtSaf
         return result;
       break;
     }
-    // Checkpoint/transaction admission can exhaust the entire cooperative
-    // budget. Only page work starts the caller's reclamation cooldown.
+    // Checkpointing and starting the transaction can use up the whole time budget. Only page work
+    // starts the caller's reclamation cooldown.
     if (result.startedAtMs == 0)
       result.startedAtMs = QDateTime::currentMSecsSinceEpoch();
     if (!vacuum.exec())
@@ -2378,8 +2350,8 @@ DatabaseManager::IncrementalVacuumResult DatabaseManager::incrementalVacuumAtSaf
       remainingPages = nextRemainingPages;
     }
   }
-  // Cancellation rolls back the owned transaction. A time-budget yield
-  // commits its bounded progress before deferring the required checkpoint.
+  // Cancelling rolls back our transaction. Running out of time commits the progress so far, then
+  // defers the required checkpoint.
   static_cast<void>(shouldStop());
   if (result.cancelled)
     return result;
@@ -2448,9 +2420,8 @@ DatabaseManager::IncrementalVacuumResult DatabaseManager::incrementalVacuumAtSaf
   {
     pageReclaimed = observedFreedPages * result.pageSize;
   }
-  // A filesystem may report the old length briefly after SQLite moves the
-  // final pages. Prefer the strongest observable lower bound instead of
-  // discarding the freelist delta when the two measurements disagree.
+  // The file system may report the old size briefly after SQLite moves the last pages. If the two
+  // measurements disagree, take the larger one so the freelist change still counts.
   result.reclaimedBytes = qMax(physicalReclaimed, pageReclaimed);
   result.completed = true;
   return result;
@@ -2525,9 +2496,8 @@ bool DatabaseManager::acquireDatabaseLeases(QString* errorMessage)
     m_databaseNamespaceLease.emplace(std::move(*namespaceLease));
   }
 
-  // SQLite opens the path itself and does not expose a supported handle-adoption API.
-  // Bind (or create) the exact leaf relative to the retained parent before QSQLITE
-  // resolves the pathname, then retain that handle for the connection lifetime.
+  // SQLite opens the path itself and cannot adopt a handle. Bind (or create) the file under the
+  // held parent before QSQLITE resolves the path, and keep the handle as long as the connection.
   if (!m_databaseLeafLease.has_value())
   {
     const std::filesystem::path databaseLeaf(databaseInfo.fileName().toStdWString());
@@ -2657,9 +2627,8 @@ bool DatabaseManager::initialize(
     m_db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
   }
 
-  // Bind the exact leaf relative to the retained containing namespace before
-  // SQLite resolves the pathname. The second call below revalidates that same
-  // physical leaf after QSQLITE has opened it.
+  // Bind the file before SQLite resolves the path. The second call below checks that QSQLITE opened
+  // the same one.
   if (!acquireDatabaseLeases(errorMessage))
   {
     return false;
@@ -2696,8 +2665,8 @@ bool DatabaseManager::initialize(
 
   {
     QSqlQuery pragmaQuery(m_db);
-    // This connection is used by the GUI thread. Keep lock waits short so active scans or cleanup
-    // cannot freeze input for tens of seconds.
+    // The GUI thread uses this connection. Keep lock waits short so scans and cleanup cannot freeze
+    // input for tens of seconds.
     pragmaQuery.exec(
       mode == InitializeMode::ReadOnlyExistingSchema ? QStringLiteral("PRAGMA busy_timeout = 50")
                                                      : QStringLiteral("PRAGMA busy_timeout = 750"));
@@ -2742,11 +2711,9 @@ bool DatabaseManager::initialize(
   }
   journalModeQuery.finish();
 
-  // A crash can occur after the replacement is published but before its
-  // post-publication validation removes the rollback sibling.  The main is
-  // now open and WAL-ready, so retry that identity-bound cleanup only after
-  // this successful reopen.  Failure is non-fatal: retaining the validated
-  // rollback copy is safer than deleting by pathname or blocking startup.
+  // A crash can hit after the replacement is published but before its validation removes the
+  // rollback copy. The main is open and WAL-ready now, so retry that cleanup here. Failure is not
+  // fatal: keeping the rollback copy is safer than deleting by path or blocking startup.
   QString backupCleanupError;
   if (!finalizeResetDatabaseBackupAtPath(
         m_databasePath,
@@ -2816,10 +2783,8 @@ bool DatabaseManager::resetScanCache(
     return true;
   }
 
-  // The static reset path has already validated the replacement before
-  // deleting its rollback copy.  This is a final defensive recovery attempt
-  // for failures that occur while the manager's normal full initialization is
-  // being re-established.
+  // The reset already validated the replacement before deleting its rollback copy. This is a last
+  // attempt to recover when the full initialization afterwards fails.
   m_db.close();
   QString restoreError;
   if (!restoreResetDatabaseBackupAtPath(m_databasePath, &restoreError)
@@ -2888,10 +2853,8 @@ bool DatabaseManager::resetScanCacheAtPath(
   {
     return false;
   }
-  // A prior process may have completed publication and stopped before the
-  // post-publication reopen.  Finish that proof before starting another reset;
-  // otherwise the still-live rollback sibling would be mistaken for a
-  // conflicting operation.
+  // An earlier process may have published and stopped before the reopen. Finish that first, or its
+  // rollback copy would look like a conflicting operation.
   if (QFileInfo::exists(absolutePath + kScanCacheResetBackupSuffix)
       && !finalizeResetDatabaseBackupAtPath(
         absolutePath,
@@ -3046,10 +3009,9 @@ bool DatabaseManager::resetScanCacheAtPath(
       }
       else
       {
-        // Every cache is content-only: profile configuration lives in the
-        // separate profile store.  The common reset path below therefore
-        // validates and preserves only the safety-critical Trash journal,
-        // whether the source is a valid baseline or a non-baseline cache.
+        // Profile configuration lives in its own store, so a cache holds only content. The reset
+        // path below validates and keeps just the Trash journal, whether or not the source is a
+        // valid baseline.
         resetSourceAccepted = true;
       }
       if (resetSourceAccepted)
@@ -3274,12 +3236,10 @@ bool DatabaseManager::resetScanCacheAtPath(
 #ifdef Q_OS_WIN
   if (prepared)
   {
-    // The source and replacement handles were retained before SQLite opened
-    // either path. Refresh their mutable metadata now that all SQL handles
-    // are closed, then carry the physical identities through the publication
-    // gap. The publisher must reject a pathname substitution after these
-    // leases are released instead of moving a different live database to the
-    // recovery path.
+    // Both handles were taken before SQLite opened the paths. Now that the SQL handles are closed,
+    // refresh their metadata and carry the identities into the publish step. Once these leases are
+    // released the publisher has to refuse a swapped path, or it would move a different live
+    // database to the recovery path.
     const auto sourceCurrent = dedup::refreshPhysicalFileHandle(*sourceLease);
     const auto replacementCurrent = dedup::refreshPhysicalFileHandle(*replacementLease);
     if (
@@ -3450,8 +3410,8 @@ bool DatabaseManager::finalizeResetDatabaseBackupAtPath(
     return false;
   }
 
-  // The validated replacement is authoritative. Deleting the rollback file
-  // requires its physical identity, not an integrity scan of discarded data.
+  // The new main is already validated. Deleting the rollback file needs its physical identity but
+  // no integrity scan of discarded data.
 #ifdef Q_OS_WIN
   dedup::PhysicalFileIdentity backupIdentity;
   {
@@ -3769,11 +3729,9 @@ DatabaseManager::CompactResult DatabaseManager::compactScanCacheAtPath(
   std::optional<dedup::PhysicalFileIdentity> replacementContentSnapshot;
   dedup::PhysicalFileIdentity publishedDatabaseIdentity;
   dedup::PhysicalFileIdentity publishedBackupIdentity;
-  // Bind the source before SQLite resolves the pathname.  QSQLITE cannot
-  // adopt this handle, so keep the no-delete-sharing lease (including its
-  // anchored ancestor handles) for the complete VACUUM INTO window.  This
-  // prevents a pathname replacement from making the SQL connection operate
-  // on one object while the post-vacuum publication checks another.
+  // Bind the source before SQLite resolves the path. QSQLITE cannot adopt the handle, so hold the
+  // no-delete-sharing lease (with its ancestor handles) for the whole VACUUM INTO. Otherwise a path
+  // swap could make SQLite read one file while the check afterwards looks at another.
   std::optional<dedup::InspectedFile> sourceLease;
   auto retainedSource = dedup::inspectPhysicalFile(
     std::filesystem::path(absolutePath.toStdWString()),
@@ -3940,11 +3898,9 @@ DatabaseManager::CompactResult DatabaseManager::compactScanCacheAtPath(
 #ifdef Q_OS_WIN
       if (ready)
       {
-        // Capture the source's complete physical content snapshot from the
-        // handle that was bound before SQLite opened the path. The
-        // publication path rechecks this snapshot after SQLite closes the
-        // source so an external writer cannot silently make the compacted
-        // replacement authoritative over newer bytes.
+        // Snapshot the source through the handle bound before SQLite opened it. Publishing checks
+        // it again after SQLite closes, so the compacted copy cannot silently replace newer bytes
+        // from another writer.
         const auto sourceBeforeVacuum = dedup::refreshPhysicalFileHandle(*sourceLease);
         if (!sourceBeforeVacuum || sourceBeforeVacuum->linkCount != 1U)
         {
@@ -4038,9 +3994,8 @@ DatabaseManager::CompactResult DatabaseManager::compactScanCacheAtPath(
 #ifdef Q_OS_WIN
   if (vacuumProducedReplacement)
   {
-    // Bind the newly-created replacement before any cleanup decision.  The
-    // ownership flag only says that VACUUM INTO returned success; it does not
-    // authorize deleting a later object that happens to reuse this pathname.
+    // Bind the new replacement before deciding on cleanup. The ownership flag only says VACUUM INTO
+    // succeeded. It does not allow deleting a later file with the same path.
     const auto replacementAfterVacuum = dedup::inspectPhysicalFile(
       std::filesystem::path(replacementPath.toStdWString()),
       {},
@@ -4060,10 +4015,9 @@ DatabaseManager::CompactResult DatabaseManager::compactScanCacheAtPath(
   }
   if (vacuumProducedReplacement && sourceContentSnapshot.has_value())
   {
-    // The source connection is closed before this second inspection. A
-    // changed identity or content snapshot leaves the source authoritative;
-    // the generated replacement is discarded below. Read the bound handle,
-    // not the pathname, so the check cannot be redirected to a new object.
+    // The source connection is already closed. If the identity or content changed, keep the source
+    // and discard the replacement below. Read the bound handle, because the path could lead to a
+    // new object.
     const auto sourceAfterVacuum = dedup::refreshPhysicalFileHandle(*sourceLease);
     if (
       !sourceAfterVacuum
@@ -4078,9 +4032,8 @@ DatabaseManager::CompactResult DatabaseManager::compactScanCacheAtPath(
 #endif
 
   const auto discardReplacement = [&]() {
-    // A failed VACUUM INTO may leave a path that was created by another
-    // process after the preflight. Never delete an artifact unless this call
-    // has positively established ownership by observing VACUUM INTO success.
+    // When VACUUM INTO fails, the file at this path may belong to another process. Delete it only
+    // if our VACUUM INTO succeeded.
     if (!replacementOwnedByThisOperation || !QFileInfo::exists(replacementPath))
     {
       return true;
@@ -4137,9 +4090,8 @@ DatabaseManager::CompactResult DatabaseManager::compactScanCacheAtPath(
     return result;
   }
 #ifdef Q_OS_WIN
-  // The source lease protected the initial SQLite open and the complete
-  // VACUUM INTO window. The publisher acquires its own handle-relative leases
-  // and must take ownership only after this lease is released.
+  // The source lease covered the SQLite open and VACUUM INTO. Release it before the publisher takes
+  // its own leases.
   releaseSourceLease();
 #endif
   if (!publishResetDatabaseAtomically(
@@ -4229,9 +4181,9 @@ bool DatabaseManager::hasPartialResults() const
 
 bool DatabaseManager::hasPartialResultsFromDatabase(const QSqlDatabase& db)
 {
-  // files.discovery_session_id has no index, so the row query below visits
-  // every finished-run row before LIMIT 1 can return false. Both marker
-  // tables are tiny: answer the common "nothing partial" case from them.
+  // files.discovery_session_id has no index, so the query below visits every finished-run row
+  // before it can return false. The two marker tables are tiny, so answer the common "nothing
+  // partial" case from them.
   QSqlQuery markers(db);
   if (
     markers.prepare(partialResultMarkersSql())

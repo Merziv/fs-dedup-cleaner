@@ -1,8 +1,8 @@
 #pragma once
 
-// The profile state store deliberately has no dependency on the scan-cache
-// database.  It owns the small amount of configuration which should survive
-// cache relocation/reset and is safe to open before the scan database.
+// The profile store doesn't depend on the scan-cache database. It holds the small amount of
+// configuration that should survive moving or resetting the cache, and it is safe to open before
+// the scan database.
 
 #include <QtCore/QByteArray>
 #include <QtCore/QString>
@@ -29,9 +29,8 @@ struct ProfileScopeRecord
   friend bool operator==(const ProfileScopeRecord&, const ProfileScopeRecord&) = default;
 };
 
-// Locator exclusions are policy, rather than scan results.  The provenance
-// fields intentionally remain scalar values: a profile database must not
-// carry a foreign key into a relocatable scan-cache database.
+// Exclusions are policy and don't come from scan results. The provenance fields are plain values
+// because a profile must not have a foreign key into a scan cache that can move.
 struct ProfileLocatorExclusionRecord
 {
   QString path;
@@ -92,10 +91,9 @@ struct ProfileStateHealth
   bool ready = false;
   bool exists = false;
   bool created = false;
-  // The profile database is bound to the physical object first observed at
-  // this fixed locator.  A replacement is never accepted merely because it
-  // contains valid profile tables: callers must see the identity failure and
-  // re-establish the profile explicitly.
+  // The profile is bound to the physical file first seen at this path. Valid profile tables alone
+  // don't make a replacement acceptable. Callers have to see the identity failure and set up the
+  // profile again explicitly.
   bool identityBound = false;
   bool identityVerified = false;
   bool replacementDetected = false;
@@ -121,9 +119,8 @@ public:
   ProfileStateStore(ProfileStateStore&&) = delete;
   ProfileStateStore& operator=(ProfileStateStore&&) = delete;
 
-  // These paths are profile-owned and never follow the relocatable scan
-  // cache.  Tests and recovery tools may pass an explicit absolute path to
-  // the constructor instead.
+  // The profile's own paths, which never move with the scan cache. Tests and recovery tools can
+  // pass an absolute path to the constructor.
   [[nodiscard]] static QString defaultProfileDirectory();
   [[nodiscard]] static QString defaultDatabasePath();
 
@@ -136,14 +133,13 @@ public:
   [[nodiscard]] std::expected<ProfileConfigurationSnapshot, QString> loadSnapshot() const;
   [[nodiscard]] std::expected<ProfileStateProvenance, QString> loadProvenance() const;
 
-  // A newly created store is deliberately left Uninitialized until startup
-  // makes an explicit choice.  Calling this records the user's choice to keep
-  // an intentionally empty profile.
+  // A new store stays Uninitialized until startup makes a choice. Call this when the user chose to
+  // keep an empty profile.
   bool initializeEmptyProfile(QString* errorMessage = nullptr);
 
-  // The replacement is atomic.  A revision is advanced only when the
-  // effective configuration changes, and the digest is computed from the
-  // committed values rather than caller ordering.
+  // Replaces everything atomically. The revision goes up only if the effective configuration
+  // changed. The digest is computed from the committed values, so the caller's order doesn't
+  // matter.
   bool replaceConfiguration(
     const QVector<ProfileScopeRecord>& includedScopes,
     const QVector<ProfileScopeRecord>& excludedScopes,
@@ -163,19 +159,17 @@ public:
 
   [[nodiscard]] static QByteArray configurationDigest(const ProfileConfigurationSnapshot& snapshot);
 
-  // JSON export/import is a portable configuration backup.  Numeric values
-  // are encoded as decimal strings so no JavaScript-number precision is
-  // involved.  Import never trusts the incoming revision: local revisions
-  // remain monotonic.
+  // Portable JSON backup of the configuration. Numbers are written as decimal strings to avoid
+  // JavaScript precision loss. Import never trusts the incoming revision, so local revisions only
+  // go up.
   bool exportConfiguration(const QString& destinationPath, QString* errorMessage = nullptr) const;
   bool importConfiguration(
     const QString& sourcePath,
     bool replaceExisting,
     QString* errorMessage = nullptr);
 
-  // Creates and validates a SQLite snapshot in the destination directory.
-  // The destination must not be the active database and is never activated
-  // implicitly.
+  // Creates and validates a SQLite snapshot in the destination directory. The destination must not
+  // be the active database, and it is never activated automatically.
   bool backupDatabase(const QString& destinationPath, QString* errorMessage = nullptr) const;
   [[nodiscard]] static bool validateDatabaseFile(
     const QString& databasePath,

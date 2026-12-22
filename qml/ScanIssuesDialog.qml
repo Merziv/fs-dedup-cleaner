@@ -23,9 +23,8 @@ Dialog {
 
     property bool showTechnicalDetails: false
 
-    // Shared by the header spacer and every wide row so the action column,
-    // and therefore the reason column beside it, lines up with its heading.
-    // Two equal cells hold the widest label ("Restart location").
+    // Shared by the header spacer and every wide row so the action and reason columns line up with
+    // their headings. Two equal cells fit the longest label ("Restart location").
     readonly property int issueActionColumnWidth: 288
     readonly property int issueActionMinimumCellWidth: 132
 
@@ -68,7 +67,7 @@ Dialog {
                     reasonFilter.currentIndex - 1)
     }
 
-    // Capability-detect the controller's bounded per-issue and per-scope recovery APIs.
+    // Check that the controller has the per-issue and per-scope recovery calls.
     function retryIssue(issueId, path) {
         if (typeof controller.retryDirectoryIssue === "function")
             controller.retryDirectoryIssue(issueId)
@@ -125,11 +124,9 @@ Dialog {
         implicitWidth: 568
         width: Math.min(implicitWidth,
                         parent ? Math.max(0, parent.width - 32) : implicitWidth)
-        // Do not bind height back to Dialog.implicitHeight here.  In Qt 6.11
-        // the dialog style derives its implicit height from the content item
-        // after available dimensions are resolved, which creates a loop for
-        // a wrapped confirmation message.  Measure the owned content directly
-        // and measure this dialog's title, padding, and buttons instead.
+        // Don't bind the height to Dialog.implicitHeight. In Qt 6.11 the dialog style computes it
+        // from the content item after the available size is known, so a wrapped confirmation
+        // message creates a loop. Add up the content, title, padding and buttons instead.
         readonly property real boundedHeight:
             Math.max(192, excludeConfirmationContent.implicitHeight
                      + topPadding + bottomPadding
@@ -175,8 +172,7 @@ Dialog {
         implicitWidth: 548
         width: Math.min(implicitWidth,
                         parent ? Math.max(0, parent.width - 32) : implicitWidth)
-        // Keep this independent from Dialog.implicitHeight for the same
-        // wrapped-content cycle described above.
+        // Dialog.implicitHeight would cause the same loop here as described above.
         readonly property real boundedHeight:
             Math.max(192, clearConfirmationMessage.implicitHeight
                      + topPadding + bottomPadding
@@ -380,9 +376,8 @@ Dialog {
                 columnSpacing: FluentTheme.space12
                 rowSpacing: parent.compactLayout ? FluentTheme.space4 : 0
 
-                // Mirror the row delegate's column rules exactly: in the wide
-                // layout only the reason column fills, so every heading sits
-                // over its own content.
+                // Same column rules as the row delegate: in the wide layout only the reason column
+                // fills, so headings sit over their content.
                 Text {
                     Layout.minimumWidth: 0
                     Layout.preferredWidth: issueHeader.compactLayout ? 0 : 300
@@ -535,9 +530,8 @@ Dialog {
                         columnSpacing: FluentTheme.space12
                         rowSpacing: FluentTheme.space12
 
-                        // Every cell is top-aligned and every text is bounded
-                        // by its own cell (elided or wrapped), so metadata can
-                        // never paint underneath the action column.
+                        // Cells are top-aligned and their text elides or wraps inside them, so
+                        // metadata can't end up under the action column.
                         ColumnLayout {
                             Layout.alignment: Qt.AlignTop
                             Layout.minimumWidth: 0
@@ -646,8 +640,7 @@ Dialog {
                                 color: FluentTheme.textSecondary
                                 elide: Text.ElideRight
                             }
-                            // Timestamps wrap within the column rather than
-                            // eliding so the full date and time stay readable.
+                            // Wrap timestamps so the full date and time stay readable.
                             Text {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
@@ -675,12 +668,9 @@ Dialog {
                                 elide: Text.ElideRight
                             }
                         }
-                        // Equal cells in a grid keep action placement
-                        // deterministic: the wide layout always shows two
-                        // actions per line inside a fixed column, and the
-                        // compact layout fits as many cells as the row allows.
-                        // A Flow capped narrower than its buttons wrapped the
-                        // last action on top of the reason column.
+                        // Equal grid cells keep the buttons in place: two per line in the wide
+                        // layout, as many as fit in the compact one. A Flow narrower than its
+                        // buttons wraps the last one on top of the reason column.
                         GridLayout {
                             id: actionRow
                             objectName: "directoryIssueActionRow_" + issueRow.issueId

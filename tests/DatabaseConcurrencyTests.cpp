@@ -1031,9 +1031,8 @@ void DatabaseConcurrencyTests::cancellationDuringShadowPublicationPreservesLiveR
     [partialCompletion](const PartialScanPersistenceResult& persistenceResult) {
       partialCompletion->set_value(persistenceResult);
     };
-  // Keep this as an explicit compatibility-path test. Production resumable
-  // scans publish directly in committed batches and do not enter the legacy
-  // shadow-table stage.
+  // Covers the compatibility path. Production resumable scans publish directly in committed batches
+  // and skip the legacy shadow-table stage.
   request.beforePublicationCommitForTesting = []() {};
   QElapsedTimer cancellationElapsed;
   bool cancelledAfterPublishedBatch = false;

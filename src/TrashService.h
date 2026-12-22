@@ -56,8 +56,8 @@ public:
     QStringList candidatePaths;
     QStringList includedScopes;
     QStringList excludedScopes;
-    // A subset of excludedScopes that is enforced lexically and is never
-    // opened or accepted as a physical authorization root.
+    // Subset of excludedScopes that only denies by path text. Never opened or accepted as a
+    // physical authorization root.
     QStringList locatorOnlyExcludedScopes;
     dedup::OperationContext context;
     std::function<void(int, int, const QString&)> progressCallback;
@@ -66,22 +66,21 @@ public:
     std::function<void(Boundary)> boundaryObserver;
     std::function<bool(Boundary)> failpoint;
     std::function<void(const QString&)> filesystemOpenObserver;
-    // A blocking injected resolver may be copied into the bounded capability
-    // quarantine and outlive this Request. Its captures must own their state.
+    // A blocking resolver may be copied into the capability quarantine and outlive this Request, so
+    // its captures must own their state.
     std::function<dedup::TrashCapability(const QString&)> scopeCapabilityResolver;
     std::function<bool(const QString&, QString*)> recycleOverrideForTesting;
-    // Deterministic characterization seam for replacement immediately after
-    // IFileOperation's PreDeleteItem acceptance. Production callers leave this
-    // empty; a replacement observed here must fail closed before shell mutation.
+    // For tests that replace the file right after IFileOperation's PreDeleteItem accepts it.
+    // Production leaves this empty. A replacement seen here must stop the operation before the
+    // shell changes anything.
     std::function<void()> afterShellPreDeleteAcceptanceForTesting;
     std::function<void()> nativeHandlePeakObserverForTesting;
     std::function<void(NativeHandlePhase, qsizetype, qsizetype)>
       nativeHandlePhaseObserverForTesting;
-    // Strict-verification jobs can invoke this concurrently. Test captures
-    // must therefore be thread-safe.
+    // Strict-verification jobs can call this concurrently, so test captures must be thread-safe.
     std::function<void(const QString&)> afterFirstStrictHashForTesting;
-    // Movement runs on one thread; these observe its content reads and its
-    // per-item journal commits (batched commits report each item).
+    // Movement runs on one thread. These see its content reads and its per-item journal commits (a
+    // batched commit reports each item).
     std::function<void(MovementContentHash, const QString&)> movementContentHashObserverForTesting;
     std::function<void(TrashJournal::ItemState)> journalItemWriteObserverForTesting;
   };
@@ -119,8 +118,8 @@ public:
     QStringList failedPaths;
     QStringList strictUnsafePaths;
     QStringList staleCachePaths;
-    // Group signatures of every cache row removed by the prune; empty when the
-    // prune did not run or the signatures could not be captured.
+    // Group signatures of every cache row the prune removed. Empty when the prune did not run or
+    // the signatures could not be captured.
     QStringList prunedGroupKeys;
     QStringList changedCandidatePaths;
     QStringList unstableCandidatePaths;
@@ -203,9 +202,8 @@ public:
   {
     return 64;
   }
-  // Uses the same bounded executor and handle-accounting primitive as the real
-  // verifier. This deterministic fixture keeps the 10,000-candidate budget gate
-  // independent from the machine's Recycle Bin configuration.
+  // Uses the same executor and handle accounting as the real verifier, so the 10,000-candidate
+  // budget test doesn't depend on this machine's Recycle Bin settings.
   [[nodiscard]] static HandleBudgetMetrics exerciseHandleBudgetForTesting(
     qsizetype candidateCount, qsizetype retainedScopeHandles, qsizetype handlesPerCandidate);
   [[nodiscard]] static HandleBudgetCancellationMetrics
@@ -226,8 +224,8 @@ public:
     qsizetype destinationVerificationHandles,
     qsizetype limit);
 
-  // Shared by the shell callback and its replacement-race regression. The
-  // locator must still name the complete held identity/content snapshot.
+  // Shared by the shell callback and its replacement-race test. The locator still has to name the
+  // held identity and content snapshot.
   [[nodiscard]] static bool shellLocatorMatchesHeldIdentity(
     const QString& locator,
     const dedup::InspectedFile& heldFile,

@@ -24,13 +24,12 @@ using namespace durable_scan_internal;
 
 namespace {
 
-// A non-journal volume in state=1 is an abandoned consistency pass, or an idle
-// location restart that left a clean pending root. It counts as interrupted unless
-// every enabled included scope on the volume has exactly its current-generation
-// root and no lease, child, file/spool row or admission count.
-//
-// Evaluate once, before recovery mutates anything. The aliases come only from
-// this file's fixed query strings; they are not user-controlled SQL.
+// A non-journal volume in state=1 is either an abandoned consistency pass or an idle location
+// restart that left a clean pending root. It counts as interrupted unless every enabled included
+// scope on the volume has just its current-generation root and no lease, child, file/spool row or
+// admission count.
+// Evaluate once, before recovery changes anything. The aliases come from fixed query strings in
+// this file, never from user input.
 QString interruptedNonJournalVolumePredicate(
   const QString& sessionAlias, const QString& volumeAlias)
 {
@@ -38,8 +37,8 @@ QString interruptedNonJournalVolumePredicate(
            "("
            "typeof(%2.volume_key)<>'blob' OR length(%2.volume_key)<>8 OR "
            "typeof(%2.volume_serial)<>'blob' OR length(%2.volume_serial)<>8 OR "
-           // No enabled included scope on the volume is itself an invalid
-           // durable plan; keep recovery fail-closed for that corruption.
+           // A volume without an enabled included scope is a corrupt plan, so it counts as
+           // interrupted too.
            "NOT EXISTS(SELECT 1 FROM scan_discovery_scopes AS expected "
            "WHERE expected.session_id=%1.id AND expected.scope_kind=0 "
            "AND expected.enabled=1 AND expected.volume_key=%2.volume_key) "
@@ -62,11 +61,9 @@ QString interruptedNonJournalVolumePredicate(
            "AND root.state=0 AND root.parent_directory_id IS NULL "
            "AND root.pending_file_jobs=0 AND root.retry_count=0 "
            "AND root.lease_token IS NULL AND root.error='')) "
-           // Any row that is not one of the authorized clean roots, including
-           // an unexpected/disabled-scope row or a root with the wrong file
-           // identity, proves that a traversal crossed the boundary.  Keep
-           // this matching the root proof above rather than relying only on
-           // relative_path_key=00.
+           // Any other row (an unexpected or disabled scope, or a root with the wrong file
+           // identity) proves that a traversal got past its start. This has to match the root check
+           // above. Testing relative_path_key=00 alone is not enough.
            "OR EXISTS(SELECT 1 FROM scan_discovery_dirs AS work "
            "WHERE work.session_id=%1.id AND work.volume_key=%2.volume_key "
            "AND NOT EXISTS(SELECT 1 FROM scan_discovery_scopes AS expected "
@@ -95,11 +92,10 @@ QString interruptedNonJournalVolumePredicate(
            "CROSS JOIN scan_discovery_file_spool AS spool "
            "WHERE parent.session_id=%1.id AND parent.volume_key=%2.volume_key "
            "AND spool.session_id=%1.id AND spool.directory_id=parent.id) "
-           // Admission counters are monotonic fairness history, not lease
-           // ownership. A positive value is conservative evidence that this
-           // state=1 fallback volume admitted work in the old generation;
-           // recovery resets the affected volume's history after rebuilding
-           // its frontier. It must not be used as a retirement blocker.
+           // Admission counters are fairness history and say nothing about lease ownership. A
+           // positive value here does mean that this state=1 volume admitted work in the old
+           // generation. Recovery resets them after it rebuilds the frontier. Don't use them to
+           // block retirement.
            "OR EXISTS(SELECT 1 FROM scan_discovery_volume_admission AS admission "
            "WHERE admission.session_id=%1.id AND admission.volume_key=%2.volume_key "
            "AND(admission.directory_lease_count>0 OR admission.file_lease_count>0))"
@@ -394,8 +390,8 @@ qint64 nowMs()
   return QDateTime::currentMSecsSinceEpoch();
 }
 
-// A caller-selected per-transaction projected WAL allowance, bounded to the
-// idle-cleanup maximum. Passive-checkpoint ceilings still apply on top.
+// Clamps the projected WAL allowance a caller asks for per transaction to the idle-cleanup maximum.
+// The passive-checkpoint limits still apply.
 qint64 gcWalGrowthBudget(const qint64 requested) noexcept
 {
   return std::clamp<qint64>(requested, 1LL * 1024LL * 1024LL, kIdleCleanupWalBudgetBytes);
@@ -499,10 +495,10 @@ bool verifyJournalCandidatePlanIdentity(
 
 QByteArray encodeCompactDiscoveryLeafKey(QStringView leafName)
 {
-  // A short, versioned UTF-16LE component key preserves exact Windows code
-  // units (including case-distinct names on case-sensitive NTFS directories)
-  // without repeating the scope and every ancestor component.  Callers must
-  // pass a component already accepted by validateWindowsPathComponent.
+  // Short versioned UTF-16LE key for one path component. It keeps the Windows code units as they
+  // are, so names that differ only by case on case-sensitive NTFS directories stay distinct, and it
+  // doesn't repeat the scope and parent path. The component has to pass
+  // validateWindowsPathComponent first.
   QByteArray key;
   key.reserve(3 + leafName.size() * 2);
   key.append('L');
@@ -560,8 +556,8 @@ bool matchesCompactDiscoveryLeafKey(QStringView leafName, QByteArrayView leafKey
 
 std::optional<QString> compactDiscoveryLeafName(QStringView relativePath)
 {
-  // Equivalent to normalizing separators, trimming leading separators and
-  // taking the final component, without materializing a normalized copy.
+  // Same result as normalizing separators, trimming leading ones and taking the last component, but
+  // without a normalized copy.
   qsizetype separator = relativePath.size() - 1;
   while (separator >= 0 && relativePath.at(separator) != QLatin1Char('/')
          && relativePath.at(separator) != QLatin1Char('\\'))
@@ -700,11 +696,10 @@ QString joinedDirectoryLocator(const QString& scopeLocator, const QString& relat
   return QDir::fromNativeSeparators(QDir(scopeLocator).filePath(relativePath));
 }
 
-// Issue rows are keyed by the stable scope path key, but resolution and retry
-// joins also use the scope ordinal.  Re-derive the ordinal from the session's
-// current scopes (ordinals shift when locations are added or removed), and
-// close active issues whose location is no longer an enabled included scope:
-// no traversal of this session can ever settle them.
+// Issue rows are keyed by the scope path key, but resolve and retry joins also use the scope
+// ordinal, which shifts when locations are added or removed. Recompute it from the session's
+// current scopes. Also close active issues whose location is no longer an enabled included scope,
+// because no walk in this session can resolve them.
 bool normalizeDirectoryIssuesInTransaction(
   QSqlDatabase& database, const qint64 sessionId, QString* errorMessage)
 {
@@ -739,12 +734,11 @@ bool normalizeDirectoryIssuesInTransaction(
   return true;
 }
 
-// Removes cached index rows for a locator and everything beneath it: the
-// published file rows and their cache-validation state.  Used when a path
-// leaves the scan contract (removed or excluded location) and when a
-// directory is found deleted, moved away, or replaced, so files that no
-// longer exist there never linger as duplicate candidates.  Every cached row
-// carries a canonical binary path key, so the indexed key range is complete.
+// Removes the cached index rows for a locator and everything under it: published file rows and
+// their cache-validation state. Used when a location is removed or excluded and when a directory
+// turns out to be deleted, moved or replaced, so missing files don't linger as duplicate
+// candidates. Every cached row has a canonical binary path key, so the key range covers all of
+// them.
 bool pruneCachedLocatorInTransaction(QSqlDatabase& database, const QString& locator)
 {
   const auto parsed = dedup::parseWindowsAbsoluteLocator(QStringView(locator));
@@ -864,8 +858,8 @@ QString compactGcFileRowPredicate(
   const bool checkCloudWork,
   const bool allowPendingState)
 {
-  // This is a size/dependency prefilter. Reduced charging also requires the
-  // bounded leaf fields to pass compactDiscoveryLeafKey identity validation.
+  // Prefilter on size and dependencies only. A row gets the reduced charge only if its leaf fields
+  // also pass compactDiscoveryLeafKey validation.
   QString fileChecks;
   if (files)
   {
@@ -929,9 +923,8 @@ std::optional<GcNumericPage> selectBudgetedGcFilePage(
   while (query.next())
   {
     ++page.rowsExamined;
-    // The length-capped CASE keeps oversized fields out of host memory while
-    // evaluating the prefilter once per row. Validate leaf identity before
-    // admitting the compact charge; malformed rows still fall back cleanly.
+    // The length-capped CASE keeps oversized fields out of memory. Check the leaf identity before
+    // giving the compact charge. Malformed rows get the full one.
     bool compact = false;
     if (query.value(1).toBool())
     {
@@ -979,8 +972,8 @@ std::optional<QVector<qint64>> selectSupersededSessionNumericPage(
   QString* errorMessage)
 {
   QSqlQuery query(database);
-  // These phases delete each selected row, so restarting at the first
-  // remaining index entry is resumable without an id-order scan/sort.
+  // These phases delete every row they select, so restarting at the first remaining index entry
+  // needs no scan or sort by id.
   const bool filesByState = tableName == QStringLiteral("scan_discovery_files");
   const bool changesByIdentity = tableName == QStringLiteral("scan_change_queue");
   const bool journalByIdentity = tableName == QStringLiteral("scan_discovery_journal_candidates");
@@ -1191,9 +1184,9 @@ bool deleteSupersededSessionNumericPage(
       placeholders.push_back(QStringLiteral("?"));
     }
     QSqlQuery query(database);
-    // SQLite may otherwise choose the session/state index and test every row in
-    // a large session against the bounded IN list. All numeric `id` frontiers are
-    // rowid tables; NOT INDEXED still permits their INTEGER PRIMARY KEY probes.
+    // Without NOT INDEXED SQLite may pick the session/state index and test every row of a large
+    // session against the IN list. All numeric `id` tables here are rowid tables, so INTEGER
+    // PRIMARY KEY lookups still work.
     if (!query.prepare(QStringLiteral("DELETE FROM %1%2 WHERE session_id=? AND %3 IN (%4)")
                          .arg(tableName, rowidLookup, idColumn, placeholders.join(QLatin1Char(',')))))
     {
@@ -1332,8 +1325,8 @@ bool deleteSupersededSessionMembershipPage(
   {
     return true;
   }
-  // The page is the contiguous ORDER BY (prefix_id, leaf_hash) slice selected
-  // in this same write transaction, so one PK range delete removes it cleanly.
+  // The page is one contiguous (prefix_id, leaf_hash) slice read in this same write transaction, so
+  // a single PK range delete removes it.
   const MembershipGcKey& first = keys.constFirst();
   const MembershipGcKey& last = keys.constLast();
   QSqlQuery query(database);
@@ -1504,9 +1497,8 @@ std::optional<DirectoryCompletionDrainResult> drainDirectoryCompletionQueueInTra
       "INSERT INTO temp.dedup_directory_completion_page(directory_id,parent_directory_id) "
       "SELECT queue.directory_id,directory.parent_directory_id "
       "FROM scan_directory_completion_queue AS queue "
-      // The completion queue is the bounded driver.  Keep it outermost so a
-      // large directory frontier cannot be scanned before the small queued
-      // page is consulted.
+      // Keep the small completion queue outermost, or SQLite may scan a large directory frontier
+      // first.
       "CROSS JOIN scan_discovery_dirs AS directory "
       "WHERE queue.session_id=? AND directory.id=queue.directory_id "
       "AND directory.session_id=queue.session_id "
@@ -1547,12 +1539,11 @@ std::optional<DirectoryCompletionDrainResult> drainDirectoryCompletionQueueInTra
     const qint64 completedRows = qMax<qint64>(0, eligible.numRowsAffected());
     result.directoriesCompleted += completedRows;
 
-    // A failed walk waiting for its automatic retry becomes leasable again at
-    // the point it would otherwise complete: no file job of its own is still
-    // in flight (file completion only accounts rows in state 1 or 2) and every
-    // child it published has settled.  Its next lease re-proves the path, so
-    // a directory deleted in the meantime is retired there without an issue.
-    // It is neither completed nor rejected, and its parent is not woken.
+    // A failed walk waiting for its automatic retry becomes leasable at the point where it would
+    // otherwise complete: none of its file jobs is in flight (file completion only counts rows in
+    // state 1 or 2) and all children it published are done. The next lease checks the path again,
+    // so a directory deleted in the meantime is dropped there without an issue. The row counts as
+    // neither completed nor rejected and does not wake its parent.
     QSqlQuery retry(database);
     retry.prepare(QStringLiteral(
       "UPDATE scan_discovery_dirs SET state=0,lease_token=NULL,error='',pending_file_jobs=0 "
@@ -1569,12 +1560,10 @@ std::optional<DirectoryCompletionDrainResult> drainDirectoryCompletionQueueInTra
     }
     result.directoriesRequeuedForTraversalRetry += qMax<qint64>(0, retry.numRowsAffected());
 
-    // Keep the scope breakdown bounded by the completion page.  In
-    // particular, do not derive this from progress(), whose aggregate query
-    // would revisit the entire frontier after every small validation commit.
-    // A partial-enumeration attention reason is retained on the directory
-    // row while it moves from state=2 to state=3, so it belongs in the
-    // rejected delta even though the directory is safely terminalized.
+    // Compute the per-scope deltas from this completion page. progress() would aggregate the whole
+    // frontier after every small validation commit. A partially enumerated directory keeps its
+    // attention reason when it moves from state=2 to state=3, so it counts as rejected even though
+    // it is finished.
     QSqlQuery scopeDeltas(database);
     scopeDeltas.prepare(QStringLiteral(
       "SELECT directory.scope_ordinal,"
@@ -1745,11 +1734,9 @@ bool readUniqueCheckedReceipt(
   return true;
 }
 
-// Read the lease-time validation hints in one bounded primary-key lookup.
-// The compact frontier has to be materialized first because its canonical
-// path key is reconstructed from the directory and leaf columns.  Keeping
-// this as a separate lookup also means full-path and compact rows share exactly
-// the same membership semantics without re-querying once per candidate.
+// Reads the lease-time validation hints in one primary-key lookup. Compact rows first need their
+// path key rebuilt from the directory and leaf columns. A separate lookup gives full-path and
+// compact rows the same membership rules without one query per candidate.
 std::optional<QHash<QByteArray, CheckedGenerationLeaseHint>>
 loadCheckedGenerationLeaseHints(
   QSqlDatabase& database,
@@ -1782,11 +1769,9 @@ loadCheckedGenerationLeaseHints(
     }
   }
 
-  // Do not put one host parameter per candidate in the SELECT.  SQLite builds
-  // with the historical 999-variable limit would reject a full 4,096-row
-  // journal lease even though every lookup is bounded.  A connection-local
-  // keyset keeps the insert statements below at the normal 256-row batch cap
-  // and lets the SELECT use one membership primary-key seek per requested key.
+  // One parameter per candidate would fail on SQLite builds with the old 999-variable limit, since
+  // a full journal lease has 4,096 rows. With a temp key table the inserts stay at 256 rows per
+  // batch and the SELECT does one primary-key seek per key.
   QSqlQuery scratch(database);
   if (!scratch.exec(QStringLiteral(
         "CREATE TEMP TABLE IF NOT EXISTS dedup_lease_membership_keys("
@@ -1883,9 +1868,9 @@ loadCheckedGenerationLeaseHints(
   }
   else
   {
-    // File leases do not carry a plan identity in their public API.  Resolve
-    // the current session generation once inside the same bounded statement;
-    // the membership probe still seeks the (session_id,prefix_id,leaf_hash) PK.
+    // File leases don't carry a plan identity in their public API, so read the session's current
+    // generation once in this same statement. The membership lookup still seeks on the
+    // (session_id,prefix_id,leaf_hash) PK.
     sql += QStringLiteral(
       " AND membership.plan_generation=(SELECT generation "
       "FROM scan_discovery_sessions WHERE id=?)");
@@ -1926,12 +1911,10 @@ loadCheckedGenerationLeaseHints(
   return result;
 }
 
-// Upsert sorted, de-duplicated path keys into the exact-total membership
-// ledger. The ledger can retain millions of rows from older sessions, so the
-// keys stay sorted to give SQLite a locally ordered leaf walk.  Like discovery
-// publication, use one reused single-row statement: a multi-row VALUES page
-// would make Qt's `?` -> `:N` rewrite parse quadratically (see
-// insertDiscoveryFileRows).
+// Upserts sorted, de-duplicated path keys into the membership ledger. The ledger can hold millions
+// of rows from older sessions, and sorted keys keep the leaf walk local. Uses one reused single-row
+// statement because Qt's `?` -> `:N` rewrite makes a multi-row VALUES page parse in quadratic time
+// (see insertDiscoveryFileRows).
 bool upsertDiscoveryCandidateMembershipKeys(
   QSqlDatabase& database,
   const qint64 sessionId,
@@ -2059,11 +2042,9 @@ bool registerDiscoveryCandidatePathKeysInTransaction(
   }
   if (planWasClosed && inserted > 0)
   {
-    // A closed plan is a fenced snapshot.  Replaying the same path keys is
-    // harmless (INSERT OR IGNORE inserts zero rows), but admitting a new key
-    // would silently reopen an exact plan without a new discovery generation.
-    // The caller owns the surrounding transaction and will roll it back,
-    // leaving the key available to the next authoritative session.
+    // A closed plan is fixed. Replaying known path keys changes no rows and is harmless, but a new
+    // key would silently reopen the plan without a new discovery generation. The caller owns the
+    // transaction and rolls it back, so the key is still available to the next session.
     return fail(
       QStringLiteral("The closed discovery candidate plan cannot admit new paths."),
       errorMessage);
@@ -2101,11 +2082,10 @@ bool invalidateDiscoveryCandidatePlanInTransaction(
         : query.lastError().text(),
       errorMessage);
   }
-  // Keep the old membership rows until a bounded post-run maintenance pass can
-  // retire them.  Clearing an entire multi-million-row ledger here would turn
-  // a scope/media/exclusion change into an unbounded writer transaction.  The
-  // invalid count bit makes the retained rows non-authoritative; a fresh
-  // session is required before an exact plan can be claimed again.
+  // The old membership rows stay until post-run maintenance removes them in small steps. Clearing
+  // millions of them here would turn a scope, media or exclusion change into one huge write
+  // transaction. The invalid count bit marks them as untrusted, and an exact plan then needs a
+  // fresh session.
   return true;
 }
 
@@ -2126,10 +2106,8 @@ std::optional<QVector<qint64>> decodePreparedStageRunFileIds(
   const QByteArray& encoded,
   QString* errorMessage)
 {
-  // A positive qint64 needs at most 19 decimal digits; one separator per
-  // entry gives a conservative 21-byte budget per bounded ID.  Reject an
-  // oversized persisted blob before split() allocates a potentially hostile
-  // amount of memory.
+  // A positive qint64 has at most 19 digits. With one separator per entry, 21 bytes per ID is a
+  // safe limit. Reject a larger blob before split() allocates memory for it.
   constexpr qsizetype kMaximumPreparedFileIdBlobBytes =
     static_cast<qsizetype>(kMaximumPendingDiscoveryFiles) * 21;
   if (encoded.isEmpty())
@@ -2263,9 +2241,9 @@ bool markPreparedStageRunInTransaction(
       newlyAddedIds.push_back(id);
     }
   }
-  // For an existing marker, only the newly appended page must still be state=1;
-  // IDs from an earlier page may already have been published or returned while
-  // the marker remains the recovery owner for the whole staged run.
+  // With an existing marker only the newly added IDs still have to be state=1. IDs from an earlier
+  // page may already be published or returned while the marker still owns recovery for the whole
+  // staged run.
   if (!newlyAddedIds.isEmpty()
       && !verifyPreparedStageRunLeasedIds(
            database, owner.sessionId, newlyAddedIds, errorMessage))
@@ -2321,10 +2299,9 @@ bool markPreparedStageRunInTransaction(
   return true;
 }
 
-// A directory that was deleted, moved away, or replaced is no longer the one
-// the archive describes.  Drop every archived issue for the path (any
-// category) and the cached files indexed beneath it.  The scope root itself is
-// never dropped here: an unavailable root is a scope-level condition.
+// A directory that was deleted, moved or replaced is no longer the one in the archive. Drops every
+// archived issue for the path, in any category, and the cached files below it. The scope root is
+// never dropped here, because an unavailable root is a scope-level problem.
 bool dropVanishedDirectoryStateInTransaction(
   QSqlDatabase& database,
   const qint64 sessionId,
@@ -2426,8 +2403,8 @@ bool applyOwnedCandidateMembershipUpdatesInTransaction(
   qint64 durableDelta = 0;
   if (!sortedOwnedKeysToMark.isEmpty())
   {
-    // Keep the prepared per-key PK UPDATE loop in (prefix_id, leaf_hash) order:
-    // UPDATE ... FROM temp table measured ~4x slower on this WITHOUT ROWID table.
+    // One prepared PK UPDATE per key, in (prefix_id, leaf_hash) order. UPDATE ... FROM a temp table
+    // measured about 4x slower on this WITHOUT ROWID table.
     QSqlQuery mark(database);
     if (!mark.prepare(QStringLiteral(
           "UPDATE scan_discovery_candidate_membership SET checked_generation=? "
@@ -2691,16 +2668,11 @@ bool DurableScanState::markCandidateMembershipsCheckedInTransaction(
   }
   if (newlyCheckedCount != nullptr && manageTransaction)
   {
-    // The transaction is durable only after commit succeeds.
-    // Keep the public result equal to the bounded transaction delta without
-    // opening another aggregate query. The marker update above is already
-    // committed at this point.
     *newlyCheckedCount = durableDelta;
   }
   else if (newlyCheckedCount != nullptr)
   {
-    // The caller owns the surrounding transaction and must publish this
-    // delta only after that outer transaction commits.
+    // The caller owns the transaction and may publish this delta only after it commits.
     *newlyCheckedCount = durableDelta;
   }
   return true;
@@ -2805,12 +2777,10 @@ bool DurableScanState::recoverInterruptedWork(QSqlDatabase& database, QString* e
     interruptedFallbackSessions.size(),
     interruptedClassificationTimer.nsecsElapsed());
 
-  // The decision above is made once, before any recovery mutation.  A single
-  // session generation is shared by every volume, so once one non-journal
-  // volume proves admitted work, all of that session's state=1 non-journal
-  // volumes must be rebuilt together.  Do not re-evaluate the frontier shape
-  // after DELETE/INSERT changes the evidence: an exempt fresh root in a mixed
-  // session must not be left in the old generation when the session advances.
+  // Decided once, before recovery changes anything. All volumes share one session generation, so if
+  // one non-journal volume has admitted work, every state=1 non-journal volume of that session is
+  // rebuilt with it. Don't check the frontier again after the DELETE/INSERT below, or a fresh root
+  // that looks exempt would stay in the old generation when the session advances.
   QStringList interruptedSessionIds;
   interruptedSessionIds.reserve(interruptedFallbackSessions.size());
   for (const InterruptedFallbackSession& session :
@@ -2822,15 +2792,11 @@ bool DurableScanState::recoverInterruptedWork(QSqlDatabase& database, QString* e
                                              ? QStringLiteral("0")
                                              : interruptedSessionIds.join(QLatin1Char(','));
 
-  // A session generation is shared by all of its volumes. Rebuilding one
-  // abandoned non-journal frontier therefore advances the session's plan
-  // generation. Carry current-generation membership for every unaffected
-  // enabled scope (journal-backed or non-journal state 0/2/3) before advancing
-  // the session. The primary key starts with (session_id,path_key), and the
-  // explicit prefix range keeps each update bounded to the scope rather than
-  // scanning the complete ledger. The interrupted non-journal scope(s) are
-  // intentionally omitted so their old membership is not mistaken for a
-  // result of the rebuilt traversal.
+  // Rebuilding one abandoned non-journal frontier advances the generation that all volumes of the
+  // session share. First carry the current membership over for every unaffected enabled scope
+  // (journal-backed, or non-journal in state 0/2/3). The prefix range keeps each update inside one
+  // scope, so it doesn't scan the whole ledger. The interrupted non-journal scopes are left out,
+  // otherwise their old membership would pass for a result of the new traversal.
   struct PreservedScopePrefix final
   {
     qint64 sessionId = 0;
@@ -2933,10 +2899,9 @@ bool DurableScanState::recoverInterruptedWork(QSqlDatabase& database, QString* e
     preserveMembership.finish();
   }
 
-  // Only an abandoned non-journal traversal rebuild discards a discovery
-  // frontier. Ordinary directory/file leases are returned to Pending below;
-  // their current-generation membership rows remain durable, so invalidating
-  // their count would make every process restart lose its live lower bound.
+  // Only rebuilding an abandoned non-journal traversal throws a frontier away. Ordinary
+  // directory/file leases go back to Pending below and keep their membership rows. Invalidating
+  // their count would lose the live lower bound on every restart.
   if (!query.exec(
         QStringLiteral(
           "UPDATE scan_discovery_sessions SET candidate_plan_state=2, "
@@ -2948,13 +2913,11 @@ bool DurableScanState::recoverInterruptedWork(QSqlDatabase& database, QString* e
   {
     return rollback(database, query, errorMessage);
   }
-  // A non-journal consistency traversal may claim Complete only when one
-  // whole pass finishes without a process/take boundary. State 1 on an
-  // unsupported volume normally identifies an in-progress pass; the shared
-  // predicate above exempts only a freshly reseeded, not-yet-admitted root.
-  // Rebuild every other frontier from the authorized roots before ordinary
-  // lease recovery so a cancelled or crashed pass never resumes from a
-  // misleading prefix.
+  // A non-journal consistency traversal counts as Complete only if one whole pass finishes without
+  // a process/take boundary. State 1 on a volume without a journal normally means a pass in
+  // progress, and the predicate above exempts only a freshly reseeded root with nothing admitted
+  // yet. Rebuild every other frontier from the authorized roots before ordinary lease recovery, so
+  // a cancelled or crashed pass doesn't resume from a misleading prefix.
   QElapsedTimer fallbackDeleteTimer;
   fallbackDeleteTimer.start();
   if (!query.exec(
@@ -3009,9 +2972,9 @@ bool DurableScanState::recoverInterruptedWork(QSqlDatabase& database, QString* e
   if (!advanceSession.prepare(QStringLiteral(
         "UPDATE scan_discovery_sessions SET generation=?, "
         "state=4,coverage_state=0,completed_ms=NULL,updated_ms=?, "
-        // The restarted fallback frontier is open and incrementally exact.
-        // Membership carried from unaffected scopes is the durable lower
-        // bound; the rebuilt fallback traversal adds only newly observed keys.
+        // The restarted frontier is open and its count stays correct as it grows. Membership
+        // carried over from unaffected scopes is the saved lower bound, and the new traversal adds
+        // only newly seen keys.
         "candidate_plan_state=0,candidate_count_valid=1,discovered_candidates=?, "
         "unique_checked_count=0,unique_checked_count_valid=1 "
         "WHERE id=? AND generation=? AND state<>6")))
@@ -3044,11 +3007,8 @@ bool DurableScanState::recoverInterruptedWork(QSqlDatabase& database, QString* e
       advanceSessionTimer.nsecsElapsed());
     advanceSession.finish();
   }
-  // Admission counts are cumulative fairness history, not ownership leases.
-  // A rebuilt non-journal volume starts a new generation, so discard only the
-  // history for the state=1 volumes that were actually rebuilt.  Leave other
-  // volumes in the same session untouched so their fairness ordering survives
-  // a sibling-volume recovery.
+  // Admission counts are fairness history and not leases. Reset them only for the state=1 volumes
+  // that were rebuilt, so the other volumes of the session keep their fairness order.
   if (!interruptedFallbackSessions.isEmpty())
   {
     QElapsedTimer admissionResetTimer;
@@ -3074,10 +3034,9 @@ bool DurableScanState::recoverInterruptedWork(QSqlDatabase& database, QString* e
       query.numRowsAffected(),
       admissionResetTimer.nsecsElapsed());
   }
-  // Find abandoned leases (retired sessions included) through the
-  // (session_id,state,id) indexes and their children through INDEXED BY: without
-  // it SQLite can scan a million-row session before applying an empty lease set.
-  // Foreign keys guarantee that discovery rows belong to these session ids.
+  // Find abandoned leases (retired sessions included) through the (session_id,state,id) indexes and
+  // their children through INDEXED BY. Otherwise SQLite can scan a million-row session even when
+  // the lease set is empty. Foreign keys guarantee that discovery rows belong to these session ids.
   QSqlQuery deleteLeasedChildDirectories(database);
   QSqlQuery deleteLeasedFiles(database);
   QSqlQuery deleteLeasedSpool(database);
@@ -3207,12 +3166,10 @@ bool DurableScanState::recoverInterruptedWork(QSqlDatabase& database, QString* e
       resetJournalCandidateRows,
       statementTimer.nsecsElapsed());
   }
-  // A resumable session can reach recovery with an invalid zero count while
-  // its current-generation membership ledger is intact (for example after the
-  // plan was invalidated but before a new producer fence). Seed an honest
-  // lower bound once from that ledger. The validity bit remains false, so this
-  // is shown as "at least" until the normal producer fence proves and closes
-  // the exact plan.
+  // A resumable session can arrive here with an invalid zero count although its membership ledger
+  // is intact, for example when the plan was invalidated before a new producer fence. Seed a lower
+  // bound from the ledger once. The count stays marked invalid, so it is shown as "at least" until
+  // the normal producer fence closes the plan.
   if (!query.exec(QStringLiteral(
         "UPDATE scan_discovery_sessions AS session SET discovered_candidates=("
         "SELECT COUNT(*) FROM scan_discovery_candidate_membership AS membership "
@@ -3224,17 +3181,16 @@ bool DurableScanState::recoverInterruptedWork(QSqlDatabase& database, QString* e
   {
     return rollback(database, query, errorMessage);
   }
-  // Cache-verifier work is leased only by a foreground scan operation. A
-  // crash cannot prove whether the matching staged row was published, so
-  // return abandoned leases to Pending and let the normal exact-path
-  // publication transaction settle them idempotently.
+  // Only a foreground scan leases cache-verifier work. After a crash we can't tell whether the
+  // staged row was published, so return the lease to Pending. The normal exact-path publication can
+  // handle it again safely.
   if (!query.exec(QStringLiteral(
         "UPDATE cache_validation_requeue SET state = 0, last_error = '' WHERE state = 1")))
   {
     return rollback(database, query, errorMessage);
   }
-  // Retired completion work belongs to GC. Startup must neither recreate it
-  // behind a persisted GC cursor nor resume its discovery completion machine.
+  // Completion work of retired sessions belongs to GC. Startup must not recreate it behind a saved
+  // GC cursor or resume its completion.
   QSqlQuery enqueueCompletion(database);
   if (!enqueueCompletion.prepare(QStringLiteral(
         "INSERT OR IGNORE INTO scan_directory_completion_queue("
@@ -3393,8 +3349,8 @@ bool DurableScanState::registerDiscoveryCandidatePathKeys(
   qint64* insertedCount,
   QString* errorMessage)
 {
-  // Callers intentionally own the surrounding transaction so journal deletes,
-  // staged upserts, and the ledger update commit or roll back together.
+  // The caller owns the transaction, so journal deletes, staged upserts and the ledger update
+  // commit or roll back together.
   return registerDiscoveryCandidatePathKeysInTransaction(
     database, sessionId, pathKeys, insertedCount, errorMessage);
 }

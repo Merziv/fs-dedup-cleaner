@@ -36,8 +36,7 @@ public:
   struct Options
   {
     QString helperPath;
-    // These options may shorten the policy for deterministic tests, but can
-    // never extend the production limits enforced by the client.
+    // Tests may shorten these limits. The client never lets them exceed the production values.
     qint64 startTimeoutMs = kDatabaseRelocationHelperStartTimeoutMs;
     qint64 cancellationGraceMs = kDatabaseRelocationHelperCancellationGraceMs;
     qint64 validationWallTimeoutMs = kDatabaseRelocationHelperValidationWallTimeoutMs;

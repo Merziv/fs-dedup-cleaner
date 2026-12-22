@@ -54,8 +54,7 @@ struct DiagnosticsState
 
 DiagnosticsState& state()
 {
-  // The message handler can outlive ordinary static objects during process
-  // teardown, so deliberately retain this small process-lifetime state.
+  // Leaked on purpose: the message handler can run after static destructors.
   static DiagnosticsState* const instance = new DiagnosticsState;
   return *instance;
 }
@@ -691,8 +690,8 @@ void appendScanHistory(const QJsonObject& record)
     return;
   }
 
-  // Redact string fields (and keys, recursively) before JSON encoding so path-valued
-  // fields never corrupt the JSON syntax of the line.
+  // Redact string fields and keys (recursively) before encoding, so a path cannot break the JSON of
+  // the line.
   QJsonObject stamped = sanitizeJsonObject(
     record, diagnosticsState.redactPaths.load(std::memory_order_relaxed));
   stamped.insert(
@@ -709,7 +708,7 @@ void appendScanHistory(const QJsonObject& record)
   QFile file(path);
   if (file.size() + line.size() > MaxScanHistoryFileBytes && !rotateScanHistoryFile(path))
   {
-    // Stay bounded: without the rotation this record is dropped.
+    // Rotation failed, so drop this record to limit the file size.
     return;
   }
   if (file.open(QIODevice::WriteOnly | QIODevice::Append))

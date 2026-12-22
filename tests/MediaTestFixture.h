@@ -14,11 +14,9 @@ inline QString createH264VideoFixture(QTemporaryDir* directory)
     return {};
   }
 
-  // One solid-color 3840x2160 H.264 frame in a deterministic MP4 container.
-  // The compressed inline form keeps the test independent of an installed
-  // encoder while still exercising Qt's FFmpeg backend and its real memory
-  // requirements. qUncompress expects the big-endian size prefix produced by
-  // qCompress.
+  // One solid-color 3840x2160 H.264 frame in an MP4 container. Stored compressed inline, so the
+  // test needs no installed encoder but still runs Qt's FFmpeg backend with its real memory use.
+  // qUncompress expects the big-endian size prefix that qCompress writes.
   const QByteArray compressed = QByteArray::fromBase64(QByteArrayLiteral(
     "AABk0Hja7dTPi+REFAfw6hlW97AwDsxhhQFLnONMT5L+wThsYNdhsQ8qe9AFYTFUJ5VJ6CSVqaru6d6TBw/"
     "ixZtevYqgHgRBETx49uyKB73IiqD+B+2r9DTds7p79eA380lSlXpVlbyqHsYYT+"

@@ -36,10 +36,9 @@ struct BoundedScopeRevalidationResult final
   }
 };
 
-// Reopens exactly one persisted scope through the bounded authorization
-// coordinator, charging the same operation handle budget as the retained
-// snapshot. The temporary authorization must reproduce the complete
-// handle-bound namespace identity; locator text alone is never authority.
+// Reopens one persisted scope through the authorization coordinator, on the same handle budget as
+// the retained snapshot. The new authorization has to match the full handle-bound identity. The
+// path text alone proves nothing.
 [[nodiscard]] BoundedScopeRevalidationResult revalidateAuthorizedScopeBounded(
   ScopeAuthorizationOptions options,
   const std::shared_ptr<const ScopeAuthorizationSnapshot>& snapshot,

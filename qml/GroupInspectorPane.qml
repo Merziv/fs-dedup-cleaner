@@ -123,7 +123,7 @@ Item {
         }
     }
 
-    // Text-only copy row with semantic KEEP/REMOVE pills and zero duplicate thumbnails.
+    // Row for one copy: text and KEEP/REMOVE pills, no repeated thumbnails.
     component SelectedFileRow: ItemDelegate {
         id: fileRow
 

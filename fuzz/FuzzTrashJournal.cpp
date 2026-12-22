@@ -81,9 +81,8 @@ public:
     }
     limits.finish();
 
-    // The validation runner uses this abrupt-exit seam to prove that its
-    // per-process TEMP sandbox removes the real SQLite database and sidecars
-    // even when C++ static destructors do not run.
+    // The validation runner uses this to exit without running C++ static destructors and check that
+    // its per-process TEMP sandbox still removes the SQLite database and sidecars.
     if (qEnvironmentVariableIsSet("FSDC_TRASH_JOURNAL_FUZZ_ABORT_AFTER_INIT"))
     {
       std::_Exit(kAbnormalTerminationSelfTestExitCode);

@@ -27,8 +27,8 @@ struct Options
   bool redactPaths = true;
 };
 
-// Installs a process-wide Qt message handler that writes local JSON Lines records.
-// Repeated initialization with the same options is harmless.
+// Installs a process-wide Qt message handler that writes local JSON Lines records. Calling it again
+// with the same options is harmless.
 [[nodiscard]] bool initialize(const Options& options = {}, QString* errorMessage = nullptr);
 void shutdown();
 
@@ -36,8 +36,8 @@ void shutdown();
 [[nodiscard]] QString logDirectory();
 [[nodiscard]] QString activeLogFilePath();
 
-// Operation context is thread-local. Capture currentOperationId() and create a
-// matching OperationScope when work crosses to another thread.
+// The operation context is thread-local. When work moves to another thread, pass
+// currentOperationId() along and create a matching OperationScope there.
 [[nodiscard]] QString createOperationId(QStringView prefix = {});
 [[nodiscard]] QString currentOperationId();
 void setCurrentOperationId(QString operationId);
@@ -58,17 +58,16 @@ private:
   QString m_previousOperationId;
 };
 
-// Use pathForLog() for path-valued fields. The message handler also masks
-// recognizable absolute paths as a defense in depth measure.
+// Use pathForLog() for path fields. The message handler also masks absolute paths it recognizes.
 [[nodiscard]] QString pathForLog(QStringView path);
 [[nodiscard]] QString sanitizeMessage(QStringView message);
 
-// 8 x 1 MiB keeps several thousand finished-scan records across bounded archives.
+// 8 x 1 MiB holds several thousand finished-scan records.
 inline constexpr int ScanHistoryFileCount = 8;
 inline constexpr qint64 MaxScanHistoryFileBytes = 1LL * 1024LL * 1024LL;
-// One line per finished scan in <log directory>/scan-history.jsonl (rotated across
-// up to ScanHistoryFileCount files). Outlives diagnostics.jsonl rotation. String
-// fields are redacted per field before JSON encoding so every line stays valid JSON.
+// One line per finished scan in <log directory>/scan-history.jsonl, rotated across up to
+// ScanHistoryFileCount files. Outlives the diagnostics.jsonl rotation. Strings are redacted per
+// field before encoding, so every line stays valid JSON.
 void appendScanHistory(const QJsonObject& record);
 
 }  // namespace dedup::diagnostics

@@ -472,10 +472,9 @@ bool removeStaleSpoolSetMemberWithExclusiveOwnership(
 #endif
 }
 
-// Replaying the disk-backed eligibility spool still needs exact physical-file
-// alias collapse. Keep that state on disk too: the 24-byte key contains the
-// full-width volume serial and 128-bit file ID, and SQLite enforces both the
-// uniqueness and a hard page-count ceiling.
+// Replaying the on-disk eligibility spool still has to collapse aliases of the same physical file,
+// so that state is kept on disk too. The 24-byte key is the full volume serial plus the 128-bit
+// file ID. SQLite enforces uniqueness and a hard page limit.
 constexpr int kPhysicalIdentityKeyBytes = 24;
 
 }  // namespace
@@ -1031,9 +1030,9 @@ void scavengeStaleScanSpools(
     QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
     QDirIterator::NoIteratorFlags);
 #endif
-  // Stream the directory with O(1) state. Invalid names, live/locked files,
-  // reparse points, and failed deletions do not consume the deletion budget,
-  // so a stable hostile prefix cannot hide a later stale spool forever.
+  // Stream the directory with O(1) state. Invalid names, locked files, reparse points and failed
+  // deletions don't use up the deletion budget, so a block of them at the start can't hide a later
+  // stale spool forever.
   constexpr int kMaximumDeletedEntries = 4096;
   int deletedEntries = 0;
 #ifdef Q_OS_WIN
@@ -1143,11 +1142,9 @@ void scavengeStaleScanSpools(
     {
       return;
     }
-    // Do not give QDirIterator name filters the whole directory at once: on a
-    // large TEMP directory, hasNext() would internally skip every unrelated
-    // entry without giving cancellation a dispatch point. Streaming all
-    // entries keeps cancellation bounded while the prefix check below retains
-    // the same owned-name allowlist.
+    // Don't give QDirIterator name filters. In a large TEMP folder hasNext() would skip all
+    // unrelated entries internally with no chance to cancel. The prefix check below applies the
+    // same allowlist.
     if (!files.hasNext())
     {
       break;
@@ -1333,10 +1330,9 @@ bool EligibilitySpool::append(
   QByteArray payload;
   QDataStream record(&payload, QIODevice::WriteOnly);
   configure(record);
-  // Per-scope prefix compression preserves the exact UTF-16 locator while
-  // avoiding millions of repeated directory prefixes. Only the enumerated
-  // physical keys cross the traversal/content-open barrier; the complete
-  // snapshots are reacquired from the deferred authorized handles.
+  // Per-scope prefix compression keeps the UTF-16 locator intact without repeating millions of
+  // directory prefixes. Only the enumerated physical keys pass from traversal to content open. Full
+  // snapshots are read again from the deferred authorized handles.
   record << kRecordVersion << static_cast<qint32>(candidate.sourceScopeIndex)
          << candidate.durableJobId << candidate.cacheValidationRequeuePathKey
          << static_cast<quint32>(commonPrefix) << relativePath.sliced(commonPrefix)
@@ -1388,9 +1384,9 @@ bool EligibilitySpool::append(
   m_writeDirty = true;
   if (needsSegmentBoundary)
   {
-    // Zero is an unambiguous segment boundary because candidate frames are
-    // always non-empty. Segments cap individual framing/accounting units,
-    // while the single delete-on-close file avoids an unbounded handle set.
+    // Zero marks a segment boundary, since candidate frames are never empty. Segments limit the
+    // size of one framing/accounting unit, and using a single delete-on-close file keeps the handle
+    // count down.
     output << quint32{0};
     if (output.status() != QDataStream::Ok)
     {
@@ -2083,9 +2079,8 @@ bool CleanupScheduleIndex::seal(
     return false;
   }
 
-  // QSQLITE does not expose SQLite's progress handler or interrupt support.
-  // Build cohort facts with an indexed keyset scan so no GROUP BY query can
-  // hold cancellation for an unbounded number of candidates.
+  // QSQLITE doesn't expose SQLite's progress handler or interrupt, so a long GROUP BY could not be
+  // cancelled. Build the cohort facts with an indexed keyset scan instead.
   QSqlQuery cohortScan(m_database);
   if (!cohortScan.prepare(QStringLiteral(
         "SELECT sequence, media_type, size_bytes, device_slot FROM schedule_rankable "
@@ -2241,8 +2236,8 @@ bool CleanupScheduleIndex::seal(
     return false;
   }
 
-  // Stable bottom-up merge sorting keeps every cancellation interval
-  // bounded. The key-order vector is transient and contains no locators.
+  // Stable bottom-up merge sort, so cancellation is checked at short intervals. The key-order
+  // vector is temporary and holds no locators.
   std::vector<std::size_t> cohortOrder;
   cohortOrder.reserve(m_cohortsByKey.size());
   for (std::size_t index = 0; index < m_cohortsByKey.size(); ++index)
@@ -2592,14 +2587,12 @@ bool CleanupScheduleIndex::takeNextBatch(
     return false;
   }
 
-  // After each complete 31-row natural dispatch, force the oldest candidate
-  // whose transient cohort rank is truly lower than the 31st row. Comparing
-  // with the tail (rather than the batch leader) prevents a long middle
-  // cohort already represented in the natural 31 from masquerading as the
-  // aged row. The monotonically increasing spool cursor visits every
-  // remaining row at most once. Rows skipped because they match the tail
-  // must be consumed by the priority index before that cohort can cease to
-  // be the natural tail, so a sealed deletion-only queue never wraps.
+  // After 31 rows in natural order, force the oldest candidate whose cohort ranks below the 31st
+  // row. Compare with the tail, because comparing with the batch leader would let a long middle
+  // cohort that is already in the 31 pass as the aged row.
+  // The spool cursor only moves forward and visits each remaining row at most once. Rows skipped
+  // for matching the tail are consumed by the priority index before that cohort stops being the
+  // tail, so a sealed deletion-only queue never wraps.
   if (
     priorityDispatchCount == kPriorityDispatchCount
     && m_remainingPriorityRows > priorityDispatchCount)
@@ -2775,9 +2768,8 @@ bool
     return entry;
   };
 
-  // Merge the two immutable completed relations by Deduplicate sequence.
-  // Their primary-key scans are independently bounded; no UNION sort or
-  // aggregate can monopolize this thread.
+  // Merge the two immutable completed relations by Deduplicate sequence. Each primary-key scan is
+  // limited on its own, with no UNION sort or aggregate to block this thread.
   EntryCursor rankableSequence(m_database);
   EntryCursor deferredSequence(m_database);
   if (
@@ -2860,8 +2852,8 @@ bool
     return false;
   }
 
-  // Merge the two locator-free relations by their unique spool offsets to
-  // catch cross-relation duplicates without GROUP BY.
+  // Merge the two relations by their unique spool offsets to catch duplicates across them without
+  // GROUP BY.
   EntryCursor rankableOffset(m_database);
   EntryCursor deferredOffset(m_database);
   if (
@@ -3027,9 +3019,8 @@ bool
     return false;
   }
 
-  // Finally compare the immutable rankable relation with the materialized
-  // priority relation by unique spool offset. This proves exact content
-  // equivalence without a join or aggregate.
+  // Compare the immutable rankable relation with the materialized priority relation by spool
+  // offset. This proves their contents match without a join or aggregate.
   EntryCursor rankableContent(m_database);
   EntryCursor priorityContent(m_database);
   if (
@@ -3514,10 +3505,9 @@ bool DeduplicateScheduleIndex::takeNextBatch(
         if (deviceEntryLimits != nullptr
             && deviceEntries.at(device) >= deviceEntryLimits->at(device))
         {
-          // The validation flag is the final byte of the fixed-width
-          // private record. Peek without advancing the section or the
-          // sibling cursor so a regular head cannot be overtaken by a
-          // later sibling on the same device.
+          // The validation flag is the last byte of the fixed-width record. Peek at it without
+          // advancing the section or sibling cursor, so a later sibling on the same device can't
+          // overtake a regular head.
           if (!m_file.seek(byteOffset + recordBytes() - 1))
           {
             setError(errorMessage, m_file.errorString());

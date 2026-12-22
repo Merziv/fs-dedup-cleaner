@@ -11,20 +11,18 @@ Rectangle {
     property string detail: ""
     property bool wrapDetail: false
     property string secondaryDetail: ""
-    // Optional structured scope summaries, in configured display order.  Each
-    // entry may be a string or a map with `summary`/`text` and
-    // `accessibleText` fields.  When supplied, this replaces the plain
-    // secondaryDetail line with up to two measured, wrapping lines.
+    // Optional scope summaries in display order. Each entry is a string or a map with
+    // `summary`/`text` and `accessibleText`. When set, they replace the plain secondaryDetail line
+    // with up to two wrapped lines.
     property var scopeSummaries: []
-    // Per-location progress is secondary information for most users; the
-    // full breakdown lives in the Details dialog.  Hosts may opt in to show
-    // it inline (and in the strip's accessible description).
+    // Most users don't need per-location progress, and the Details dialog has the full breakdown.
+    // Set this to show it in the strip and its accessible description.
     property bool showScopeDetails: false
     property string conciseAlert: ""
     property string tone: "info"
     property bool busy: false
-    // A paused operation retains its status and layout without suggesting
-    // active work or inventing a percentage for an open discovery plan.
+    // A paused operation keeps its status and layout but shows no activity, and no percentage while
+    // the discovery plan is still open.
     property bool progressVisible: busy
     property bool indeterminate: false
     property real progress: 0
@@ -35,10 +33,9 @@ Rectangle {
     property bool detailsVisible: false
     property bool detailsEnabled: true
     property string detailsText: qsTr("Details")
-    // Keep the operation controls anchored while a rolling scan packet briefly
-    // omits its scope breakdown.  The floor is only a visual reservation: it
-    // does not retain stale text, is cleared when the operation ends, and is
-    // re-measured after the available width changes.
+    // Keeps the buttons from jumping when a scan packet briefly arrives without its scope
+    // breakdown. It only reserves height and holds no old text. Cleared when the operation ends and
+    // measured again when the width changes.
     property real busyHeightFloor: 0
     property int busyLayoutRevision: 0
     signal actionTriggered()
@@ -79,8 +76,8 @@ Rectangle {
 
     readonly property real naturalHeight: content.implicitHeight + FluentTheme.space8 * 2
     implicitHeight: Math.max(naturalHeight, busyHeightFloor)
-    // Neutral progress sits directly on the window; warnings and errors use the
-    // WinUI InfoBar tint so they are the only coloured band on screen.
+    // Normal progress has no background. Warnings and errors use the WinUI InfoBar tint, so they
+    // are the only coloured band on screen.
     color: alerting ? FluentTheme.toneBackground(tone) : "transparent"
 
     Accessible.name: title
@@ -97,10 +94,9 @@ Rectangle {
 
     onBusyChanged: {
         if (busy)
-            // The natural height may already have been established while the
-            // strip was idle.  In that case implicitHeight does not change at
-            // the false -> true transition, so onImplicitHeightChanged cannot
-            // seed the floor before a transient packet removes the scopes.
+            // If the strip already had its natural height while idle, implicitHeight doesn't change
+            // when it becomes busy and onImplicitHeightChanged never sets the floor. Set it here,
+            // before a packet without scopes arrives.
             busyHeightFloor = Math.max(busyHeightFloor, naturalHeight)
         else {
             ++busyLayoutRevision
@@ -111,10 +107,9 @@ Rectangle {
         if (!busy)
             return
 
-        // Keep the old floor while the layout reflows so a resize cannot move
-        // the actions for one frame.  Re-measure after the latest width has
-        // settled; the revision guard prevents an older queued callback from
-        // installing a floor for an intermediate width.
+        // Keep the old floor while the layout reflows, or the buttons move for one frame. Measure
+        // again at the final width. The revision check drops callbacks queued for a width in
+        // between.
         ++busyLayoutRevision
         const revision = busyLayoutRevision
         Qt.callLater(function() {
@@ -137,11 +132,9 @@ Rectangle {
         if (availableWidth <= 0)
             return Number.MAX_SAFE_INTEGER
 
-        // A configured locator can be much longer than the available strip
-        // width.  The delegate is middle-elided to this same bound, so use
-        // the rendered width here as well; otherwise the measurement would
-        // hide a single long scope behind "+1 locations" even though it can
-        // safely occupy one wrapped line.
+        // A location path can be much longer than the strip. The delegate elides it in the middle
+        // to this width, so measure with the same limit. Otherwise a single long path ends up
+        // behind "+1 locations" although it fits on one line.
         var boundedWidth = function(text) {
             return Math.min(availableWidth, scopeMetrics.advanceWidth(text))
         }
@@ -214,10 +207,9 @@ Rectangle {
         anchors.topMargin: FluentTheme.space8
         spacing: FluentTheme.space12
 
-        // Observe the natural content rather than root.implicitHeight.  The
-        // latter includes busyHeightFloor, so listening to it while updating
-        // the floor creates a binding-loop warning when a live packet changes
-        // the scope breakdown.
+        // Watch the content height here. root.implicitHeight includes busyHeightFloor, so listening
+        // to it while setting the floor gives a binding-loop warning when a packet changes the
+        // scope breakdown.
         onImplicitHeightChanged: {
             if (root.busy)
                 root.busyHeightFloor = Math.max(root.busyHeightFloor, root.naturalHeight)
@@ -331,9 +323,8 @@ Rectangle {
                         required property int index
                         visible: index < scopeFlow.displayedCount
                         text: root.scopeSummaryAt(index)
-                        // Keep even a single deeply nested locator inside the
-                        // strip.  The full text remains in the parent
-                        // accessible description for screen readers.
+                        // Keep even one deeply nested path inside the strip. Screen readers get the
+                        // full text from the parent's accessible description.
                         width: Math.min(implicitWidth, Math.max(1, scopeFlow.width))
                         elide: Text.ElideMiddle
                         maximumLineCount: 1

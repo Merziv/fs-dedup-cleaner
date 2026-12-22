@@ -36,7 +36,8 @@ void stopProcess(QProcess* process, const qint64 graceMs)
   {
     return;
   }
-  // Helpers run no event loop, so terminate() (WM_CLOSE) is never seen; graceMs bounds the reap wait.
+  // Helpers have no event loop, so terminate() (WM_CLOSE) would do nothing. graceMs limits the wait
+  // for exit.
   process->kill();
   const qint64 boundedGrace = qBound<qint64>(0LL, graceMs, 250LL);
   if (
@@ -47,10 +48,8 @@ void stopProcess(QProcess* process, const qint64 graceMs)
   }
   if (process->state() != QProcess::NotRunning)
   {
-    // Do not wait for an uncooperative helper after the hard client deadline.
-    // The Windows job handle is closed by the caller's scope and carries the
-    // kill-on-close policy; QProcess::kill() is the immediate fallback for
-    // platforms without that job object.
+    // Do not wait for a stuck helper after the client deadline. The caller's scope closes the
+    // Windows job handle, which kills it. QProcess::kill() covers platforms without job objects.
     process->kill();
     static_cast<void>(process->waitForFinished(0));
   }

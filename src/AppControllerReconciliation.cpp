@@ -219,8 +219,8 @@ void AppController::scheduleDuplicateReconciliation()
     if (cursor.completedAtMs == 0 && !m_duplicateReconciliationQueue.contains(key))
       m_duplicateReconciliationQueue.push_back(key);
   }
-  // Newly selected work gets first admission; unfinished background work then
-  // rotates after every 64-row quantum rather than restarting at each tick.
+  // Newly selected work goes first. After that, unfinished background work takes turns every 64
+  // rows and doesn't start over at each tick.
   if (m_duplicateReconciliationQueue.contains(m_selectedGroupKey))
   {
     m_duplicateReconciliationQueue.removeAll(m_selectedGroupKey);
@@ -235,9 +235,8 @@ bool AppController::deferMarkForReconciliation(const QString& groupKey,
   if (m_applyingReconciledMark || groupKey.isEmpty() || !findGroupByKey(groupKey)) return false;
   if (m_duplicateReconciliationEpoch != m_dataEpoch)
   {
-    // Settle work from an earlier data epoch before registering this intent.
-    // Otherwise the next scheduling pass would see the stale epoch and cancel
-    // the new click together with the work it was meant to retire.
+    // Finish work from the old data epoch before registering this click. Otherwise the next
+    // scheduling pass sees the old epoch and cancels the click too.
     cancelDuplicateReconciliation();
     m_duplicateReconciliationEpoch = m_dataEpoch;
   }
@@ -293,8 +292,8 @@ void AppController::dispatchDuplicateReconciliation()
       || m_scanIndexResetInProgress || m_scanIndexResetRequired || m_scanCacheResetRequested
       || m_partialPersistenceInProgress || m_trashOperationInProgress || m_trashRecoveryInProgress
       || databaseStorageOperationInProgress() || storageMaintenanceInProgress()
-      // Keep the relocation decision actionable after candidate validation:
-      // a new reader can disable its button between press and release.
+      // Keep the relocation decision clickable after the candidate is validated. A new reader could
+      // disable its button between press and release.
       || m_databaseCandidateWatcher.isRunning() || !m_candidateDatabasePath.isEmpty()
       || m_excludedScopePruneWatcher.isRunning()
       || m_excludedWorkRepairWatcher.isRunning()
@@ -344,8 +343,8 @@ void AppController::dispatchDuplicateReconciliation()
   // dialog-added folders would lose their only match. Never the nested scan
   // locations appended to excludedScopes below.
   request.lexicalExcludedScopes = m_enabledExcludedScopes;
-  // More-specific configured roots own their members once, including overlapping
-  // scopes. Exclusions and authorization use the existing path-key rules.
+  // With overlapping scopes, the more specific root owns its files, so each is handled once.
+  // Exclusions and authorization use the usual path-key rules.
   for (const QString& scope : cursor->scopes)
     if (scope != request.cacheScope
         && dedup::normalizePathForCompare(scope).startsWith(
@@ -396,8 +395,8 @@ void AppController::dispatchDuplicateReconciliation()
       const auto verified = dedup::DatabaseQueryHelperClient(options).run(
         request, token.get(), progress, [&lease](qint64 pid) { (void)lease->updateProcessIdentity(pid); });
       lease->release();
-      // A helper that never got the slot before the wall clock ran out is a
-      // scheduling miss, not a verification failure: requeue and keep the marks.
+      // The helper never got its slot before the time ran out. That is a scheduling miss, so
+      // requeue and keep the marks.
       const bool neverAdmitted = verified.helperProcessId == 0
         && verified.errorCode == dedup::DatabaseQueryHelperClient::ErrorCode::TimedOut;
       if (token->load(std::memory_order_acquire) || verified.cancelled || neverAdmitted)
@@ -411,8 +410,8 @@ void AppController::dispatchDuplicateReconciliation()
       if (result.cleanup.unresolvedPaths > 0) result.unavailable = true;
       if (!result.cleanup.deferredPathKeys.isEmpty()) result.unavailable = true;
       if (result.unavailable && result.error.isEmpty()) result.error = result.cleanup.deferredReason;
-      // Group cursors are ephemeral. Never overwrite automatic scope sweep
-      // progress, a paused manual run, or their coverage counters.
+      // Group cursors are temporary. Never let them overwrite the automatic sweep, a paused manual
+      // run or their coverage counters.
       result.cleanup.sweepSeeds.clear();
       result.cleanup.sweepProgress.clear();
       if (result.cleanup.checkedPaths == 0 || result.cancelled) return result;
@@ -429,8 +428,8 @@ void AppController::dispatchDuplicateReconciliation()
           for (const auto& impact : committed.cleanup.affectedDuplicateGroups)
           {
             if (impact.occurrencesAfter >= 2) continue;
-            // The remaining occurrence is no longer a recycle candidate. Read
-            // its cached path on the writer thread, including uncached UI rows.
+            // The remaining copy can no longer be recycled. Read its cached path on the writer
+            // thread, including rows the UI hasn't cached.
             QSqlQuery remaining(db);
             QString groupIndexError;
             const QString groupIndex = dedup::activePublicationIndexName(
@@ -485,8 +484,8 @@ void AppController::onDuplicateReconciliationFinished()
       QTimer::singleShot(0, this, &AppController::resumeDeferredScanStartAfterDatabaseReader);
     }
   });
-  // Idle maintenance that met this in-flight page stayed queued without a
-  // timer; re-arm it so passive visible-row checks cannot starve cleanup.
+  // Idle maintenance that ran into this page was left queued without a timer. Start it again, or
+  // checks of visible rows would starve cleanup.
   if (m_pendingBackgroundMaintenance) scheduleBackgroundMaintenance();
   if (m_shuttingDown || result.dataEpoch != m_dataEpoch
       || result.databasePath != m_database.databasePath()) return;
@@ -502,8 +501,8 @@ void AppController::onDuplicateReconciliationFinished()
      {QStringLiteral("excluded"), result.cleanup.excludedPathKeys.size()},
      {QStringLiteral("changed"), result.cleanup.changedPathKeys.size()}});
 
-  // A committed page remains authoritative even if its originating intent was
-  // cancelled after commit. Only the matching generation may advance a pass.
+  // A committed page counts even if its request was cancelled after the commit. Only a matching
+  // generation may advance a pass.
   if (!result.cancelled && (result.error.isEmpty() || result.unavailable))
   {
     bool marksChanged = false;
@@ -597,8 +596,8 @@ void AppController::onDuplicateReconciliationFinished()
     if (cursor->foreground && !cursor->blocked)
     {
       m_groupVerificationErrors.remove(result.groupKey);
-      // Keep visible rows as presentation only. Marking must read the committed
-      // group again and may not use any pre-verification action cache.
+      // The visible rows are for display only. Marking has to read the committed group again and
+      // may not use an action cache from before verification.
       m_fullFilesByGroup.remove(result.groupKey);
       m_groupPathsByKey.remove(result.groupKey);
       m_recommendedKeepPathByGroupKey.remove(result.groupKey);

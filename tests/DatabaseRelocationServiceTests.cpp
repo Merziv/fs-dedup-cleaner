@@ -717,8 +717,8 @@ void DatabaseRelocationServiceTests::publishReusesVerifiedPreparedSnapshotAndFai
     QCOMPARE(published.validation.rowCounts.value(QStringLiteral("trash_items")), qint64{1});
   }
 
-  // 2. Reconstructed relocation without a cached snapshot runs pre-rename once
-  //    and skips the redundant post-rename full scan after handle rename.
+  // 2. A reconstructed relocation without a cached snapshot runs pre-rename once and skips the
+  //   redundant full scan after the handle rename.
   {
     QTemporaryDir destinationDirectory;
     QVERIFY(destinationDirectory.isValid());
@@ -736,8 +736,8 @@ void DatabaseRelocationServiceTests::publishReusesVerifiedPreparedSnapshotAndFai
     QCOMPARE(published.validation.rowCounts.value(QStringLiteral("files")), qint64{1});
   }
 
-  // 3. In-place tampering between prepare() and publish() invalidates the cached
-  //    snapshot, forces full validation, and fails closed without publishing.
+  // 3. Tampering in place between prepare() and publish() invalidates the cached snapshot and
+  //   forces full validation, which refuses to publish.
   {
     QTemporaryDir destinationDirectory;
     QVERIFY(destinationDirectory.isValid());
@@ -763,8 +763,8 @@ void DatabaseRelocationServiceTests::publishReusesVerifiedPreparedSnapshotAndFai
     QVERIFY(!QFileInfo::exists(prepared.destinationDatabasePath));
   }
 
-  // 4. An unexpected SQLite sidecar appearing between prepare() and publish()
-  //    forces fallback to full validation instead of trusting the cached snapshot.
+  // 4. If a SQLite sidecar appears between prepare() and publish(), the cached snapshot is no
+  //   longer trusted and full validation runs.
   {
     QTemporaryDir destinationDirectory;
     QVERIFY(destinationDirectory.isValid());

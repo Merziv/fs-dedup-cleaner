@@ -157,9 +157,8 @@ void ensureDuplicateGroupsSummarySortIndex(
   QString orderColumns = duplicateGroupOrderByClause(groupSort);
   if (filterMedia)
   {
-    // With WHERE media_type = ?, SQLite treats media_type as constant in ORDER BY.
-    // Removing the redundant tie-break column lets the planner satisfy every term
-    // (including trailing width/height) from the index without a TEMP B-TREE.
+    // With WHERE media_type = ?, media_type is constant. Dropping it from ORDER BY lets the index
+    // satisfy every term (including trailing width/height) without a TEMP B-TREE.
     orderColumns.replace(QStringLiteral(", media_type ASC"), QString());
   }
   const QString createSql =
@@ -182,10 +181,9 @@ void ensureDuplicateGroupsSummarySortIndex(
     }
     return;
   }
-  // A read-only summary handle (DuplicateQueryService::readSummary) cannot run
-  // DDL directly. Open a brief read-write connection with rollback journal +
-  // FULL so an interrupted build rolls back cleanly on the next read-write
-  // attach; any lock or read-only failure simply falls back to scanning groups.
+  // A read-only summary handle (DuplicateQueryService::readSummary) cannot run DDL. Open a short
+  // read-write connection with a rollback journal and FULL, so an interrupted build rolls back on
+  // the next read-write attach. If the file is locked or read-only, fall back to scanning groups.
   const QString writerName =
     QStringLiteral("summary_lazy_index_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
   {
@@ -268,8 +266,8 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsFromDatabase(
   QString sql;
   if (includeTotalGroupCount)
   {
-    // Materialize once inside SQLite, not in the client. The totals side of
-    // this join also supplies exact counts when the requested page is empty.
+    // Materialize once inside SQLite. The totals side of this join also gives exact counts when the
+    // requested page is empty.
     sql = QStringLiteral("WITH duplicate_groups AS MATERIALIZED (") + aggregate
       + QStringLiteral("), totals AS (SELECT COUNT(*) AS total_groups,"
                        "COALESCE(SUM(copies >= ?")
@@ -381,7 +379,7 @@ bool DatabaseManager::buildDuplicateGroupsSummaryFromDatabase(
   QString* errorMessage, const std::atomic_bool* cancelToken, QStringList* phaseTimings,
   const int indexedSort, const std::function<GroupsSummaryStamp()>& durableStamp)
 {
-  // Persisted summaries always materialize MediaMode::Both; media_type filters apply at query time.
+  // Saved summaries always hold MediaMode::Both. media_type is filtered at query time.
   constexpr dedup::MediaMode summaryMode = dedup::MediaMode::Both;
   const auto cancelled = [&]() { return cancelToken != nullptr && cancelToken->load(); };
   bool attached = false;
@@ -401,8 +399,8 @@ bool DatabaseManager::buildDuplicateGroupsSummaryFromDatabase(
     if (phaseTimings != nullptr)
       phaseTimings->append(name + QLatin1Char('=') + QString::number(phase.restart()));
   };
-  // The main connection was opened read-only. Only the disposable attachment
-  // and the candidate TEMP table may be written while its snapshot is held.
+  // The main connection was opened read-only. While its snapshot is held, only the attached file
+  // and the candidate TEMP table may be written.
   const auto restore = qScopeGuard([&]() {
     query.finish();
     if (transaction)
@@ -417,9 +415,9 @@ bool DatabaseManager::buildDuplicateGroupsSummaryFromDatabase(
     query.exec(QStringLiteral("PRAGMA main.cache_size = -2000"));
     query.exec(QStringLiteral("PRAGMA temp.cache_size = -2000"));
   });
-  // The sorter's run size comes from main's cache_size (64 MiB runs) for step 2
-  // and CREATE INDEX; temp holds eligible_dirs, group_summary_candidates, and
-  // the GROUP BY temp B-tree while temp_store = FILE still spills past 128 MiB.
+  // main's cache_size sets the sorter's run size (64 MiB) for step 2 and CREATE INDEX. temp holds
+  // eligible_dirs, group_summary_candidates and the GROUP BY temp B-tree. With temp_store = FILE it
+  // still spills past 128 MiB.
   if (!exec(QStringLiteral("PRAGMA query_only = OFF"))
       || !exec(QStringLiteral("PRAGMA temp_store = FILE"))
       || !exec(QStringLiteral("PRAGMA main.cache_size = -65536"))
@@ -440,18 +438,18 @@ bool DatabaseManager::buildDuplicateGroupsSummaryFromDatabase(
     return false;
   }
   attached = true;
-  // A rollback journal keeps an interrupted build atomic: a killed helper leaves
-  // a hot journal that restores the empty reservation instead of a torn file
-  // whose key could already be stamped. The empty file journals almost nothing.
-  // FULL makes the committed file durable, since a later session may adopt it.
+  // With a rollback journal, a killed helper leaves a hot journal that restores the empty
+  // reservation. Without it a torn file could already have its key stamped. The file starts empty,
+  // so almost nothing is journaled. FULL makes sure the committed file is on disk, since a later
+  // session may adopt it.
   if (!exec(QStringLiteral("PRAGMA group_summary.journal_mode = DELETE"))
       || !exec(QStringLiteral("PRAGMA group_summary.synchronous = FULL"))
       || !exec(QStringLiteral("PRAGMA group_summary.cache_size = -131072"))
       || !exec(QStringLiteral("BEGIN")))
     return false;
   transaction = true;
-  // Derive eligibility identity after BEGIN so the key, the durable stamp and
-  // every summary row describe the same committed source snapshot.
+  // Compute the key after BEGIN, so the key, the durable stamp and every summary row describe the
+  // same snapshot.
   const QString cacheKey = snapshotCacheKey();
   if (cacheKey.isEmpty())
   {
@@ -461,8 +459,8 @@ bool DatabaseManager::buildDuplicateGroupsSummaryFromDatabase(
   }
   const GroupsSummaryStamp stamp = durableStamp ? durableStamp() : GroupsSummaryStamp{};
   phase.start();
-  // Pre-filter directories once per build rather than evaluating scope LIKEs,
-  // sweep availability, and full-path protection on every candidate file row.
+  // Filter directories once per build instead of checking scope LIKEs, sweep availability and
+  // full-path protection for every candidate row.
   const auto scopeFilter = dedup::buildScopeLikeFilter(scopes);
   const auto excludedFilter = dedup::buildScopeLikeFilter(excludedScopes);
   if (!exec(duplicateGroupsSummaryEligibleDirsDdl()))
@@ -537,9 +535,9 @@ bool DatabaseManager::buildDuplicateGroupsSummaryFromDatabase(
     return false;
   }
   finishPhase(QStringLiteral("step2"));
-  // Each index repeats its sort's ORDER BY text, so a page walks it in order.
-  // Build indexes sort 0 and the requesting sort upfront; loadDuplicateGroupsSummaryFromDatabase
-  // creates any other requested sort index (1..7) and filtered (media_type, <sort>) indexes lazily.
+  // Each index uses its sort's ORDER BY text, so a page walks it in order. Build sort 0 and the
+  // requested sort now. loadDuplicateGroupsSummaryFromDatabase creates the other sorts (1..7) and
+  // the filtered (media_type, <sort>) indexes when needed.
   QList<int> indexedSorts{0};
   if (indexedSort > 0 && indexedSort <= 7)
     indexedSorts.append(indexedSort);
@@ -550,8 +548,8 @@ bool DatabaseManager::buildDuplicateGroupsSummaryFromDatabase(
       return false;
   }
   finishPhase(QStringLiteral("index"));
-  // Compute exact Overview aggregates in one pass over group_summary.groups.
-  // A null QString binds as NULL; an unavailable stamp stores '' and NULL.
+  // Exact Overview totals in one pass over group_summary.groups. A null QString binds as NULL. An
+  // unavailable stamp stores '' and NULL.
   if (!query.prepare(
         QStringLiteral(
           "INSERT INTO group_summary.summary_meta("
@@ -581,8 +579,8 @@ bool DatabaseManager::buildDuplicateGroupsSummaryFromDatabase(
   if (!exec(QStringLiteral("DROP TABLE IF EXISTS temp.group_summary_candidates"))
       || !exec(QStringLiteral("DROP TABLE IF EXISTS temp.eligible_dirs")))
     return false;
-  // No cancellation check after COMMIT: the committed summary is complete and
-  // correctly keyed, and a false return would make the caller delete it.
+  // No cancellation check after COMMIT. The summary is complete with the right key, and returning
+  // false would make the caller delete it.
   if (!query.exec(QStringLiteral("COMMIT")))
   {
     if (errorMessage != nullptr)
@@ -607,7 +605,7 @@ QVector<DatabaseManager::ResultsRevisionLink> DatabaseManager::readResultsRevisi
     link.base = query.value(1).toLongLong();
     if (!query.isNull(2))
       link.end = query.value(2).toLongLong();
-    // NULL means the writer could not name its groups; '' means it changed none.
+    // NULL means the writer could not name its groups. '' means it changed none.
     if (!query.isNull(3))
     {
       const QStringList keys = query.value(3).toString().split(QLatin1Char(' '), Qt::SkipEmptyParts);
@@ -720,17 +718,15 @@ bool DatabaseManager::patchDuplicateGroupsSummaryInDatabase(
   if (!query.exec())
     return fail(query.lastError().text());
   attached = true;
-  // The read-write attachment rolls back a hot journal on first access; FULL
-  // keeps a re-stamped file durable for a later session.
+  // The read-write attach rolls back a hot journal on first access. FULL gets a re-stamped file
+  // safely on disk for a later session.
   if (!exec(QStringLiteral("PRAGMA group_summary.journal_mode = DELETE"))
       || !exec(QStringLiteral("PRAGMA group_summary.synchronous = FULL"))
       || !exec(QStringLiteral("BEGIN")))
     return false;
   transaction = true;
-  // The keys and the durable stamp describe the snapshot opened by this
-  // transaction. A patch applies only to exactly the base view, with every
-  // change since that base confined to the listed signatures (the caller's
-  // contract).
+  // The keys and the stamp describe this transaction's snapshot. A patch applies only to the base
+  // view, and the caller guarantees that every change since then is in the listed signatures.
   const QString nextKey = snapshotCacheKey();
   const QString baseKey = baseCacheKey && !groupKeys.isEmpty() ? baseCacheKey() : QString();
   const GroupsSummaryStamp stamp = durableStamp ? durableStamp() : GroupsSummaryStamp{};
@@ -755,8 +751,8 @@ bool DatabaseManager::patchDuplicateGroupsSummaryInDatabase(
   if (query.next())
     return fail(QStringLiteral("The duplicate-group summary metadata is ambiguous."));
   query.finish();
-  // Logged links from the stored token to this snapshot's token name every
-  // group of this view changed since the stamp (an empty list when equal).
+  // The logged links from the stored token to this one name every group of this view that changed
+  // since the stamp. The list is empty when the tokens are equal.
   const std::optional<QStringList> chain =
     storedRevision && stamp.revision && !storedViewKey.isEmpty() && storedViewKey == stamp.viewKey
       ? chainResultsRevision(*storedRevision, *stamp.revision, stamp.links)
@@ -833,10 +829,9 @@ bool DatabaseManager::patchDuplicateGroupsSummaryInDatabase(
     if (!exec(QStringLiteral("DROP TABLE temp.group_summary_patch")))
       return false;
   }
-  // Signatures are the primary key, so these two statements are the only
-  // changes to the row count and Overview aggregates. The durable stamp
-  // advances only along a logged chain; a change proven only against this
-  // session's base clears it, so the file can no longer be adopted.
+  // Signatures are the primary key, so only these two statements change the row count and Overview
+  // totals. The durable stamp moves only along a logged chain. A change proven only against this
+  // session's base clears it, and the file can no longer be adopted.
   if (!query.prepare(QStringLiteral(
         "UPDATE group_summary.summary_meta SET "
         "cache_key=?,"
@@ -874,8 +869,7 @@ bool DatabaseManager::patchDuplicateGroupsSummaryInDatabase(
   query.bindValue(bind++, addedAgg.highCopyReclaimableBytes);
   if (!query.exec() || cancelled())
     return fail(query.lastError().text());
-  // No cancellation check after COMMIT: once committed, the summary carries the
-  // new key and callers must be told so.
+  // No cancellation check after COMMIT. The summary has its new key, and callers have to know that.
   if (!query.exec(QStringLiteral("COMMIT")))
     return fail(query.lastError().text());
   transaction = false;
@@ -929,16 +923,14 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsSummaryFromDa
       q.addBindValue(searchFilter.pattern);
   };
 
-  // Every summary row has copies >= 2 (HAVING COUNT(*) > 1): without a copies
-  // threshold or search query, summary_meta already holds the exact count for
-  // Both, Photos, and Videos in O(1).
-  // For filtered queries that cannot use the sort-0 copies index range scan
-  // (any search filter, or a copies filter on a non-0 sort), compute the exact
-  // total via COUNT(*) OVER() in the page query so we scan groups once instead
-  // of twice. Keep the separate COUNT(*) when maxGroups == 0, when sort == 0
-  // with copies-only (which serves both COUNT(*) and LIMIT/OFFSET from
-  // groups[_media]_sort_0 without materializing the matching set), or as a
-  // rare fallback when an out-of-range OFFSET returns 0 rows.
+  // Every summary row has at least 2 copies (HAVING COUNT(*) > 1), so without a copies threshold or
+  // search, summary_meta already has the exact count for Both, Photos and Videos.
+  // A search, or a copies filter on a sort other than 0, cannot use the sort-0 copies index range.
+  // Those get their total from COUNT(*) OVER() in the page query, which scans groups once instead
+  // of twice.
+  // Keep the separate COUNT(*) when maxGroups == 0, for sort 0 with only a copies filter
+  // (groups[_media]_sort_0 serves both the count and LIMIT/OFFSET without materializing the
+  // matches), and when an out-of-range OFFSET returns 0 rows.
   const bool useWindowCount =
     matchingGroupCount != nullptr
     && maxGroups != 0
@@ -1049,7 +1041,7 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsSummaryFromDa
   }
   if (useWindowCount && !observedWindowCount && maxGroups > 0 && offsetGroups > 0 && !cancelled())
   {
-    // An out-of-range OFFSET returns 0 window rows; resolve exact count only in this rare case.
+    // An out-of-range OFFSET returns no rows, so there is no window count to read.
     static_cast<void>(runFilteredCount());
   }
   return groups;
@@ -1258,8 +1250,8 @@ bool DatabaseManager::streamFilesForGroupFromDatabase(
       batch.reserve(qMin(batchSize, 4096));
     }
   }
-  // next() returning false is also how Qt reports a navigation/fetch error.
-  // A short prefix must never become an authoritative smaller duplicate group.
+  // next() also returns false on a fetch error. Do not treat the rows read so far as a smaller
+  // group.
   if (cancellationRequested())
   {
     return false;
@@ -1427,8 +1419,8 @@ QStringList DatabaseManager::validateTrashCandidatesFromDatabase(
   }
 
   constexpr qsizetype kTrashValidationSignatureBatchSize = 128;
-  // Keys come from QHash<groupKey, CandidateSignature>, guaranteeing unique
-  // signatures in target_signatures so COUNT(*) never double-counts a group.
+  // Keys come from QHash<groupKey, CandidateSignature>, so signatures are unique and COUNT(*)
+  // counts no group twice.
   const QStringList groupKeys = signaturesByGroupKey.keys();
   for (qsizetype batchStart = 0; batchStart < groupKeys.size();
        batchStart += kTrashValidationSignatureBatchSize)
@@ -1669,12 +1661,10 @@ bool DatabaseManager::deleteFilesByPathFromDatabase(
     return false;
   }
 
-  // Invariant: Recycle Bin prunes (this function) and cache-validation
-  // publications (applyCacheValidationResultToDatabase) are the only writers
-  // that log a results revision link, and only inside the transaction they
-  // opened on this connection, with no covered write after the link is
-  // finished. Malformed-row and intrinsic prunes, scans, directory prunes, and
-  // Trash recovery are never linked: they break the chain, so summaries rebuild.
+  // Only this function and applyCacheValidationResultToDatabase log a results revision link. They
+  // do it inside the transaction they opened on this connection, with no covered write after the
+  // link is finished. Malformed-row and intrinsic prunes, scans, directory prunes and Trash
+  // recovery are never linked. They break the chain, so summaries rebuild.
   std::optional<qint64> linkSeq;
   if (manageTransaction && deletedGroupKeys != nullptr)
   {
@@ -1866,7 +1856,7 @@ bool finishResultsRevisionLink(
   const bool groupKeyCaptureComplete,
   QString* errorMessage)
 {
-  // Typed NULL = unknown keys; a non-null '' = no visible group changed.
+  // Typed NULL: keys unknown. Non-null '': no visible group changed.
   QVariant linkKeys{QMetaType::fromType<QString>()};
   if (groupKeyCaptureComplete && groupKeys.size() <= DatabaseManager::kMaxSummaryPatchGroups)
   {

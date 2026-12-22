@@ -211,8 +211,7 @@ private:
   PhysicalFileIdentity m_owningScopeIdentity;
   std::shared_ptr<const ScopeAuthorizationSnapshot> m_authorizationSnapshot;
   std::shared_ptr<const InspectedFile> m_owningScope;
-  // Declared before m_openedFile so the native handles close before their
-  // exact reservation is released during destruction.
+  // Declared before m_openedFile so the handles close before their reservation is released.
   OperationHandleBudget::Lease m_retainedHandleReservation;
   InspectedFile m_openedFile;
   TrashCapability m_trashCapability{TrashCapability::ScanOnly};

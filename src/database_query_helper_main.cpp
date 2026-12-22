@@ -43,11 +43,9 @@ bool fileIdentityProofConflicts(const QByteArray& expected, const QByteArray& ob
   if (expected.size() != 16)
     return true;
 
-  // Run/sweep reservations use sixteen zero bytes as the
-  // explicit "not bound yet" sentinel because the column requires a 16-byte
-  // value.  The first securely authorized helper page binds the real identity
-  // in the parent writer transaction.  Only a non-zero identity is a proof
-  // that can conflict with a later mount or replacement.
+  // Run and sweep reservations store sixteen zero bytes for "not bound yet", because the column
+  // needs a 16-byte value. The first authorized helper page binds the real identity in the parent's
+  // writer transaction. Only a nonzero identity can conflict with a later mount or replacement.
   const QByteArray unboundIdentity(16, '\0');
   return expected != unboundIdentity && expected != observed;
 }
@@ -382,8 +380,8 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
   if (!dedup::enableAndVerifyForeignKeys(database, &foreignKeyError))
     return std::unexpected(foreignKeyError);
 
-  // Skip scopes that contain none of this group's members before probing
-  // their roots. An unrelated offline location must not block group marking.
+  // Skip scopes with no members of this group before probing their roots. An unrelated offline
+  // location must not block group marking.
   if (request.operation == DatabaseQueryHelperOperation::VerifyDuplicateGroupPage)
   {
     QString indexError;
@@ -441,8 +439,8 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
           cancelled.cancelled = true;
           return cancelled;
         }
-        // The scope count, indexed LIMIT 1 queries and existing process wall
-        // deadline bound discovery. A partial list can never prove emptiness.
+        // Discovery is limited by the scope count, indexed LIMIT 1 queries and the process
+        // deadline. A partial list never proves that a scope is empty.
         if (discoveryTimer.elapsed() >= discoveryBudgetMs)
         { complete = false; break; }
         const auto found = containsMembers(scope);
@@ -455,10 +453,9 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
         final->groupMemberScopes = std::move(memberScopes);
       }
       scopeDiscoveryElapsedMs = discoveryTimer.elapsed();
-      // Discovery consumes the existing page allowance rather than adding a
-      // second 1.5-second phase ahead of the passive helper's wall deadline.
-      // An individual SQLite call can overrun the cooperative cap; yield the
-      // unchanged page cursor normally so the next helper can verify it.
+      // Discovery uses up part of the page's time instead of adding another 1.5 seconds before the
+      // passive helper's deadline. A single SQLite call can overrun the limit, so return the page
+      // cursor unchanged and let the next helper verify it.
       if (scopeDiscoveryElapsedMs >= request.cacheMaxElapsedMs)
         return yieldCurrentPage();
     }
@@ -528,10 +525,9 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
   }
 
 
-  // If this scope has a durable sweep identity, require the newly authorized
-  // root to match it before any cached row can be classified as missing or
-  // changed. A reconnected drive mounted at the same path is not the same
-  // authority.
+  // If this scope has a saved sweep identity, the newly authorized root has to match it before any
+  // cached row is called missing or changed. A reconnected drive at the same path doesn't have the
+  // same authority.
   const bool targeted = request.operation == DatabaseQueryHelperOperation::VerifyDuplicateGroupPage;
   const bool manualFull = request.cacheVerificationMode
                           == dedup::DatabaseQueryHelperCacheVerificationMode::ManualFull;
@@ -560,10 +556,9 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
       }
     }
   }
-  // A manual run binds its scope to the physical root identity captured when
-  // the run was reserved.  The sweep table is only the identity source for
-  // automatic maintenance; never resume a foreground run on a drive that
-  // was remounted or substituted at the same path.
+  // A manual run is bound to the physical root identity captured when it was reserved. The sweep
+  // table supplies identities only for automatic maintenance. Never resume a foreground run on a
+  // drive that was remounted or swapped at the same path.
   if (request.cacheRunId > 0)
   {
     QSqlQuery expectedRunScope(database);
@@ -609,14 +604,11 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
   options.resumeAfterLastAttemptMs = request.cacheCursorLastAttemptMs;
   options.resumeAfterLastSuccessfulMs = request.cacheCursorLastSuccessfulMs;
   options.resumeAfterFirstIndexedMs = request.cacheCursorFirstIndexedMs;
-  // A ManualFull run owns a separate durable lane/cursor in
-  // cache_validation_run_scopes.  An empty cursor is meaningful there: it
-  // means that the current lane has just started (or that the previous lane
-  // was exhausted).  Never import the low-priority sweep cursor in that case;
-  // doing so can rewind a manual run to an unrelated automatic-cleanup
-  // position and make already verified rows appear again on every lane
-  // transition.  The sweep cursor remains the cursor source for
-  // AutomaticSlice requests, which do not have a run-local cursor.
+  // A ManualFull run has its own lane and cursor in cache_validation_run_scopes. An empty cursor
+  // there means the lane has just started or the previous one is finished. Never import the sweep
+  // cursor then: it could send the run back to an automatic-cleanup position and show verified rows
+  // again at every lane change. AutomaticSlice requests have no run cursor, so they use the sweep
+  // cursor.
   if (!targeted && !manualFull && options.resumeAfterPathKeyBlob.isEmpty() && options.resumeAfterRowId == 0)
   {
     QSqlQuery sweepCursor(database);
@@ -669,11 +661,10 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
     }
   }
   options.sweepSeeds.push_back(seed);
-  // Oldest-first timestamp lanes are equality-bound to the currently
-  // authorized physical volume so SQLite can use the leading volume column of
-  // the validation-age indexes without a temporary sort. Unknown or stale
-  // state-volume rows are handled by the canonical untracked lane; the union is
-  // the same eligible set counted during reservation.
+  // The oldest-first timestamp lanes match the current volume by equality, so SQLite can use the
+  // leading volume column of the validation-age indexes without a temporary sort. Rows with an
+  // unknown or stale state volume go through the canonical untracked lane. Together they cover the
+  // set counted during reservation.
   options.volumeSerial = seed.rootVolumeSerial;
 
   const QStringList lexicalExcludedPrefixes =
@@ -699,11 +690,10 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
       observation.detail = QStringLiteral("The cached path is outside the authorized scope.");
       return observation;
     }
-    // A cached row under a skipped folder can get this far: the group check's
-    // key ranges are exact-case, and cache cleanup sends no key range for
-    // skipped folders. Refuse it by precomputed normalized prefix before it is
-    // announced or opened, with its own Excluded reason so callers can delete
-    // the cached row without reporting it as "went missing".
+    // A cached row under a skipped folder can get this far: the group check's key ranges are
+    // case-exact, and cache cleanup sends no key range for skipped folders. Refuse it by normalized
+    // prefix before it is announced or opened. Its own Excluded reason lets callers delete the row
+    // without reporting the file as "went missing".
     if (isPathUnderLexicalExcludedPrefixes(lexicalExcludedPrefixes, row.path))
     {
       observation.state = dedup::LocalFileState::MissingOrNotRegularFile;
@@ -804,11 +794,9 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
     return observation;
   };
 
-  // Publish each completed row as a bounded protocol chunk. If the helper is
-  // terminated while a later native open is blocked, the parent can durably
-  // apply every earlier outcome and advance only the outstanding row as an
-  // unresolved finding. Keeping a complete page solely in helper memory would
-  // either lose those outcomes or skip them when the process is killed.
+  // Send each finished row as its own protocol chunk. If the helper is killed while a later native
+  // open is blocked, the parent can still save the earlier outcomes and mark only the outstanding
+  // row unresolved. A page held only in helper memory would lose or skip them.
   DatabaseManager::CacheCleanupResult seedChunk;
   seedChunk.preserveUncertainRows = request.preserveUncertainRows;
   seedChunk.moreRemaining = true;
@@ -823,10 +811,9 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
   terminal.targetGeneration = static_cast<qint64>(request.cacheTargetGeneration);
   terminal.moreRemaining = true;
 
-  // Fetch the bounded SQL page once inside verifyStaleCacheRowsFromDatabase
-  // while still probing, root-revalidating, and streaming each completed row
-  // immediately as its own Data frame so crash/timeout/cancel semantics stay
-  // row-granular without issuing per-row SQL queries.
+  // Fetch the SQL page once inside verifyStaleCacheRowsFromDatabase, but probe, revalidate the root
+  // and stream each finished row right away as its own Data frame. Crashes, timeouts and cancels
+  // are then handled per row without a SQL query per row.
   const bool timestampedLane = options.prioritizeOldest
                                && options.orderingLane
                                     == DatabaseManager::CacheValidationOrderingLane::Timestamped;
@@ -941,8 +928,7 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
     if (contentProof)
       rowResult.contentRechecks.push_back(std::move(*contentProof));
 
-    // A result is not published until the exact authorized root still has the
-    // identity that justified the filesystem classification.
+    // Publish a result only while the authorized root still has the identity that justified it.
     const qsizetype headroom = dedup::maximumScopeRevalidationHandleReservation(*snapshot);
     auto reservation = snapshot->handleBudget()->tryAcquire(headroom);
     bool rootStillValid = false;
@@ -985,9 +971,8 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
   if (pageResult.cancelled || context.cancellationRequested())
   {
     terminal.cancelled = true;
-    // Cancellation is never proof that the current lane is exhausted.  Keep
-    // the cursor at the last streamed row, if any, and force the caller to
-    // retain the run as resumable even when no row was completed.
+    // Cancellation never proves that the lane is finished. Leave the cursor at the last streamed
+    // row, if any, and report the run as resumable even when no row was completed.
     terminal.moreRemaining = true;
     terminal.errorMessage = pageResult.errorMessage;
     return terminal;
@@ -999,10 +984,10 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
     return terminal;
   }
 
-  // An authorized AutomaticSlice scope with no remaining eligible rows is
-  // complete for this pass.  Emit a zero-delta completion marker so
-  // mergeCacheCleanup flips completed=true and applyCacheValidationResultToDatabase
-  // marks cache_validation_sweeps.state = Complete (2) and clears the cursor.
+  // An authorized AutomaticSlice scope with no eligible rows left is done for this pass. Send an
+  // empty completion marker so mergeCacheCleanup sets completed=true and
+  // applyCacheValidationResultToDatabase sets cache_validation_sweeps.state to Complete (2) and
+  // clears the cursor.
   terminal.moreRemaining = pageResult.moreRemaining;
   if (!targeted && !manualFull && !terminal.moreRemaining)
   {
@@ -1124,10 +1109,9 @@ int runRequest(const dedup::DatabaseQueryHelperRequest& request)
                   ? dedup::kDatabaseQueryHelperMaxBulkProbeFiles
                   : dedup::kDatabaseQueryHelperMaxFiles))
     {
-      // The database query is bounded by maxFiles, but keep the helper's
-      // response boundary defensive if a resolver or an older database layer
-      // ever violates that contract.  LoadBulkFiles may carry one overflow
-      // sentinel; no other file operation may exceed the actionable limit.
+      // The query is already limited by maxFiles, but check the response too in case a resolver or
+      // an older database layer breaks that rule. LoadBulkFiles may carry one overflow sentinel. No
+      // other file operation may exceed the limit.
       errorMessage = QStringLiteral(
         "The database query helper returned more files than its bounded response limit.");
     }

@@ -124,9 +124,8 @@ void saturatingAtomicAdd(
     case ResourceGovernor::VolumeClass::Rotational:
       return 2U;
     case ResourceGovernor::VolumeClass::Network:
-      // Network and unknown media have no reliable queue-depth signal. Keep
-      // the remote lane single-file so an incorrect classification cannot
-      // multiply latency or saturate a remote endpoint.
+      // No reliable queue-depth signal here, so stay at one file. A wrong guess could multiply
+      // latency or saturate the remote endpoint.
       return 1U;
     case ResourceGovernor::VolumeClass::Unknown:
       return 2U;
@@ -136,11 +135,9 @@ void saturatingAtomicAdd(
 
 [[nodiscard]] bool isMetadataValidation(const WorkScheduler::TaskRequest& request) noexcept
 {
-  // Candidate metadata validation is the HashRead lane without a content
-  // reader.  Keep other non-reader work (maintenance, strict verification,
-  // bootstrap, and similar boundaries) out of the adaptation sample and
-  // concurrency budget; their wait time is not a property of the metadata
-  // validator.
+  // Candidate metadata validation is the HashRead lane without a content reader. Other non-reader
+  // work (maintenance, strict verification, bootstrap and so on) stays out of the adaptation sample
+  // and concurrency budget, because its wait time says nothing about the metadata validator.
   return request.workload == ResourceGovernor::WorkloadClass::HashRead
          && !request.needsContentReader;
 }
@@ -150,15 +147,13 @@ constexpr std::uint64_t MetadataPathologicalWindowNanoseconds = 60'000'000'000UL
 constexpr std::uint64_t MetadataEvaluationWindowNanoseconds = 20'000'000'000ULL;
 constexpr std::uint64_t MetadataPathologicalThroughputPerSecond = 2ULL;
 constexpr std::size_t MetadataEvaluationWindowSamples = 16U;
-// Fast metadata reuse can complete hundreds of thousands of candidates in a
-// 20-second adaptive window. Keep exact streaming counters for throughput
-// and saturation, but retain only a recent bounded latency reservoir for the
-// p95 calculation.
+// Fast metadata reuse can finish hundreds of thousands of candidates in a 20-second window. Keep
+// full counters for throughput and saturation, but only this many recent latency samples for the
+// p95.
 constexpr std::size_t MetadataMaximumStoredLatencySamples = 4096U;
-// Keep adaptation responsive enough to recover from a conservative initial
-// lane without making a short burst of metadata work drive the limit. The
-// production gate requires both this duration and the minimum sample count;
-// deterministic tests may close the same gate through the metrics seam.
+// Short enough to recover from a cautious starting limit, long enough that a short burst of
+// metadata work does not drive it. Production needs both this duration and the minimum sample
+// count. Tests can close the window through the metrics callback.
 constexpr auto MetadataEvaluationWindowDuration = std::chrono::seconds(20);
 constexpr std::uint32_t MetadataMinimumSaturationPermille = 850U;
 constexpr std::uint32_t MetadataHysteresisWindows = 2U;
@@ -237,8 +232,8 @@ void invokeCancellation(WorkScheduler::CancelTask& callback) noexcept
   }
   catch (...)
   {
-    // Cancellation callbacks are best-effort at this noexcept boundary. A
-    // throwing callback cannot be retried safely and must not stop shutdown.
+    // Cancellation callbacks are best effort because this is noexcept. One that throws cannot be
+    // retried safely and must not stop shutdown.
     return;
   }
 }
@@ -298,11 +293,10 @@ struct DeferredWorkerJoin final
   void (*publish)(const std::shared_ptr<void>&) noexcept = nullptr;
 };
 
-// A scheduler destroyed by one of its own workers cannot synchronously join
-// that worker. This one process-lifetime, join-only owner accepts the complete
-// worker-handle set and performs the same barrier without retaining an edge
-// back from State. It is initialized before any scheduler worker is launched,
-// so self-close never has to create a thread or allocate queue storage.
+// A scheduler destroyed by one of its own workers cannot join that worker. This process-lifetime
+// owner takes all the worker handles and joins them, without a reference back to State. It is
+// created before any worker starts, so closing from a worker never has to create a thread or
+// allocate queue storage.
 class WorkerJoinReaper final
 {
 public:
@@ -455,10 +449,8 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
     std::uint32_t metadataValidationLimit = 1;
     std::uint32_t metadataValidationMaximum = 2;
     std::uint32_t metadataValidationBestLimit = 1;
-    // Lower, previously proven limit used when an already-promoted setting
-    // regresses later in the same operation.  It is distinct from the best
-    // limit: the best value is retained for future re-trials, while the
-    // fallback keeps current admission conservative.
+    // Lower, already proven limit to fall back to when a promoted one gets worse later in the
+    // operation. The best limit is kept separately for later retries.
     std::uint32_t metadataValidationFallbackLimit = 1;
     std::uint32_t activeMetadataValidations = 0;
     std::uint64_t queuedMetadataValidations = 0;
@@ -467,24 +459,22 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
     std::uint64_t metadataTrialRetryAfterCompletion = 0;
     std::uint64_t metadataWindowSaturatedSampleCount = 0;
     std::uint64_t metadataWindowSampleCount = 0;
-    // Raw occupancy accounting is deliberately independent of the adaptive
-    // saturation window.  The latter describes admission pressure; these
-    // counters describe actual validator ownership and configured capacity
-    // while metadata work was present.
+    // Raw occupancy counters, separate from the adaptive saturation window. The window measures
+    // admission pressure. These count busy validators and configured capacity while there was
+    // metadata work.
     std::uint64_t metadataValidatorBusyNanoseconds = 0;
     std::uint64_t metadataValidatorCapacityNanoseconds = 0;
     std::uint64_t metadataWorkAvailableNanoseconds = 0;
-    // Queue-nonempty demand evidence.  These counters intentionally exclude
-    // active-only intervals so consumers can form a conditional utilization
-    // denominator without inferring demand from worker occupancy.
+    // Counted only while metadata work is queued. Intervals with only active work are left out, so
+    // consumers can compute utilization without inferring demand from busy workers.
     std::uint64_t metadataQueuedDemandNanoseconds = 0;
     std::uint64_t metadataQueuedDemandBusyNanoseconds = 0;
     std::uint64_t metadataQueuedDemandCapacityNanoseconds = 0;
     std::chrono::steady_clock::time_point metadataActivityUpdatedAt{};
     bool metadataActivityClockInitialized = false;
-    // Failed/cancelled/yielded tasks invalidate the whole window. Ordinary
-    // producer gaps are measured by the saturation ratio instead: a mostly
-    // busy device remains useful evidence while a sparse tail cannot adapt.
+    // A failed, cancelled or yielded task spoils the whole window. Ordinary producer gaps are
+    // covered by the saturation ratio, so a mostly busy device still counts and a sparse tail
+    // cannot adapt.
     bool metadataWindowHardContaminated = false;
     std::optional<std::chrono::steady_clock::time_point> metadataWindowStartedAt;
     std::optional<std::chrono::steady_clock::time_point> metadataWindowCompletedAt;
@@ -574,10 +564,9 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
       device.metadataActivityClockInitialized = true;
       return;
     }
-    // A testing clock may deliberately deliver an out-of-order sample, and
-    // a real completion can be observed after a newer telemetry transition
-    // has already advanced the timestamp.  Never rewind the accounting
-    // boundary: doing so would charge the next interval twice.
+    // Samples can arrive out of order, from a test clock or from a real completion seen after a
+    // newer telemetry transition. Never move the timestamp back, or the next interval is charged
+    // twice.
     if (now <= device.metadataActivityUpdatedAt)
     {
       return;
@@ -705,14 +694,10 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
         device, WorkScheduler::MetadataDispatchBlocker::MetadataValidationLimit, now);
       return;
     }
-    // A lower active count only proves that the per-device validator limit is
-    // no longer the immediate gate.  It does not prove that a queued metadata
-    // task can pass the last resource admission attempt: global/device bytes,
-    // a reader permit, volume admission, and FIFO ordering can still be the
-    // blocker.  Keep that evidence until a later metadata dispatch succeeds
-    // (or the queue drains) instead of reporting a runnable lane prematurely.
-    // The successful metadata-dispatch path clears the marker immediately
-    // before refreshing the limit-derived state.
+    // A lower active count only shows that the per-device validator limit is no longer the blocker.
+    // A queued metadata task can still be held up by global or device bytes, a reader permit,
+    // volume admission or FIFO order, so keep that blocker until a metadata task dispatches or the
+    // queue drains. The dispatch path clears it right before it refreshes the limit state.
     if (device.metadataDispatchBlocker ==
         WorkScheduler::MetadataDispatchBlocker::MetadataValidationLimit)
     {
@@ -815,9 +800,9 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
       {
         config.afterRollbackStopRequestForTesting();
       }
-      // stop_requested() is not protected by mutex. Cross the same lock used
-      // by the worker predicate before notifying so a worker cannot read a
-      // stale false value and miss the rollback wake while entering wait().
+      // stop_requested() is not protected by the mutex. Take the lock used by the worker predicate
+      // before notifying, or a worker can read a stale false and miss the rollback wake while
+      // entering wait().
       {
         const std::lock_guard lock(mutex);
       }
@@ -1110,12 +1095,10 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
 
   [[nodiscard]] std::uint32_t readerLimitForDevice(const std::size_t deviceIndex) const noexcept
   {
-    // The governor changes adaptive limits only at its 16-sample evaluation
-    // boundary. recordReadSample() publishes that result into this scheduler-
-    // owned cache before waking blocked workers. Avoid querying governor
-    // telemetry while holding the scheduler mutex: besides allocating a full
-    // snapshot for every dispatch, that would invert the governor->scheduler
-    // lock order used by read-sample publication.
+    // The governor changes adaptive limits only every 16 samples, and recordReadSample() stores the
+    // result here before it wakes blocked workers. Don't query governor telemetry with the
+    // scheduler mutex held: it allocates a full snapshot per dispatch and inverts the
+    // governor->scheduler lock order used by read-sample publication.
     return std::max(1U, devices[deviceIndex].lastLoggedReaderLimit);
   }
 
@@ -1153,14 +1136,10 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
       {
         continue;
       }
-      // Keep the front task as the normal FIFO choice. A content read can,
-      // however, be temporarily ineligible after it reaches the governor
-      // (for example while another task owns the device's only reader). Do
-      // not let that transient reader/memory boundary strand an eligible
-      // metadata validation later in the same scope. The fallback is one
-      // metadata task, in queue order, and is considered only after the front
-      // content task fails admission. This preserves FIFO within each class
-      // without bypassing scheduler or governor bounds.
+      // The front task is the normal FIFO choice, but the governor may refuse a content read for a
+      // while, for example when another task owns the device's only reader. When that happens, try
+      // one metadata validation from later in the scope, in queue order. Each class stays FIFO, and
+      // all scheduler and governor limits still apply.
       std::array<std::size_t, 2> candidateIndexes{0, 0};
       std::size_t candidateCount = 1;
       std::size_t taskIndex = 0;
@@ -1280,9 +1259,9 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
           ResourceGovernor::WorkRequest request;
           request.workload = candidate.request.workload;
           request.volumeKey = device.device.volume.key;
-          // WorkScheduler owns descriptor admission across queued and active states.
-          // The governor accounts only the active native-read buffer and reader;
-          // charging the descriptor there would duplicate this scheduler-owned lease.
+          // WorkScheduler does the descriptor accounting for queued and active tasks. The governor
+          // counts only the active read buffer and the reader, so charging the descriptor there
+          // would count it twice.
           request.queuedMemoryBytes = 0;
           request.volumeOutstandingBytes = candidate.request.outstandingReadBufferBytes;
           request.needsReader = candidate.request.needsContentReader;
@@ -1306,9 +1285,8 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
                 break;
               case ResourceGovernor::AcquireOutcome::Cancelled:
               case ResourceGovernor::AcquireOutcome::Closed:
-                // Cancellation and shutdown are terminal state transitions,
-                // not an admission blocker. The task will be retired by the
-                // normal cancellation path.
+                // Cancellation and shutdown are not admission blockers. The normal cancellation
+                // path removes the task.
                 break;
             }
             if (candidateOffset == 0 && mayFallbackToMetadata)
@@ -1366,9 +1344,8 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
         }
         else
         {
-          // The queue still contains metadata work, but none of the bounded
-          // candidate attempts exposed a resource outcome. This is the
-          // conservative FIFO diagnostic; it does not alter dispatch order.
+          // Metadata work is still queued, but no candidate attempt reported a resource blocker, so
+          // record the FIFO reason. This is only a diagnostic and does not change dispatch order.
           recordMetadataDispatchBlockerLocked(
             device, WorkScheduler::MetadataDispatchBlocker::FifoHeadTask, blockedAt);
         }
@@ -1421,24 +1398,18 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
         ++device.activeMetadataValidations;
         ++activeMetadataValidations;
         finishMetadataTransitionLocked(device, metadataWorkWasAvailable, metadataTransitionAt);
-        // This is the only positive evidence that a queued metadata task
-        // passed the resource/FIFO gates.  Clear a prior resource blocker at
-        // that admission boundary; refresh below may immediately replace it
-        // with MetadataValidationLimit if another queued task now hits the
-        // validator cap.
+        // Only now do we know that a queued metadata task passed the resource and FIFO gates, so
+        // clear the old blocker. The refresh below may set MetadataValidationLimit right away if
+        // another queued task hits the validator cap.
         clearMetadataDispatchBlockerLocked(device, metadataTransitionAt);
       }
       refreshMetadataDispatchBlockerLocked(device, metadataTransitionAt);
       ++dispatchCount;
       return running;
     }
-    // Some scope-level admission paths (notably a metadata FIFO head already
-    // at its per-device limit with no content task to fall back to) continue
-    // directly to the next scope after recording only a local candidate.  If
-    // every scope takes that path, the local marker would otherwise be lost
-    // when this device returns no task.  Settle the device-level diagnostic at
-    // the same boundary used by the normal !admitted path, without probing or
-    // changing admission policy.
+    // Some scope paths, such as a metadata head at its device limit with no content task to fall
+    // back to, go on to the next scope after noting only a local blocker. If every scope does that,
+    // the blocker would be lost here. Record it for the device as the normal !admitted path does.
     const auto blockedAt = nowLocked();
     if (device.queuedMetadataValidations == 0)
     {
@@ -1537,12 +1508,10 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
     const auto completedAt = nowLocked();
     {
       std::lock_guard lock(mutex);
-      // The worker sampled completedAt before taking the scheduler mutex so
-      // the adaptive latency window remains tied to the native operation.
-      // Occupancy accounting is a separate state transition, however: while
-      // this worker waited for the mutex another worker or telemetry snapshot
-      // may have advanced metadataActivityUpdatedAt.  Sample again after the
-      // lock and never move that monotonic accounting clock backwards.
+      // completedAt was sampled before taking the scheduler mutex, so the latency window matches
+      // the native operation. Occupancy needs its own sample: while we waited for the mutex,
+      // another worker or a telemetry snapshot may have advanced metadataActivityUpdatedAt, and
+      // that clock may never go backwards.
       const auto occupancyTransitionAt = nowLocked();
       if (workerIndex < activeWorkerGroups.size())
       {
@@ -1588,26 +1557,22 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
                                              - device.metadataValidationLimit
                                          : 0;
         }
-        // A task which failed, yielded, or observed cancellation is not a
-        // completed candidate.  Including its lifetime in the adaptation
-        // window makes a commit/cancellation boundary look like slow storage
-        // and can cause a needless downshift.  Keep the completion counter
-        // visible, but only admit clean, terminal validations to the rolling
+        // A task that failed, yielded or was cancelled is not a finished candidate. Its duration
+        // would make a commit or cancellation look like slow storage and lower the limit for
+        // nothing. It still shows in the completion counter, but only clean validations enter the
         // performance window.
         const bool sampleEligible =
           !failed && disposition == TaskDisposition::Complete
           && !node->request.stopToken.stop_requested()
-          // A cancellation can arrive after the native operation returns but
-          // before this worker reaches the scheduler mutex. Treat that
-          // completion as part of the cancelled boundary as well; otherwise
-          // the cancellation tail would bias the next volume trial.
+          // Cancellation can arrive after the native operation returns but before this worker gets
+          // the mutex. Treat that completion as cancelled too, or it skews the next trial on the
+          // volume.
           && node->cancellationGeneration == cancellationGeneration
           && node->groupCancellationGeneration
                == groupCancellationGenerationLocked(node->request.taskGroupId);
-        // Cancellation, failure, and yielding are hard boundaries: their
-        // timing is not device evidence. Ordinary producer gaps remain in the
-        // eligible-sample denominator so a mostly saturated real workload can
-        // adapt without letting a sparse queue drive concurrency.
+        // Timing after a cancellation, failure or yield says nothing about the device. Ordinary
+        // producer gaps stay in the eligible-sample denominator, so a mostly saturated workload can
+        // adapt and a sparse queue cannot raise concurrency.
         if (!sampleEligible)
         {
           device.metadataWindowHardContaminated = true;
@@ -1638,12 +1603,9 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
           ? device.metadataWindowCompletedAt.value_or(completedAt)
               - device.metadataWindowStartedAt.value_or(startedAt)
           : std::chrono::steady_clock::duration::zero();
-        // Production requires a full 20-second window of clean metadata
-        // evidence. The
-        // injected metrics callback is an explicit deterministic test seam:
-        // every 16 clean completions closes one synthetic window, while its
-        // optional windowNanoseconds value can still mark that evidence as
-        // shorter than a production window.
+        // Production needs a full 20-second window of clean metadata samples. With the test metrics
+        // callback, every 16 clean completions close one synthetic window, and windowNanoseconds
+        // can still mark it as shorter than a production window.
         const bool injectedWindowBoundary =
           hasMinimumWindowSamples && static_cast<bool>(config.metadataMetricsForTesting);
         const bool productionWindowBoundary =
@@ -1694,8 +1656,7 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
             }
             else
             {
-              // A zero injected duration is the deterministic test seam: the
-              // test explicitly supplies the complete-window metrics.
+              // Zero means the test supplies the metrics of a complete window.
               fullDurationEvidence = true;
             }
             injectedSaturatedWindow = injected.saturatedWindow;
@@ -1754,10 +1715,9 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
           }
           else if (!saturatedWindow)
           {
-            // Do not feed sparse or producer-starved windows into a baseline,
-            // trial comparison, or rollback decision.  Keep an active trial
-            // at its current limit and wait for a fresh continuously-saturated
-            // window instead of penalising it for work that was unavailable.
+            // Sparse or starved windows don't count for a baseline, trial comparison or rollback.
+            // Keep an active trial at its limit and wait for a new saturated window, so it isn't
+            // punished for missing work.
             device.metadataSaturatedWindowCount = 0;
             device.metadataRegressionWindowCount = 0;
             device.metadataDecisionReason = QStringLiteral(
@@ -1770,9 +1730,8 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
           }
           else if (pathological)
           {
-            // Never add concurrency while the native metadata path is
-            // already pathological.  If a trial was active, retain the last
-            // known-good limit and put the retry behind a cooldown.
+            // Never add concurrency while the metadata path is already pathological. An active
+            // trial goes back to the last good limit and can retry only after a cooldown.
             device.metadataSaturatedWindowCount = 0;
             device.metadataRegressionWindowCount = 0;
             if (device.metadataIncreaseTrial)
@@ -1787,10 +1746,9 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
               device.metadataTrialWindowCount = 0;
               device.metadataTrialGoodWindowCount = 0;
               device.metadataTrialBadWindowCount = 0;
-              // A failed trial must not erase a stronger limit that was
-              // already proven earlier in this operation.  Keep the current
-              // setting as the safe fallback while retaining the historical
-              // best for diagnostics and a later, properly gated retry.
+              // A failed trial must not erase a higher limit proven earlier in this operation. The
+              // current limit becomes the safe fallback, and the best one is kept for diagnostics
+              // and a later retry.
               device.metadataValidationBestLimit = std::max(
                 device.metadataValidationBestLimit, device.metadataValidationLimit);
               device.metadataValidationFallbackLimit = device.metadataValidationLimit;
@@ -1800,8 +1758,7 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
           }
           else
           {
-            // Non-saturated windows returned above, so this window is
-            // full-duration, usable, non-pathological, and saturated.
+            // Only a full, usable, saturated and non-pathological window gets here.
             device.metadataSaturatedWindowCount = std::min<std::uint32_t>(
               MetadataHysteresisWindows,
               device.metadataSaturatedWindowCount + 1U);
@@ -1812,9 +1769,8 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
               const bool throughputImproved =
                 static_cast<long double>(metadataThroughput)
                 >= static_cast<long double>(device.metadataTrialBaselineThroughput) * 1.10L;
-              // Compare the integer samples using the exact inclusive 85/100
-              // boundary.  This is the "at least 15%" loss required to end
-              // an active trial, without floating-point boundary rounding.
+              // A loss of at least 15% ends an active trial. Integer 85/100 math (inclusive) avoids
+              // floating-point rounding at the boundary.
               const std::uint64_t trialBaseline = device.metadataTrialBaselineThroughput;
               const std::uint64_t trialBaselineWhole = trialBaseline / 100U;
               const std::uint64_t trialBaselineRemainder = trialBaseline % 100U;
@@ -1835,9 +1791,8 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
               }
               else if (throughputRegressedSignificantly)
               {
-                // A single uncontaminated window losing at least 15% is
-                // sufficient evidence to end the +1 trial. Lesser or flat
-                // results retain the two-window hysteresis below.
+                // One clean window that loses at least 15% ends the +1 trial. Smaller losses and
+                // flat results need two windows below.
                 device.metadataTrialBadWindowCount = MetadataHysteresisWindows;
                 device.metadataTrialGoodWindowCount = 0;
               }
@@ -1861,9 +1816,8 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
                 device.metadataTrialGoodWindowCount = 0;
                 device.metadataTrialBadWindowCount = 0;
                 device.metadataRegressionWindowCount = 0;
-                // The two windows used to prove the trial are not evidence
-                // for another increase at the newly promoted limit. Require
-                // two fresh saturated windows before starting the next trial.
+                // The two windows that proved the trial don't count toward another increase. The
+                // new limit needs two fresh saturated windows first.
                 device.metadataSaturatedWindowCount = 0;
                 device.metadataTrialRetryAfterCompletion = 0;
                 device.metadataDecisionReason =
@@ -1907,9 +1861,8 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
                 device.metadataBestThroughput != 0 && device.metadataBestP95Nanoseconds != 0;
               if (!hasAcceptedBaseline)
               {
-                // Seed the initial baseline from the first clean saturated
-                // window so a slow or degrading drive can detect regression
-                // and downshift before any +1 trial ever promotes.
+                // Take the first baseline from the first clean saturated window, so a slow or
+                // degrading drive can be detected and lowered before any +1 trial succeeds.
                 device.metadataBestThroughput = metadataThroughput;
                 device.metadataBestP95Nanoseconds = metadataP95Nanoseconds;
               }
@@ -1950,10 +1903,9 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
                   device.metadataValidationFallbackLimit, downshiftTarget);
                 device.metadataRegressionWindowCount = 0;
                 device.metadataSaturatedWindowCount = 0;
-                // Rebase the rolling comparison at the reduced setting.  The
-                // former best limit remains available for a future saturated
-                // +1 trial, but the current window is no longer compared with
-                // a setting that is not active.
+                // Restart the comparison at the lower limit, so this window isn't compared with a
+                // limit that is no longer in use. The old best limit is still available for a later
+                // saturated +1 trial.
                 device.metadataBestThroughput = metadataThroughput;
                 device.metadataBestP95Nanoseconds = metadataP95Nanoseconds;
                 device.metadataDecisionReason = throughputRegressed
@@ -1972,12 +1924,9 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
                 && device.metadataSaturatedWindowCount >= MetadataHysteresisWindows
                 && device.completedMetadataValidations
                      >= device.metadataTrialRetryAfterCompletion
-                // A pair of historically saturated windows is not enough to
-                // admit more validators.  The completion that closes the
-                // window must still have observed the device at its current
-                // limit with queued metadata work.  This prevents a drained
-                // queue tail from starting a trial after the producer has
-                // already gone idle.
+                // Two saturated windows are not enough. The completion that closes the window must
+                // also have seen the device at its limit with metadata work queued. Otherwise the
+                // tail of a drained queue could start a trial after the producer went idle.
                 && validationLimitSaturatedAtCompletion)
               {
                 device.metadataTrialPreviousLimit = device.metadataValidationLimit;
@@ -1990,9 +1939,8 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
                 device.metadataTrialWindowCount = 0;
                 device.metadataTrialGoodWindowCount = 0;
                 device.metadataTrialBadWindowCount = 0;
-                // This saturated baseline has been consumed to start the
-                // trial; only fresh saturation at the new limit may trigger
-                // another increase later.
+                // This saturated baseline was used up to start the trial. Another increase needs
+                // fresh saturation at the new limit.
                 device.metadataSaturatedWindowCount = 0;
                 device.metadataDecisionReason =
                   QStringLiteral("trial +1 after two saturated windows");
@@ -2035,8 +1983,7 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
           !device.metadataPathological && device.metadataSuspectSince.has_value()
           && completedAt - *device.metadataSuspectSince >= std::chrono::seconds(60))
         {
-          // Do not wait for another complete evaluation window on a device
-          // where each metadata operation itself takes many seconds.
+          // Don't wait for another full window when each metadata operation takes many seconds.
           device.metadataPathological = true;
           metadataThroughput = device.latestMetadataThroughputPerSecond;
           metadataP95Nanoseconds = device.latestMetadataP95Nanoseconds;
@@ -2054,10 +2001,8 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
             device.metadataTrialGoodWindowCount = 0;
             device.metadataTrialBadWindowCount = 0;
           }
-          // Preserve the best proven limit across a pathological trial.  The
-          // active limit is intentionally lowered, but it remains possible to
-          // retry the old setting only after the normal cooldown and saturation
-          // gates pass again.
+          // Keep the best proven limit after a pathological trial. The active limit drops, and the
+          // old one can be retried only after the normal cooldown and saturation checks pass again.
           device.metadataValidationBestLimit = std::max(
             device.metadataValidationBestLimit, device.metadataValidationLimit);
           device.metadataValidationFallbackLimit = device.metadataValidationLimit;
@@ -2138,8 +2083,8 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
       {
         removeTaskReservationLocked(device, outstandingReadBufferBytes);
       }
-      // Completion, cancellation, or a yielded requeue can make the next
-      // metadata task runnable. Update while the device and mutex are owned.
+      // A completion, cancellation or yielded requeue can make the next metadata task runnable.
+      // Update while we own the device and hold the mutex.
       refreshMetadataDispatchBlockerLocked(device, occupancyTransitionAt);
     }
     if (metadataLimitChanged || metadataDecisionChanged)
@@ -2166,8 +2111,8 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
         workerCondition.notify_all();
       }
     }
-    // One released device permit can make at most one additional queued task runnable. Keep state
-    // waiters separate so an ordinary file completion does not wake the whole worker pool.
+    // One freed device permit makes at most one more queued task runnable. State waiters are
+    // separate, so finishing an ordinary file does not wake the whole pool.
     workerCondition.notify_one();
     stateCondition.notify_all();
     return onCancelled;
@@ -2176,11 +2121,9 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
   void workerMain(const std::stop_token stopToken, const std::size_t workerIndex)
   {
 #ifdef Q_OS_WIN
-    // Keep CPU scheduling below normal so the UI and unrelated applications
-    // retain headroom. Do not enter THREAD_MODE_BACKGROUND_BEGIN here: Windows
-    // also lowers the thread's I/O priority in that mode, which serially
-    // throttles the native reads that this scheduler is explicitly balancing
-    // across the user's selected devices.
+    // Below-normal CPU priority leaves headroom for the UI and other applications. Don't use
+    // THREAD_MODE_BACKGROUND_BEGIN: Windows would lower I/O priority too and throttle the native
+    // reads this scheduler balances across devices.
     if (::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) == FALSE)
     {
       qCWarning(diagnostics::scheduler).noquote()
@@ -2217,10 +2160,10 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
           }
           if (!running.has_value() && hasQueuedLocked())
           {
-            // All queued descriptors are currently reader- or memory-blocked.
-            // Permit release, submission, cancellation, reconfiguration, and
-            // shutdown all notify this condition, so polling would only burn
-            // CPU (up to thousands of wakeups per second on a 16-worker pool).
+            // Every queued descriptor is waiting for a reader or memory. Permit release,
+            // submission, cancellation, reconfiguration and shutdown all notify this condition.
+            // Polling would only burn CPU, up to thousands of wakeups per second on a 16-worker
+            // pool.
             workerCondition.wait(lock);
           }
         }
@@ -2312,9 +2255,8 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
   std::uint64_t failedTasks = 0;
   std::uint64_t dispatchCount = 0;
   std::uint64_t cancellationGeneration = 0;
-  // Global raw metadata occupancy evidence.  The capacity integral is based
-  // on active devices' configured validator limits and capped by the global
-  // worker count when accumulated; it is not an admission-saturation metric.
+  // Global raw metadata occupancy. Capacity comes from the active devices' validator limits and is
+  // capped by the global worker count when accumulated. It does not measure admission saturation.
   std::uint64_t activeMetadataValidations = 0;
   std::uint64_t queuedMetadataValidations = 0;
   std::uint64_t metadataValidationCapacity = 0;
@@ -2345,8 +2287,8 @@ WorkScheduler::WorkScheduler() : WorkScheduler(Config{})
 
 WorkScheduler::WorkScheduler(Config config) : m_state(std::make_shared<State>(config))
 {
-  // Self-destruction from a worker must never need a fallible thread launch.
-  // Construct the cycle-free join owner before the first worker exists.
+  // Create the join owner before the first worker exists, so destruction from a worker never
+  // depends on starting a thread that could fail.
   static_cast<void>(workerJoinReaper());
   m_state->start();
 }
@@ -2589,9 +2531,8 @@ WorkScheduler::DescriptorAcquireResult WorkScheduler::reserveDescriptorsImpl(
   std::stop_callback wakeOnStop(stopToken, [weakState]() {
     if (const std::shared_ptr<State> lockedState = weakState.lock())
     {
-      // Synchronize with the predicate-to-wait transition. A bare notify can
-      // otherwise run after the predicate check but before wait registration,
-      // leaving a cancelled reservation asleep indefinitely.
+      // Take the mutex so the notify cannot land between the waiter's predicate check and its wait.
+      // That would leave a cancelled reservation asleep forever.
       {
         std::lock_guard barrier(lockedState->mutex);
       }
@@ -2737,10 +2678,9 @@ WorkScheduler::SubmitOutcome WorkScheduler::submitResumableImpl(
       request.stopToken, std::function<void()>{[weakState = std::weak_ptr<State>(state)]() {
         if (const std::shared_ptr<State> locked = weakState.lock())
         {
-          // Synchronize with the worker's collect-cancelled / blocked-wait
-          // transition. Without this mutex barrier, a stop notification could
-          // land immediately before the unpredicated permit-blocked wait and
-          // be lost indefinitely.
+          // Take the mutex so a stop notification cannot land between a worker collecting cancelled
+          // tasks and its wait for a permit. That wait has no predicate, so the notification would
+          // be lost for good.
           {
             const std::lock_guard synchronize(locked->mutex);
           }
@@ -2831,9 +2771,8 @@ WorkScheduler::SubmitOutcome WorkScheduler::submitResumableImpl(
     node->task = std::move(task);
     node->onCancelled = std::move(onCancelled);
     node->wakeOnStop = std::move(wakeOnStop);
-    // Construct every potentially allocating node-owned object before
-    // consuming a caller-owned replacement lease. If allocation fails, the
-    // atomic replacement contract still leaves that lease with its caller.
+    // Allocate everything the node owns before taking over the caller's replacement lease. If an
+    // allocation fails, the lease still belongs to the caller.
     if (replacedDescriptor != nullptr)
     {
       state->releaseExternalDescriptorLocked(
@@ -2873,14 +2812,13 @@ WorkScheduler::SubmitOutcome WorkScheduler::submitResumableImpl(
     }
     replacedDescriptorReservation = replacedDescriptor != nullptr;
   }
-  // A submission contributes one task; one sleeping worker is sufficient. Repeated submissions
-  // naturally wake the additional workers needed for independent devices/readers.
+  // One submission adds one task, so waking one worker is enough. Repeated submissions wake the
+  // others as needed for independent devices and readers.
   state->workerCondition.notify_one();
   if (replacedDescriptorReservation)
   {
-    // A replacement may consume fewer descriptors or bytes than the external
-    // lease it atomically retires. Descriptor waiters sleep on the state-only
-    // condition and must observe that newly available admission immediately.
+    // A replacement may use fewer descriptors or bytes than the external lease it replaces.
+    // Descriptor waiters sleep on stateCondition and have to see the freed room right away.
     state->stateCondition.notify_all();
   }
   return SubmitOutcome::Accepted;
@@ -2902,8 +2840,8 @@ void WorkScheduler::cancelPending() noexcept
       ++state->cancellationGeneration;
       state->collectAllLocked(callbacks, retiredTasks);
 #ifdef Q_OS_WIN
-      // Serialize native_handle access with close(), which transitions to
-      // closed under this same mutex before requesting stop and joining.
+      // close() sets closed under this mutex before it requests stop and joins, so take it for
+      // native_handle access.
       interruptSynchronousIo(state->workers);
 #endif
     }
@@ -2933,8 +2871,8 @@ void WorkScheduler::cancelPending(const TaskGroupId taskGroupId) noexcept
       ++state->groupCancellationGenerations[taskGroupId];
       state->collectGroupLocked(taskGroupId, callbacks, retiredTasks);
 #ifdef Q_OS_WIN
-      // Serialize native_handle access with close(), which transitions to
-      // closed under this same mutex before requesting stop and joining.
+      // Hold the mutex for native_handle access: close() marks the scheduler closed under it before
+      // requesting stop and joining.
       interruptSynchronousIo(state->workers, state->activeWorkerGroups, taskGroupId);
 #endif
     }
@@ -3011,14 +2949,11 @@ void WorkScheduler::recordReadSample(
   {
     return;
   }
-  // The governor has accepted this native-read sample.  Keep a scheduler-
-  // scoped cumulative byte counter before the diagnostic cadence early return;
-  // normal reads must not acquire the scheduler mutex just to feed the
-  // lightweight progress snapshot.
+  // The governor accepted this read sample. Count its bytes before the early return below, so
+  // normal reads don't take the scheduler mutex just to feed the progress snapshot.
   saturatingAtomicAdd(state->sampledReadBytes, sample.bytesRead);
-  // ResourceGovernor evaluates adaptive limits every 16 successful samples.
-  // Intermediate samples cannot change a reader limit, so avoid serializing
-  // active hash workers on the scheduler mutex for them.
+  // ResourceGovernor evaluates limits every 16 successful samples. The ones in between can't change
+  // a reader limit, so don't make active hash workers take the scheduler mutex for them.
   if ((sampleResult.readSampleCount % 16U) != 0U)
   {
     return;
@@ -3079,10 +3014,9 @@ void WorkScheduler::recordReadSample(
 
   if (readerLimitChanged)
   {
-    // Workers that found only reader-blocked descriptors sleep on the
-    // scheduler condition, not the governor's internal condition. Wake them
-    // immediately so an adaptive increase is exercised during its trial
-    // window instead of waiting for a whole file task to finish.
+    // Workers that found only reader-blocked descriptors sleep on the scheduler condition, which is
+    // separate from the governor's own. Wake them now so a raised limit is used during its trial
+    // window instead of after a whole file task.
     state->workerCondition.notify_all();
   }
 
@@ -3429,9 +3363,8 @@ void WorkScheduler::close() noexcept
     }
     if (state->closed)
     {
-      // A running task or its cancellation callback cannot wait for the join
-      // that includes its own worker. The existing external closer (or the
-      // owned deferred closer below) remains the sole join owner.
+      // A running task or its cancellation callback cannot wait for a join that includes its own
+      // worker. The external closer, or the deferred closer below, does the join.
       if (callerIsWorker || state->closingThread == callerThread)
       {
         return;
@@ -3440,28 +3373,25 @@ void WorkScheduler::close() noexcept
       return;
     }
     state->closed = true;
-    // A worker can exit before the deferred join is published, allowing its
-    // std::thread::id to be reused by an unrelated external caller. Worker
-    // reentrancy is identified by the scoped TLS marker instead; retain an ID
-    // only for an external close owner whose thread cannot exit before join.
+    // A worker can exit before the deferred join is published, and an unrelated caller could then
+    // get the same std::thread::id. Workers are recognized by the TLS marker instead, so store an
+    // ID only for an external closer, whose thread cannot exit before the join.
     state->closingThread = callerIsWorker ? std::thread::id{} : callerThread;
     state->collectAllLocked(callbacks, retiredTasks);
     state->governor->close();
   }
 
   retiredTasks.clear();
-  // Cancellation callbacks remain prompt because an active task may be
-  // waiting for a queued sibling's cancellation signal. Worker callbacks may
-  // request close recursively; the sole join owner established above remains
-  // responsible for every handle.
+  // Run the callbacks promptly: an active task may be waiting for a queued sibling's cancellation.
+  // A callback on a worker may call close() again, but the join owner chosen above still handles
+  // every thread.
   for (CancelTask& callback : callbacks)
   {
     invokeCancellation(callback);
   }
 
-  // Handle inspection, stop requests, interruption, and ownership transfer
-  // are serialized under the State mutex. Once moved, no State path touches a
-  // jthread object while the selected join owner operates on it.
+  // Reading handles, requesting stop, interrupting and moving the threads out all happen under the
+  // State mutex. After the move only the join owner touches the jthreads.
   {
     std::lock_guard lock(state->mutex);
     for (std::jthread& worker : state->workers)

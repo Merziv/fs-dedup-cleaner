@@ -25,8 +25,8 @@
 namespace dedup {
 namespace {
 
-// The manifest is a small fixed-format control file.  Refuse to materialize
-// attacker-controlled data beyond this bound before handing it to Qt JSON.
+// The manifest is a small control file. Refuse anything larger before it reaches Qt JSON, since the
+// data could come from an attacker.
 constexpr qsizetype kMaxDatabaseStorageManifestBytes = 1024 * 1024;
 
 constexpr QLatin1StringView kDatabaseFileName("dedup_cache_safe.sqlite");
@@ -185,8 +185,8 @@ std::expected<void, QString> validateRecordedSource(const PendingDatabaseRelocat
 {
   if (!pending.sourceDatabaseIdentity.has_value())
   {
-    // Use-existing recovery is allowed when the old custom volume is
-    // unavailable. In that case there was no source object to bind.
+    // The old custom volume may be unavailable during use-existing recovery. Then there is no
+    // source object to bind.
     return {};
   }
   return validateRecordedIdentity(
@@ -336,8 +336,8 @@ std::expected<void, QString>
     return std::unexpected(
       QStringLiteral("The active database path conflicts with the pending relocation phase."));
   }
-  // Every pending record is bound to durable physical identities when it is
-  // begun; a record without them cannot be advanced or recovered safely.
+  // Every pending record gets its physical identities when it is created. Without them it cannot be
+  // advanced or recovered safely.
   if (!pending.destinationParentIdentity.has_value())
   {
     return std::unexpected(
@@ -520,10 +520,10 @@ std::expected<void, QString> publishWindowsManifest(
       || !refreshPhysicalFileHandle(*temporary))
     return fail(QStringLiteral("The retained manifest parent or temporary identity changed."));
 
-  // A full destination path makes Windows reopen the parent with WRITE_DATA,
-  // conflicting with the active database's namespace lease. A simple leaf and
-  // null RootDirectory atomically replace within this held temporary's parent.
-  // This manifest-only replacement leaves generic no-replace moves unchanged.
+  // With a full destination path Windows reopens the parent with WRITE_DATA, which conflicts with
+  // the active database's namespace lease. A plain file name with a null RootDirectory replaces
+  // atomically within the parent of this temporary. Only the manifest does this. Other moves still
+  // refuse to replace.
   const std::wstring destinationLeaf = leaf.toStdWString();
   const auto nameBytes = destinationLeaf.size() * sizeof(wchar_t);
   std::vector<std::byte> renameBuffer(offsetof(FILE_RENAME_INFO, FileName) + nameBytes);
@@ -538,8 +538,7 @@ std::expected<void, QString> publishWindowsManifest(
   if (status < 0)
     return fail(QStringLiteral("Cannot atomically publish the database-storage manifest (native %1).")
       .arg(statusToDosError(status)));
-  // The handle now names the published manifest: never run temporary cleanup
-  // after this atomic commit boundary.
+  // The handle is now the published manifest, so never run the temporary cleanup after this point.
   return {};
 }
 #endif
@@ -607,8 +606,8 @@ std::expected<DatabaseStorageLocation, QString> readManifest(
   QByteArray encoded;
 #ifdef Q_OS_WIN
   {
-    // QFile's Windows reader does not share deletion. A concurrent resolver
-    // must not prevent QSaveFile from atomically replacing this manifest.
+    // QFile on Windows does not share deletion, so a concurrent reader would block QSaveFile from
+    // replacing the manifest.
     auto file = inspectPhysicalFile(nativePath(manifestPath), {}, FileContentLeaseMode::NoWriteSharing);
     if (!file)
       return std::unexpected(QStringLiteral("Cannot read the database-storage manifest: %1")
@@ -769,9 +768,8 @@ std::expected<DatabaseStorageLocation, QString>
   location.manifestPath = manifestPath;
   location.roamingAppDataDirectory = roots.roamingAppDataDirectory;
   location.localAppDataDirectory = roots.localAppDataDirectory;
-  // Without a manifest the cache always starts at the Local AppData default.
-  // Roaming stays a selectable cache location, so a cache found there (with
-  // its Recycle Bin recovery journal) must never be silently abandoned.
+  // Without a manifest the cache starts in Local AppData. Roaming is still a selectable location,
+  // so do not silently abandon a cache found there with its Recycle Bin recovery journal.
   for (const QString& suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-journal")})
   {
     if (QFileInfo::exists(roamingDatabasePath + suffix))
@@ -1182,9 +1180,9 @@ std::expected<void, QString> DatabaseStorageManifest::validateSourceCleanup(
   auto source = validateRecordedSource(pending);
   if (!source)
   {
-    // A guard restore may have deleted the old custom source before the final
-    // manifest commit failed. Confirm absence beneath the recorded parent;
-    // access errors and replacement objects must still retain recovery state.
+    // A guard restore may have deleted the old source before the last manifest commit failed.
+    // Confirm it is gone under the recorded parent. On access errors or a replaced object, keep the
+    // recovery state.
     if (!pending.destinationGuardIdentity || !pending.sourceParentIdentity
         || pending.intent == DatabaseRelocationIntent::UseExisting
         || samePath(pending.sourceDatabasePath, current->defaultDatabasePath)

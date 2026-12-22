@@ -56,8 +56,8 @@ class ThumbnailProviderTests final : public QObject
 private slots:
   void concurrentPlaceholdersRenderAfterConstructorWarmUp()
   {
-    // Must stay the first slot (first text draw in this process); it documents the contract,
-    // not the race: before the fix this crashed nondeterministically (UAF in Qt's text gamma LUT).
+    // Must stay the first slot (first text draw in this process). It covers the contract only. The
+    // race itself crashed nondeterministically before the fix (UAF in Qt's text gamma LUT).
     ThumbnailProvider provider;
     QList<QFuture<QImage>> futures;
     for (int i = 0; i < 32; ++i)
@@ -149,8 +149,8 @@ private slots:
     QVERIFY(!image.isNull());
     QCOMPARE(image.size(), QSize(96, 96));
 
-    // The identical synchronous request must hit the image populated by the
-    // asynchronous production path, not decode again or use failure cooldown.
+    // The same synchronous request must hit the image the asynchronous production path already
+    // loaded, without decoding again or using the failure cooldown.
     QSize actualSize;
     const QImage cachedImage = provider.requestImage(id, &actualSize, QSize(96, 96));
     QVERIFY(!cachedImage.isNull());

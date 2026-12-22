@@ -10,8 +10,8 @@ Dialog {
     property var controller
     parent: Overlay.overlay
     modal: true
-    // Verification is restartable background work. Closing the dialog never
-    // cancels it; Escape/title-bar close remain available while it runs.
+    // Verification is restartable background work, so Escape and the title bar can close the dialog
+    // while it runs without cancelling it.
     closePolicy: Popup.CloseOnEscape
     standardButtons: Dialog.NoButton
     onOpened: if (root.controller) root.controller.refreshStorageSummary()
@@ -91,7 +91,7 @@ Dialog {
             return qsTr("Unavailable; will be checked next time")
         if (row.runWithIssues || Number(row.runUnresolved || 0) > 0)
             return qsTr("Completed with issues")
-        // The controller exposes the durable run-state label as "Complete".
+        // "Complete" is the controller's label for the saved run state.
         if (Number(row.runRemaining) === 0 && row.runStateLabel === "Complete")
             return qsTr("Complete")
         if (Number(row.runRemaining) > 0)
@@ -399,8 +399,8 @@ Dialog {
                     304,
                     healthActionColumn.implicitHeight + FluentTheme.space12 * 2
                 )
-                // Size the panel from wrapped content and the responsive action grid;
-                // an inner item's y position can remain stale after resizing.
+                // Size from the wrapped content and the action grid. An inner item's y can be stale
+                // after a resize.
                 implicitHeight: requiredHeight
                 Layout.minimumHeight: requiredHeight
                 Layout.preferredHeight: requiredHeight
@@ -423,10 +423,8 @@ Dialog {
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.top: parent.top
-                        // The durable run id is assigned after the short
-                        // reservation/counting phase.  Keep showing the
-                        // active lifecycle during that gap instead of
-                        // falling back to the previous run's timestamp.
+                        // The run gets its id only after the short reservation/counting phase. Show
+                        // the current state until then, or the previous run's timestamp comes back.
                         text: root.controller
                                    && (root.controller.cacheVerificationRunId
                                        || (root.controller.cacheVerificationState >= 1
@@ -520,10 +518,8 @@ Dialog {
                                 value: root.controller ? root.controller.cacheVerificationPrioritizeOldest : true
                             }
 
-                            // Keep action placement deterministic at compact
-                            // widths.  GridLayout can retain an intrinsic
-                            // label column while a popup is being resized;
-                            // explicit cells avoid clipping and stale rows.
+                            // Cells are placed by hand. GridLayout can keep an old label column
+                            // while the popup is resized, which clips text and leaves stale rows.
                             Item {
                                 id: healthActionButtons
                                 objectName: "cacheVerificationActionGrid"
@@ -531,11 +527,8 @@ Dialog {
                                 anchors.right: parent.right
                                 anchors.top: cacheVerificationOldestFirstCheckBox.bottom
                                 anchors.topMargin: FluentTheme.space8
-                                // Use the popup width for the breakpoint rather
-                                // than the inner content width.  The latter is
-                                // narrower after padding, which would make a
-                                // 520 px dialog unexpectedly use the compact
-                                // one-column layout.
+                                // Break on the popup width. The content width is smaller after
+                                // padding, so a 520 px dialog would get the one-column layout.
                                 readonly property int columns: root.width >= 520 ? 2 : 1
                                 readonly property real columnSpacing: FluentTheme.space8
                                 readonly property real rowSpacing: FluentTheme.space8
@@ -560,11 +553,8 @@ Dialog {
                                     return restartVisible
                                 }
                                 function actionRank(index) {
-                                    // Keep the two idle actions together.  A
-                                    // resume/pause control may be visible at
-                                    // the same time, but it must not push
-                                    // Refresh onto a different row from
-                                    // Verify all now.
+                                    // Keep Refresh on the same row as Verify all now, even when a
+                                    // resume/pause button is visible.
                                     if (index === 0)
                                         return 0
                                     if (index === 5)
@@ -700,8 +690,8 @@ Dialog {
                                     id: refreshCacheHealthButton
                                     objectName: "refreshCacheHealthButton"
                                     text: qsTr("Refresh")
-                                    // Bind directly to the popup breakpoint to avoid stale
-                                    // GridLayout rows after resizing into one-column mode.
+                                    // Bound to the popup breakpoint, because GridLayout rows go
+                                    // stale after a resize into one column.
                                     x: healthActionButtons.actionColumn(5)
                                        * (healthActionButtons.cellWidth + healthActionButtons.columnSpacing)
                                     y: healthActionButtons.actionRow(5)
@@ -1067,9 +1057,8 @@ Dialog {
                                               || root.controller.cacheHealthPhase === 8
                                               || root.controller.cacheHealthPhase === 9)
                 Layout.fillWidth: true
-                // Reserve the complete four-line diagnostic block from the
-                // first frame. Release font metrics can otherwise settle
-                // after the parent layout and briefly clip the wait reason.
+                // Reserve all four diagnostic lines from the first frame. In Release builds the
+                // font metrics can arrive after the parent layout and briefly clip the wait reason.
                 implicitHeight: Math.max(
                     160,
                     cacheHealthLiveStatus.implicitHeight + FluentTheme.space12 * 2

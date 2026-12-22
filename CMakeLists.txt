@@ -27,8 +27,8 @@ if(Qt6_VERSION VERSION_GREATER_EQUAL "6.8.0")
     qt_policy(SET QTP0004 NEW)
 endif()
 
-# Layered static libraries. Each layer owns its translation units once and
-# declares only the minimal Qt6/Win32 dependencies needed by its subsystem.
+# Static libraries in layers. Each source file is built once, and each layer links only the
+# Qt6/Win32 pieces it needs.
 add_library(fs_dedup_foundation STATIC
     src/AppDataPaths.h
     src/Diagnostics.cpp
@@ -118,8 +118,8 @@ add_library(fs_dedup_storage_core STATIC
 target_include_directories(fs_dedup_storage_core PUBLIC src)
 target_link_libraries(fs_dedup_storage_core PUBLIC fs_dedup_foundation Qt6::Sql)
 
-# Isolate the FS_DEDUP_TESTING_STORAGE_RESERVE=1 test hook into a dedicated
-# static library so production binaries never link or see test-only symbols.
+# Split out so that only tests get the FS_DEDUP_TESTING_STORAGE_RESERVE=1 hook. Production binaries
+# never link it.
 add_library(fs_dedup_storage_reserve_prod STATIC
     src/DatabaseSchema.cpp
     src/DatabaseSchema.h
@@ -140,8 +140,8 @@ if(BUILD_TESTING)
         FS_DEDUP_TESTING_STORAGE_RESERVE=1)
 endif()
 
-# Partition helper IPC libraries by Qt/Win32 subsystem so lightweight helper
-# executables never inherit unrelated QtGui, QtSql, or WMI dependencies.
+# Helper IPC is split by what it links, so the small helper executables don't pull in QtGui, QtSql
+# or WMI.
 add_library(fs_dedup_helpers_ipc STATIC
     src/DatabaseQueryHelperClient.cpp
     src/DatabaseQueryHelperClient.h
@@ -230,11 +230,9 @@ if(WIN32)
     target_link_libraries(fs_dedup_engine PUBLIC advapi32 bcrypt shell32 ole32)
 endif()
 
-# Own AppController.h, AppControllerInternal.h, AppControllerHelpers.cpp, and all
-# non-reserve AppController domain TUs once in fs_dedup_app_core so AUTOMOC
-# generates moc_AppController.cpp only once.  Only AppControllerDatabaseStorage.cpp
-# is compiled directly on fs_dedup_cleaner and fs_dedup_cleaner_appcontroller_tests
-# so the FS_DEDUP_TESTING_STORAGE_RESERVE split stays isolated to that single TU.
+# Everything from AppController that doesn't depend on FS_DEDUP_TESTING_STORAGE_RESERVE, so AUTOMOC
+# generates moc_AppController.cpp once. AppControllerDatabaseStorage.cpp does depend on it and is
+# compiled straight into fs_dedup_cleaner and fs_dedup_cleaner_appcontroller_tests.
 add_library(fs_dedup_app_core STATIC
     src/AppController.cpp
     src/AppController.h
@@ -309,9 +307,8 @@ target_link_libraries(fs_dedup_database_relocation_helper PRIVATE
     Qt6::Core
     Qt6::Sql)
 
-# WMI can block outside the caller's control while COM is connecting to a
-# volume-health provider.  Keep the probe in a disposable, single-operation
-# helper so shutdown can terminate the job after its bounded grace period.
+# WMI can block while COM connects to a volume-health provider, and the caller can't stop it. The
+# probe runs in a one-shot helper so shutdown can kill the job after its grace period.
 qt_add_executable(fs_dedup_source_volume_health_helper
     src/source_volume_health_helper_main.cpp
 )
@@ -320,9 +317,8 @@ target_include_directories(fs_dedup_source_volume_health_helper PRIVATE src)
 target_link_libraries(fs_dedup_source_volume_health_helper PRIVATE
     fs_dedup_volume_health_ipc Qt6::Core)
 
-# Database reads which may outlive a scan boundary run in a disposable,
-# single-operation helper.  Keep this target separate from the relocation
-# helper so a cancelled read can never retain the application's SQLite handle.
+# One-shot helper for database reads that may outlive a scan. It is separate from the relocation
+# helper so a cancelled read can't keep the app's SQLite handle open.
 qt_add_executable(fs_dedup_database_query_helper
     src/database_query_helper_main.cpp
 )
@@ -395,8 +391,8 @@ target_include_directories(fs_dedup_cleaner PRIVATE src)
 target_compile_definitions(fs_dedup_cleaner PRIVATE
     FS_DEDUP_APPLICATION_VERSION="${PROJECT_VERSION}")
 
-# Make Qt private targets visible in the top-level scope before adding
-# QWindowKit so Qt6's finalizer target-walk does not warn on QWKCore/QWKQuick.
+# Qt's private targets have to be visible at top level before QWindowKit is added, or Qt6's
+# finalizer warns about QWKCore/QWKQuick.
 set(QT_NO_PRIVATE_MODULE_WARNING ON)
 find_package(Qt6 6.8 QUIET COMPONENTS CorePrivate GuiPrivate QuickPrivate)
 set(QWINDOWKIT_BUILD_STATIC ON CACHE BOOL "Build static QWindowKit libraries" FORCE)
@@ -428,9 +424,8 @@ target_link_libraries(fs_dedup_cleaner
 )
 
 if(MSVC)
-    # Qt 6.11's generated QML cache instantiates QJS templates that emit C4702
-    # inside Qt headers. Keep /WX for every other diagnostic while suppressing
-    # that external-header false positive for QML-bearing targets.
+    # Qt 6.11's generated QML cache triggers C4702 inside Qt headers. Turn off that one warning,
+    # only for targets with QML.
     target_compile_options(fs_dedup_cleaner PRIVATE /wd4702)
 endif()
 
@@ -453,16 +448,13 @@ if(BUILD_TESTING)
             Qt6::Test
     )
 
-    # QtTest selects the Visual Studio debugger logger by default on Windows,
-    # which leaves CTest with an empty failure body.  Run the suite in two
-    # disjoint runtime-discovered partitions so the large filesystem/SQLite
-    # fixtures cannot consume the whole suite timeout before the safety corpus
-    # finishes.  The helper validates the complete function inventory and
-    # persists native text plus JUnit detail for each partition.
+    # On Windows QtTest picks the Visual Studio debugger logger, so CTest sees an empty failure
+    # body. The helper script saves text and JUnit output for each partition and checks that no test
+    # function is missing. Two partitions keep the large filesystem/SQLite fixtures from using up
+    # the whole timeout before the safety tests finish.
     if(FS_DEDUP_ENABLE_ASAN)
-        # Leave a small CTest-wrapper window after the helper's owned child
-        # timeout so execute_process can reap the QtTest process and report a
-        # useful failure before CTest's outer timeout fires.
+        # Slightly shorter than the CTest timeout, so execute_process can reap the test process and
+        # report the failure before CTest kills it.
         set(_core_test_execution_timeout 1150)
     else()
         set(_core_test_execution_timeout 850)
@@ -484,17 +476,15 @@ if(BUILD_TESTING)
             -DCORE_TEST_OUTPUT_BASENAME=${CMAKE_CURRENT_BINARY_DIR}/Testing/Temporary/fs_dedup_cleaner_core_heavy_tests-$<CONFIG>
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunCoreTestPartition.cmake")
     if(FS_DEDUP_ENABLE_ASAN)
-        # Keep the prior sanitizer allowance per partition.  ASan makes the
-        # deliberate large-fixture tests substantially slower.
+        # ASan makes the large-fixture tests much slower.
         set_tests_properties(fs_dedup_cleaner_core_tests fs_dedup_cleaner_core_heavy_tests PROPERTIES
             TIMEOUT 1200
             ENVIRONMENT "QTEST_FUNCTION_TIMEOUT=900000"
             RUN_SERIAL TRUE)
     else()
-        # Each partition remains below the former 1200-second suite guard;
-        # QtTest retains its normal per-function watchdog in the routine
-        # partition. The heavy partition's 10k-candidate trash pipeline runs
-        # ~250-350 s in Debug, so only the partition timeout bounds it.
+        # The heavy partition's 10k-candidate trash pipeline runs ~250-350 s in Debug, so only the
+        # partition timeout limits it. The routine partition keeps QtTest's normal per-function
+        # watchdog.
         set_tests_properties(fs_dedup_cleaner_core_tests fs_dedup_cleaner_core_heavy_tests PROPERTIES
             TIMEOUT 900
             RUN_SERIAL TRUE)
@@ -503,8 +493,7 @@ if(BUILD_TESTING)
     endif()
     set_tests_properties(fs_dedup_cleaner_core_heavy_tests
         PROPERTIES DEPENDS fs_dedup_cleaner_core_tests)
-    # `ctest -LE heavy` runs the routine safety corpus without the soak,
-    # production-sized, and performance-gate partition.
+    # `ctest -LE heavy` skips the soak, production-sized and performance tests.
     set_tests_properties(fs_dedup_cleaner_core_tests PROPERTIES LABELS "core")
     set_tests_properties(fs_dedup_cleaner_core_heavy_tests PROPERTIES LABELS "core;heavy")
 
@@ -600,9 +589,8 @@ if(BUILD_TESTING)
     add_test(
         NAME fs_dedup_cleaner_database_schema_reset_tests
         COMMAND fs_dedup_cleaner_database_schema_reset_tests)
-    # The compact-layout and production-query benchmarks deliberately build
-    # large SQLite fixtures.  They normally finish well below a minute, but a
-    # busy Debug host can cross that boundary without a correctness failure.
+    # The compact-layout and production-query benchmarks build large SQLite fixtures. Usually well
+    # under a minute, but a busy Debug machine can take longer.
     set_tests_properties(fs_dedup_cleaner_database_schema_reset_tests PROPERTIES TIMEOUT 120)
 
     qt_add_executable(fs_dedup_cleaner_database_relocation_tests
@@ -752,20 +740,16 @@ if(BUILD_TESTING)
     add_test(
         NAME fs_dedup_cleaner_durable_scan_state_tests
         COMMAND fs_dedup_cleaner_durable_scan_state_tests)
-    # The full suite includes 60k-directory and multi-volume/spool fixtures.
-    # Its 140 Debug test incidents take about 142s in a clean measured run;
-    # keep a suite-level allowance rather than killing otherwise passing tests
-    # at the former 120s aggregate limit. Individual bounded-work assertions
-    # remain in the tests themselves.
+    # Includes 60k-directory and multi-volume/spool fixtures. The 140 test incidents take about 142
+    # s in a clean Debug run.
     set_tests_properties(fs_dedup_cleaner_durable_scan_state_tests PROPERTIES TIMEOUT 300)
 
     option(FS_DEDUP_CACHE_BENCHMARK_MAINTENANCE
         "Enable real automatic-maintenance modes in the synthetic reclamation benchmark" OFF)
     function(fs_dedup_add_cache_reclamation_benchmark target durable_source_root label)
         if(label STREQUAL "initial-master")
-            # Keep the baseline isolated from fs_dedup_storage_core and
-            # fs_dedup_storage_reserve_prod so an immutable single-file
-            # baseline DurableScanState.cpp never collides with refactored TUs.
+            # The baseline has its own single-file DurableScanState.cpp, which would clash with
+            # fs_dedup_storage_core and fs_dedup_storage_reserve_prod.
             qt_add_executable(${target}
                 tests/CacheReclamationBenchmark.cpp
                 ${durable_source_root}/DurableScanState.cpp
@@ -959,9 +943,8 @@ if(BUILD_TESTING)
             Qt6::Svg
             Qt6::Test)
     if(MSVC)
-        # Qt 6.11's QJS engine templates trigger C4702 when instantiated by the
-        # mock-heavy UI contract fixture; keep /WX for project code while
-        # suppressing this external-header false positive on this target only.
+        # The mocks here make Qt 6.11's QJS templates trigger C4702 inside Qt headers. Turned off
+        # for this target only.
         target_compile_options(fs_dedup_cleaner_qml_ui_tests PRIVATE /wd4702)
     endif()
     if(TARGET Qt6::QOffscreenIntegrationPlugin)
@@ -978,9 +961,9 @@ if(BUILD_TESTING)
         COMMAND fs_dedup_cleaner_qml_ui_tests
             -o "${CMAKE_CURRENT_BINARY_DIR}/Testing/Temporary/fs_dedup_cleaner_qml_ui_tests-$<CONFIG>.txt,txt"
             -o "${CMAKE_CURRENT_BINARY_DIR}/Testing/Temporary/fs_dedup_cleaner_qml_ui_tests-$<CONFIG>.junit.xml,junitxml")
-    # Every case loads the full window; the image-based FluentWinUI3 style makes
-    # that slower under the software renderer than the old Material style.
-    # The suite needed 350 s of 360 before the Restart scan dialog test; keep headroom.
+    # Every case loads the full window, which is slow with the image-based FluentWinUI3 style under
+    # the software renderer. The suite needed 350 of 360 s before the Restart scan dialog test, so
+    # leave headroom.
     set_tests_properties(fs_dedup_cleaner_qml_ui_tests PROPERTIES
         TIMEOUT 600
         ENVIRONMENT
@@ -1114,8 +1097,8 @@ if(FS_DEDUP_BUILD_FUZZERS)
                 /Oy-
                 /Zi
             )
-            # LLVM's Windows libFuzzer runtime is built without MSVC STL container annotations.
-            # Match that ABI while retaining ASan instrumentation for the target itself.
+            # LLVM's Windows libFuzzer runtime is built without the MSVC STL container annotations,
+            # so the target has to match. ASan still instruments the target itself.
             target_compile_definitions(${target} PRIVATE
                 _DISABLE_STRING_ANNOTATION
                 _DISABLE_VECTOR_ANNOTATION
@@ -1364,8 +1347,8 @@ if(WIN32)
                 get_target_property(
                     _fs_dedup_is_fuzz_target ${TEST_TARGET} FS_DEDUP_FUZZ_TARGET)
                 if(_fs_dedup_is_fuzz_target)
-                    # Sanitizer PDB information makes windeployqt misclassify the Release fuzzer
-                    # executable as Debug even though it imports the release Qt libraries.
+                    # With sanitizer PDBs windeployqt takes the Release fuzzer for a Debug build,
+                    # although it imports the release Qt libraries.
                     set(_fs_dedup_windeploy_config --release)
                 endif()
                 set(_fs_dedup_sql_driver_config "$<CONFIG>")

@@ -32,11 +32,9 @@ constexpr std::size_t kDirectoriesPerQuantum = 1U;
 constexpr std::size_t kDefaultBufferedBytes = std::size_t{8U} * 1024U * 1024U;
 constexpr std::size_t kBatchAllocationOverhead = sizeof(void*) * 4U;
 constexpr auto kNativeQuantumDiagnosticThreshold = std::chrono::milliseconds{100};
-// Native walk errors may contain an extended path several thousand
-// characters wide.  The path is useful to diagnostics, but it must never be
-// allowed to make a terminal envelope larger than the stream's admission
-// budget.  The typed operation and error_code remain in AuthorizedAdvanceResult
-// below; the human-readable path is intentionally omitted at this boundary.
+// Native walk errors can contain a path several thousand characters long, which could push a
+// terminal batch over the stream's byte limit. The path is dropped here. The operation and
+// error_code stay in AuthorizedAdvanceResult.
 constexpr int kMaximumDiagnosticCharacters = 256;
 constexpr auto kPausePollInterval = std::chrono::milliseconds{25};
 
@@ -105,9 +103,8 @@ void compactBatchDiagnostics(DirectoryDiscoveryStream::Batch& batch)
 {
   if (batch.advance.error.has_value())
   {
-    // Keep operation and native error code for typed handling, but do not
-    // retain an unbounded extended path in the queued envelope.  The caller
-    // can still correlate the failure with the current authorized scope.
+    // Drop the path, which can be very long. The operation and native error code stay, and the
+    // caller knows which scope failed.
     std::filesystem::path omittedPath;
     batch.advance.error->path.swap(omittedPath);
   }
@@ -163,9 +160,8 @@ struct DirectoryDiscoveryStream::State final
   ProducerActivity producerActivity = ProducerActivity::Idle;
   bool terminalBatchPublished = false;
   bool terminalBatchTaken = false;
-  // A full queue must not delay cancellation, destruction, or terminal error
-  // publication. Keep only the typed terminal status as scalar state until the
-  // published prefix drains; no diagnostic payload can bypass the byte bound.
+  // A full queue must not delay cancellation, destruction or a terminal error. Keep only the
+  // terminal status here until the queue drains, so no diagnostic text gets around the byte limit.
   std::optional<NativeDirectoryWalker::AuthorizedAdvanceStatus> deferredTerminalStatus;
   std::optional<CloudFileStatus> deferredCloudStatus;
 };
@@ -222,9 +218,8 @@ DirectoryDiscoveryStream::DirectoryDiscoveryStream(
 DirectoryDiscoveryStream::~DirectoryDiscoveryStream()
 {
   requestStop();
-  // std::jthread joins here.  The producer owns and destroys its authorized
-  // session before returning from its entry point, so this join also closes
-  // every retained no-follow handle before the stream object is reclaimed.
+  // std::jthread joins here. The producer destroys its session before it returns, so every
+  // no-follow handle is closed by the time the stream is gone.
 }
 
 DirectoryDiscoveryStream::DirectoryDiscoveryStream(
@@ -310,8 +305,8 @@ DirectoryDiscoveryStream::DirectoryDiscoveryStream(
     }
     catch (...)
     { result.status = CloudFileStatus::DeferredProvider; }
-    // Native source I/O lives only in the bounded helper, so this producer's
-    // join cannot inherit a filesystem provider's unbounded cancellation wait.
+    // Source I/O runs only in the helper process, so joining this thread never waits for a
+    // filesystem provider to cancel.
     anchor.reset();
     const auto status = result.completed() ? NativeDirectoryWalker::AuthorizedAdvanceStatus::Completed
       : result.status == CloudFileStatus::Cancelled ? NativeDirectoryWalker::AuthorizedAdvanceStatus::Cancelled
@@ -394,9 +389,8 @@ void DirectoryDiscoveryStream::requestStop() noexcept
   {
     m_worker.request_stop();
 #ifdef Q_OS_WIN
-    // Cancellation must also interrupt a currently blocked native directory
-    // read. The jthread remains joinable until that read returns; never detach
-    // a producer that owns a cursor or release its lease underneath it.
+    // Also interrupt a native directory read that is blocking. The thread stays joinable until the
+    // read returns. Never detach a producer that owns a cursor or release its lease under it.
     static_cast<void>(CancelSynchronousIo(m_worker.native_handle()));
 #endif
   }
@@ -473,10 +467,9 @@ bool DirectoryDiscoveryStream::pauseBoundaryQuiescent() const noexcept
   }
   const std::scoped_lock pauseLock(*state->pauseMutex);
   const std::scoped_lock lock(state->mutex);
-  // A producer in native traversal is not safe to acknowledge. A producer
-  // parked in a bounded publication wait is safe only while the operation
-  // gate is closed: its current entry/batch remains on its stack and no queue
-  // mutation can resume until Resume opens the gate.
+  // Do not acknowledge a pause during a native walk. A producer waiting to publish is safe only
+  // while the gate is closed: its batch stays on its stack and the queue cannot change until
+  // Resume.
   if (state->producerActivity == State::ProducerActivity::NativeAdvance)
   {
     return false;
@@ -520,9 +513,8 @@ void DirectoryDiscoveryStream::runProducer(
     }
     catch (...)
     {
-      // A cancellation observer must never make the native walk escape the
-      // producer thread.  Treat an observer failure as a cancellation; the
-      // coordinator can retry from the last durable boundary.
+      // An exception from the cancel callback counts as a cancellation and must not leave the
+      // producer thread. The coordinator can retry from the last saved boundary.
       return true;
     }
   };
@@ -560,8 +552,8 @@ void DirectoryDiscoveryStream::runProducer(
   };
 
   const auto finalize = [&]() noexcept {
-    // The native session, retained root handles, frontier, and handle lease
-    // are destroyed before the public finished flag becomes observable.
+    // The session, its root handles, the frontier and the handle lease are destroyed before the
+    // finished flag becomes visible.
     session.reset();
     state->finished.store(true, std::memory_order_release);
     state->condition.notify_all();
@@ -594,10 +586,8 @@ void DirectoryDiscoveryStream::runProducer(
 
   const auto publish = [&](Batch& batch, const bool terminal, const bool nativeActivity)
     -> PublishStatus {
-    // Compact before calculating retained bytes.  In particular, a failed
-    // native advance can carry a very long extended path; rejecting that
-    // terminal batch would let the producer finish with no terminal marker,
-    // leaving a consumer waiting forever.
+    // Compact before measuring. A failed advance can carry a very long path, and rejecting that
+    // terminal batch would leave the consumer waiting forever.
     compactBatchDiagnostics(batch);
     const std::size_t batchBytes = batchRetainedBytes(batch);
     if (batchBytes > state->maxBufferedBytes)
@@ -650,10 +640,8 @@ void DirectoryDiscoveryStream::runProducer(
         continue;
       }
 
-      // Serialize the final gate check and queue mutation with the
-      // coordinator. The producer never holds pauseMutex while waiting for
-      // queue capacity; it is acquired only for this short commit-like
-      // section.
+      // Check the gate and push to the queue in one step with the coordinator locked out. The
+      // producer holds pauseMutex only for this short section, never while waiting for room.
       lock.unlock();
       std::unique_lock pauseLock(*state->pauseMutex);
       lock.lock();
@@ -696,9 +684,8 @@ void DirectoryDiscoveryStream::runProducer(
     }
     catch (...)
     {
-      // A terminal publication can itself fail while the queue is full (or
-      // while an allocation fails). Preserve only its typed status below;
-      // the consumer will synthesize a bounded generic diagnostic.
+      // Publishing the terminal batch can fail on a full queue or an allocation. Keep only its
+      // status below, and the consumer builds a generic message.
     }
     const std::scoped_lock lock(state->mutex);
     if (!state->terminalBatchPublished && !state->deferredTerminalStatus.has_value())
@@ -719,9 +706,8 @@ void DirectoryDiscoveryStream::runProducer(
       NativeDirectoryWalker::AuthorizedAdvanceStatus::Cancelled;
     while (!stopRequested())
     {
-      // Pause is deliberately polled rather than requiring a second stream
-      // API: the owner can release its pause flag while the worker sleeps, and
-      // requestStop() wakes the bounded wait immediately.
+      // Poll the pause flag, so the owner can clear it while the worker sleeps without another
+      // stream call. requestStop() wakes the wait at once.
       if (pausedNow() || pauseGateActive())
       {
         setActivity(State::ProducerActivity::Idle);
@@ -750,8 +736,8 @@ void DirectoryDiscoveryStream::runProducer(
           {
             break;
           }
-          // External cancellation may depend on coordinator state and must
-          // never be called while the stream mutex is held.
+          // Never call the external cancel callback with the stream mutex held. It may depend on
+          // coordinator state.
           lock.unlock();
           externallyCancelledWhileWaiting = stopRequested();
           lock.lock();
@@ -776,14 +762,12 @@ void DirectoryDiscoveryStream::runProducer(
       {
         break;
       }
-      // Do not call caller-owned cancellation code while holding the queue
-      // mutex: a coordinator callback may legitimately consume a batch.
+      // Do not call the cancel callback with the queue mutex held: it may take a batch.
       if (stopRequested())
       {
         break;
       }
-      // Pause may have become active while the producer waited for queue
-      // capacity.  Recheck immediately before opening the native quantum.
+      // A pause may have started while waiting for room. Check again right before the native call.
       if (pausedNow() || pauseGateActive())
       {
         continue;
@@ -793,11 +777,10 @@ void DirectoryDiscoveryStream::runProducer(
         continue;
       }
 
-      // The coordinator closes pauseGate before checking activity.  Claiming
-      // the stream mutex before marking NativeAdvance makes the two actions a
-      // race-free handshake: either the gate wins and no native call starts,
-      // or this advance is visible to pauseBoundaryQuiescent and must drain
-      // to the next resumable cursor boundary before acknowledgement.
+      // The coordinator closes pauseGate before it checks the activity. Taking the stream mutex
+      // before setting NativeAdvance avoids a race: either the gate wins and no native call starts,
+      // or pauseBoundaryQuiescent sees this advance and the pause waits for its next cursor
+      // boundary.
       {
         const std::scoped_lock pauseLock(*state->pauseMutex);
         const std::scoped_lock lock(state->mutex);
@@ -818,10 +801,9 @@ void DirectoryDiscoveryStream::runProducer(
         setActivity(State::ProducerActivity::Idle);
       });
 
-      // Both native implementations use this callback-published envelope.
-      // Windows can yield from AuthorizedSession::advance; the portable
-      // implementation cannot, so callback publication is what keeps its
-      // retained copy bounded and cancellation-observable.
+      // Both native implementations publish from this callback. Windows can yield from
+      // AuthorizedSession::advance, but the portable one cannot, so publishing here is what limits
+      // its memory and lets it see a cancel.
       const std::size_t requestedBatchLimit = std::min(
         kEntriesPerQuantum, std::min(entryCapacity, state->maxBufferedEntries));
       const std::size_t batchBaseBytes = saturatingAdd(
@@ -909,10 +891,8 @@ void DirectoryDiscoveryStream::runProducer(
         return true;
       };
       const auto onEntry = [&](const NativeDirectoryEntry& entry) {
-        // Pause is a resumable native-session boundary, not a cancellation.
-        // Publication/memory waits park on the operation gate while retaining
-        // this callback's entry reference; the native cursor is not advanced
-        // again until Resume releases the gate.
+        // A pause is not a cancel. Waits for room or memory block here with this entry still
+        // referenced, and the native cursor moves on only after Resume.
         if (publicationStopped || resourceFailure)
         {
           return;
@@ -953,11 +933,9 @@ void DirectoryDiscoveryStream::runProducer(
           }
         }
 
-        // Do not reserve the whole entry-count quantum before seeing its first
-        // path.  The vector allocation is part of the retained budget, and a
-        // single long path must still fit beside that allocation.  Reserve a
-        // capacity derived from this first entry; subsequent larger entries
-        // flush the current batch and get a new path-sized reservation.
+        // Reserve only after seeing the first path. The allocation counts against the memory limit,
+        // and one long path still has to fit. Larger entries later on flush the batch and get a new
+        // reservation.
         if (pending.entries.isEmpty() && pending.entries.capacity() == 0)
         {
           const std::size_t entryWithPathBytes = saturatingAdd(
@@ -1047,21 +1025,17 @@ void DirectoryDiscoveryStream::runProducer(
       const NativeDirectoryWalker::AuthorizedWalkQuantum quantum{
         std::min(kEntriesPerQuantum, entryCapacity), kDirectoriesPerQuantum};
       const auto nativeAdvanceStarted = std::chrono::steady_clock::now();
-      // The outer producer loop already parks before starting a paused
-      // quantum.  If pause races the call, let the first entry already read
-      // by the native cursor finish delivery, then yield before the next
-      // cursor boundary.  Do not query pausedNow before that first entry: it
-      // would make a pause callback block/arm before the current entry can be
-      // represented in the bounded envelope.
+      // The outer loop already waits before a paused quantum. If a pause arrives during the call,
+      // deliver the entry the cursor has read, then yield. Do not call pausedNow before that first
+      // entry, or a pause callback could block before the entry is in a batch.
       const auto shouldYield = [&]() {
         const bool gateRequested = pauseGateActive();
         const bool callbackPause = pausedNow();
         const bool shouldYieldAtBoundary = gateRequested
           || (entryDeliveredThisAdvance && callbackPause);
-        // Keep NativeAdvance visible until AuthorizedSession::advance itself
-        // returns.  Its cursor/native callback may still mutate state after
-        // deciding to yield; advertising Idle here would let the coordinator
-        // acknowledge a pause in the middle of that call.
+        // Keep NativeAdvance set until AuthorizedSession::advance returns. The cursor or callback
+        // may still change state after deciding to yield, and showing Idle here would let the
+        // coordinator acknowledge a pause in the middle of the call.
         return shouldYieldAtBoundary;
       };
       NativeDirectoryWalker::AuthorizedAdvanceResult advance = session->advance(
@@ -1079,9 +1053,8 @@ void DirectoryDiscoveryStream::runProducer(
           const std::scoped_lock lock(state->mutex);
           bufferedEntryCount = state->bufferedEntryCount;
         }
-        // The interval covers the complete worker quantum, including onEntry
-        // publication and any bounded-queue backpressure. It is not a native
-        // I/O-only latency measurement.
+        // Time of the whole quantum, including onEntry publishing and waiting for queue space. This
+        // is more than native I/O.
         const qint64 durationMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                     nativeAdvanceElapsed)
                                     .count();
@@ -1101,10 +1074,9 @@ void DirectoryDiscoveryStream::runProducer(
         advance.status = NativeDirectoryWalker::AuthorizedAdvanceStatus::Failed;
         advance.error.reset();
       }
-      // A callback-published batch represents only its own entries.  Keep the
-      // terminal result's typed status/error/statistics, but avoid counting
-      // the entire non-yielding portable traversal a second time when the
-      // coordinator consumes the preceding callback batches.
+      // Batches published from the callback already counted their own entries. Keep the final
+      // status, error and statistics, but count only what is pending so a portable traversal is not
+      // counted twice.
       advance.quantumEntries = static_cast<std::size_t>(pending.entries.size());
       advance.quantumDirectories = 0U;
       if (!pending.entries.isEmpty())
@@ -1138,9 +1110,8 @@ void DirectoryDiscoveryStream::runProducer(
       }
       else if (!publishedDataBatchThisAdvance)
       {
-        // Preserve a yielded zero-entry quantum as a visible queue event.
-        // This is distinct from completion: the coordinator must not infer
-        // that no queued bytes means that native work is absent.
+        // Publish a quantum that yielded with no entries. An empty queue would otherwise look like
+        // there is no native work left.
         Batch yielded;
         yielded.advance = advance;
         const PublishStatus status = publish(yielded, false, true);
@@ -1160,10 +1131,9 @@ void DirectoryDiscoveryStream::runProducer(
       }
     }
 
-    // Preserve already-produced batches. If the bounded queue is full,
-    // retain a payload-free marker in scalar state: tryTake() returns it once
-    // after the prefix drains and native handles have been released. Never
-    // block destruction behind a consumer that no longer exists.
+    // Keep the batches already produced. If the queue is full, keep only a marker that tryTake()
+    // returns once after the queue drains and the native handles are released. Destruction must not
+    // wait for a consumer that is gone.
     if (!state->terminalBatchPublished)
     {
       Batch cancellation;

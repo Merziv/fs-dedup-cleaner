@@ -7,29 +7,24 @@
 
 namespace test_support {
 
-// The cache deliberately keeps a small, explicit index contract.  Every
-// entry below is exercised by a production-shaped EXPLAIN QUERY PLAN gate in
-// the schema tests.  Keeping the SQL shape beside the index name makes an
-// index change reviewable: a replacement must still prepare and use the same
-// bounded access path.
+// The cache keeps a small, explicit set of indexes. The schema tests run EXPLAIN QUERY PLAN on a
+// production-shaped query for every entry below. A replacement index must still prepare and use the
+// same limited access path.
 struct ProductionQueryIndexManifestEntry final
 {
   QString queryName;
   QString indexName;
   QString explainSql;
-  // A full publication swaps the table objects, so SQLite naturally moves
-  // the equivalent staging index family onto `files`.  Production SQL
-  // resolves this paired name at runtime; the manifest keeps both names so
-  // schema/EXPLAIN gates can validate either published orientation.
+  // A full publication swaps the table objects, so SQLite moves the equivalent staging indexes onto
+  // `files`. Production SQL looks up the paired name at runtime. The manifest keeps both names so
+  // the schema/EXPLAIN gates work before and after a swap.
   QString alternateIndexName;
 };
 
 inline const QVector<ProductionQueryIndexManifestEntry>& productionQueryIndexManifest()
 {
-  // These are deliberately literal, read-only EXPLAIN shapes.  They contain
-  // no user paths or file content.  The predicates mirror the
-  // partial-index predicates, so SQLite cannot silently fall back to a full
-  // table scan while a required index is being reviewed.
+  // Literal, read-only EXPLAIN shapes with no user paths or file content. The predicates mirror the
+  // partial-index predicates, so SQLite can't silently fall back to a full table scan.
   static const QVector<ProductionQueryIndexManifestEntry> manifest{
     {QStringLiteral("canonical_path_lookup"),
      QStringLiteral("idx_files_dir_leaf_unique"),

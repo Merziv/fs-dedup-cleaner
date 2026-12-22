@@ -114,10 +114,9 @@ namespace {
 [[nodiscard]] std::uint64_t replayCandidateDescriptorBytes(
   const DiscoveredCandidate& candidate, const std::size_t scheduleEntryBytes) noexcept
 {
-  // Replay temporarily retains the numeric row, the hydrated candidate, Qt
-  // vector storage used by the device/sibling-scope reshuffle, one cache-map
-  // key, and one bounded SHA-256 cache value. Charge all of that live scratch
-  // rather than the candidate's file size.
+  // Replay briefly holds the numeric row, the hydrated candidate, Qt vectors for the
+  // device/sibling-scope reshuffle, one cache-map key and one cached SHA-256 value. This charge
+  // covers that scratch memory and ignores the candidate's file size.
   constexpr std::uint64_t kSha256StorageBytes = 32ULL;
   constexpr std::uint64_t kContainerNodeHeadroomBytes = 256;
   std::uint64_t bytes = discoveredCandidateDescriptorBytes(candidate);
@@ -130,9 +129,8 @@ namespace {
   add(2ULL * sizeof(DiscoveredCandidate));
   add(sizeof(CachedFileEntry));
   add(byteStorageBytes(candidate.pathKey));
-  // Hashes are retained as their compact 32-byte digest throughout the
-  // pipeline.  The hexadecimal form exists only at the public group-key
-  // boundary, so do not charge this descriptor for a 64-character QString.
+  // Hashes stay 32-byte digests throughout the pipeline. The 64-character hex form exists only in
+  // the public group key, so it isn't charged here.
   add(kSha256StorageBytes);
   add(kContainerNodeHeadroomBytes);
   return qMax<std::uint64_t>(1, bytes);
@@ -262,9 +260,9 @@ std::function<void(const dedup::DirectoryCompletionDrainResult&, const dedup::Ca
               const dedup::CandidateMembershipCheckDelta* receipt) {
       if (summary)
       {
-        // Publish on the sole writer after COMMIT, before another progress
-        // query can observe that boundary. Publishing after future delivery
-        // could otherwise count a receipt twice when a query overtakes it.
+        // Publish on the writer thread right after COMMIT, before another progress query can see
+        // the new rows. If we waited for the future to be delivered, a query could overtake it and
+        // the receipt would be counted twice.
         if (receipt)
         {
           summary->applyUniqueCheckedReceipt(
@@ -374,8 +372,8 @@ void PipelineSlotRunner::applyCommittedDurableFileDelta(const QVector<qint64>& a
     };
     countIds(acceptedIds);
     countIds(rejectedIds);
-    // WAL/reader admission can retry the same immutable publication. Keep
-    // the exact-key mapping until success, not until its first submission.
+    // WAL/reader admission can retry the same publication, so keep the key mapping until it
+    // succeeds.
     for (const qint64 id : acceptedIds)
     {
       uniqueFileKeysById.remove(id);
@@ -494,14 +492,10 @@ bool PipelineSlotRunner::finishCandidate(const qint64 durableJobId, const bool r
   {
     ++rowsSinceProgressiveCommit;
   }
-  // A Prepared slot owns one pre-reserved scan_runs row and publishes that
-  // bounded (at most one rolling slot) payload at its terminal FIFO
-  // boundary.  Unlike Head, it cannot transactionally rotate to another
-  // run after an intermediate publication.  Finalizing its reserved run at
-  // the ordinary row/time threshold and then continuing to stage rows under
-  // that finished run makes the next publication fail as "no longer
-  // unfinished".  Keep progressive boundaries on Head; Prepared remains
-  // bounded by its independently admitted slot target and commits once.
+  // A Prepared slot has one reserved scan_runs row and commits once, when its turn in the FIFO
+  // ends. It can't switch to another run after an intermediate commit the way Head can: finishing
+  // the reserved run at the usual row/time threshold and then staging more rows makes the next
+  // publication fail as "no longer unfinished". So only Head commits progressively.
   if (
     !preparedRollingPass && journalLeaseIds.isEmpty()
     && (rowsSinceProgressiveCommit >= progressiveCommitRowThreshold
@@ -516,17 +510,14 @@ bool PipelineSlotRunner::finishCandidate(const qint64 durableJobId, const bool r
         && operationResources->rollingPreparedResources
         && operationResources->rollingPreparedFuture.valid())
     {
-      // The commit lambda has returned, so its sealed Head vectors, writer
-      // callable and temporary budget are no longer retained.  Only now
-      // allow the active Prepared worker to admit its one queued successor.
+      // The commit lambda has returned and no longer holds the Head vectors, the writer callable or
+      // the temporary budget. Now the active Prepared worker may admit its one queued successor.
       operationResources->rollingPreparedResources->releaseSuccessorAdmission();
     }
     if (preparedSuccessorPending)
     {
-      // The Head prefix is durable, but the next FIFO slot is still
-      // validating. Keep the foreground discovery continuation moving
-      // before the caller returns this bounded prefix so the operation
-      // wrapper does not enter a discovery-free Prepared wait.
+      // The Head prefix is saved but the next slot is still validating. Keep discovery moving here,
+      // otherwise the operation wrapper waits on Prepared with no discovery running.
       if (servicePreparedDiscoveryWhileWaiting
           && !servicePreparedDiscoveryWhileWaiting())
       {
@@ -590,9 +581,8 @@ bool PipelineSlotRunner::stageSkippedFileRecord(const QString& path, const QByte
   StageRecord record;
   record.path = path;
   record.pathKey = pathKey;
-  // Bind a present, zero-length BLOB. A null QByteArray is converted to SQL
-  // NULL by Qt and violates the schema's non-null hash invariant for rows
-  // whose skip reason intentionally carries no digest.
+  // Bind an empty BLOB. Qt turns a null QByteArray into SQL NULL, which breaks the NOT NULL hash
+  // column for skipped rows that have no digest.
   record.hash = QByteArrayLiteral("");
   record.sizeBytes = 0;
   record.mediaType = static_cast<int>(mediaType);
@@ -610,10 +600,9 @@ bool PipelineSlotRunner::stageSkippedFileRecord(const QString& path, const QByte
 
 bool PipelineSlotRunner::processHashedResult(const HashResult& hashResult)
 {
-  // A hash worker can observe the shared stop token and return its cancelled
-  // result before the coordinator has copied that state into `result`. Do
-  // not settle that durable candidate as accepted: it has no staged row and
-  // must remain resumable from the last committed frontier.
+  // A hash worker can see the stop token and return cancelled before the coordinator has copied
+  // that state into `result`. Don't mark such a candidate accepted: it has no staged row and must
+  // stay resumable from the last committed frontier.
   if (result.cancelled || hashResult.cancelled || cancellationRequested())
   {
     result.cancelled = true;
@@ -705,11 +694,9 @@ bool PipelineSlotRunner::pauseBeforeCompletionDrain()
   {
     return true;
   }
-  // A replay-only or already-drained producer cannot supply a pause safe
-  // point for these loops. Hold result publication here instead of waiting
-  // for the last native call to return or starting another discovery pump.
-  // Already-admitted tasks retain their bounded buffers/handles and may
-  // finish into them; no task is abandoned or forcefully interrupted.
+  // A replay-only or drained producer has no pause point for these loops, so hold the results here.
+  // Waiting for the last native call or starting another discovery pump would be wrong. Tasks
+  // already admitted keep their buffers and handles and may finish. None are interrupted.
   if (waitIfPaused(result.processed, result.total))
   {
     return true;
@@ -718,8 +705,8 @@ bool PipelineSlotRunner::pauseBeforeCompletionDrain()
   {
     return false;
   }
-  // Resume and cancellation must share the normal drain/lifetime path.
-  // A local Prepared return must likewise settle only its own task group.
+  // Resume and cancel both go through the normal drain. A local Prepared return must also finish
+  // only its own task group.
   result.cancelled = true;
   beginCancellationMode();
   return true;
@@ -758,8 +745,8 @@ bool PipelineSlotRunner::drainCompletedHashTasksBounded(const bool waitForAtLeas
       finishedIndices.resize(maximumCompletions);
     }
 
-    // Process results from the futures (order doesn't matter).
-    // In cancellation mode, skip result processing to minimize tail latency.
+    // The order of the futures doesn't matter. When cancelling, skip their results so we stop
+    // sooner.
     if (!result.cancelled)
     {
       for (int index : finishedIndices)
@@ -804,7 +791,7 @@ bool PipelineSlotRunner::drainCompletedHashTasksBounded(const bool waitForAtLeas
       continue;
     }
 
-    // Avoid head-of-line blocking on the first queued future; wake for any completion.
+    // Wake for any finished future so a slow first one doesn't block the rest.
     if (advanceDiscoveryWhileWaiting && !advanceDiscoveryWhileWaiting())
     {
       durableLeaseRecoveryRequested = true;
@@ -868,9 +855,8 @@ bool PipelineSlotRunner::enqueueHashTask(const std::shared_ptr<ValidatedCandidat
   }
   if (preparedWorkGate)
   {
-    // Hash work shares the active overlap gate but is not part of the
-    // metadata-native cohort.  Once present, exact native exhaustion is
-    // intentionally unclassifiable for this slot.
+    // Hashing shares the overlap gate but isn't metadata-native work. Once a slot has hash work we
+    // can't tell when its native work has run out, so mark the cohort unknown.
     preparedWorkGate->notePreparedNativeCohortUnknown();
   }
   const HashTask task = validated->task;
@@ -911,12 +897,10 @@ bool PipelineSlotRunner::enqueueHashTask(const std::shared_ptr<ValidatedCandidat
         HashResult hashResult;
         hashResult.task = task;
         const auto complete = [&]() {
-          // A finished future is also the producer-side handle-admission
-          // wake-up. Release the coherent AuthorizedPath/headroom owner
-          // before publishing that completion; otherwise the replay thread
-          // can drain the last future while this scheduler closure still
-          // accounts its handles, then misclassify the transient tail as an
-          // impossible reservation.
+          // A finished future also wakes the producer's handle admission, so release the
+          // AuthorizedPath and its headroom before publishing the completion. Otherwise the replay
+          // thread can drain the last future while this closure still counts its handles, and
+          // mistake that for a reservation that can never fit.
           validatedOwner.reset();
           completion->complete(std::move(hashResult));
         };
@@ -1069,9 +1053,8 @@ bool PipelineSlotRunner::drainPendingHashCandidates(const bool waitForCapacity)
         beginCancellationMode();
         closeTraversalQueues();
       }
-      // Keep the FIFO owned by this bounded slot.  Its leases are released
-      // when the slot unwinds; no candidate is marked complete without a
-      // committed hash result.
+      // The slot owns this FIFO and releases its leases when it unwinds. No candidate is marked
+      // complete without a committed hash result.
       return true;
     }
     if (inFlightHashTasks.size() >= maxInFlightHashTasks)
@@ -1147,10 +1130,9 @@ bool PipelineSlotRunner::loadCachedEntriesForCandidates(const QVector<Discovered
   const auto cacheDatabaseTimerGuard = qScopeGuard([&]() {
     const qint64 elapsedMs = cacheDatabaseTimer.elapsed();
     accumulateDatabaseWait(elapsedMs);
-    // This lookup runs on the feeder, before native validation admission.
-    // Account for complete bounded batches, including preparation and row
-    // materialization, so feeder SQL stalls are not reported as zero-cost
-    // cache lookups or mistaken for scheduler starvation.
+    // Runs on the feeder before native validation admission. Time whole batches, including prepare
+    // and row materialization, so slow feeder SQL doesn't show up as free cache lookups or look
+    // like scheduler starvation.
     CandidateValidationStageMetrics::record(validationStageMetrics->cacheLookup, elapsedMs);
     if (elapsedMs >= 100)
     {
@@ -1270,10 +1252,9 @@ bool PipelineSlotRunner::loadCachedEntriesForCandidates(const QVector<Discovered
     qint64 dirId = 0;
     QString leafName;
   };
-  // Every cached row has an authoritative canonical directory+leaf identity. A
-  // miss must stay a miss: leaf-only lookup has no leading index and scans all
-  // files, even for a one-file page. Normal validation and hashing safely
-  // rebuild missing or malformed cache rows.
+  // Every cached row has a canonical directory+leaf key, so a miss stays a miss. A leaf-only lookup
+  // has no leading index and scans all files, even for a one-file page. Normal validation and
+  // hashing rebuild missing or malformed rows.
   for (qsizetype offset = 0; offset < pathKeys.size(); offset += kCacheLookupBatchSize)
   {
     if (cancellationRequested())
@@ -1482,8 +1463,8 @@ bool PipelineSlotRunner::processValidatedCandidate(CandidateValidationResult&& v
             database.rollback();
             return std::pair{false, detail};
           };
-          // Retire only the cached physical object proved obsolete by this
-          // attempt. A newer identity at the same path must be left alone.
+          // Drop only the cached physical object this attempt proved obsolete. A newer identity at
+          // the same path must be left alone.
           const auto split = dedup::splitBinaryPathKey(QByteArrayView(pathKey));
           bool obsoleteCachedIdentity = false;
           if (split.has_value())
@@ -1564,8 +1545,8 @@ bool PipelineSlotRunner::processValidatedCandidate(CandidateValidationResult&& v
       if (cloud.status == dedup::CloudFileStatus::ConfirmedIdentityChange
           && operationResources != nullptr)
         operationResources->cloudRediscoveryRequested->store(true, std::memory_order_release);
-      // The old identity is finished, not retried forever. Replacements are
-      // already durable revalidation work, consumed at the safe Head tail.
+      // The old identity is done and won't be retried. Its replacements are already saved as
+      // revalidation work and get picked up at the safe Head tail.
       return stageSkippedFileRecord(task.path, task.pathKey, task.mediaType,
                                     CandidateSkipReason::MissingOrNotRegularFile)
         && finishLeasedCandidate(task, true);
@@ -1576,8 +1557,8 @@ bool PipelineSlotRunner::processValidatedCandidate(CandidateValidationResult&& v
       preparedLeaseRecoveryIds.removeAll(task.durableJobId);
       if (operationResources != nullptr)
         operationResources->rollingActiveCandidates = durableLeasedJobIds.size();
-      // This preservation record carries no completion and does not count as
-      // a skipped file. The durable job remains pending until a later retry.
+      // Keeps the old record without completing the job or counting a skipped file. The job stays
+      // pending for a later retry.
       return stageSkippedFileRecord(task.path, task.pathKey, task.mediaType,
                                     CandidateSkipReason::CloudPlaceholder);
     }
@@ -1659,10 +1640,9 @@ bool PipelineSlotRunner::processValidatedCandidate(CandidateValidationResult&& v
   {
     ++result.validatedCandidates;
   }
-  // Same-identity results are retired in admission order below, regardless
-  // of native completion order. Only a successfully validated alias may
-  // claim the identity: a discovery-time preferred path can disappear
-  // before validation, and must not suppress a later accessible alias.
+  // Same-identity results are handled in admission order below, whatever order the native calls
+  // finish in. Only an alias that validated may claim the identity: the path preferred at discovery
+  // can disappear before validation, and it must not hide a later alias that is still accessible.
   const PhysicalIdentityInsertResult identityInsert =
     physicalIdentitySet.insert(task.identity, &physicalIdentitySetError);
   if (identityInsert == PhysicalIdentityInsertResult::Error)
@@ -1713,9 +1693,8 @@ bool PipelineSlotRunner::processValidatedCandidate(CandidateValidationResult&& v
     {
       return false;
     }
-    // Keep the producer's next validation admission ahead of a burst of
-    // completed hashes. Finalization and pressure boundaries still drain
-    // the complete tail; ordinary result application retires one here.
+    // Take one completed hash here so a burst of them doesn't delay the producer's next validation
+    // admission. Finalization and pressure boundaries still drain everything.
     if (!drainCompletedHashTasksBounded(false, 1))
     {
       return false;
@@ -1765,9 +1744,8 @@ QByteArray PipelineSlotRunner::observePathologicalVolume(const int scopeIndex, c
     return QByteArray{};
   }
   const qsizetype deviceSlot = scanVolumePlan.deviceSlotForScope(scopeIndex);
-  // The feeder may already have taken a fresh snapshot for this candidate's
-  // credit decision. Reuse only that same-device snapshot; callers that do
-  // not have one retain the existing point-in-time query.
+  // Reuse the snapshot the feeder may have just taken for this candidate's credit decision, but
+  // only for the same device. Callers without one query the scheduler here.
   const dedup::WorkScheduler::MetadataAdmissionSnapshot device =
     admissionSnapshot != nullptr
       ? *admissionSnapshot
@@ -1806,15 +1784,13 @@ bool PipelineSlotRunner::drainIdentityAdmissionQueue(const QByteArray& identityK
     CandidateValidationResult ready = std::move(completionIt.value());
     completedIdentityValidations.erase(completionIt);
     queueIt.value().pop_front();
-    // A predecessor can discover a pathological volume while this alias is
-    // already buffered behind the same physical-identity admission queue.
-    // The normal retirement path checks the deferred-volume guard before it
-    // enters this queue, but discardIdentityAdmission() deliberately drains
-    // the successor here after removing that predecessor.  Re-check the
-    // authorized scope key before publishing the buffered result; otherwise
-    // one hard-link alias could be accepted after its volume was returned to
-    // the durable frontier.  Do not recurse through discardIdentityAdmission
-    // while queueIt is live: the front entry has already been removed.
+    // An earlier candidate can mark the volume as pathological while this alias is already buffered
+    // behind the same identity. The normal path checks for deferred volumes before queueing, but
+    // discardIdentityAdmission() drains the successor straight to here, so check the scope's volume
+    // again. Without that, a hard-link alias could be accepted after its volume went back to the
+    // saved frontier.
+    // Don't call discardIdentityAdmission() again while queueIt is live: the front entry is already
+    // removed.
     if (!runtimeDeferredVolumeKeys.isEmpty()
         && ready.task.sourceScopeIndex >= 0
         && ready.task.sourceScopeIndex < scanScopes.size())
@@ -1861,8 +1837,8 @@ bool PipelineSlotRunner::processValidationInIdentityAdmissionOrder(CandidateVali
     auto queueIt = pendingIdentityAdmissions.find(identityKey);
     if (queueIt == pendingIdentityAdmissions.end())
     {
-      // A canonical sibling already settled before this alias was admitted.
-      // The exact disk-backed identity set remains authoritative here.
+      // A canonical sibling finished before this alias was admitted. The identity set on disk still
+      // decides the outcome.
       return processValidatedCandidate(std::move(validation));
     }
     if (completedIdentityValidations.contains(sequence))
@@ -2010,12 +1986,10 @@ bool PipelineSlotRunner::drainCompletedCandidateValidationsBounded(const bool wa
     int finishedIndex = -1;
     for (int index = 0; index < inFlightCandidateValidations.size(); ++index)
     {
-      // Consume the oldest completed validation regardless of whether an
-      // earlier native call on the same device is still outstanding. The
-      // durable publication transaction remains FIFO at the slot boundary;
-      // imposing per-device completion order here only pins all later-ready
-      // results behind one slow filesystem call and can leave one blocked
-      // entry per volume while the scheduler and writer sit idle.
+      // Take the oldest finished validation even if an earlier native call on the same device is
+      // still running. Publication is FIFO at the slot boundary anyway. Forcing per-device order
+      // here would hold every finished result behind one slow filesystem call and could leave the
+      // scheduler and writer idle with one blocked entry per volume.
       if (inFlightCandidateValidations.at(index).future.isFinished())
       {
         finishedIndex = index;
@@ -2025,10 +1999,9 @@ bool PipelineSlotRunner::drainCompletedCandidateValidationsBounded(const bool wa
 
     if (finishedIndex >= 0)
     {
-      // Keep the physical-volume identity captured at admission.  The
-      // scheduler's latest metadata snapshot may become clean while this
-      // native validation is still in flight, but a volume deferred by an
-      // earlier candidate must remain deferred until the next scan.
+      // Use the volume identity captured at admission. The scheduler's snapshot may turn clean
+      // while this validation is in flight, but a volume deferred by an earlier candidate stays
+      // deferred until the next scan.
       const QByteArray validationVolumeKey =
         inFlightCandidateValidations.at(finishedIndex).volumeKey;
       CandidateValidationResult validation =
@@ -2037,11 +2010,9 @@ bool PipelineSlotRunner::drainCompletedCandidateValidationsBounded(const bool wa
       ++completed;
       const bool reachedCompletionLimit =
         waitForAtLeastOne || completed >= maximumCompletions;
-      // Classify volume deferral before publishing this candidate's native
-      // retirement.  A reusable result can become deferred when the fresh
-      // scheduler snapshot crosses the pathological threshold, and the
-      // Head may otherwise finish its commit between retirement and the
-      // later processCandidate check.
+      // Decide on volume deferral before reporting this candidate's native work as retired. A fresh
+      // scheduler snapshot can cross the pathological threshold and defer a reusable result, and
+      // Head could otherwise finish its commit before the later check in processCandidate.
       const QByteArray pathologicalVolumeKey =
         observePathologicalVolume(validation.task.sourceScopeIndex);
       const QByteArray deferredVolumeKey =
@@ -2058,11 +2029,9 @@ bool PipelineSlotRunner::drainCompletedCandidateValidationsBounded(const bool wa
       }
       if (preparedWorkGate)
       {
-        // Only a successfully reusable result that is not being cancelled
-        // or deferred is eligible for a native-only exhaustion witness.
-        // All other statuses may leave cleanup/retry/hash work after this
-        // retirement point, so mark them unknown before publishing the
-        // native-retired count. The enqueue-side mark remains a defense for
+        // Only a valid, reusable result that isn't cancelled or deferred can prove the native work
+        // ran out. Anything else may still leave cleanup, retry or hash work, so mark the cohort
+        // unknown before publishing the native-retired count. The mark on the enqueue side covers
         // paths that defer the hash decision further.
         const bool nativeOnlyResultEligible =
           validation.status == CandidateValidationStatus::Valid
@@ -2074,8 +2043,8 @@ bool PipelineSlotRunner::drainCompletedCandidateValidationsBounded(const bool wa
         {
           preparedWorkGate->notePreparedNativeCohortUnknown();
         }
-        // Retire only candidates that crossed the native metadata boundary;
-        // queued cancellations and hash-only work are intentionally absent.
+        // Count only candidates that started native validation. Queued cancellations and hash-only
+        // work don't belong here.
         if (validation.nativeValidationStarted)
         {
           preparedWorkGate->notePreparedNativeRetired();
@@ -2087,10 +2056,9 @@ bool PipelineSlotRunner::drainCompletedCandidateValidationsBounded(const bool wa
         {
           preparedWorkGate->notePreparedNativeCohortUnknown();
         }
-        // The operation that revealed the slow volume completed safely, but
-        // work already admitted behind it must remain durable and retryable.
-        // Dropping the validation result releases its handles without
-        // accepting/rejecting the corresponding frontier job.
+        // The call that exposed the slow volume finished, but work admitted behind it has to stay
+        // saved and retryable. Dropping the result releases its handles without accepting or
+        // rejecting the frontier job.
         if (validation.task.durableJobId > 0)
         {
           runtimeDeferredJobIds[deferredVolumeKey].insert(
@@ -2100,10 +2068,9 @@ bool PipelineSlotRunner::drainCompletedCandidateValidationsBounded(const bool wa
         {
           return false;
         }
-        // A dropped deferred-volume result is not the usable completion
-        // requested by wait-for-one callers. Only the explicit
-        // finite retirement bound may stop here; otherwise keep looking
-        // for healthy sibling work as before.
+        // A dropped deferred-volume result doesn't satisfy callers waiting for one usable
+        // completion. Stop only at the explicit limit, otherwise keep looking for healthy sibling
+        // work.
         if (completed >= maximumCompletions)
         {
           return true;
@@ -2255,10 +2222,9 @@ std::uint64_t PipelineSlotRunner::metadataQueueAvailableCredits(const qsizetype 
   {
     *snapshotOut = device;
   }
-  // Keep roughly two seconds of measured work ready without exceeding this
-  // slot's bounded future/descriptor window.  Before a useful rate exists,
-  // four queued candidates per active validator provides enough slack to
-  // absorb native-open variance without overproducing work.
+  // Keep about two seconds of measured work ready, within the slot's future/descriptor window.
+  // Until there is a usable rate, queue four candidates per active validator. That absorbs uneven
+  // native open times without overproducing.
   const std::uint64_t minimumQueue =
     std::max<std::uint64_t>(4U, 4ULL * device.metadataValidationLimit);
   const std::uint64_t measuredQueue =
@@ -2311,8 +2277,8 @@ bool PipelineSlotRunner::waitForMetadataCredit(const QVector<DiscoveredCandidate
     metadataCreditWaitDetail = QStringLiteral(
       "Waiting for metadata validation capacity on a shared device queue.");
 
-    // Prefer completing this operation's own work before sleeping.  A
-    // completion can release a shared scheduler credit immediately.
+    // Finish our own work before sleeping. A completion can free a shared scheduler credit right
+    // away.
     if (!inFlightCandidateValidations.isEmpty())
     {
       if (!drainCompletedCandidateValidations(true))
@@ -2422,13 +2388,11 @@ bool PipelineSlotRunner::enqueueCandidateValidation(CandidateValidationTask vali
       return false;
     }
 
-    // A transient native-handle reservation failure can be caused by parent
-    // proofs retained by this slot itself. Drain every ready producer before
-    // evicting those proofs: a completed validation can release its local
-    // proof alias, allowing the next candidate to reuse the cached proof.
-    // Only discard the cache when admission is still genuinely blocked after
-    // that drain; evicting first turns serial content-complete validation into
-    // a cache miss on every candidate.
+    // A failed handle reservation may be temporary and caused by parent proofs this slot still
+    // holds. Drain the ready validations first: each can release its proof alias, and the next
+    // candidate can then reuse the cached proof. Evict the cache only if admission is still blocked
+    // after that. Evicting first turns serial content-complete validation into a cache miss on
+    // every candidate.
     if (!drainCompletedCandidateValidations(false)
         || !drainCompletedHashTasks(false)
         || !drainPendingHashCandidates(false))
@@ -2439,9 +2403,8 @@ bool PipelineSlotRunner::enqueueCandidateValidation(CandidateValidationTask vali
     {
       return false;
     }
-    // Draining a completed validation/hash can release the last lease that
-    // was keeping this reservation from fitting. Probe immediately while
-    // the parent-proof cache remains available.
+    // The drain may have released the lease that kept this reservation from fitting. Check right
+    // away, while the parent-proof cache is still there.
     DurableDiscoveryHandleAdmissionGate::CandidateBlockReason postDrainBlockReason =
       DurableDiscoveryHandleAdmissionGate::CandidateBlockReason::None;
     dedup::OperationHandleBudget::AcquireResult postDrainAdmission =
@@ -2498,11 +2461,10 @@ bool PipelineSlotRunner::enqueueCandidateValidation(CandidateValidationTask vali
     }
     if (producerWorkPending)
     {
-      // A producer retry, including a lease still queued on the writer, is
-      // owned by this foreground coordinator. Headroom can already block a
-      // candidate before that lease delivers its native-handle demand.
-      // Advance the bounded pump instead of waiting only on a validator
-      // that may itself be blocked until discovery makes progress.
+      // Producer retries belong to this coordinator, including a lease still queued on the writer.
+      // Headroom can block a candidate before that lease reports how many native handles it needs.
+      // Advance the pump here, because the validator we would wait for may itself be blocked until
+      // discovery moves.
       if (advanceDiscoveryWhileWaiting && !advanceDiscoveryWhileWaiting())
       {
         return false;
@@ -2556,10 +2518,9 @@ bool PipelineSlotRunner::enqueueCandidateValidation(CandidateValidationTask vali
         durableDiscoveryProducerOwner != nullptr
         && !durableDiscoveryProducerOwner->hasPendingWork())
       {
-        // A dormant continuation may have been the only owner of the
-        // producer reservation.  Retry once when clearing that reservation
-        // actually changes the gate; if it is already clear, repeating the
-        // same impossible candidate admission would spin forever.
+        // A dormant continuation may have been the only owner of the producer reservation. Retry
+        // once if clearing it changed the gate. If it was already clear, retrying the same
+        // impossible admission would spin forever.
         if (discoveryHandleGate->clear())
         {
           continue;
@@ -2582,10 +2543,9 @@ bool PipelineSlotRunner::enqueueCandidateValidation(CandidateValidationTask vali
         QThread::msleep(2);
         continue;
       }
-      // A terminal discovery walk can still be retained by the operation
-      // continuation while its copied completion transaction drains.  Give
-      // that dormant producer one chance to release its native handles
-      // before treating the candidate as permanently impossible to admit.
+      // The operation may still hold a finished discovery walk while its completion transaction
+      // drains. Give that producer one chance to release its native handles before deciding this
+      // candidate can never be admitted.
       if (
         durableDiscoveryProducerOwner != nullptr
         && durableDiscoveryProducerOwner->releaseDormantNativeHandles())
@@ -2693,9 +2653,8 @@ bool PipelineSlotRunner::enqueueCandidateValidation(CandidateValidationTask vali
         complete();
         return;
       }
-      // This notification cannot hold validation. The separate native
-      // fault/hold seam below must run after readiness so its delay never
-      // prevents Head from crossing its independent writer boundary.
+      // This notification must not hold up validation. The native fault/hold hook below runs after
+      // readiness, so its delay can't keep Head from reaching its writer boundary.
       if (observeRollingSlotValidationExecution && rollingSlotSequence > 0)
       {
         observeRollingSlotValidationExecution(rollingSlotSequence);
@@ -2736,8 +2695,8 @@ bool PipelineSlotRunner::enqueueCandidateValidation(CandidateValidationTask vali
       if (preparedWorkGate)
       {
         validation.nativeValidationStarted = true;
-        // This is the narrow metadata-native boundary.  Content hashing is
-        // deliberately tracked only by the broader work counters below.
+        // Counts only native metadata work. Content hashing is tracked by the broader counters
+        // below.
         preparedWorkGate->notePreparedNativeStarted();
       }
       if (observeRollingSlotNativeValidation && rollingSlotSequence > 0)
@@ -2864,9 +2823,8 @@ bool PipelineSlotRunner::enqueueCandidateValidation(CandidateValidationTask vali
             .count()));
       if (!openedPath && directoryProof)
       {
-        // A cached proof is merely a performance hint.  Evict only the
-        // proof that failed, release the local reference, and retry once
-        // through the complete anchored path with a fresh exact lease.
+        // A cached proof is only a hint for speed. Evict the one that failed, release the local
+        // reference and retry once through the full anchored path with a fresh lease.
         parentProofCache->evict(task.sourceScopeIndex, parentRelativePath, directoryProof);
         directoryProof.reset();
         dedup::OperationHandleBudget::AcquireResult fallbackAdmission =
@@ -3047,8 +3005,8 @@ bool PipelineSlotRunner::enqueueCandidateValidation(CandidateValidationTask vali
     .nativeCancellation = std::move(nativeCancellation),
     .future = future,
   });
-  // Admission can make an otherwise idle device runnable before its next
-  // worker starts. Keep that device's sampled queue state in the aggregate.
+  // Admission can make an idle device runnable before its next worker starts, so include its
+  // sampled queue state in the aggregate.
   observePreparedSchedulerState(deviceSlot);
   if (request.afterCandidateValidationAdmissionForTesting)
   {
@@ -3086,9 +3044,8 @@ bool PipelineSlotRunner::processCandidate(DiscoveredCandidate& candidate, QHash<
       {
         preparedWorkGate->notePreparedNativeCohortUnknown();
       }
-      // Do not turn deferred work into a rejection. Descriptor ownership is
-      // released now; after all already-running validations join, the
-      // durable jobs are returned to pending in one volume-scoped update.
+      // Deferred work is not a rejection. Release the descriptors now. Once the running validations
+      // join, one update per volume returns the jobs to pending.
       if (candidate.durableJobId > 0)
       {
         runtimeDeferredJobIds[durableVolumeKey].insert(candidate.durableJobId);
@@ -3159,9 +3116,8 @@ bool PipelineSlotRunner::processCandidate(DiscoveredCandidate& candidate, QHash<
       result.errorMessage = QStringLiteral("Replay candidate lost hash headroom ownership.");
       return false;
     }
-    // The Prepared snapshot is immutable and shared by every bounded
-    // replay page in this slot. Read it directly rather than allocating
-    // and immediately consuming another per-page hash table.
+    // The Prepared snapshot is immutable and shared by all replay pages in this slot, so read it
+    // directly instead of building a hash table per page.
     validationTask.cached = preparedCacheSnapshotAvailable
       ? preparedCacheSnapshot.value(candidate.pathKey)
       : cachedEntriesByPathKey.take(candidate.pathKey);
@@ -3193,12 +3149,10 @@ bool PipelineSlotRunner::processCandidate(DiscoveredCandidate& candidate, QHash<
     {
       pendingIdentityAdmissions[identityAdmissionKey].push_back(identityAdmissionSequence);
     }
-    // Refill the bounded validation window before retiring more ready
-    // results. Draining every completed future after each admission lets
-    // fast metadata workers exhaust their queue while this thread applies
-    // the results, turning the pipeline back into alternating fill/drain
-    // bursts. The high-watermark loop above retires one result when space
-    // is needed; credit waits and the final boundary still drain safely.
+    // Refill the validation window before taking more finished results. Draining all of them after
+    // each admission lets fast metadata workers run dry while this thread applies results, and the
+    // pipeline alternates between filling and draining. The high-watermark loop above takes one
+    // result when it needs space, and credit waits and the final boundary still drain.
     return true;
 }
 
@@ -3261,10 +3215,9 @@ bool PipelineSlotRunner::processCandidateBatch(QVector<DiscoveredCandidate>& bat
     batch.clear();
     return true;
   }
-  // With one valid scope the input already has the exact device/sibling
-  // order. Avoid rebuilding several vectors between every small refill;
-  // that producer-only work can empty a constrained validation window.
-  // Malformed bindings still take the original checked path below.
+  // With one valid scope the input is already in device/sibling order, so skip rebuilding the
+  // vectors on every small refill. That work can empty a small validation window. Malformed
+  // bindings still take the checked path below.
   const bool alreadySingleScopeOrder =
     scanScopes.size() == 1 && scanScopesByDeviceSlot.size() == 1
     && scanScopesByDeviceSlot.constFirst().size() == 1
@@ -3315,11 +3268,10 @@ bool PipelineSlotRunner::processCandidateBatch(QVector<DiscoveredCandidate>& bat
       qsizetype emittedCohortSize = 0;
       if (cleanupScheduling)
       {
-        // CleanupScheduleIndex already owns global cohort rank, 31:1 aging,
-        // and device rotation. Preserve every materialized device position,
-        // changing only which sibling scope supplies that device's row. The
-        // cursor survives replay batches so the 31-row boundary cannot
-        // restart one sibling ahead of another.
+        // CleanupScheduleIndex already decides global cohort rank, 31:1 aging and device rotation.
+        // Keep every device position and change only which sibling scope supplies its row. The
+        // cursor survives replay batches, so the 31-row boundary can't restart one sibling ahead of
+        // another.
         for (const int deviceSlot : std::as_const(desiredDeviceSlots))
         {
           const QVector<int>& siblingScopes = scanScopesByDeviceSlot.at(deviceSlot);
@@ -3408,31 +3360,23 @@ bool PipelineSlotRunner::processCandidateBatch(QVector<DiscoveredCandidate>& bat
   {
     QVector<DiscoveredCandidate> creditBlockedCandidates;
     creditBlockedCandidates.reserve(pendingCandidates.size());
-    // Once one candidate is blocked by a device's metadata window, keep
-    // every later candidate for that same device behind it for this pass.
-    // The scheduler may start the queued head while this producer is still
-    // walking the vector; without this latch, a later sibling can observe a
-    // transient free queue slot and overtake the already-blocked head.
-    // Other physical devices remain eligible, preserving bounded
-    // cross-device lookahead and utilization.
+    // Once a device's metadata window blocks a candidate, later candidates for that device wait
+    // behind it for this pass. The scheduler may start the queued head while we are still walking
+    // the vector, and a later sibling could grab the freed queue slot and overtake the blocked one.
+    // Other devices can still proceed.
     QSet<qsizetype> creditBlockedDeviceSlots;
     for (DiscoveredCandidate& queuedSlot : pendingCandidates)
     {
       const qsizetype deviceSlot =
         cleanupDeviceSlotsByScope.value(queuedSlot.sourceScopeIndex, -1);
-      // CleanupScheduleIndex already established a global cohort order. If
-      // this scan's own bounded validation window is full, retire one local
-      // completion before deciding that the next candidate is blocked by
-      // its device credit.  Checking metadata credit first can strand the
-      // head candidate in creditBlockedCandidates while an independent,
-      // lower-priority device continues through the same batch.  That is
-      // only appropriate when the credit is held by another operation; a
-      // local in-flight task should be retired so the ordered head remains
-      // the next dispatch.
+      // CleanupScheduleIndex already set the global cohort order. When our own validation window is
+      // full, finish one local validation before deciding that the next candidate is blocked by its
+      // device credit. Checking credit first can park the head candidate in creditBlockedCandidates
+      // while a lower-priority device runs through the same batch. That is only right when another
+      // operation holds the credit.
       const bool skipCandidate = queuedSlot.skipReason != CandidateSkipReason::None;
-      // Check pause/cancellation before taking the admission snapshot.  A
-      // resumed candidate must not carry a snapshot taken before a pause
-      // boundary into pathological-volume handling.
+      // Check pause and cancellation before taking the admission snapshot. A resumed candidate must
+      // not carry one from before the pause into pathological-volume handling.
       if (cancellationRequested())
       {
         result.cancelled = true;
@@ -3472,9 +3416,8 @@ bool PipelineSlotRunner::processCandidateBatch(QVector<DiscoveredCandidate>& bat
           break;
         }
       }
-      // Skipped candidates are persisted as a bounded result without a
-      // metadata-validation task, so they must not wait behind another
-      // operation's device queue.
+      // Skipped candidates are saved without a validation task, so they must not wait behind
+      // another operation's device queue.
       dedup::WorkScheduler::MetadataAdmissionSnapshot admissionSnapshot;
       const dedup::WorkScheduler::MetadataAdmissionSnapshot* admissionSnapshotForCandidate =
         nullptr;
@@ -3495,8 +3438,7 @@ bool PipelineSlotRunner::processCandidateBatch(QVector<DiscoveredCandidate>& bat
           creditBlockedCandidates.push_back(std::move(queuedSlot));
           continue;
         }
-        // This pointer remains valid until processCandidate returns below;
-        // no blocking work occurs before it consumes the snapshot.
+        // Valid until processCandidate returns below. Nothing blocks before it uses the snapshot.
         admissionSnapshotForCandidate = &admissionSnapshot;
       }
       DiscoveredCandidate queuedCandidate = std::move(queuedSlot);
@@ -3592,8 +3534,7 @@ bool PipelineSlotRunner::hydrateSpooledCandidate(DiscoveredCandidate* candidate)
     return false;
   }
   candidate->path = normalized->lexical();
-  // The successful parse already produced this exact versioned key. Do not
-  // parse every replay locator a second time merely to recover the same key.
+  // The successful parse already produced this key. Don't parse every replay locator twice.
   candidate->pathKey = normalized->binaryKey();
   candidate->volumeKey = scanScopeVolumeKeys.value(candidate->sourceScopeIndex);
   if (candidate->pathKey.isEmpty() || candidate->volumeKey.isEmpty())
@@ -3607,11 +3548,10 @@ bool PipelineSlotRunner::hydrateSpooledCandidate(DiscoveredCandidate* candidate)
 
 bool PipelineSlotRunner::flushReplayCandidateBatch()
 {
-  // Keep the admitted window alive while the next bounded spool/cache page
-  // is materialized. Eagerly retiring every ready result here empties the
-  // workers precisely when the producer switches to page loading. Actual
-  // descriptor pressure below retires work before retrying admission, and
-  // the final boundary drains every remaining result and hash-headroom lease.
+  // Keep the admitted window busy while the next spool/cache page loads. Retiring every ready
+  // result here empties the workers just as the producer switches to loading. Descriptor pressure
+  // below retires work before retrying admission, and the final boundary drains the remaining
+  // results and hash-headroom leases.
   return processCandidateBatch(candidateBatch);
 }
 
@@ -3639,9 +3579,9 @@ bool PipelineSlotRunner::admitReplayCandidate(DiscoveredCandidate& candidate, co
         : candidateBytes + hashHeadroomBytes;
     const dedup::WorkScheduler::DescriptorRequest descriptorRequest{
       .scopeIndex = candidate.sourceScopeIndex,
-      // Candidate validation and its eventual hash own separate descriptors
-      // from one atomic acquisition. The latter retains both the exact hash
-      // task storage and native read-buffer headroom until hash submission.
+      // One atomic acquisition covers separate descriptors for the candidate's validation and its
+      // later hash. The hash descriptor holds the task storage and native read-buffer headroom
+      // until the hash is submitted.
       .descriptorCount = kReplayCandidateDescriptorCount + kReplayHashHeadroomDescriptorCount,
       .queuedDescriptorBytes = combinedDescriptorBytes,
     };
@@ -3710,12 +3650,10 @@ bool PipelineSlotRunner::admitReplayCandidate(DiscoveredCandidate& candidate, co
       }
       if (admission.outcome == dedup::WorkScheduler::DescriptorAcquireOutcome::WouldBlock)
       {
-        // Do not block in descriptor admission while completed validation
-        // results retain their hash-headroom leases on this thread. Drain a
-        // completion first; this also gives other devices a chance to use
-        // the global window. Retire at most one ready validation before
-        // retrying admission, so freeing a descriptor does not trigger a
-        // full result-drain burst and empty the workers during page refill.
+        // Don't block on descriptors while finished validations on this thread still hold their
+        // hash-headroom leases. Retire one first, which also lets other devices use the global
+        // window. Take at most one per retry, because a full drain would empty the workers during a
+        // page refill.
         const std::uint64_t completionGeneration = completionPulse->generation();
         const qsizetype before =
           inFlightCandidateValidations.size() + inFlightHashTasks.size()
@@ -3760,10 +3698,9 @@ std::optional<ScanResult> PipelineSlotRunner::openSpoolsAndIndexes()
 {
 if (result.cancelled || cancellationRequested())
 {
-  // Directory discovery may have committed a useful prefix before the user
-  // cancelled. Do not attempt to create the temporary eligibility spool
-  // with an already-cancelled token; return leased jobs and finalize the
-  // cancellation through the same crash-safe path used during hashing.
+  // Discovery may have committed a useful prefix before the user cancelled. Don't create the
+  // eligibility spool with an already cancelled token. Return the leased jobs and finalize through
+  // the same crash-safe path that hashing uses.
   result.cancelled = true;
   beginCancellationMode();
   closeTraversalQueues();
@@ -3798,10 +3735,9 @@ if (request.observeEligibilitySpoolPathForTesting)
 }
 if (!journalDeltaMode && !durableBatchCandidates.isEmpty())
 {
-  // Directory-frontier progress and candidate validation/hashing are distinct user-visible
-  // phases. Keep fallback traversal as the ScanKind, but report the content-processing phase
-  // while this durable batch is being validated and hashed. A later take restores
-  // BaselineDiscovery/FallbackTraversal before leasing its next directory.
+  // Discovery and validation/hashing are separate phases for the user. Keep fallback traversal as
+  // the ScanKind but report the content phase while this batch is validated and hashed. A later
+  // take switches back to BaselineDiscovery/FallbackTraversal before leasing its next directory.
   result.phase = dedup::ScanPhase::BaselineHashing;
   currentDirectoryProgress.clear();
   currentDirectoryEntriesProcessed = 0;
@@ -3834,8 +3770,8 @@ if (preparedRollingPass && !durableBatchCandidates.isEmpty())
   for (const DiscoveredCandidate& candidate : std::as_const(durableBatchCandidates))
   {
     const std::uint64_t bytes = replayCandidateDescriptorBytes(candidate, 0);
-    // Also cover the lookup's transient key/path vectors, membership set
-    // and whole-map bucket capacity while the original prefix is retained.
+    // Also covers the lookup's temporary key/path vectors, membership set and map buckets while the
+    // original prefix is still held.
     const std::uint64_t scratchBytes = bytes > std::numeric_limits<std::uint64_t>::max() / 2
       ? std::numeric_limits<std::uint64_t>::max() : bytes * 2;
     snapshotBytes = scratchBytes > std::numeric_limits<std::uint64_t>::max() - snapshotBytes
@@ -3951,8 +3887,8 @@ const std::size_t traversalPendingDirectoryLimit = qMax<std::size_t>(
   traversalTaskDescriptorCount = traversalPendingDirectoryLimit + 1;
 traversalOptions.maxPendingDirectories = traversalPendingDirectoryLimit;
 traversalOptions.maxPendingDirectoryBytes = static_cast<std::size_t>(boundedTraversalMemoryBytes);
-// Resumable advances run inline on the application-owned scheduler. No
-// nested walker threads are permitted.
+// Resumable advances run inline on the application's scheduler. No nested walker threads are
+// allowed.
 traversalOptions.workerCount = 1U;
 traversalOptions.rejectCaseSensitiveDirectories = true;
 traversalQuantum = dedup::NativeDirectoryWalker::AuthorizedWalkQuantum{
@@ -4003,11 +3939,9 @@ if (!result.cancelled && cleanupScheduleIndex)
   {
     return rollbackAndClose(eligibilitySpoolError);
   }
-  // The eligibility spool can still contain rows belonging to a scope that
-  // was invalidated during the post-traversal root proof.  Those rows remain
-  // in the private spool for safe recovery, but they must not consume a
-  // sequence slot in the replay index.  Keep the physical spool position
-  // separate from the number of rows actually scheduled.
+  // The spool can still hold rows for a scope that failed the root proof after traversal. They stay
+  // there for recovery but must not take a sequence slot in the replay index, so the spool position
+  // and the number of scheduled rows are counted separately.
   qint64 spoolRecords = 0;
   qint64 sequence = 0;
   while (true)
@@ -4280,11 +4214,9 @@ if (!result.cancelled && !cleanupScheduleIndex)
   {
     return rollbackAndClose(eligibilitySpoolError);
   }
-  // `observedRecords` counts every spool row so the source is checked for a
-  // complete pass, while `scheduledRecords` counts only rows whose scope
-  // survived the final authorization proof and therefore have an index
-  // entry.  A quarantined scope is intentionally retained in the spool but
-  // is not replayable in this take.
+  // `observedRecords` counts every spool row to check that the pass is complete. `scheduledRecords`
+  // counts only rows whose scope passed the final authorization proof and so have an index entry.
+  // Rows of a quarantined scope stay in the spool but can't be replayed in this take.
   qint64 observedRecords = 0;
   qint64 scheduledRecords = 0;
   while (true)
@@ -4396,8 +4328,8 @@ if (!result.cancelled)
   const std::uint64_t candidateScratchBytes = saturatingMultiply(
     static_cast<std::uint64_t>(replayBatchLimit),
     sizeof(DiscoveredCandidate) + 4ULL * sizeof(void*));
-  // The ordinary multi-device feeder additionally owns a bounded quota
-  // vector and the index's working copy. They contain no file locators.
+  // The multi-device feeder also owns a limited quota vector and the index's working copy. Neither
+  // holds file locators.
   const std::uint64_t scopeCursorBytes = saturatingMultiply(
     static_cast<std::uint64_t>(scanScopesByDeviceSlot.size()),
     sizeof(qsizetype) * (creditAwareDeduplicateReplay ? 3ULL : 1ULL));
@@ -4544,12 +4476,10 @@ while (!eligibilityDrained)
       scheduleEntries.size() == static_cast<qsizetype>(kCleanupScheduleReplayDescriptorCount);
     for (qsizetype scheduleIndex = 0; scheduleIndex < scheduleEntries.size(); ++scheduleIndex)
     {
-      // With only one scheduler worker there is no independent lane whose
-      // utilization can justify running the 31:1 aged tail early.  Settle
-      // the natural priority prefix so actual native-open order remains the
-      // same as the materialized Cleanup order.  Multi-worker production
-      // scans keep the aged candidate admitted: another physical device can
-      // then make progress while priority devices are blocked.
+      // With one scheduler worker there is no other lane to keep busy, so running the 31:1 aged
+      // tail early gains nothing. Finish the priority prefix first so native opens follow the
+      // materialized Cleanup order. With more workers the aged candidate stays admitted, and
+      // another physical device can progress while the priority ones are blocked.
       if (
         schedulerTelemetry.workerCount <= 1 && hasAgedTail
         && scheduleIndex + 1 == scheduleEntries.size())
@@ -4619,12 +4549,10 @@ while (!eligibilityDrained)
     QVector<qsizetype> deviceEntryLimits;
     if (creditAwareDeduplicateReplay)
     {
-      // Scheduler queue credit alone is insufficient: completed futures
-      // retain their local slot until retirement, and one slow device must
-      // not occupy the entire bounded window ahead of another device's
-      // next disk-backed page. Start with a fair share, then let the pure
-      // quota allocator borrow unused shares from blocked/empty devices so
-      // healthy devices can keep the global window full.
+      // Queue credit alone isn't enough: finished futures hold their local slot until we retire
+      // them, and one slow device must not fill the whole window ahead of another device's next
+      // page. Start with a fair share, then let the quota allocator lend unused shares from blocked
+      // or empty devices to healthy ones.
       deviceEntryLimits.fill(0, scanScopesByDeviceSlot.size());
       for (const InFlightCandidateValidation& validation :
            std::as_const(inFlightCandidateValidations))
@@ -4676,9 +4604,9 @@ while (!eligibilityDrained)
     }
     if (batchState == DeduplicateScheduleIndex::BatchState::WaitingForCredit)
     {
-      // No cursor or descriptor was consumed. In particular this is not
-      // an empty Prepared successor: its reserved prefix remains owned by
-      // this slot until credit returns, cancellation, or a durable return.
+      // No cursor or descriptor was used. This is not an empty Prepared successor: the slot keeps
+      // its reserved prefix until credit returns, the scan is cancelled or the return of the prefix
+      // is saved.
       metadataCreditWaitReason = dedup::ScanWaitReason::CandidateBackpressure;
       metadataCreditWaitDetail = QStringLiteral(
         "Waiting for metadata validation capacity on the remaining devices.");
@@ -4702,15 +4630,15 @@ while (!eligibilityDrained)
         + static_cast<qsizetype>(pendingHashCandidates.size());
       if (after >= before && result.processed == processedBeforeWait)
       {
-        // Refill newly freed validation capacity first. Discovery already
-        // receives admission-time quanta; pumping it after every retired
-        // future would put producer work on the fast refill path again.
+        // Refill freed validation capacity first. Discovery already gets its share at admission
+        // time, and pumping it after every retired future would put producer work back on the fast
+        // refill path.
         if (advanceDiscoveryWhileWaiting && !advanceDiscoveryWhileWaiting())
         {
           return commitCancelledOrRollback();
         }
-        // Another rolling slot may own the shared credit and cannot wake
-        // our local pulse. Bound the fallback wake without a tight poll.
+        // Another rolling slot may hold the shared credit and can't wake our local pulse, so wait
+        // with a timeout.
         completionPulse->waitForChange(completionGeneration, 50);
       }
       continue;

@@ -503,10 +503,9 @@ public:
       return false;
     }
 
-    // Keep the DACL user-scoped, and add a protected no-write-up mandatory
-    // label at the caller's current integrity level.  The same label is also
-    // added to the private-namespace boundary below, so a lower-integrity
-    // process cannot pre-create either the namespace or its kernel objects.
+    // The DACL is limited to the user, plus a protected no-write-up label at the caller's integrity
+    // level. The private-namespace boundary below gets the same label, so a lower-integrity process
+    // cannot create the namespace or its kernel objects first.
     const QString sddl = QStringLiteral("D:P(A;;GA;;;%1)S:(ML;;NW;;;%2)")
                            .arg(currentSid, currentIntegrity);
     PSECURITY_DESCRIPTOR descriptor = nullptr;
@@ -531,8 +530,8 @@ public:
     initializePrivateNamespace(const QByteArray& namespaceDigest, QString* errorMessage)
   {
     const QString digestText = QString::fromLatin1(namespaceDigest.left(32));
-    // The boundary carries both the user SID and the integrity label, so a
-    // lower-integrity same-user process cannot open or pre-create it.
+    // The boundary carries the user SID and the integrity label, so a lower-integrity process of
+    // the same user cannot open or pre-create it.
     namespaceAlias = QStringLiteral("FSDC2_%1").arg(digestText);
     const QString boundaryName =
       QStringLiteral("FS_Dedup_Cleaner_%1").arg(QString::fromLatin1(namespaceDigest));
@@ -601,9 +600,8 @@ public:
         boundaryDescriptor.get(), reinterpret_cast<LPCWSTR>(namespaceAlias.utf16()));
       if (nameSpace == nullptr && GetLastError() == ERROR_DUP_NAME)
       {
-        // Alias prefixes are process-local. An embedded host may already have
-        // the deterministic alias mapped, so use another local prefix for the
-        // same SID-bound namespace.
+        // Alias prefixes are per process. An embedding host may already have mapped the
+        // deterministic alias, so use another local prefix for the same SID-bound namespace.
         namespaceAlias = QStringLiteral("FSDC_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
         nameSpace = OpenPrivateNamespaceW(
           boundaryDescriptor.get(), reinterpret_cast<LPCWSTR>(namespaceAlias.utf16()));

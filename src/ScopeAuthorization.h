@@ -35,8 +35,8 @@ enum class PersistedScopeKind : std::uint8_t
 struct PersistedScope
 {
   PersistedScopeKind kind{PersistedScopeKind::Included};
-  // Kept exactly as persisted. It is a locator only; never use it as authority
-  // after startup authorization has produced a PhysicalFileIdentity.
+  // Kept as saved. It is only a locator: never use it as authority once startup authorization has
+  // produced a PhysicalFileIdentity.
   QString locator;
 };
 
@@ -123,9 +123,8 @@ private:
   TrashCapability m_trashCapability{TrashCapability::ScanOnly};
 };
 
-// A scan/trash authorization epoch and its retained root handles are published
-// together. Consumers receive only const access so a mixed scope/epoch view
-// cannot be assembled by mutating a live snapshot.
+// One scan/trash authorization epoch and its root handles, published together. Consumers only get
+// const access, so a live snapshot can't be changed into a mix of scopes and epochs.
 class ScopeAuthorizationSnapshot final
   : public std::enable_shared_from_this<ScopeAuthorizationSnapshot>
 {
@@ -166,10 +165,9 @@ private:
   std::vector<AuthorizedScope> m_authorizedScopes;
 };
 
-// After every traversal worker has joined, an exclusively owned scan snapshot
-// may close failed included-root handles and release their exact budget leases.
-// Scope indexes remain stable; retired entries retain identity metadata but no
-// native handles. Shared snapshots are left untouched and return false.
+// Closes the handles of failed included roots and releases their leases. Call it only after every
+// traversal worker has joined. Scope indexes don't change, and the closed entries keep their
+// identity metadata. Returns false and changes nothing if the handles are still shared.
 [[nodiscard]] bool retireFailedIncludedScopeHandlesAfterTraversal(
   const std::shared_ptr<const ScopeAuthorizationSnapshot>& snapshot,
   std::span<const qsizetype> failedScopeIndexes);
@@ -201,8 +199,8 @@ struct ScopeAuthorizationResult
   QVector<QuarantinedScope> quarantinedScopes;
   std::shared_ptr<const ScopeAuthorizationSnapshot> snapshot;
   ScopeAuthorizationCompletion completion{ScopeAuthorizationCompletion::Completed};
-  // True only when a non-cooperative native-open worker was retained in the
-  // process-wide quarantine so this call could return within its hard bound.
+  // True only when a stuck native-open worker had to be left in the process-wide quarantine so this
+  // call could return within its hard limit.
   bool workerQuarantined = false;
 
   [[nodiscard]] const std::vector<AuthorizedScope>& authorizedScopes() const noexcept
@@ -228,27 +226,24 @@ struct ScopeAuthorizationNativeOpenContext final
 struct ScopeAuthorizationOptions final
 {
   static constexpr std::chrono::milliseconds MaximumPlanTimeout{400};
-  // Clamp ceiling for off-GUI callers (scan, maintenance, query helper): a
-  // saturated volume routinely needs more than the 400 ms GUI budget.
+  // Upper limit for callers off the GUI thread (scan, maintenance, query helper). A saturated
+  // volume routinely needs more than the 400 ms GUI budget.
   static constexpr std::chrono::milliseconds MaximumBackgroundPlanTimeout{2000};
 
   std::stop_token stopToken;
-  // Shared ownership is required because a pathologically blocked native-open
-  // worker may safely outlive the initiating call.
+  // Shared because a blocked native-open worker may outlive the call that started it.
   std::shared_ptr<const std::atomic_bool> cancellationToken;
   std::chrono::milliseconds planTimeout{MaximumPlanTimeout};
-  // Internal bounded revalidation opt-in. General authorization remains
-  // nonblocking per scope so a multi-scope plan never waits on leases retained
-  // by its own accumulator.
+  // Lets internal revalidation wait for handle budget. General authorization stays nonblocking per
+  // scope, so a multi-scope plan never waits on leases it holds itself.
   bool waitForHandleBudget = false;
-  // Deterministic test seam invoked on the authorization worker immediately
-  // before each admitted scope inspection walk. Captures must own any state
-  // they use.
+  // For tests: called on the authorization worker right before each admitted scope walk. Captures
+  // must own any state they use.
   std::function<void(const ScopeAuthorizationNativeOpenContext&)> beforeNativeOpenForTesting;
 };
 
-// Validates persisted scope locators with FileIdentity's anchored, no-follow
-// handle walk. Input order is preserved within both result collections.
+// Validates saved scope locators with FileIdentity's anchored, no-follow handle walk. Both result
+// collections keep the input order.
 [[nodiscard]] ScopeAuthorizationResult authorizePersistedScopes(
   const QVector<PersistedScope>& persistedScopes,
   quint64 authorizationEpoch = 0,
@@ -260,13 +255,12 @@ struct ScopeAuthorizationOptions final
   std::shared_ptr<OperationHandleBudget> handleBudget,
   FileInspectionPolicy inspectionPolicy);
 
-// Bounded/cancellable authorization. Only one bounded worker may run at a
-// time. A non-cooperative native provider is retained in one process-lifetime
-// quarantine; subsequent bounded calls fail closed until it has completed and
-// can be joined. The plan timeout is clamped to [0, MaximumBackgroundPlanTimeout]
-// and the call returns within that timeout plus 80 ms. The policy's
-// reparse-tag span is copied; its test-only callback captures must themselves
-// own any state which a quarantined worker may outlive.
+// Cancellable authorization with a time limit. The plan timeout is clamped to [0,
+// MaximumBackgroundPlanTimeout] and the call returns within that timeout plus 80 ms.
+// Only one worker runs at a time. A worker stuck in a native provider is kept in one
+// process-lifetime quarantine, and later calls are refused until it has finished and can be joined.
+// The policy's reparse-tag span is copied. The captures of its test callback must own any state
+// that a quarantined worker may outlive.
 [[nodiscard]] ScopeAuthorizationResult authorizePersistedScopes(
   ScopeAuthorizationOptions options,
   const QVector<PersistedScope>& persistedScopes,
@@ -274,8 +268,8 @@ struct ScopeAuthorizationOptions final
   std::shared_ptr<OperationHandleBudget> handleBudget = {},
   FileInspectionPolicy inspectionPolicy = {});
 
-// Convenience startup API. Included scopes are evaluated first, followed by
-// excluded scopes, matching the order in the supplied lists.
+// Startup shortcut. Evaluates the included scopes first, then the excluded ones, each in list
+// order.
 [[nodiscard]] ScopeAuthorizationResult authorizePersistedScopes(
   const QStringList& includedScopes,
   const QStringList& excludedScopes,
@@ -311,7 +305,7 @@ struct ScopeAuthorizationTestingHooks final
   std::function<bool()> finalMutationScopeLocatorMatches;
 };
 
-// Canonical live-handle counts used by admission and post-open validation.
+// Live handle counts for admission and post-open validation.
 [[nodiscard]] qsizetype nativeHandleCount(const InspectedFile& file) noexcept;
 [[nodiscard]] qsizetype absolutePathHandleReservation(const NormalizedLocator& locator) noexcept;
 [[nodiscard]] qsizetype absolutePathHandleReservation(QStringView locator) noexcept;
@@ -326,9 +320,9 @@ struct ScopeAuthorizationTestingHooks final
 [[nodiscard]] qsizetype authorizedPathMutationHeadroomReservation(
   const AuthorizedPath& path, const ScopeAuthorizationSnapshot& snapshot) noexcept;
 
-// Opens relative to the retained root handle. The display/storage locator is
-// derived from the authorized root plus the validated relative components, so
-// callers cannot bind unrelated path text to an authorized handle.
+// Opens relative to the held root handle. The locator is built from the authorized root and the
+// validated relative components, so a caller cannot attach unrelated path text to an authorized
+// handle.
 [[nodiscard]] AuthorizedPathResult openAuthorizedPathForRead(
   const ScopeAuthorizationSnapshot& snapshot,
   qsizetype scopeIndex,
@@ -336,19 +330,18 @@ struct ScopeAuthorizationTestingHooks final
   OperationHandleBudget::Lease retainedHandleReservation,
   FileContentLeaseMode contentLeaseMode = FileContentLeaseMode::SharedRead);
 
-// Retains one no-follow parent-directory proof for sibling file opens.  The
-// proof is epoch- and scope-bound, owns its exact handle-budget lease, and is
-// invalid outside the snapshot that created it.
+// Holds one no-follow proof of a parent directory for opening its files. The proof belongs to one
+// epoch and scope, owns its handle-budget lease, and is invalid outside the snapshot that created
+// it.
 [[nodiscard]] AuthorizedDirectoryProofResult openAuthorizedDirectoryProof(
   const ScopeAuthorizationSnapshot& snapshot,
   qsizetype scopeIndex,
   const std::filesystem::path& relativePath,
   OperationHandleBudget::Lease retainedHandleReservation);
 
-// Opens relativePath through a retained parent proof, then returns the same
-// root-bound AuthorizedPath contract used by the ordinary full anchored walk.
-// Callers must still invoke revalidateAuthorizedPathLocator() before accepting
-// metadata or publishing content.
+// Opens relativePath through a held parent proof and returns the same root-bound AuthorizedPath as
+// the full anchored walk. Callers must still call revalidateAuthorizedPathLocator() before
+// accepting metadata or publishing content.
 [[nodiscard]] AuthorizedPathResult openAuthorizedPathForRead(
   const ScopeAuthorizationSnapshot& snapshot,
   const AuthorizedDirectoryProof& directoryProof,
@@ -359,8 +352,8 @@ struct ScopeAuthorizationTestingHooks final
 [[nodiscard]] bool authorizedPathMatchesSnapshot(
   const AuthorizedPath& path, const ScopeAuthorizationSnapshot& snapshot) noexcept;
 
-// Reopens the lexical locator from the retained root and requires it to still
-// name the same physical object/content snapshot as the held file handle.
+// Reopens the locator from the held root and requires it to still name the same physical object and
+// content snapshot as the held file handle.
 [[nodiscard]] PhysicalIdentityResult revalidateAuthorizedPathLocator(
   const AuthorizedPath& path,
   const ScopeAuthorizationSnapshot& snapshot,
@@ -381,17 +374,17 @@ struct ScopeAuthorizationTestingHooks final
   const std::function<void()>& peakHandleObserver = {},
   const ScopeAuthorizationTestingHooks* testingHooks = nullptr);
 
-// Only syntactically valid local fixed-drive locators are recycle-capable.
-// Reparse-point and extended-file-ID support select the proof route; they do
-// not determine whether the Windows shell offers a Recycle Bin.
+// Only well-formed locators on local fixed drives can be recycled. Reparse-point and
+// extended-file-ID support pick the proof route and don't tell whether the Windows shell offers a
+// Recycle Bin.
 [[nodiscard]] TrashCapability trashCapabilityForLocator(const QString& locator) noexcept;
 
-// Locator spelling and final-path spelling are intentionally ignored.
+// Ignores locator spelling and final-path spelling.
 [[nodiscard]] bool
   sameAuthorizedScope(const AuthorizedScope& left, const AuthorizedScope& right) noexcept;
 
-// True only when the child's no-follow authorization walk physically passed
-// through the parent's retained identity (or both authorize the same object).
+// True only when the child's no-follow authorization walk passed through the parent's identity, or
+// when both authorize the same object.
 [[nodiscard]] bool authorizedScopePhysicallyContains(
   const AuthorizedScope& parent, const AuthorizedScope& child) noexcept;
 

@@ -56,11 +56,9 @@ struct ScopeAuthorizationFactory
     const std::shared_ptr<const ScopeAuthorizationSnapshot>& snapshot,
     const std::span<const qsizetype> failedScopeIndexes)
   {
-    // The traversal barrier guarantees no worker is reading these entries.
-    // Completed scheduler closures may still retain the snapshot itself, so
-    // shared ownership of the immutable envelope is not evidence that the
-    // failed scope handles remain in use.  The per-scope opened-file ownership
-    // check below is the authoritative guard.
+    // Traversal is over, so no worker reads these entries. Finished scheduler closures may still
+    // hold the snapshot, so its use count says nothing about whether the failed scope handles are
+    // in use. The per-scope ownership check below decides that.
     if (
       !snapshot || failedScopeIndexes.empty()
       || snapshot->m_authorizedScopes.size() != snapshot->m_retainedHandleLeases.size())
@@ -108,8 +106,8 @@ struct ScopeAuthorizationFactory
       {
         return false;
       }
-      // Drop the last shared owner of the native handles while their exact
-      // lease still contributes to the budget, then release the lease.
+      // Drop the last shared owner of the native handles while their lease still counts against the
+      // budget, then release the lease.
       scope.m_openedScope = std::move(retiredMetadata.at(position));
       lease.release();
       mutableSnapshot->m_retainedHandleReservation -= releasedHandles;
@@ -191,8 +189,8 @@ qsizetype authorizedPathHandleReservation(const std::filesystem::path& relativeP
     }
     ++components;
   }
-  // inspectPhysicalChildForRead retains a duplicate of the authorized root,
-  // one handle for each intermediate component, and the final file handle.
+  // inspectPhysicalChildForRead holds a duplicate of the authorized root, one handle per
+  // intermediate component and the final file handle.
   return components > 0 ? components + 1 : 0;
 }
 
@@ -625,9 +623,8 @@ void authorizeOne(
     return;
   }
 
-  // This is a persisted/user-supplied scope boundary, so resolve aliases
-  // before authorization. Traversal still uses no-follow handles and never
-  // treats the classification probe as an authorization grant.
+  // This scope text comes from saved settings or the user, so resolve aliases before authorizing
+  // it. Traversal still uses no-follow handles, and passing this probe grants nothing.
   if (isIntrinsicProtectedRootFilesystemPath(nativePath(normalized->nativeText()), true))
   {
     result.quarantinedScopes.push_back(
@@ -723,8 +720,8 @@ void authorizeOne(
 
 struct ScopeAuthorizationAccumulator final
 {
-  // Members are destroyed in reverse declaration order. Scope handles must
-  // close before the leases which account for them are released.
+  // Members are destroyed in reverse order, so the scope handles close before the leases that
+  // account for them are released.
   std::vector<OperationHandleBudget::Lease> retainedHandleLeases;
   std::vector<AuthorizedScope> authorizedScopes;
 };
@@ -796,12 +793,10 @@ struct ScopeAuthorizationAccumulator final
         persisted, QStringLiteral("Scope authorization has an invalid native-handle reservation."));
       continue;
     }
-    // A bounded single-scope revalidation may wait for transient operation
-    // headroom and is interrupted through the worker stop token. A bounded
-    // multi-scope authorization must remain nonblocking: earlier accepted
-    // scopes retain their leases in this same accumulator, so waiting for a
-    // later scope could otherwise wait on capacity that this operation itself
-    // owns until it returns.
+    // A single-scope revalidation may wait for handle headroom, and the worker stop token
+    // interrupts that wait. With several scopes this has to stay nonblocking: the scopes accepted
+    // earlier hold their leases in this same accumulator, so we could end up waiting on capacity we
+    // hold ourselves.
     OperationHandleBudget::AcquireResult provisional =
       control != nullptr && control->options.waitForHandleBudget && persistedScopes.size() == 1
         ? handleBudget->acquire(theoreticalReservation, control->workerStopToken)
@@ -943,9 +938,8 @@ public:
         }
       }
 
-      // A rejected result may own redirector/provider handles and their exact
-      // budget leases. Dispose it on the bounded worker before publishing
-      // completion, so caller-side cancellation never blocks in CloseHandle.
+      // A rejected result can own redirector or provider handles and their leases. Free it on this
+      // worker before publishing completion, so a cancelled caller never blocks in CloseHandle.
       abandonedResult.reset();
       {
         const std::lock_guard lock(state->mutex);
@@ -1097,9 +1091,8 @@ private:
 
 [[nodiscard]] ScopeAuthorizationTaskQuarantine& scopeAuthorizationTaskQuarantine()
 {
-  // Intentionally process-lifetime storage: destroying a jthread which is
-  // blocked in a defective redirector/driver would make process shutdown
-  // unbounded. The single slot bounds every retained handle and lease.
+  // Leaked on purpose: destroying a jthread blocked in a broken redirector or driver could hang
+  // process shutdown. There is only one slot, which limits the handles and leases it can hold.
   static auto* const quarantine = new ScopeAuthorizationTaskQuarantine;
   return *quarantine;
 }
@@ -1180,9 +1173,8 @@ ScopeAuthorizationSnapshot::ScopeAuthorizationSnapshot(
 
 ScopeAuthorizationSnapshot::~ScopeAuthorizationSnapshot() noexcept
 {
-  // Native scope handles must close while their reservation still contributes
-  // to the shared operation budget. Releasing in the opposite order creates a
-  // window where a new operation can exceed the process handle ceiling.
+  // Close the scope handles while their reservation still counts against the shared budget. The
+  // other way round, a new operation could briefly push the process over its handle limit.
   m_authorizedScopes.clear();
   m_retainedHandleLeases.clear();
   m_retainedHandleReservation = 0;
@@ -1224,8 +1216,8 @@ ScopeAuthorizationResult authorizePersistedScopes(
   using Clock = std::chrono::steady_clock;
   constexpr auto kCancellationGrace = std::chrono::milliseconds{75};
   constexpr auto kCompletionPoll = std::chrono::milliseconds{5};
-  // Hard return follows the effective plan timeout so a 400 ms GUI call still
-  // returns by 480 ms while a background call may use its longer budget.
+  // The hard return follows the effective plan timeout: a 400 ms GUI call returns by 480 ms, and a
+  // background call can use its longer budget.
   constexpr auto kHardReturnSlack = std::chrono::milliseconds{80};
 
   const Clock::time_point startedAt = Clock::now();
@@ -1726,10 +1718,8 @@ PhysicalIdentityResult revalidateAuthorizedPathLocator(
     }
   }
 
-  // The relative rebound above intentionally releases all transient child
-  // handles before this final absolute root proof. This keeps read
-  // revalidation at max(path, scope) headroom while making the final proof the
-  // namespace linearization point.
+  // The rebound above has already released its child handles, which keeps read revalidation at
+  // max(path, scope) headroom. This final root check is the linearization point for the namespace.
   ValidatedScopeLocatorResult finalScopeProof =
     openValidatedScopeLocator(snapshot, path.scopeIndex(), retainedHeadroom, peakHandleObserver);
   if (!finalScopeProof)
@@ -1820,10 +1810,9 @@ FileInspectionResult openAuthorizedPathForMutation(
         path.relativePath(),
         std::nullopt});
   }
-  // Keep the destructive handle and its complete ancestor chain live while
-  // proving that the absolute scope locator still names the retained root.
-  // This is the mutation namespace linearization point and therefore requires
-  // path + scope headroom rather than max(path, scope).
+  // Hold the destructive handle and its whole ancestor chain while checking that the absolute scope
+  // locator still names the held root. This is the linearization point for the mutation, so it
+  // needs path + scope headroom instead of max(path, scope).
   ValidatedScopeLocatorResult finalScopeProof =
     openValidatedScopeLocator(snapshot, path.scopeIndex(), retainedHeadroom, peakHandleObserver);
   if (!finalScopeProof)
@@ -1863,11 +1852,9 @@ FileInspectionResult openAuthorizedPathForMutation(
 
 TrashCapability trashCapabilityForLocator(const QString& locator) noexcept
 {
-  // Reparse-point and extended-file-ID support describe which identity proof
-  // routes are available; neither is a Recycle Bin capability flag. The shell
-  // can recycle from local fixed exFAT volumes, where both features may be
-  // absent. Remote, removable, optical, and malformed locators remain
-  // scan-only.
+  // Reparse-point and extended-file-ID support only decide how identity can be proven. They say
+  // nothing about the Recycle Bin: the shell can recycle from local fixed exFAT volumes, which may
+  // have neither. Remote, removable, optical and malformed locators are scan-only.
   return driveTrashCapabilityForLocator(locator);
 }
 

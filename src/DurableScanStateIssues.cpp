@@ -41,8 +41,8 @@ bool requireDirectoryIssueRecoverySession(
   {
     return fail(query, errorMessage);
   }
-  // Completed sessions remain state 5 after retirement, including after GC
-  // finishes. Their persistent cursor is therefore part of this check.
+  // Completed sessions stay in state 5 after retirement, even once GC has finished, so check their
+  // saved cursor as well.
   return query.value(0).toBool()
          || fail(QStringLiteral(
                    "This issue belongs to historical scan work. Use the scan controls with "
@@ -106,8 +106,8 @@ std::optional<DirectoryIssueFrontierRow> readDirectoryIssueFrontierRow(
     "AND dirs.error<>?"));
   query.bindValue(0, directoryId);
   query.bindValue(1, sessionId);
-  // A failed walk awaiting its automatic retry is live frontier work, never an
-  // issue's terminal row.
+  // A failed walk waiting for its automatic retry is live frontier work, so it is never an issue's
+  // final row.
   query.bindValue(2, directoryTraversalRetryPendingMarker());
   if (!query.exec())
   {
@@ -125,10 +125,9 @@ std::optional<DirectoryIssueFrontierRow> readDirectoryIssueFrontierRow(
   return row;
 }
 
-// Requeues a terminal rejected frontier row for a fresh strict traversal.  A
-// changed physical identity means the old child frontier belongs to a
-// different directory; retire it before replaying the path so the new
-// enumeration cannot inherit stale children or file jobs.
+// Requeues a rejected frontier row for a fresh strict traversal. If the physical identity changed,
+// the old children belong to a different directory. Remove them first so the new enumeration can't
+// inherit stale children or file jobs.
 bool requeueDirectoryIssueRow(
   QSqlDatabase& database,
   const DirectoryIssueRecoveryCandidate& candidate,
@@ -217,8 +216,8 @@ bool closeDirectoryIssue(
   const qint64 retryStampMs,
   QString* errorMessage)
 {
-  // Close every active category recorded for the same path; the probe proves
-  // the path, not a particular failure reason.
+  // Close every active category recorded for this path. The probe proves the path, whatever the
+  // failure reason was.
   QSqlQuery close(database);
   close.prepare(QStringLiteral(
     "UPDATE scan_directory_issues SET resolution = ?, resolved_ms = ?, "
@@ -234,9 +233,9 @@ bool closeDirectoryIssue(
   return close.exec() ? true : fail(close, errorMessage);
 }
 
-// The directory is gone, so its terminal row must stop blocking completion.
-// A pristine rejected row is removed (the parent is re-examined); a partially
-// enumerated row keeps its children, which retire on their own when leased.
+// The directory is gone, so its final row must stop blocking completion. A rejected row without
+// child work is deleted and its parent checked again. A partially enumerated row keeps its
+// children, which are removed on their own when leased.
 bool settleMissingFrontierRow(
   QSqlDatabase& database,
   const qint64 sessionId,
@@ -357,8 +356,8 @@ std::optional<QVector<DirectoryIssueRecoveryCandidate>>
     "AND scope.path_key = issue.scope_path_key "
     "WHERE issue.session_id = ? AND issue.resolution = 0 AND ");
   sql += intrinsicProtectedPathSqlClause(QStringLiteral("issue.directory_locator"));
-  // A row awaiting its automatic traversal retry is not an issue's terminal
-  // frontier row; the retry's own lease re-proves the path.
+  // A row waiting for its automatic traversal retry is not the final row of an issue. The retry's
+  // lease checks the path again.
   QVariantList values{directoryTraversalRetryPendingMarker(), sessionId};
   if (filter.issueId > 0)
   {
@@ -367,8 +366,8 @@ std::optional<QVector<DirectoryIssueRecoveryCandidate>>
   }
   else
   {
-    // Every applied outcome stamps last_retry_ms with the pass start, so a
-    // pass visits each row once and rotates still-failing rows to the back.
+    // Every applied outcome sets last_retry_ms to the pass start, so a pass visits each row once
+    // and rows that still fail move to the back.
     sql += QStringLiteral(" AND issue.last_retry_ms < ?");
     values.push_back(pass.passStartMs);
   }
@@ -512,11 +511,10 @@ QVector<DirectoryIssueProbeOutcome> DurableScanState::probeDirectoryIssueRecover
     }
     if (!scope.root)
     {
-      // Probe relative to a root proven to be the recorded scope.  An
-      // unmounted drive, offline share, or replaced root makes the whole scope
-      // unavailable for this pass: absence below it proves nothing.
-      // The scope row records the volume twice; a fallback rebuild refreshes
-      // only volume_key, so either recorded value proves the same volume.
+      // Probe relative to a root that is proven to be the recorded scope. With an unmounted drive,
+      // an offline share or a replaced root the whole scope is unavailable for this pass, and a
+      // missing folder below it proves nothing. The scope row records the volume twice, and a
+      // fallback rebuild refreshes only volume_key, so either value is accepted.
       FileInspectionResult root =
         inspectPhysicalDirectoryForTraversal(nativePath(candidate.scopeLocator));
       const QByteArray observedVolume =
@@ -610,8 +608,8 @@ std::optional<DirectoryIssueRetryResult> DurableScanState::applyDirectoryIssueRe
     database.rollback();
     return std::nullopt;
   };
-  // The filesystem probe runs outside the writer. Retirement may have
-  // committed since loading; missing GC rows are never proof of a clean walk.
+  // The file system probe runs outside the writer, so the session may have been retired since
+  // loading. Missing GC rows never prove a clean walk.
   if (!requireDirectoryIssueRecoverySession(database, sessionId, errorMessage))
   {
     return abort();
@@ -713,9 +711,8 @@ std::optional<DirectoryIssueRetryResult> DurableScanState::applyDirectoryIssueRe
         }
         if (!frontier->present)
         {
-          // An orphan: its frontier row was rebuilt, pruned, or retired.  Once
-          // the scope walk has settled without re-recording the path, the
-          // issue no longer describes outstanding work.
+          // An orphan: its frontier row was rebuilt, pruned or removed. Once the scope walk has
+          // finished without recording the path again, the issue no longer describes open work.
           auto settled = settledScopes.constFind(candidate.scopeOrdinal);
           if (settled == settledScopes.cend())
           {

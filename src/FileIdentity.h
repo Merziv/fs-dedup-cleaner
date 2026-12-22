@@ -31,8 +31,8 @@ enum class ReparseAccessPolicy : std::uint8_t
   AllowCloudReadTraversal,
 };
 
-// CFAPI defines CLOUD and CLOUD_1..CLOUD_F. None is a name surrogate.
-// Do not generalize this to arbitrary Microsoft/non-name-surrogate tags.
+// CFAPI defines CLOUD and CLOUD_1..CLOUD_F, and none of them is a name surrogate. Don't widen this
+// to other Microsoft or non-surrogate tags.
 [[nodiscard]] constexpr bool isCloudReparseTag(const ReparseTag tag) noexcept
 {
   return (tag & 0xFFFF0FFFU) == 0x9000001AU;
@@ -79,9 +79,9 @@ enum class FileIdentityErrorCode : std::uint8_t
   ReadFailed,
   RenameFailed,
   RemoveFailed,
-  // The namespace mutation completed, but the requested absolute destination
-  // could not be proven to name the mutated object. Callers must retain
-  // durable recovery context instead of reporting rollback.
+  // The change on disk went through, but we couldn't prove that the requested destination path
+  // names the changed object. Callers must keep their saved recovery context and must not report a
+  // rollback.
   PathChangedAfterMutation,
 };
 
@@ -122,11 +122,10 @@ struct FileIdentityError
   std::optional<ReparseTag> reparseTag;
 };
 
-// True only for a no-follow component open beneath an already-open parent
-// handle that failed because the named child is absent (ERROR_FILE_NOT_FOUND or
-// ERROR_PATH_NOT_FOUND).  Root opens (an unmounted drive letter), network and
-// name-syntax failures, and NT-status fallbacks are never evidence that a
-// directory was deleted or moved away.
+// True only when a no-follow open of a child under an already open parent handle failed because the
+// child is missing (ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND). A failed root open (an unmounted
+// drive letter), a network or name-syntax error, or an NT-status fallback never proves that a
+// directory was deleted or moved.
 [[nodiscard]] constexpr bool isAuthoritativeMissingComponent(
   const FileIdentityErrorCode code,
   const FileIdentityOperation operation,
@@ -147,9 +146,9 @@ struct FileIdentityError
     error.code, error.operation, error.nativeErrorDomain, error.nativeError);
 }
 
-// Owns a Windows HANDLE without exposing Windows declarations in this header.
-// The integer is pointer-sized and adopts ownership. On non-Windows platforms,
-// construction produces an invalid handle and inspection returns UnsupportedPlatform.
+// Owns a Windows HANDLE without pulling Windows declarations into this header. The integer is
+// pointer-sized and the constructor takes ownership. On other platforms the handle is always
+// invalid and inspection returns UnsupportedPlatform.
 class NativeFileHandle final
 {
 public:
@@ -194,9 +193,9 @@ struct PhysicalFileIdentity
   FileAttributes attributes{};
   // Zero when attributes does not contain kFileAttributeReparsePoint.
   ReparseTag reparseTag{kNoReparseTag};
-  // Live metadata provenance and destructive-recovery capability. This is not
-  // part of the physical identity key; only inspected ExtendedFileId objects
-  // may gate OpenFileById or Recycle Bin operations.
+  // Where the metadata came from, which also decides whether destructive recovery is allowed. Not
+  // part of the identity key. Only inspected ExtendedFileId objects may be used for OpenFileById or
+  // Recycle Bin operations.
   enum class Source : std::uint8_t
   {
     Unknown,
@@ -205,11 +204,9 @@ struct PhysicalFileIdentity
   } source{Source::Unknown};
 };
 
-// The default inspection handle permits unrelated writers and namespace
-// mutation. Stronger modes selectively deny new write or delete-sharing opens
-// for the lifetime of the handle. The mutation variant additionally retains
-// DELETE access so that the same handle can be renamed after its bytes have
-// been hashed.
+// The default handle lets others write, rename and delete. Stronger modes block new opens for write
+// or delete while the handle lives. The mutation variant also keeps DELETE access, so the handle
+// that was hashed can then be renamed.
 enum class FileContentLeaseMode : std::uint8_t
 {
   SharedRead,
@@ -217,10 +214,9 @@ enum class FileContentLeaseMode : std::uint8_t
   NoWriteSharing,
   NoWriteOrDeleteSharing,
   NoWriteSharingForMutation,
-  // Retains DELETE access for handle-relative recovery while permitting the
-  // Windows shell to open the same object for a Recycle Bin operation.  The
-  // caller must keep an overlapping stronger lease until this handle is
-  // identity-bound and must revalidate content after the shell mutation.
+  // Has DELETE access for handle-relative recovery but still lets the Windows shell open the file
+  // for a Recycle Bin operation. The caller must hold a stronger lease until this handle's identity
+  // is confirmed, and must check the content again after the shell is done.
   SharedReadForMutation,
 };
 
@@ -252,14 +248,13 @@ struct FileInspectionPolicy
   using LegacyFileInformationQuery =
     std::function<bool(std::uintptr_t, LegacyFileInformation&, std::uint32_t&)>;
 
-  // Unless cloud read traversal is explicitly selected, intermediate reparse
-  // points are denied. A matching final tag is inspected as the reparse-point
-  // object itself and is never followed.
+  // Reparse points along the path are refused unless cloud read traversal is selected. A final
+  // component with one of these tags is inspected as the reparse point itself and never followed.
   std::span<const ReparseTag> allowedFinalReparseTags{};
-  // Read-only cloud traversal is explicit. Mutation entrypoints never opt in.
+  // Cloud traversal is opt-in and read-only. Mutation entry points never enable it.
   ReparseAccessPolicy reparseAccess{ReparseAccessPolicy::RejectAll};
-  // Deterministic low-level seams for compatibility tests. Production callers
-  // leave these empty and use native directory/volume metadata queries.
+  // For compatibility tests. Leave empty in production to use the native directory and volume
+  // queries.
   CaseSensitivityQuery caseSensitivityQueryOverride;
   CaseSensitivityQuery volumeCaseSensitiveLookupQueryOverride;
   InformationClassErrorOverride informationClassErrorOverride;
@@ -288,70 +283,63 @@ enum class HandleRenamePolicy : std::uint8_t
 
 struct HandleRenameTestingHooks final
 {
-  // Deterministic namespace-race seam. Production callers leave this empty.
+  // Lets tests race the namespace at this point. Empty in production.
   std::function<void()> afterDestinationParentValidation;
   std::function<bool()> destinationProofMatches;
 };
 
-// Walks from a volume/share root using held parent handles. Every component is
-// opened no-follow; failures and unapproved reparse points are explicit errors.
+// Walks from the volume or share root and holds every parent handle. Each component is opened
+// no-follow. Failures and unapproved reparse points are returned as errors.
 [[nodiscard]] FileInspectionResult
   inspectPhysicalFile(
     const std::filesystem::path& path,
     FileInspectionPolicy policy = {},
     FileContentLeaseMode leaseMode = FileContentLeaseMode::SharedRead);
 
-// Reopens a local-volume file by its complete 128-bit physical identifier.
-// The already-open directory/file hint supplies the target volume without
-// requiring privileged direct access to a \\.\X: volume device. Recovery uses
-// this only after both journaled locators disappeared, then independently
-// verifies Recycle Bin ancestry and the journaled digest. The hint must carry
-// live ExtendedFileId capability; legacy-only volume hints fail closed.
+// Reopens a file on a local volume by its full 128-bit file ID. The open directory or file handle
+// in the hint says which volume to use, so no privileged access to \\.\X: is needed. Recovery calls
+// this only when both journaled paths are gone, then checks Recycle Bin ancestry and the journaled
+// digest itself. The hint must have live ExtendedFileId capability. Legacy-only hints are refused.
 [[nodiscard]] FileInspectionResult
   inspectPhysicalFileById(const InspectedFile& volumeHandleHint, const FileId128& fileId);
 
-// Scope roots need directory-list access retained for handle-relative traversal.
-// The root and every absolute ancestor permit delete sharing: rename/replacement
-// remains possible and must be detected by fresh locator-bound revalidation at
-// each publication or mutation linearization point.
+// Scope roots need directory-list access for handle-relative traversal. The root and all its
+// ancestors share delete, so they can still be renamed or replaced. Revalidate the path right at
+// each publication or mutation to catch that.
 [[nodiscard]] FileInspectionResult inspectPhysicalDirectoryForTraversal(
   const std::filesystem::path& path, FileInspectionPolicy policy = {});
 
-// Locks an absolute directory namespace from its volume/share root through the
-// final component. Every component is opened no-follow with read-only sharing,
-// so none can be renamed, retagged as a reparse point, or substituted while the
-// returned lease is alive. The bounded handle chain is intended for private path-based consumers
-// (such as SQLite) that cannot adopt an already-open native file handle.
+// Locks a directory path from the volume or share root down to the last component. Every component
+// is opened no-follow with read-only sharing, so none can be renamed, turned into a reparse point
+// or swapped while the lease is alive. Meant for private code that needs a path, such as SQLite,
+// and can't take an open native handle.
 [[nodiscard]] FileInspectionResult inspectPhysicalDirectoryForNamespaceLease(
   const std::filesystem::path& path,
   std::size_t maximumHandles = 64U,
   FileInspectionPolicy policy = {});
 
-// Opens a regular file by walking a lexical relative path from an already-held,
-// authorized directory handle. Every intermediate component is opened no-follow.
-// SharedRead permits unrelated writers and relies on before/after metadata
-// validation; a no-write lease denies new write opens for the handle lifetime.
-// Its retained ancestor-directory handles permit delete sharing; the caller
-// must use the ScopeAuthorization revalidation contract before publication.
+// Opens a regular file by relative path from an authorized directory handle the caller already
+// holds. Every intermediate component is opened no-follow. SharedRead allows other writers and
+// relies on comparing metadata before and after. A no-write lease blocks new write opens while the
+// handle lives. The held ancestor handles share delete, so the caller must revalidate through
+// ScopeAuthorization before publishing.
 [[nodiscard]] FileInspectionResult inspectPhysicalChildForRead(
   const InspectedFile& authorizedRoot,
   const std::filesystem::path& relativePath,
   FileInspectionPolicy policy = {},
   FileContentLeaseMode leaseMode = FileContentLeaseMode::SharedRead);
 
-// Same anchored proof without FILE_READ_DATA. Cloud preparation uses this
-// before requesting hydration so metadata discovery never reads file content.
+// Same check without FILE_READ_DATA. Cloud preparation uses it before asking for hydration, so
+// reading metadata never reads file content.
 [[nodiscard]] FileInspectionResult inspectPhysicalChildForMetadata(
   const InspectedFile& authorizedRoot,
   const std::filesystem::path& relativePath,
   FileInspectionPolicy policy = {});
 
-// Opens one leaf relative to a previously authorized, retained directory proof
-// while rebuilding the complete root-to-leaf handle chain.  The directory proof
-// must have been opened beneath authorizedRoot with
-// inspectPhysicalDirectoryChildForTraversal().  This avoids reopening every
-// unchanged parent component for sibling files without weakening the later
-// locator-bound ScopeAuthorization revalidation.
+// Opens one file relative to an authorized directory proof the caller holds and rebuilds the full
+// handle chain from the root. The proof must have been opened beneath authorizedRoot with
+// inspectPhysicalDirectoryChildForTraversal(). This saves reopening the same parents for every
+// sibling file. The path still has to be revalidated later through ScopeAuthorization.
 [[nodiscard]] FileInspectionResult inspectPhysicalChildForReadFromDirectoryProof(
   const InspectedFile& authorizedRoot,
   const InspectedFile& authorizedDirectory,
@@ -359,9 +347,9 @@ struct HandleRenameTestingHooks final
   FileInspectionPolicy policy = {},
   FileContentLeaseMode leaseMode = FileContentLeaseMode::SharedRead);
 
-// Opens a no-follow directory relative to a retained authorized root. The
-// returned metadata-only handle is suitable as a NativeDirectoryWalker root;
-// callers must still compare identity with the durable lease before use.
+// Opens a directory, no-follow, relative to an authorized root that is still held. The returned
+// handle is metadata-only and can serve as a NativeDirectoryWalker root, but callers must compare
+// its identity with the saved lease before use.
 [[nodiscard]] FileInspectionResult inspectPhysicalDirectoryChildForTraversal(
   const InspectedFile& authorizedRoot,
   const std::filesystem::path& relativePath,
@@ -372,51 +360,46 @@ struct HandleRenameTestingHooks final
   const std::filesystem::path& relativePath,
   const PhysicalFileIdentity& expectedIdentity);
 
-// Creates a new regular file relative to an already-held directory lease.  The
-// final component is opened with FILE_CREATE semantics, no reparse following,
-// and a no-write/no-delete sharing lease.  The returned handle therefore binds
-// the new leaf before any bytes are copied into it and keeps the destination
-// namespace anchored through the retained ancestor handles.
+// Creates a new regular file under a directory lease the caller holds. Uses FILE_CREATE, doesn't
+// follow reparse points, and blocks other write and delete opens. The handle is bound to the new
+// file before any bytes are copied, and the held ancestor handles keep the destination path in
+// place.
 [[nodiscard]] FileInspectionResult createPhysicalChildForMutation(
   const InspectedFile& authorizedRoot,
   const std::filesystem::path& relativePath,
   FileContentLeaseMode leaseMode = FileContentLeaseMode::NoWriteOrDeleteSharing);
 
-// Sequential content I/O for a handle returned by inspectPhysicalChildForRead.
-// These functions never reopen path text.
+// Sequential I/O on a handle from inspectPhysicalChildForRead. Never reopens the file by path.
 [[nodiscard]] PhysicalFileSeekResult rewindPhysicalFileHandle(InspectedFile& openedFile);
 [[nodiscard]] PhysicalFileReadResult
   readPhysicalFileHandle(InspectedFile& openedFile, std::span<std::byte> buffer);
 [[nodiscard]] PhysicalFileHandleResult duplicatePhysicalFileHandle(const InspectedFile& openedFile);
 
-// Opens the already-authorized object for same-directory mutation. The path is
-// inspected no-follow first, then a mutation handle is checked against the
-// complete expected identity snapshot before it is returned. The retained
-// handle has DELETE access while denying other write and delete opens, so the
-// exact object remains suitable for validate-then-rename or removal.
+// Opens an already authorized file so it can be changed within its directory. The path is inspected
+// no-follow first, then the mutation handle must match the full expected identity snapshot. The
+// returned handle has DELETE access and blocks other write and delete opens, so the caller can
+// validate the file and then rename or remove that same object.
 [[nodiscard]] FileInspectionResult openPhysicalFileForMutation(
   const std::filesystem::path& path,
   const PhysicalFileIdentity& expectedIdentity,
   FileContentLeaseMode leaseMode = FileContentLeaseMode::NoWriteSharingForMutation);
 
-// Requeries the held object and verifies that the same identity is still
-// reachable at its final locator and is not delete-pending.
+// Queries the held object again and checks that its final path still leads to the same identity and
+// that it isn't delete-pending.
 [[nodiscard]] PhysicalIdentityResult revalidatePhysicalFileHandle(
   const InspectedFile& openedFile, const std::function<void()>& peakHandleObserver = {});
 
 [[nodiscard]] PhysicalIdentityResult queryPhysicalFileHandle(const InspectedFile& openedFile);
 
-// Requeries the held object without comparing mutable content metadata to the
-// original inspection snapshot.  This is only for a newly-created handle whose
-// size and change time are expected to advance while bytes are copied; callers
-// must still compare the returned physical identity with the retained handle
-// identity and perform their own content-bound checks.
+// Queries the held object again without comparing its size and times to the first inspection. Only
+// for a newly created handle whose size and change time grow while bytes are copied. Callers must
+// still compare the returned identity with the held handle's and check the content themselves.
 [[nodiscard]] PhysicalIdentityResult refreshPhysicalFileHandle(
   const InspectedFile& openedFile);
 
-// Renames an opened object without resolving the source path again. Destination
-// replacement and cross-directory moves are rejected. The returned handle keeps
-// referring to the same physical object and carries a refreshed metadata snapshot.
+// Renames an open file without resolving the source path again. Refuses to replace a destination or
+// move to another directory. The returned handle still refers to the same file and has a fresh
+// metadata snapshot.
 [[nodiscard]] FileInspectionResult renamePhysicalFileByHandle(
   InspectedFile openedFile,
   const std::filesystem::path& destinationPath,
@@ -424,21 +407,20 @@ struct HandleRenameTestingHooks final
   const HandleRenameTestingHooks* testingHooks = nullptr,
   const std::function<void()>& peakHandleObserver = {});
 
-// Removes only the already-authorized file object through its retained handle
-// and ancestor chain. The caller must retain the returned identity context
-// until this operation completes; path text is never reopened for deletion.
+// Removes the authorized file through its own handle and ancestor chain, never by path. The caller
+// must keep the identity context until this completes.
 [[nodiscard]] PhysicalFileMutationResult removePhysicalFileByHandle(InspectedFile openedFile);
 
-// Change time, link count, attributes, tag, and path describe a snapshot but do
-// not participate in physical identity. Windows identity is volume + all 128 ID bits.
+// On Windows a file's identity is the volume plus all 128 ID bits. Change time, link count,
+// attributes, tag and path only describe a snapshot.
 [[nodiscard]] constexpr bool
   samePhysicalFile(const PhysicalFileIdentity& left, const PhysicalFileIdentity& right) noexcept
 {
   return left.volumeSerial == right.volumeSerial && left.fileId == right.fileId;
 }
 
-// Complete content-publication snapshot. A digest is publishable only when the
-// before/after snapshots compare equal and neither side is delete-pending.
+// Everything that has to match before a digest can be published: the snapshots before and after
+// must be equal and neither may be delete-pending.
 [[nodiscard]] constexpr bool
   sameContentSnapshot(const PhysicalFileIdentity& left, const PhysicalFileIdentity& right) noexcept
 {
@@ -448,9 +430,8 @@ struct HandleRenameTestingHooks final
          && left.reparseTag == right.reparseTag;
 }
 
-// Confirms that a retained anchor handle still names the same live object.  A
-// child miss is authoritative only while its anchor passes this check: a
-// removed volume or a delete-pending root must not be read as a deleted child.
+// Checks that the anchor handle still names the same live object. A missing child counts as deleted
+// only if this passes, because a removed volume or a delete-pending root looks the same.
 [[nodiscard]] inline bool anchorHandleStillLive(const InspectedFile& anchor)
 {
   const PhysicalIdentityResult current = queryPhysicalFileHandle(anchor);
@@ -458,11 +439,9 @@ struct HandleRenameTestingHooks final
          && !current->deletePending;
 }
 
-// A handle-relative rename keeps referring to the same kernel file object, but
-// FAT-family filesystems can assign a new legacy directory-entry index. This
-// predicate is only valid across a mutation performed through that already
-// authorized handle; unrelated path opens must continue using
-// samePhysicalFile().
+// A rename through a handle keeps the same kernel file object, but FAT-family filesystems may give
+// it a new legacy directory-entry index. Use this only across a change made through that already
+// authorized handle. For anything opened by path use samePhysicalFile().
 [[nodiscard]] constexpr bool sameObjectAfterHandleRename(
   const PhysicalFileIdentity& before, const PhysicalFileIdentity& after) noexcept
 {
@@ -477,10 +456,9 @@ struct HandleRenameTestingHooks final
     return samePhysicalFile(before, after) && before.linkCount == after.linkCount
            && before.reparseTag == after.reparseTag;
   }
-  // Shell recycling on FAT-family volumes can refresh the directory-entry
-  // index and ordinary file attributes. The still-held kernel handle supplies
-  // continuity; callers must additionally rebound the destination and verify
-  // the expected digest before publishing success.
+  // Recycling through the shell on a FAT-family volume can change the directory-entry index and the
+  // ordinary attributes. The open handle shows it is the same file, but callers must still rebind
+  // to the destination and check the expected digest before reporting success.
   return before.source == PhysicalFileIdentity::Source::LegacyFileIndex
          && before.volumeSerial == after.volumeSerial;
 }

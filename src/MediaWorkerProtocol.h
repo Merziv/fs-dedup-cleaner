@@ -28,9 +28,8 @@ enum class MediaWorkerStatus : std::uint8_t
   DecodeFailed = 3,
 };
 
-// The route is returned as diagnostics so callers can distinguish a normal
-// Qt decode from the Windows thumbnail-handler fallback.  Unknown keeps old
-// response frames forward-compatible.
+// Returned for diagnostics, so callers can tell a normal Qt decode from the Windows thumbnail
+// handler fallback. Unknown keeps old response frames forward-compatible.
 enum class MediaWorkerDecodeRoute : std::uint8_t
 {
   Unknown = 0,

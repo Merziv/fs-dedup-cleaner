@@ -105,11 +105,9 @@ public:
         result.completion = BoundedUsnCompletion::InternalFailure;
       }
 
-      // Every UsnJournal call has returned, so all function-local volume,
-      // root, and file-ID handles are already destroyed. Release the exact
-      // worst-case lease before publishing completion. A non-cooperative
-      // native call keeps this capture, and therefore the lease, in the
-      // single capped quarantine.
+      // All UsnJournal calls have returned, so their volume, root and file-ID handles are closed.
+      // Release the worst-case lease before publishing completion. If a native call hangs, this
+      // capture and its lease stay in the single quarantine slot.
       handleLease.release();
       nativeScratchLease.release();
       {
@@ -364,18 +362,16 @@ public:
     }
     catch (...)
     {
-      // Promise construction establishes shared state and this mutex prevents
-      // duplicate satisfaction. If the standard library nevertheless rejects
-      // the value, publish that exact failure so the waiter cannot hang.
+      // This mutex prevents setting the promise twice. If the standard library still rejects the
+      // value, publish that failure so the waiter can't hang.
       try
       {
         m_promise.set_exception(std::current_exception());
       }
       catch (...)
       {
-        // promise_already_satisfied means the future is already ready. A
-        // missing state is impossible without violating this class's
-        // construction invariant, but still mark completion to avoid retries.
+        // promise_already_satisfied means the future is already ready. A missing state would break
+        // this class's construction invariant, but mark completion anyway to avoid retries.
         m_completed = true;
         return;
       }
@@ -425,8 +421,8 @@ private:
         > std::numeric_limits<std::uint64_t>::max() / sizeof(dedup::UsnChangeRecord)
       ? std::numeric_limits<std::uint64_t>::max()
       : static_cast<std::uint64_t>(request.readOptions.maxRecords) * sizeof(dedup::UsnChangeRecord);
-  // maxBytes bounds all accumulated journal bytes (including names); vector
-  // objects are additional retained allocations.
+  // maxBytes limits all collected journal bytes, including names. The vector objects are extra
+  // allocations on top.
   return qMax<std::uint64_t>(
     1, saturatedUsnAdmissionAdd(request.readOptions.maxBytes, recordOverhead));
 }
@@ -613,11 +609,9 @@ namespace {
   {
     result = BoundedUsnResult{BoundedUsnCompletion::InternalFailure, {}};
   }
-  // The completion promise is fulfilled inside the scheduler callback, just
-  // before WorkScheduler retires that callback's active-task accounting.
-  // Journal work is the only scheduler traffic in this pre-traversal phase, so
-  // close that small publication/retirement gap before a caller can configure
-  // the scheduler for an immediate rescan.
+  // The promise is fulfilled inside the scheduler callback, just before WorkScheduler updates its
+  // active-task count. Wait for that here so a caller can configure the scheduler for an immediate
+  // rescan. Before traversal starts, journal work is the only scheduler traffic.
   scheduler->waitForIdle(taskGroupId);
   return result;
 }
@@ -631,11 +625,10 @@ BoundedUsnResult executeScheduledUsn(
   BoundedUsnOptions options,
   BoundedUsnRequest request)
 {
-  // A read that misses the 300 ms clamp by a few milliseconds on a busy volume,
-  // or the single native slot being briefly occupied, is transient. Without a
-  // retry the journal caller marks the whole volume for fallback and restarts
-  // every scope on it as a full traversal. A quarantined (hung) call still
-  // fails fast so a truly stuck provider keeps its existing fallback path.
+  // Missing the 300 ms limit by a few milliseconds on a busy volume, or finding the single native
+  // slot briefly taken, is temporary. Without a retry the caller marks the whole volume for
+  // fallback and restarts every scope on it as a full traversal. A quarantined (hung) call still
+  // fails at once and takes the usual fallback.
   constexpr int kTransientAttempts = 3;
   BoundedUsnResult result;
   for (int attempt = 1;; ++attempt)

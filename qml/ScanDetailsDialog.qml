@@ -10,9 +10,8 @@ Dialog {
     required property var controller
     property string scanTitle: ""
     property string terminalFailureText: ""
-    // `diagnosticText` is deliberately retained as the complete, deterministic
-    // plain-text diagnostic snapshot used by Copy diagnostics and by callers
-    // which have not yet supplied structured data.
+    // Full, deterministic plain-text snapshot for Copy diagnostics and for callers that don't
+    // supply structured data yet.
     property string diagnosticText: ""
     property string latestCommitSummary: ""
     property var overview: ({})
@@ -20,8 +19,7 @@ Dialog {
     property var scopeRows: []
     property var volumeRows: []
     property var expandedVolumeDetails: ({})
-    // Engineering telemetry (rates, hashing, pipeline state) stays available
-    // but collapsed; the default view only shows what a user needs.
+    // Engineering telemetry (rates, hashing, pipeline state), collapsed by default.
     property bool showTechnicalDetails: false
 
     readonly property var userOverviewCards: {
@@ -75,9 +73,8 @@ Dialog {
     height: Math.min(720, parent ? parent.height - 32 : 720)
     x: parent ? Math.max(0, Math.round((parent.width - width) / 2)) : 0
     y: parent ? Math.max(0, Math.round((parent.height - height) / 2)) : 0
-    // The terminal status can contain a complete resource/recovery diagnostic.
-    // Keep that narrative in the body and copied diagnostics, not the narrow
-    // dialog heading, where it otherwise hides the useful part behind elision.
+    // The final status can hold a long diagnostic that the narrow heading would elide. Show it in
+    // the body and in copied diagnostics instead.
     title: qsTr("Scan details")
     padding: FluentTheme.space16
 
@@ -121,9 +118,8 @@ Dialog {
     function checkedSummary(source) {
         const processed = count(source, "processed")
         const displayKnown = Boolean(value(source, "displayCheckedKnown", true))
-        // Older callers do not provide the plan fields and already treated
-        // their bounded total as the operation total. Preserve that fallback,
-        // while making an open discovery plan explicit to the user.
+        // Older callers don't send the plan fields and treat their total as final, so that is the
+        // default. An open discovery plan is labelled as open.
         const totalFinal = Boolean(value(source, "totalFinal", true))
         const totalProvisional = !totalFinal
                 && Boolean(value(source, "totalProvisional", false))
@@ -143,10 +139,9 @@ Dialog {
                      ? qsTr(" files found") : qsTr(" files found · counting…"))
     }
 
-    // Keep the high-volume checked count readable at every dialog width.  The
-    // plan context is deliberately a separate, wrapped line so a long
-    // discovery message cannot elide the primary number or push neighbouring
-    // overview cards out of their bounds.
+    // The checked count has to stay readable at every dialog width. The plan context goes on its
+    // own wrapped line so a long discovery message can't elide the number or push the neighbouring
+    // cards out.
     function checkedPrimary(source) {
         return count(source, "processed")
     }
@@ -221,11 +216,9 @@ Dialog {
             required property var modelData
             Layout.fillWidth: true
             Layout.fillHeight: true
-            // A GridLayout may compress preferred heights when
-            // the dialog is shorter than its content. Keep the
-            // two-line checked card readable in Release builds
-            // and at narrow DPI-scaled sizes; the surrounding
-            // Flickable still provides the overflow boundary.
+            // GridLayout may squeeze preferred heights when the dialog is shorter than its content.
+            // The minimum keeps the two-line card readable in Release builds and at narrow
+            // DPI-scaled sizes. The Flickable handles the overflow.
             Layout.minimumHeight: modelData.detail ? 82 : 62
             Layout.preferredHeight: Math.max(modelData.detail ? 82 : 62,
                                              overviewCardContent.implicitHeight
@@ -413,9 +406,8 @@ Dialog {
             }
 
             function scheduleAnchorRestore(revision) {
-                // Let all geometry bindings for this revision settle before
-                // deciding where the viewport belongs. A newer revision makes
-                // this callback stale and schedules its own replacement.
+                // Wait until all geometry bindings for this revision have updated before placing
+                // the viewport. A newer revision makes this callback stale and schedules its own.
                 Qt.callLater(function() {
                     if (revision !== detailsFlickable.layoutRevision)
                         return
@@ -766,16 +758,14 @@ Dialog {
                                     root.pipeline, "plannedTotal")
                                 readonly property string remaining: root.count(
                                     root.pipeline, "remainingKnown")
-                                // Worker progress can stop arriving while a pause
-                                // drains the scheduler. Prefer its live heartbeat
-                                // over a pre-pause worker-count packet; never make
-                                // the retained compatibility value look current.
+                                // Worker progress can stop while a pause drains the scheduler. Use
+                                // its live heartbeat over the worker count from before the pause,
+                                // and don't show the old compatibility value as current.
                                 readonly property var occupancy: root.value(
                                     root.pipeline, "metadataUtilization", {})
-                                // "available" describes the smoothed occupancy
-                                // percentage, not these instantaneous counts. A
-                                // fresh first heartbeat has counts before its
-                                // percentage window has warmed up.
+                                // "available" is about the smoothed occupancy percentage. The first
+                                // heartbeat already has the counts while the percentage window is
+                                // still warming up.
                                 readonly property bool currentValidatorsAvailable:
                                     root.value(occupancy, "active", null) !== null
                                 readonly property string validators: currentValidatorsAvailable
@@ -814,11 +804,9 @@ Dialog {
                             Text {
                                 objectName: "scanDetailsMetadataUtilization"
                                 Layout.fillWidth: true
-                                // A wrapped diagnostic line must not contribute its
-                                // unwrapped implicit width to the column's minimum
-                                // size.  Otherwise a narrow dialog can be widened
-                                // by the longest telemetry string instead of
-                                // wrapping it inside the available panel.
+                                // Otherwise the unwrapped width of a long telemetry line sets the
+                                // column's minimum, and a narrow dialog grows instead of wrapping
+                                // it.
                                 Layout.minimumWidth: 0
                                 Layout.preferredWidth: 0
                                 Layout.maximumWidth: parent ? parent.width : 0

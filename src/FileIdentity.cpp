@@ -739,8 +739,7 @@ template<typename Info>
     FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT;
   if (sequentialContentAccess)
   {
-    // This is a cache-manager hint only. It is applied exclusively to the final, handle-bound
-    // content object used by hashing; namespace traversal and mutation handles remain unchanged.
+    // Cache hint for the handle we hash from. Traversal and mutation handles don't need it.
     createOptions |= FILE_SEQUENTIAL_ONLY;
   }
   const NTSTATUS status = api.createFile(
@@ -842,10 +841,9 @@ template<typename Info>
   {
     effectiveFinalDesiredAccess |= FILE_READ_DATA;
   }
-  // A delete-exclusive lease is also used while SQLite has the leaf open by
-  // path (fresh-schema creation, validation, and the exFAT probe).  Retain
-  // write access on that handle so the service can flush the same object
-  // without reopening an unbound locator after the SQL connection closes.
+  // SQLite may have this file open by path while we hold the lease (creating the schema,
+  // validating, probing exFAT). Keep write access so the same object can be flushed after the SQL
+  // connection closes without reopening it by path.
   if (leaseMode == FileContentLeaseMode::NoDeleteSharing)
   {
     effectiveFinalDesiredAccess |= FILE_WRITE_DATA;
@@ -2574,9 +2572,8 @@ PhysicalIdentityResult revalidatePhysicalFileHandle(
   {
     return std::unexpected(current.error());
   }
-  // Reopen the locator that was authorized when this handle was created. Using
-  // the handle's current final path would tautologically accept a source that
-  // was moved to a different parent after authorization.
+  // Reopen the path that was authorized when this handle was created. Checking the handle's current
+  // final path would always pass, even if the source was moved to another parent since then.
   auto locator = inspectPhysicalFile(
     openedFile.identity.finalNormalizedPath, {}, openedFile.contentLeaseMode);
   if (locator && peakHandleObserver)
@@ -2683,10 +2680,9 @@ FileInspectionResult renamePhysicalFileByHandle(
   std::memcpy(renameInfo->FileName, destinationLeaf.data(), destinationBytes);
   IO_STATUS_BLOCK ioStatus{};
   NTSTATUS renameStatus{};
-  // A just-retired destination can remain delete-pending briefly while a
-  // shared reader closes. Retrying the same no-replace, parent-relative
-  // operation is safe because both the source identity and parent namespace
-  // handles remain held throughout the bounded retry window.
+  // A destination that was just removed can stay delete-pending until a shared reader closes. The
+  // rename never replaces anything and we hold the source and parent handles the whole time, so
+  // retrying it is safe.
   constexpr int kSharingRetryCount = 50;
   for (int attempt = 0; attempt <= kSharingRetryCount; ++attempt)
   {
@@ -2714,11 +2710,9 @@ FileInspectionResult renamePhysicalFileByHandle(
     const std::uint32_t nativeError = api.statusToDosError != nullptr
                                         ? api.statusToDosError(renameStatus)
                                         : static_cast<std::uint32_t>(renameStatus);
-    // Never retry a namespace collision through the absolute-path API.  The
-    // fallback exists only for filesystems that reject an otherwise valid
-    // parent-relative operation; retrying a semantic failure can move the
-    // source before the caller receives an error and violates no-replace
-    // publication/reset guarantees.
+    // The absolute-path fallback is only for filesystems that reject a valid parent-relative
+    // rename. Never use it to retry a name collision: that could move the source before the caller
+    // sees an error and break the no-replace guarantee that publication and reset rely on.
     const bool absoluteFallbackAllowed =
       api.statusToDosError != nullptr
       && (nativeError == ERROR_ACCESS_DENIED || nativeError == ERROR_SHARING_VIOLATION
@@ -2733,10 +2727,9 @@ FileInspectionResult renamePhysicalFileByHandle(
         api.statusToDosError != nullptr ? NativeErrorDomain::Win32 : NativeErrorDomain::NtStatus,
         nativeError));
     }
-    // Some Windows filesystems reject the parent-relative NT rename while a
-    // compatible directory handle is retained, even though an absolute
-    // handle-bound FileRenameInfo operation is safe. Retry that operation on
-    // the same already-authorized file handle without replacement.
+    // Some Windows filesystems reject the parent-relative rename while a directory handle is open
+    // but accept an absolute FileRenameInfo on the file handle. Retry that way on the same
+    // authorized handle, still without replacing.
     const std::wstring absoluteDestination = destination.native();
     const std::size_t absoluteBytes = absoluteDestination.size() * sizeof(wchar_t);
     std::vector<std::byte> absoluteRenameBuffer(
@@ -2798,10 +2791,9 @@ FileInspectionResult renamePhysicalFileByHandle(
     return std::unexpected(postMutationError());
   }
 
-  // The handle-relative rename can target a displaced directory if the
-  // absolute destination parent is replaced after its preflight proof. Reopen
-  // the complete requested locator after the mutation and require the same
-  // content snapshot before reporting success.
+  // If the destination parent was swapped after the preflight check, a handle-relative rename can
+  // land in the displaced directory. Reopen the full destination path and require the same content
+  // snapshot before reporting success.
   FileInspectionResult destinationBound = inspectPhysicalFile(destination);
   if (!destinationBound)
   {
@@ -2858,11 +2850,10 @@ PhysicalFileMutationResult removePhysicalFileByHandle(InspectedFile openedFile)
       FileIdentityOperation::RemoveByHandle,
       openedFile.identity.finalNormalizedPath));
   }
-  // The caller owns the exact object and an authorized parent handle.  A
-  // pathname reopen here is both redundant and incorrect once a previous
-  // handle-relative recovery step has deliberately moved the object.  Prove
-  // that the retained handle still names the same, non-delete-pending object;
-  // the parent identity is checked by the mutation itself.
+  // The caller holds the object and an authorized parent handle. Don't reopen by path here, because
+  // an earlier recovery step may have moved the object through its handle. Check that the handle
+  // still names the same object and that it isn't delete-pending. The mutation itself checks the
+  // parent identity.
   if (!refreshPhysicalFileHandle(openedFile))
   {
     return std::unexpected(makeError(

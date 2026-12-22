@@ -242,8 +242,8 @@ bool DatabaseReadCoordinator::Barrier::cancelActiveReaders() const noexcept
     }
     catch (...)
     {
-      // Cancellation is best effort.  The lease remains visible until the
-      // reader closes, so a throwing callback cannot make the barrier lie.
+      // Cancellation is best effort. The lease stays visible until the reader closes, so a throwing
+      // callback cannot hide the reader from the barrier.
     }
   }
   return issued;

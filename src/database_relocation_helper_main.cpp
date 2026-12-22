@@ -594,10 +594,9 @@ int runRequest(const dedup::DatabaseRelocationHelperRequest& request)
         }
         if (inspection.acceptable)
         {
-          // Candidate selection must remain non-mutating.  The helper still
-          // performs the expensive SQLite checks in isolation, but uses the
-          // existing-database validator so a directory chooser cannot trigger
-          // checkpoint/journal-mode changes in the selected file.
+          // Selecting a candidate must not modify it. The expensive SQLite checks still run in this
+          // helper, but with the existing-database validator, so a directory chooser can't trigger
+          // a checkpoint or journal-mode change in the chosen file.
           validation = Service::validateExistingDatabaseFile(request.destinationDatabasePath);
         }
       }
@@ -614,9 +613,8 @@ int runRequest(const dedup::DatabaseRelocationHelperRequest& request)
         inspect.destinationGuardIdentity = request.identityAuthorization.destinationGuardIdentity;
       if (inspect.estimatedSnapshotBytes < 0)
       {
-        // The cheap header check runs before this estimate.  A hostile sparse
-        // source therefore cannot make the helper spend time opening SQLite
-        // merely to compute the fresh-database reserve.
+        // The cheap header check runs before this estimate, so a hostile sparse source can't make
+        // the helper open SQLite just to compute the reserve for a fresh database.
         if (auto size = Service::inspectDatabaseSize(request.sourceDatabasePath); !size)
         {
           inspection.errorMessage = size.error();

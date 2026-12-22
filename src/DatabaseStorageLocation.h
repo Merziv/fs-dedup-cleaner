@@ -43,11 +43,9 @@ enum class DatabaseRelocationIntent : std::uint8_t
   UseExisting,
 };
 
-// A durable, locator-independent identity for a database file or one of its
-// containing directories. The manifest stores the volume serial and complete
-// 128-bit file ID as strings/bytes rather than JSON numbers, so no precision is
-// lost. Attributes are retained to prevent a directory/file or reparse-point
-// substitution from being accepted under the same locator.
+// Physical identity of a database file or its folder, independent of the path. The manifest stores
+// the volume serial and 128-bit file ID as strings/bytes, because JSON numbers would lose
+// precision. The attributes catch a directory, file or reparse point swapped in at the same path.
 struct DatabaseStoragePhysicalIdentity
 {
   quint64 volumeSerial = 0;
@@ -75,8 +73,8 @@ struct PendingDatabaseRelocation
   std::optional<DatabaseStoragePhysicalIdentity> destinationParentIdentity;
   std::optional<DatabaseStoragePhysicalIdentity> preparedDatabaseIdentity;
   std::optional<DatabaseStoragePhysicalIdentity> publishedDatabaseIdentity;
-  // A canonical compatibility guard is retained at temporaryDatabasePath +
-  // ".guard" during publication, until destination activation succeeds.
+  // During publishing a compatibility guard is kept at temporaryDatabasePath + ".guard", until the
+  // destination is activated.
   std::optional<DatabaseStoragePhysicalIdentity> destinationGuardIdentity;
 };
 
@@ -85,8 +83,8 @@ struct DatabaseStorageLocation
   QString databasePath;
   QString defaultDatabasePath;
   QString roamingDatabasePath;
-  // Present only when the user activated an existing database without merging or deleting the
-  // previously authoritative one.
+  // Set only when the user activated an existing database and the previous one was neither merged
+  // nor deleted.
   QString inactiveBackupDatabasePath;
   QString manifestPath;
   QString roamingAppDataDirectory;
@@ -104,8 +102,8 @@ public:
   [[nodiscard]] static DatabaseStorageRoots systemRoots();
   [[nodiscard]] static std::expected<DatabaseStorageLocation, QString>
     resolve(DatabaseStorageRoots roots = {});
-  // Explicit recovery-only selection. This atomically replaces an unreadable or unavailable
-  // manifest after the user chooses an exact database path; it never changes that database file.
+  // For recovery only. Atomically replaces an unreadable or unavailable manifest after the user
+  // picks a database path. Never changes that database file.
   [[nodiscard]] static std::expected<DatabaseStorageLocation, QString> selectActiveForRecovery(
     const QString& databasePath, DatabaseStorageRoots roots = {});
   [[nodiscard]] static std::expected<DatabaseStorageLocation, QString>
@@ -119,15 +117,13 @@ public:
   [[nodiscard]] static std::expected<DatabaseStorageLocation, QString>
     reactivateSourceAfterActivationFailure(
       const DatabaseStorageLocation& location, const QString& operationId);
-  // Must succeed immediately before removing the inactive source after a
-  // destination has initialized. It fails closed if either the source file or
-  // either retained parent directory no longer has its recorded identity.
+  // Must succeed right before the inactive source is removed, once the destination has initialized.
+  // Fails if the source file or either parent directory no longer has its recorded identity.
   [[nodiscard]] static std::expected<void, QString>
     validateSourceCleanup(const DatabaseStorageLocation& location, const QString& operationId,
       bool* sourceAlreadyRemoved = nullptr);
-  // Authorizes cleanup of the operation's unique unpublished temporary path.
-  // CopyReady additionally requires the temporary file to retain its recorded
-  // physical identity; Copying can only bind the retained destination parent.
+  // Authorizes cleanup of this operation's unpublished temporary file. In CopyReady the file must
+  // still have its recorded identity. In Copying only the destination parent can be checked.
   [[nodiscard]] static std::expected<void, QString>
     validateTemporaryCleanup(const DatabaseStorageLocation& location, const QString& operationId);
   [[nodiscard]] static std::expected<DatabaseStorageLocation, QString>

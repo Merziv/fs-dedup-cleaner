@@ -106,8 +106,8 @@ bool exec(QSqlDatabase& database, const QString& sql, QString* error = nullptr)
   return false;
 }
 
-// Production streams an enumeration as chunks and then publishes the parent;
-// fixtures use the same two steps so they observe the real visibility rules.
+// Production streams an enumeration as chunks and then publishes the parent. Fixtures use the same
+// two steps so they see the real visibility rules.
 bool commitEnumeration(
   QSqlDatabase& database,
   const dedup::DiscoveryDirectory& lease,
@@ -120,8 +120,8 @@ bool commitEnumeration(
          && dedup::DurableScanState::finishDirectoryEnumeration(database, lease, error);
 }
 
-// Frontier and candidate rows carry the canonical absolute locator key;
-// excluded-work repair matches only that key space.
+// Frontier and candidate rows carry the canonical absolute locator key. Excluded-work repair
+// matches only that key space.
 QByteArray canonicalKey(const char* path)
 {
   return dedup::binaryPathKeyForDatabase(QStringView(QString::fromUtf8(path)))
@@ -228,8 +228,8 @@ bool seedIncludedScope(
   return scope.exec();
 }
 
-// Directory-issue recovery only trusts a scope root it can re-prove, so the
-// recorded root identity must be the real one for recovery-path fixtures.
+// Directory-issue recovery only trusts a scope root it can prove again, so recovery fixtures need
+// the real root identity.
 bool seedIncludedScopeFromDisk(
   QSqlDatabase& database, const qint64 sessionId, const QString& locator)
 {
@@ -1047,9 +1047,8 @@ bool seedAdmittedNonJournalRecoveryShape(
   }
   else if (shape == 3)
   {
-    // A cancelled lease can be returned to a pending root while retaining
-    // its retry provenance.  It is not a fresh intentional reseed and must
-    // still force the crash-recovery rebase.
+    // A cancelled lease can go back to a pending root and keep its retry provenance. It is not a
+    // fresh reseed and must still force the crash-recovery rebase.
     shapeSeeded = exec(
       database,
       QStringLiteral(
@@ -1059,8 +1058,8 @@ bool seedAdmittedNonJournalRecoveryShape(
   }
   else if (shape == 4 || shape == 5)
   {
-    // Identity mismatch and malformed legacy volume keys must not be
-    // mistaken for an intentional, unadmitted root restart.
+    // An identity mismatch or a malformed legacy volume key must not be mistaken for an
+    // intentional, unadmitted root restart.
     shapeSeeded = exec(
       database,
       shape == 4
@@ -1855,10 +1854,9 @@ void DurableScanStateTests::candidatePlanMembershipTracksDeltasAndRejectsPostFen
   QVERIFY(!openPlan->discoveredCandidatesExact);
   QCOMPARE(openPlan->discoveredCandidates, qint64{2});
 
-  // Discovery can close while validation still owns active and durable-spool
-  // rows. Those rows are already in the session membership ledger and must
-  // not keep the user-facing total in the counting state. The completion
-  // queue is only a post-enumeration parent-rollup; it must not delay the
+  // Discovery can close while validation still owns active and spool rows. Those rows are already
+  // in the session membership ledger, so they must not keep the user-facing total in the counting
+  // state. The completion queue only rolls up parents after enumeration and must not delay the
   // exact candidate-plan latch while validation drains these rows.
   QVERIFY(database.transaction());
   qint64 lateInserted = 0;
@@ -1924,8 +1922,7 @@ void DurableScanStateTests::candidatePlanMembershipTracksDeltasAndRejectsPostFen
   QVERIFY(closedPlan->discoveredCandidatesExact);
   QCOMPARE(closedPlan->discoveredCandidates, qint64{4});
 
-  // Replaying an already-known key after the fence is a no-op and must not
-  // reopen the exact plan.
+  // Replaying a known key after the fence does nothing and must not reopen the exact plan.
   QVERIFY(database.transaction());
   inserted = -1;
   QVERIFY2(
@@ -1942,8 +1939,8 @@ void DurableScanStateTests::candidatePlanMembershipTracksDeltasAndRejectsPostFen
         .arg(sessionId)),
     qint64{1});
 
-  // A genuinely new key belongs to a new discovery generation.  Reject it
-  // instead of silently reopening an exact, already-fenced snapshot.
+  // A new key belongs to a new discovery generation. Reject it, because silently reopening an
+  // exact, already-fenced snapshot would be wrong.
   QVERIFY(database.transaction());
   inserted = 0;
   QVERIFY(!dedup::DurableScanState::registerDiscoveryCandidatePathKeys(
@@ -2038,9 +2035,9 @@ void DurableScanStateTests::journalSuccessorCopiesOnlyContractAndPreservesClosed
   QVERIFY(successor->candidateCountValid);
   QCOMPARE(successor->discoveredCandidates, qint64{0});
 
-  // The completed snapshot is immutable and remains the newest session until
-  // the caller deliberately promotes the returned successor in its operation
-  // descriptor.  No old membership/frontier/cache rows are copied or changed.
+  // The completed snapshot does not change and is still the newest session until the caller
+  // promotes the returned successor in its operation descriptor. No old membership/frontier/cache
+  // rows are copied or changed.
   QCOMPARE(
     scalar(
       database,
@@ -2186,8 +2183,8 @@ void DurableScanStateTests::journalSuccessorInstallsCapturedFencesAtomically()
   QCOMPARE(sessionCount(), qint64{1});
   QCOMPARE(oldPlanState(), qint64{1});
 
-  // A fence behind the copied cursor must fail before commit and leave no
-  // partially-created successor or mutation of the completed snapshot.
+  // A fence behind the copied cursor must fail before commit, with no half-created successor and no
+  // change to the completed snapshot.
   QHash<QByteArray, qint64> regressingFence;
   regressingFence.insert(volumeKey, 299);
   error.clear();
@@ -2197,8 +2194,8 @@ void DurableScanStateTests::journalSuccessorInstallsCapturedFencesAtomically()
   QCOMPARE(sessionCount(), qint64{1});
   QCOMPARE(oldPlanState(), qint64{1});
 
-  // A fence for a volume outside the copied contract must also roll back the
-  // INSERT and scope copy rather than leaving an unusable newer generation.
+  // A fence for a volume outside the copied contract must also roll back the INSERT and scope copy,
+  // or an unusable newer generation is left behind.
   QHash<QByteArray, qint64> unknownFence;
   unknownFence.insert(bytes(8, '\x75'), 400);
   error.clear();
@@ -2208,9 +2205,8 @@ void DurableScanStateTests::journalSuccessorInstallsCapturedFencesAtomically()
   QCOMPARE(sessionCount(), qint64{1});
   QCOMPARE(oldPlanState(), qint64{1});
 
-  // A valid captured J1 is installed with the copied cursor in the same
-  // transaction.  The successor therefore opens a real 300->400 interval
-  // without ever exposing a cursor/fence mismatch.
+  // A valid captured J1 is installed in the same transaction as the copied cursor. The successor
+  // opens a real 300->400 interval and never shows a cursor/fence mismatch.
   QHash<QByteArray, qint64> capturedFence;
   capturedFence.insert(volumeKey, 400);
   error.clear();
@@ -2275,8 +2271,8 @@ void DurableScanStateTests::candidatePlanMembershipPublishesFullEnvelopeInBatche
         .arg(sessionId)),
     qint64{4'096});
 
-  // Replaying the same full envelope in a different order is a true no-op;
-  // the batched conflict path must not inflate the durable exact-total ledger.
+  // Replaying the same full envelope in another order is a no-op. The batched conflict path must
+  // not inflate the saved exact-total ledger.
   std::reverse(keys.begin(), keys.end());
   QVERIFY(database.transaction());
   inserted = -1;
@@ -2335,9 +2331,8 @@ void DurableScanStateTests::journalSuccessorAcceptsCompletedLegacyInvalidPlanWit
   QVERIFY(successor->candidateCountValid);
   QCOMPARE(successor->discoveredCandidates, qint64{0});
 
-  // The legacy lower bound and unknown-generation membership are immutable;
-  // only the bounded scope/volume contract is copied into the new journal
-  // generation.
+  // The legacy lower bound and unknown-generation membership do not change. Only the scope/volume
+  // contract is copied into the new journal generation.
   QCOMPARE(
     scalar(
       database,
@@ -2441,11 +2436,10 @@ void DurableScanStateTests::candidatePlanClosureDoesNotTouchCompletedFilesBefore
   QVERIFY(seedIncludedScope(database, sessionId));
   QVERIFY(seedVolumeAndDirectory(database, sessionId));
 
-  // The closure poll runs while the included directory producer is still
-  // active.  Make the completed-file table unavailable so this regression
-  // fails if the poll performs the old lower-bound COUNT(*) before checking
-  // the discovery fence.  The fence itself only needs the directory,
-  // volume, scope, change, and deferral tables.
+  // The closure poll runs while the included directory producer is still active. The completed-file
+  // table is made unavailable so this fails if the poll runs the lower-bound COUNT(*) before
+  // checking the discovery fence. The fence needs only the directory, volume, scope, change, and
+  // deferral tables.
   QString error;
   QVERIFY2(
     exec(database, QStringLiteral("DROP TABLE scan_discovery_files"), &error),
@@ -2505,10 +2499,9 @@ void DurableScanStateTests::fallbackTraversalBarrierClosesPlanWithPendingValidat
   QVERIFY2(pending.exec(), qPrintable(pending.lastError().text()));
   pending.finish();
 
-  // The non-journal fallback traversal has joined all directory enumeration,
-  // while validation still owns pending file rows.  The traversal barrier is
-  // sufficient to close the session-wide plan and must not wait for those
-  // already-counted rows to be validated.
+  // The non-journal fallback traversal has joined all directory enumeration while validation still
+  // owns pending file rows. That is enough to close the session-wide plan, which must not wait for
+  // those already-counted rows to be validated.
   QVERIFY2(exec(
     database,
     QStringLiteral(
@@ -2573,10 +2566,9 @@ void DurableScanStateTests::baselinePlanClosesAfterEnumerationWithPendingValidat
     qPrintable(error));
   QCOMPARE(inserted, qint64{2});
 
-  // Model the point immediately after the enabled root directory has been
-  // durably enumerated. The non-journal volume still needs its later
-  // consistency proof, but the two candidate rows are already immutable
-  // members of this plan and remain pending validation.
+  // The state right after the enabled root directory was enumerated and saved. The non-journal
+  // volume still needs its later consistency proof, but the two candidate rows are already fixed
+  // members of this plan and wait for validation.
   QVERIFY2(exec(
     database,
     QStringLiteral(
@@ -2623,9 +2615,8 @@ void DurableScanStateTests::baselinePlanClosesAfterEnumerationWithPendingValidat
   QVERIFY2(untrustedPlan.has_value(), qPrintable(error));
   QVERIFY(!untrustedPlan->discoveredCandidatesExact);
 
-  // The explicit post-enumeration barrier permits the initial baseline to
-  // publish its exact membership count without waiting for validation rows to
-  // finish. Those rows remain pending and are not changed by the fence.
+  // The barrier after enumeration lets the initial baseline publish its exact membership count
+  // before validation finishes. Those rows stay pending and the fence does not change them.
   const auto plan = dedup::DurableScanState::closeCandidatePlanIfDiscoverySettled(
     database, sessionId, &error, true);
   QVERIFY2(plan.has_value(), qPrintable(error));
@@ -2766,8 +2757,8 @@ void DurableScanStateTests::candidatePlanClosureHonorsExpectedIdentityBeforeClos
     static_cast<char>(staleDigest.configurationDigest.at(0) ^ static_cast<char>(0x7f));
   verifyStaleIdentityIsRejected(staleDigest);
 
-  // A matching identity remains idempotent after the mismatch attempts. This
-  // also proves the optimistic fence did not mutate or strand the closed plan.
+  // A matching identity is still idempotent after the mismatch attempts, so the optimistic fence
+  // did not change or strand the closed plan.
   error.clear();
   const auto idempotent = dedup::DurableScanState::closeCandidatePlanIfDiscoverySettled(
     database, sessionId, &error, false, &currentIdentity);
@@ -2882,8 +2873,8 @@ void DurableScanStateTests::compatibleSessionAuthorizationRebindPreservesPlanAnd
       "WHERE session_id=%1").arg(sessionId)), qint64{2});
   }
   error.clear();
-  // Process-local epochs may restart at a lower value. Identity, not numeric
-  // monotonicity, determines whether the new operation may take ownership.
+  // Process-local epochs may restart at a lower value, so identity decides whether the new
+  // operation may take ownership.
   QVERIFY2(dedup::DurableScanState::rebindCompatibleSessionAuthorization(
     database, *rebound, 0, &error), qPrintable(error));
   rebound = dedup::DurableScanState::sessionById(database, sessionId, &error);
@@ -2925,9 +2916,9 @@ void DurableScanStateTests::candidatePlanClosureFenceUsesSessionBoundIndexes()
       .arg(sessionId),
     &error), qPrintable(error));
 
-  // Keep pending frontier, journal, and deferral rows on scopes that are not
-  // producers for this plan. The fence must still be driven by the enabled
-  // included scope, rather than scanning or treating stale rows as work.
+  // Leave pending frontier, journal, and deferral rows on scopes that don't produce for this plan.
+  // The fence must follow the enabled included scope and neither scan stale rows nor treat them as
+  // work.
   QSqlQuery extraScope(database);
   QVERIFY(extraScope.prepare(QStringLiteral(
     "INSERT INTO scan_discovery_scopes("
@@ -3149,9 +3140,8 @@ void DurableScanStateTests::candidatePlanFenceIgnoresDisabledAndExcludedFrontier
       .arg(sessionId),
     &error), qPrintable(error));
 
-  // These rows model a v8 session left behind by an older configuration
-  // reconciliation. Neither scope is an active discovery producer, so their
-  // pending frontier must not prevent the included scope from closing its
+  // A v8 session left behind by an older configuration reconciliation. Neither scope is an active
+  // discovery producer, so their pending frontier must not stop the included scope from closing its
   // exact candidate plan.
   const auto insertStaleScopeWork = [&](
     const int scopeKind,
@@ -3229,8 +3219,8 @@ void DurableScanStateTests::candidatePlanFenceIgnoresDisabledAndExcludedFrontier
     return true;
   };
 
-  // Disabled included scope: it has a stale frontier and a journal queue but
-  // must not be mistaken for an enabled producer.
+  // Disabled included scope with a stale frontier and a journal queue. It must not be mistaken for
+  // an enabled producer.
   QVERIFY2(
     insertStaleScopeWork(
       0,
@@ -3240,8 +3230,8 @@ void DurableScanStateTests::candidatePlanFenceIgnoresDisabledAndExcludedFrontier
       QStringLiteral("D:/disabled"),
       false),
     qPrintable(error));
-  // Exclusion-only scope: it may retain historical rows, but it is never a
-  // discovery producer and therefore cannot keep the plan in counting mode.
+  // Exclusion-only scope. It may keep historical rows, but it never produces discovery work and so
+  // can't keep the plan in counting mode.
   QVERIFY2(
     insertStaleScopeWork(
       1,
@@ -3309,9 +3299,9 @@ void DurableScanStateTests::candidatePlanClosureIgnoresCompletedRowsOutsideInclu
       .arg(sessionId),
     &error), qPrintable(error));
 
-  // This completed row belongs to an enabled included scope whose directory
-  // was retained from the previous generation. It remains a valid lower
-  // bound after an unaffected-scope recovery and must still be counted.
+  // This completed row belongs to an enabled included scope whose directory was kept from the
+  // previous generation. It is still a valid lower bound after an unaffected-scope recovery and
+  // must be counted.
   QSqlQuery includedFile(database);
   QVERIFY(includedFile.prepare(QStringLiteral(
     "INSERT INTO scan_discovery_files("
@@ -3328,9 +3318,9 @@ void DurableScanStateTests::candidatePlanClosureIgnoresCompletedRowsOutsideInclu
   includedFile.addBindValue(QByteArray(16, '\x55'));
   QVERIFY2(includedFile.exec(), qPrintable(includedFile.lastError().text()));
 
-  // A stale exclusion-only scope can retain a completed discovery row after
-  // configuration reconciliation. It is not an eligible producer and its
-  // file row must not inflate the current generation's exact candidate plan.
+  // After configuration reconciliation, a stale exclusion-only scope can keep a completed discovery
+  // row. The scope is not an eligible producer, so its file row must not inflate the current
+  // generation's exact candidate plan.
   const QByteArray excludedVolumeKey = QByteArrayLiteral("excluded-volume");
   const QByteArray excludedVolumeSerial(8, '\x41');
   QSqlQuery scope(database);
@@ -3388,9 +3378,8 @@ void DurableScanStateTests::candidatePlanClosureIgnoresCompletedRowsOutsideInclu
   completedFile.addBindValue(QByteArray(16, '\x62'));
   QVERIFY2(completedFile.exec(), qPrintable(completedFile.lastError().text()));
 
-  // A disabled included scope is likewise historical data, not a producer
-  // for this exact plan. Keep a completed row under it to guard the disabled
-  // branch independently from the exclusion-only branch above.
+  // A disabled included scope is historical data too. A completed row under it covers the disabled
+  // branch separately from the exclusion-only branch above.
   const QByteArray disabledVolumeKey = QByteArrayLiteral("disabled-volume");
   const QByteArray disabledVolumeSerial(8, '\x51');
   QSqlQuery disabledScope(database);
@@ -3504,10 +3493,9 @@ void DurableScanStateTests::candidatePlanMembershipReopensForNewGenerationWithou
         .arg(sessionId)),
     qint64{2});
 
-  // A scope restart starts a fresh candidate plan generation without deleting
-  // the prior ledger.  The old rows are retained as history, while the
-  // current generation is reset to a valid empty count before enumeration
-  // repopulates it.
+  // A scope restart starts a fresh candidate plan generation without deleting the old ledger. The
+  // old rows stay as history, and the current generation is reset to a valid empty count until
+  // enumeration fills it again.
   QVERIFY2(
     dedup::DurableScanState::restartScope(
       database, sessionId, 0, 2, bytes(16, '\x71'), bytes(8, '\x22'), &error),
@@ -3548,9 +3536,8 @@ void DurableScanStateTests::candidatePlanMembershipReopensForNewGenerationWithou
         .arg(sessionId)),
     qint64{2});
 
-  // Re-observing one old path in generation 2 moves only that key into the
-  // current plan.  A new path is added once; replaying the same batch is a
-  // no-op and cannot inflate the current discovered count.
+  // Seeing one old path again in generation 2 moves only that key into the current plan. A new path
+  // is added once. Replaying the same batch does nothing and can't inflate the discovered count.
   QVERIFY(database.transaction());
   inserted = 0;
   QVERIFY2(
@@ -3861,7 +3848,7 @@ void DurableScanStateTests::interruptedLeasesRecoverToPending()
     qint64{0});
   QCOMPARE(scalar(database, QStringLiteral("SELECT state FROM scan_discovery_files")), qint64{0});
 
-  // Startup recovery is deliberately idempotent.
+  // Startup recovery is idempotent.
   QVERIFY2(dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
   QCOMPARE(scalar(database, QStringLiteral("SELECT state FROM scan_discovery_dirs")), qint64{0});
 }
@@ -3876,10 +3863,9 @@ void DurableScanStateTests::interruptedRecoveryUsesSessionScopedLeaseIndexesAndP
   const QByteArray interruptedVolumeSerial = bytes(8, '\x33');
   QString fixtureError;
 
-  // Keep the fixture's child/file/spool rows explicit.  The rows below are
-  // intentionally spread across many sessions so a recovery query that
-  // drops the leading session_id predicate is both visible in EXPLAIN and
-  // observable as corruption of a live peer frontier.
+  // The child/file/spool rows are explicit and spread across many sessions. A recovery query that
+  // drops the leading session_id predicate then shows up in EXPLAIN and also corrupts a live peer
+  // frontier.
   const auto insertDirectory = [&](
     const qint64 sessionId,
     const QByteArray& volumeKey,
@@ -4069,9 +4055,8 @@ void DurableScanStateTests::interruptedRecoveryUsesSessionScopedLeaseIndexesAndP
     bytes(16, '\x5b'),
     bytes(16, '\x57')), qPrintable(fixtureError));
 
-  // A second, journal-backed volume in the interrupted session remains a
-  // valid completion candidate.  Its leased file must be returned, and its
-  // completion must be drained while peer sessions are handled independently.
+  // A second, journal-backed volume in the interrupted session can still complete. Its leased file
+  // must be returned and its completion drained while peer sessions are handled separately.
   const qint64 readyDirectoryId = seedSuccessorVolumeAndDirectory(
     database,
     interruptedSessionId,
@@ -4095,10 +4080,9 @@ void DurableScanStateTests::interruptedRecoveryUsesSessionScopedLeaseIndexesAndP
     bytes(16, '\x66'),
     1), qPrintable(fixtureError));
 
-  // This peer has an active journal-backed lease.  Its child, file, and spool
-  // rows are deliberately shaped like the interrupted rows; startup recovery
-  // must return this abandoned lease too, even though it is not the fallback
-  // session that triggered the recovery pass.
+  // This peer has an active journal-backed lease, with child, file, and spool rows shaped like the
+  // interrupted ones. Startup recovery must return this abandoned lease too, even though this is
+  // not the fallback session that triggered the pass.
   const qint64 peerSessionId = seedSession(database, bytes(32, '\x32'));
   QVERIFY(peerSessionId > 0);
   QVERIFY(seedIncludedScope(database, peerSessionId, QStringLiteral("C:/peer")));
@@ -4158,8 +4142,8 @@ void DurableScanStateTests::interruptedRecoveryUsesSessionScopedLeaseIndexesAndP
     {});
   QVERIFY2(peerReadyDirectoryId > 0, qPrintable(fixtureError));
 
-  // A zero-lease session with no ready work is a control: its root and empty
-  // completion queue must remain unchanged while other sessions are repaired.
+  // Control: a zero-lease session with no ready work. Its root and empty completion queue must not
+  // change while other sessions are repaired.
   const qint64 zeroLeaseSessionId = seedSession(database, bytes(32, '\x33'));
   QVERIFY(zeroLeaseSessionId > 0);
   QVERIFY(seedIncludedScope(database, zeroLeaseSessionId, QStringLiteral("C:/zero-lease")));
@@ -4170,10 +4154,9 @@ void DurableScanStateTests::interruptedRecoveryUsesSessionScopedLeaseIndexesAndP
       .arg(zeroLeaseSessionId));
   QVERIFY(zeroLeaseRootId > 0);
 
-  // Keep a realistic amount of unrelated durable data behind the zero-lease
-  // control.  A global state=1 scan still walks this table even though none of
-  // these 60k rows can be recovered; the scoped primary-key probe should skip
-  // them without changing their state.
+  // A realistic amount of unrelated saved data behind the zero-lease control. A global state=1 scan
+  // still walks this table even though none of these 60k rows can be recovered. The scoped
+  // primary-key probe should skip them without changing their state.
   constexpr int kUnrelatedFileRows = 60'000;
   QSqlQuery unrelatedFiles(database);
   QVERIFY(unrelatedFiles.prepare(QStringLiteral(
@@ -4308,10 +4291,9 @@ void DurableScanStateTests::interruptedRecoveryUsesSessionScopedLeaseIndexesAndP
   QCOMPARE(noisyLeasedFilesBefore, qint64{64});
   QCOMPARE(noisySpoolRowsBefore, qint64{64});
 
-  // Compile the actual UPDATE/INSERT shapes against a many-session frontier.
-  // The leading session_id equality must keep every recovery mutation on the
-  // existing primary scoped indexes instead of scanning a global state=1 or
-  // ready-directory lane.
+  // Compile the real UPDATE/INSERT shapes against a many-session frontier. The leading session_id
+  // equality must keep every recovery mutation on the existing primary scoped indexes, so none of
+  // them scans a global state=1 or ready-directory lane.
   const auto explainPlan = [&](const QString& statement, const QVariantList& values) {
     QSqlQuery plan(database);
     if (!plan.prepare(QStringLiteral("EXPLAIN QUERY PLAN ") + statement))
@@ -4437,9 +4419,9 @@ void DurableScanStateTests::interruptedRecoveryUsesSessionScopedLeaseIndexesAndP
   QString error;
   QVERIFY2(dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
 
-  // The interrupted volume is rebuilt from its root; all descendants and
-  // direct file/spool rows from the abandoned frontier are gone, while the
-  // unrelated journal volume's file is returned to Pending and completed.
+  // The interrupted volume is rebuilt from its root. All descendants and direct file/spool rows of
+  // the abandoned frontier are gone, and the unrelated journal volume's file is returned to Pending
+  // and completed.
   QCOMPARE(
     scalar(
       database,
@@ -4495,10 +4477,9 @@ void DurableScanStateTests::interruptedRecoveryUsesSessionScopedLeaseIndexesAndP
         .arg(interruptedSessionId)),
     qint64{0});
 
-  // The active peer and all noisy sessions are recovered through the same
-  // session-scoped statements.  Their abandoned leased directories are
-  // returned, while descendants/files/spool rows beneath those leases are
-  // removed exactly as they are for the interrupted fallback frontier.
+  // The active peer and all noisy sessions are recovered by the same session-scoped statements.
+  // Their abandoned leased directories come back, and the descendants/files/spool rows below those
+  // leases are removed the same way as for the interrupted fallback frontier.
   QCOMPARE(
     scalar(
       database,
@@ -4549,8 +4530,8 @@ void DurableScanStateTests::interruptedRecoveryUsesSessionScopedLeaseIndexesAndP
         .arg(noisySessionList)),
     qint64{0});
 
-  // Completion insertion and queue draining still cover every session's
-  // existing ready frontier, while the zero-lease control remains unchanged.
+  // Completion insertion and queue draining still cover every session's ready frontier, and the
+  // zero-lease control is unchanged.
   QCOMPARE(
     scalar(
       database,
@@ -4605,7 +4586,7 @@ void DurableScanStateTests::abandonedDirectoryLeaseRepeatsExactlyOnceAfterRecove
         .arg(firstLease->id)),
     qint64{0});
 
-  // A crash immediately after the durable lease may repeat this one directory.
+  // A crash right after the lease is saved may repeat this one directory.
   QVERIFY2(dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
   QCOMPARE(
     scalar(
@@ -4783,8 +4764,8 @@ void DurableScanStateTests::wideDirectoryEnumerationBatchesChildrenWithoutLosing
         .arg(leased->id)),
     qint64{childCount});
 
-  // Replaying an already committed discovery envelope is idempotent and the
-  // inserted-row telemetry must not count rows ignored by the unique key.
+  // Replaying a committed discovery envelope is idempotent, and the inserted-row telemetry must not
+  // count rows ignored by the unique key.
   insertedChildren = -1;
   QVERIFY2(
     dedup::DurableScanState::appendDirectoryEnumerationChunk(
@@ -5003,10 +4984,9 @@ void DurableScanStateTests::compactJournalOwnerLookupUsesIndexedLeafAndLegacyPre
   nestedCandidate.pathKey = *nestedPathKey;
   nestedCandidate.relativePath = QStringLiteral("nested/nested-live.jpg");
 
-  // Compact rows have NULL full-path columns. The indexed leaf lookup must
-  // still find both a root child (the X'00' root-directory fallback) and a
-  // nested child whose parent locator is reconstructed from the absolute
-  // journal path.
+  // Compact rows have NULL full-path columns. The indexed leaf lookup must still find a root child
+  // (the X'00' root-directory fallback) and a nested child whose parent locator is rebuilt from the
+  // absolute journal path.
   error.clear();
   const auto rootSpoolOwner = dedup::DurableScanState::hasActiveNormalJournalPathOwner(
     database, sessionId, journalCandidateIdentityForTest(), rootCandidate, &error);
@@ -5018,9 +4998,9 @@ void DurableScanStateTests::compactJournalOwnerLookupUsesIndexedLeafAndLegacyPre
   QVERIFY2(nestedSpoolOwner.has_value(), qPrintable(error));
   QCOMPARE(*nestedSpoolOwner, true);
 
-  // Promote only the root row, then exercise both active states explicitly:
-  // state=1 is a leased owner and returnLeasedFileJobs restores state=0 for a
-  // pending owner. The compact lookup must reject neither state.
+  // Promote only the root row, then check both active states: state=1 is a leased owner, and
+  // returnLeasedFileJobs restores state=0 for a pending one. The compact lookup must reject
+  // neither.
   const QVector<dedup::DiscoveryFileCandidate> firstLease =
     dedup::DurableScanState::leaseFileCandidates(database, sessionId, 1, &error);
   QVERIFY2(error.isEmpty(), qPrintable(error));
@@ -5056,9 +5036,8 @@ void DurableScanStateTests::compactJournalOwnerLookupUsesIndexedLeafAndLegacyPre
   QVERIFY2(rootTerminalOwner.has_value(), qPrintable(error));
   QCOMPARE(*rootTerminalOwner, false);
 
-  // A terminal normal row leaves the unique plan membership intact but no
-  // longer owns validation. A later event for that same path is therefore a
-  // fresh journal obligation.
+  // A terminal normal row keeps its unique plan membership but no longer owns validation. A later
+  // event for the same path is therefore a fresh journal obligation.
   auto terminalEvent = rootCandidate;
   terminalEvent.sourceUsn = 431;
   terminalEvent.fileId = bytes(16, '\x69');
@@ -5098,9 +5077,8 @@ void DurableScanStateTests::compactJournalOwnerLookupUsesIndexedLeafAndLegacyPre
     return details.join(QStringLiteral(" | "));
   };
 
-  // Keep the production partial-index predicates in these plans. Without
-  // them SQLite is allowed to fall back to a session-wide scan of compact
-  // rows whose full-path columns are NULL.
+  // These plans need the production partial-index predicates. Without them SQLite may fall back to
+  // a session-wide scan of compact rows whose full-path columns are NULL.
   error.clear();
   const QString legacyPlan = explain(
     QStringLiteral(
@@ -5230,15 +5208,13 @@ void DurableScanStateTests::compactPromotionDeduplicatesByDirectoryAndLeafKey()
     return spool.exec();
   };
   QVERIFY2(addSpoolRow(rootDirectoryId, '\x71'), qPrintable(spool.lastError().text()));
-  // The same leaf key is valid in a different directory.  Full path keys are
-  // NULL in the compact layout, so the directory id must remain part of the
-  // promotion identity.
+  // The same leaf key is valid in another directory. Full path keys are NULL in the compact layout,
+  // so the directory id must stay part of the promotion identity.
   QVERIFY2(addSpoolRow(childDirectoryId, '\x72'), qPrintable(spool.lastError().text()));
-  // Discovery increments the owning directory counter for every durable
-  // active or deferred row.  Mirror that production invariant: the root has
-  // one active row plus its deferred duplicate, while the child has one
-  // deferred row.  Promotion must consume the duplicate's counter without
-  // disturbing the distinct child candidate.
+  // Discovery increments the owning directory counter for every active or deferred row it saves,
+  // and the fixture has to match: the root has one active row plus its deferred duplicate, the
+  // child has one deferred row. Promotion must use up the duplicate's counter and leave the
+  // separate child candidate alone.
   QSqlQuery counters(database);
   QVERIFY(counters.prepare(QStringLiteral(
     "UPDATE scan_discovery_dirs SET pending_file_jobs=CASE "
@@ -5259,8 +5235,8 @@ void DurableScanStateTests::compactPromotionDeduplicatesByDirectoryAndLeafKey()
   QCOMPARE(leased.size(), 2);
   QCOMPARE(
     scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_files")), qint64{2});
-  // The root spool row was a duplicate of the pre-existing compact active row;
-  // the child row was promoted as a distinct (directory_id, leaf_key) identity.
+  // The root spool row duplicated the existing compact active row. The child row was promoted as
+  // its own (directory_id, leaf_key) identity.
   QCOMPARE(
     scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_file_spool")),
     qint64{0});
@@ -5332,10 +5308,9 @@ void DurableScanStateTests::streamedDirectoryChunksStayHiddenAndRecoverWithoutRe
     scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_files")), qint64{0});
   QCOMPARE(
     scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_file_spool")), qint64{1});
-  // The directory lease is still active, so its child directory remains
-  // hidden, but the already-published file prefix must be available to the
-  // validator.  Otherwise a large directory that yields during enumeration
-  // can leave active work counted but impossible to lease.
+  // The directory lease is still active, so its child directory stays hidden, but the validator
+  // must already see the published file prefix. Otherwise a large directory that yields during
+  // enumeration can leave active work counted but impossible to lease.
   const QVector<dedup::DiscoveryFileCandidate> leasedPrefix =
     dedup::DurableScanState::leaseFileCandidates(database, sessionId, 1, &error);
   QVERIFY2(error.isEmpty(), qPrintable(error));
@@ -5408,9 +5383,8 @@ void DurableScanStateTests::streamedFilePrefixCanBeCompletedBeforeDirectoryEnume
     return candidates;
   };
 
-  // Leave more spool rows than the first bounded promotion can admit.  The
-  // first prefix is nevertheless allowed to enter validation while the
-  // directory's native walker still owns its lease.
+  // Leave more spool rows than the first promotion can admit. The first prefix may still enter
+  // validation while the directory's native walker holds its lease.
   qint64 discoveredAfterCommit = -1;
   QVERIFY2(
     dedup::DurableScanState::appendDirectoryEnumerationChunk(
@@ -5506,9 +5480,8 @@ void DurableScanStateTests::streamedEnumerationCrashReplaysWithoutDirectoryOrFil
       database, sessionId, bytes(16, '\x34'), &error);
   QVERIFY2(interrupted.has_value(), qPrintable(error));
 
-  // Fill the active validator queue from an unrelated already-published
-  // directory. The interrupted directory must therefore retain its streamed
-  // candidates in the private spool until it is published.
+  // Fill the active validator queue from an unrelated, already-published directory. The interrupted
+  // directory must then keep its streamed candidates in the private spool until it is published.
   QSqlQuery capacityDirectory(database);
   capacityDirectory.prepare(QStringLiteral(
     "INSERT INTO scan_discovery_dirs("
@@ -5554,8 +5527,8 @@ void DurableScanStateTests::streamedEnumerationCrashReplaysWithoutDirectoryOrFil
         .arg(interrupted->id)),
     qint64{1});
 
-  // A failed later chunk is atomic: neither its child nor any of its files leak
-  // into the private frontier.
+  // A failed later chunk is atomic: neither its child nor any of its files reach the private
+  // frontier.
   dedup::DiscoveryFileCandidate invalidFile = files.at(1);
   invalidFile.fileId.clear();
   QVERIFY(!dedup::DurableScanState::appendDirectoryEnumerationChunk(
@@ -5603,8 +5576,8 @@ void DurableScanStateTests::streamedEnumerationCrashReplaysWithoutDirectoryOrFil
         .arg(interrupted->id)),
     qint64{3});
 
-  // A crash before publication discards the whole private enumeration and
-  // returns only its parent to Pending. No partially-enqueued child is visible.
+  // A crash before publication discards the whole private enumeration and returns only its parent
+  // to Pending. No half-enqueued child is visible.
   QVERIFY2(dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
   QCOMPARE(
     scalar(
@@ -5758,8 +5731,8 @@ void DurableScanStateTests::candidateCompletionCrashRollsBackFileAndDirectorySta
   QCOMPARE(leased.at(0).id, acceptedId);
   QCOMPARE(leased.at(1).id, rejectedId);
 
-  // The file terminal states, pending counter, and derived directory
-  // completion share the caller's publication transaction.
+  // The file terminal states, the pending counter, and the resulting directory completion share the
+  // caller's publication transaction.
   dedup::CandidateMembershipCheckDelta provisionalMembership;
   QVERIFY(database.transaction());
   QVERIFY2(
@@ -5803,8 +5776,8 @@ void DurableScanStateTests::candidateCompletionCrashRollsBackFileAndDirectorySta
       QStringLiteral("SELECT pending_file_jobs FROM scan_discovery_dirs WHERE id = %1")
         .arg(directory->id)),
     qint64{2});
-  // The outer rollback makes the provisional receipt unusable; the caller
-  // owns discarding it because this API cannot observe that later decision.
+  // The outer rollback makes the provisional receipt unusable. The caller has to discard it,
+  // because this API can't see that later decision.
   provisionalMembership = {};
 
   dedup::CandidateMembershipCheckDelta durableMembership;
@@ -6090,10 +6063,9 @@ void DurableScanStateTests::candidateCompletionTouchesOnlyAffectedDirectoriesAnd
     scalar(database, QStringLiteral("SELECT state FROM scan_discovery_dirs WHERE id=%1").arg(secondDirectory)),
     qint64{3});
 
-  // A crash between setting the last pending count to zero and inserting the
-  // completion-queue row leaves a state-2 directory with no actionable file
-  // work. The bounded repair path must recreate that missing queue edge so a
-  // resumable scan cannot repeat an empty frontier token forever.
+  // A crash between setting the last pending count to zero and inserting the completion-queue row
+  // leaves a state-2 directory with no file work to do. The repair must recreate that missing queue
+  // edge, or a resumable scan repeats an empty frontier token forever.
   QVERIFY(exec(
     database,
     QStringLiteral(
@@ -6197,9 +6169,9 @@ void DurableScanStateTests::candidateCompletionReportsBoundedPerScopeDeltas()
   QVERIFY(rejectedFile > acceptedFile);
 
   QString error;
-  // The caller-owned transaction receives a provisional bounded receipt.  If
-  // that outer writer boundary rolls back, the caller must discard it before
-  // retrying; the database remains at the leased/pending frontier.
+  // The caller's transaction gets a provisional receipt. If that outer writer boundary rolls back,
+  // the caller must discard the receipt before retrying. The database stays at the leased/pending
+  // frontier.
   dedup::DirectoryCompletionDrainResult provisional;
   QVERIFY(database.transaction());
   QVERIFY2(
@@ -6228,8 +6200,8 @@ void DurableScanStateTests::candidateCompletionReportsBoundedPerScopeDeltas()
       QStringLiteral("SELECT pending_file_jobs FROM scan_discovery_dirs WHERE id=%1")
         .arg(cleanDirectory)),
     qint64{1});
-  // This is the explicit caller-side discard required for manageTransaction=
-  // false; DurableScanState cannot observe a later outer rollback.
+  // With manageTransaction=false the caller has to discard this. DurableScanState can't see a later
+  // outer rollback.
   provisional = {};
   QVERIFY(provisional.directoriesCompletedByScope.isEmpty());
   QVERIFY(provisional.directoriesRejectedByScope.isEmpty());
@@ -6247,8 +6219,8 @@ void DurableScanStateTests::candidateCompletionReportsBoundedPerScopeDeltas()
       &delta),
     qPrintable(error));
 
-  // The receipt is a bounded page delta.  The clean directory is a completed
-  // scope row; the partial-attention directory is terminal but rejected.
+  // The receipt covers one page. The clean directory is a completed scope row. The
+  // partial-attention directory is terminal but rejected.
   QCOMPARE(delta.directoriesCompleted, qint64{2});
   QCOMPARE(delta.directoriesCompletedByScope.value(0), qint64{1});
   QCOMPARE(delta.directoriesCompletedByScope.value(1), qint64{0});
@@ -6287,10 +6259,9 @@ void DurableScanStateTests::repairSkipsWaitingParentsAndWakesAfterChildCompletio
   const qint64 rootId = scalar(database, QStringLiteral("SELECT id FROM scan_discovery_dirs"));
   QVERIFY(rootId > 0);
 
-  // Reproduce a recovery frontier where the first page contains only
-  // enumerated parents waiting for a still-active child.  A ready leaf is
-  // inserted after that page.  Repair must skip the blocked parents and find
-  // the leaf instead of repeatedly rebuilding the same first page.
+  // A recovery frontier whose first page has only enumerated parents waiting for a still-active
+  // child, with a ready leaf inserted after that page. Repair must skip the blocked parents and
+  // find the leaf instead of rebuilding the same first page over and over.
   constexpr int kWaitingParents = 257;
   QVector<qint64> parentIds;
   QVector<qint64> childIds;
@@ -6378,9 +6349,9 @@ void DurableScanStateTests::repairSkipsWaitingParentsAndWakesAfterChildCompletio
   QCOMPARE(repeatedRepair->queueRowsProcessed, qint64{0});
   QVERIFY(!repeatedRepair->moreRemaining);
 
-  // Finish the child through the production transition, not a synthetic
-  // parent-queue insert. It must wake and complete the parent through the
-  // ordinary bounded drain without another full repair scan.
+  // Finish the child through the production transition. A synthetic parent-queue insert would not
+  // do. The child must wake and complete the parent through the ordinary drain, without another
+  // full repair scan.
   dedup::DiscoveryDirectory finishedChild;
   finishedChild.id = childIds.constFirst();
   finishedChild.sessionId = sessionId;
@@ -6406,9 +6377,8 @@ void DurableScanStateTests::repairSkipsWaitingParentsAndWakesAfterChildCompletio
 
 void DurableScanStateTests::candidateCompletionDoesNotCompleteLeasedDirectoryWithRemainingSpool()
 {
-  // A leased directory may still have its native enumeration in flight.  A
-  // completed active-file prefix must not turn that directory into a terminal
-  // row merely because a durable spool row is waiting behind the prefix.
+  // A leased directory may still be enumerating. A completed active-file prefix must not make that
+  // directory terminal while a saved spool row waits behind the prefix.
   {
     TemporaryDatabase fixture;
     QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
@@ -6453,9 +6423,8 @@ void DurableScanStateTests::candidateCompletionDoesNotCompleteLeasedDirectoryWit
     spool.addBindValue(bytes(16, '\x55'));
     QVERIFY2(spool.exec(), qPrintable(spool.lastError().text()));
 
-    // pending_file_jobs accounts for the active row only.  The directory is
-    // still leased, so the spool row belongs to the enumeration frontier and
-    // must not cause this prefix to be considered complete.
+    // pending_file_jobs counts only the active row. The directory is still leased, so the spool row
+    // belongs to the enumeration frontier and this prefix must not be considered complete.
     QVERIFY(exec(
       database,
       QStringLiteral(
@@ -6508,9 +6477,9 @@ void DurableScanStateTests::candidateCompletionDoesNotCompleteLeasedDirectoryWit
       qint64{0});
   }
 
-  // A yielded (state=2) directory has no enumeration lease.  If its counter
-  // reaches zero while a spool row remains, completion must fail closed and
-  // roll back the file prefix instead of marking the directory complete.
+  // A yielded (state=2) directory has no enumeration lease. If its counter reaches zero while a
+  // spool row is left, completion must refuse and roll back the file prefix instead of marking the
+  // directory complete.
   {
     TemporaryDatabase fixture;
     QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
@@ -6620,10 +6589,9 @@ void DurableScanStateTests::candidateCompletionUsesBoundedAffectedDirectoryPlans
       "UPDATE scan_discovery_dirs SET state=2,pending_file_jobs=1 WHERE id=%1")
       .arg(affectedDirectoryId)));
 
-  // A real scan can have tens of thousands of enumerated directories while a
-  // completion batch normally affects only a few.  Keep the fixture large
-  // enough to reproduce the production regression: a one-directory batch
-  // must remain bounded even when the durable frontier exceeds 60,000 rows.
+  // A real scan can have tens of thousands of enumerated directories, while a completion batch
+  // usually affects only a few. The fixture needs this size to catch the slow case: a one-directory
+  // batch must stay cheap even with a frontier over 60,000 rows.
   QSqlQuery directories(database);
   QVERIFY(directories.prepare(QStringLiteral(
     "INSERT INTO scan_discovery_dirs("
@@ -6737,10 +6705,9 @@ void DurableScanStateTests::candidateCompletionUsesBoundedAffectedDirectoryPlans
   QVERIFY2(!opcodes.contains(QStringLiteral("AggStep")), qPrintable(opcodes.join(',')));
   QVERIFY2(!opcodes.contains(QStringLiteral("AggFinal")), qPrintable(opcodes.join(',')));
 
-  // The affected-directory temp set also drives the UPDATE/INSERT statements
-  // below.  Keep those statements on their primary-key paths as well: a plan
-  // that scans the durable frontier here would recreate the production stall
-  // even though the counter-validation query above remains bounded.
+  // The affected-directory temp set also drives the UPDATE/INSERT statements below, so they must
+  // stay on their primary-key paths too. A frontier scan here would stall production even though
+  // the counter-validation query above stays limited.
   const auto explainPlan = [&](const QString& statement) {
     QSqlQuery explained(database);
     QString result;
@@ -7155,9 +7122,9 @@ void DurableScanStateTests::directoryIssueRecoveryRequeuesBoundedAndResolvesOnEn
 
 void DurableScanStateTests::directoryIssueRecoveryKeepsUnsafeReasonAndTripsScopeCircuit()
 {
-  // An unreachable scope root proves nothing about the directories below it:
-  // every issue stays active and the scope is reported unavailable instead of
-  // being read as deleted folders or as a run of identical failures.
+  // An unreachable scope root proves nothing about the directories below it. Every issue stays
+  // active and the scope is reported unavailable. It must not read as deleted folders or as a run
+  // of identical failures.
   TemporaryDatabase fixture;
   QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
   QSqlDatabase& database = fixture.database();
@@ -7230,9 +7197,8 @@ void DurableScanStateTests::directoryIssueRecoveryKeepsUnsafeReasonAndTripsScope
     scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_directory_issues WHERE resolution=0")),
     qint64{17});
 
-  // A reachable root whose children keep failing the same way trips the
-  // per-scope breaker after 16 identical failures.  Every issue stays active;
-  // the unprobed remainder is left for a later pass.
+  // A reachable root whose children keep failing the same way trips the per-scope breaker after 16
+  // identical failures. Every issue stays active and the unprobed ones wait for a later pass.
   TemporaryDatabase circuitFixture;
   QVERIFY2(circuitFixture.isValid(), qPrintable(circuitFixture.error()));
   QSqlDatabase& circuitDatabase = circuitFixture.database();
@@ -7284,10 +7250,9 @@ void DurableScanStateTests::directoryIssueRecoveryKeepsUnsafeReasonAndTripsScope
 
 void DurableScanStateTests::directoryIssueRecoverySkipsProtectedRowsBeforeLimit()
 {
-  // Protected legacy rows are retained for the bounded intrinsic-policy
-  // cleanup, but they must not consume the retry page.  Otherwise a LIMIT-1
-  // recovery pass would select the same protected row forever and never reach
-  // an actionable issue behind it.
+  // Protected legacy rows are kept for the intrinsic-policy cleanup, but they must not use up the
+  // retry page. Otherwise a LIMIT-1 recovery pass would pick the same protected row forever and
+  // never reach an actionable issue behind it.
   TemporaryDatabase fixture;
   QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
   QSqlDatabase& database = fixture.database();
@@ -7350,16 +7315,16 @@ void DurableScanStateTests::directoryIssueRecoverySkipsProtectedRowsBeforeLimit(
         "SELECT state FROM scan_discovery_dirs WHERE relative_path_key = X'70726F746563746564'")),
     qint64{3});
 
-  // The second bounded page sees no retryable directory: the protected row
-  // was filtered before LIMIT and the ordinary row was durably requeued.
+  // The second page sees no retryable directory: the protected row was filtered before LIMIT and
+  // the ordinary row was already requeued.
   const auto secondPage = dedup::DurableScanState::retryDirectoryIssuesForScope(
     database, sessionId, QStringLiteral("C:/"), true, 1, &error);
   QVERIFY2(secondPage.has_value(), qPrintable(error));
   QCOMPARE(secondPage->retried, qint64{0});
 
-  // Exercise the same pre-LIMIT filtering on the automatic recovery path in a
-  // fresh fixture.  The ordinary candidate is the real volume root so the
-  // strict no-follow probe remains read-only and deterministic on Windows.
+  // The same pre-LIMIT filtering on the automatic recovery path, in a fresh fixture. The ordinary
+  // candidate is the real volume root so the strict no-follow probe stays read-only and
+  // deterministic on Windows.
   TemporaryDatabase recoveryFixture;
   QVERIFY2(recoveryFixture.isValid(), qPrintable(recoveryFixture.error()));
   QSqlDatabase& recoveryDatabase = recoveryFixture.database();
@@ -7521,9 +7486,9 @@ void DurableScanStateTests::directoryIssueIdentityReplacementRetiresDescendants(
 
 void DurableScanStateTests::vanishedLeasedDirectoryRetiresWithoutIssueAndSessionCompletes()
 {
-  // A directory deleted or moved away after its parent was listed is an
-  // ordinary filesystem change: it leaves the frontier without an issue, the
-  // parent completes, and the session can still reach complete coverage.
+  // A directory deleted or moved after its parent was listed is an ordinary filesystem change. It
+  // leaves the frontier without an issue, the parent completes, and the session can still reach
+  // complete coverage.
   TemporaryDatabase fixture;
   QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
   QSqlDatabase& database = fixture.database();
@@ -7537,8 +7502,8 @@ void DurableScanStateTests::vanishedLeasedDirectoryRetiresWithoutIssueAndSession
   QVERIFY(insertFrontierDirectory(
     database, sessionId, QStringLiteral("gone"), gonePathKey, 0, {}, bytes(16, '\x66'), rootId)
           > 0);
-  // An earlier take archived a failure for the same path and published files
-  // beneath it; a sibling sharing the name prefix must be left alone.
+  // An earlier take archived a failure for the same path and published files below it. A sibling
+  // that shares the name prefix must be left alone.
   QVERIFY(insertDirectoryIssue(
     database, sessionId, bytes(8, '\x21'), gonePathKey, QStringLiteral("C:/scope"),
     QStringLiteral("C:/scope/gone"), QStringLiteral("Access denied.")));
@@ -7639,7 +7604,7 @@ void DurableScanStateTests::replacedLeasedDirectoryRequeuesUnderNewIdentityWitho
   QCOMPARE(cachedFileCount(database, QStringLiteral("C:/scope/swapped/old.jpg")), qint64{0});
   QCOMPARE(scalar(database, sessionStateSql), sessionStateBefore);
 
-  // The next lease carries the new identity and the bounded retry count.
+  // The next lease carries the new identity and the capped retry count.
   const auto relisted =
     dedup::DurableScanState::leaseNextDirectory(database, sessionId, bytes(16, '\x7b'), &error);
   QVERIFY2(relisted.has_value(), qPrintable(error));
@@ -7757,8 +7722,8 @@ void DurableScanStateTests::recoveryDropsMissingIssueFilesAndRejectedFrontier()
 
 void DurableScanStateTests::recoveryClearsPartialEnumerationRowForMissingIssue()
 {
-  // A partially enumerated directory keeps its children; once it is gone its
-  // own row must stop blocking completion without cascading them away.
+  // A partially enumerated directory keeps its children. Once it is gone, its own row must stop
+  // blocking completion without deleting them by cascade.
   TemporaryDatabase fixture;
   QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
   QTemporaryDir source;
@@ -7862,8 +7827,8 @@ void DurableScanStateTests::recoveryRotatesBatchesWithoutStarvation()
         .arg(lastSeenMs)
         .arg(QString::fromLatin1(pathKey.toHex())));
   };
-  // Three still-failing rows are older than the missing one.  The previous
-  // ordering (oldest first, failures untouched) re-picked them forever.
+  // Three still-failing rows are older than the missing one. Picking the oldest first and leaving
+  // failures untouched would select them forever.
   for (int index = 0; index < 3; ++index)
   {
     const QString relative = QStringLiteral("blocked-%1").arg(index);
@@ -7892,8 +7857,8 @@ void DurableScanStateTests::recoveryRotatesBatchesWithoutStarvation()
     scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_directory_issues WHERE directory_path_key=CAST('gone' AS BLOB)")),
     qint64{0});
 
-  // A newly archived missing row is probed before the rows a previous pass
-  // already stamped, even with single-row batches and a newer last-seen time.
+  // A newly archived missing row is probed before the rows an earlier pass already stamped, even
+  // with single-row batches and a newer last-seen time.
   QVERIFY(addIssue(QStringLiteral("gone-later"), 900));
   QTest::qSleep(2);
   const auto next = dedup::DurableScanState::recoverSafeReopenIssues(database, sessionId, 1, &error);
@@ -8037,8 +8002,8 @@ void DurableScanStateTests::recoveryPreservesHistoricalIssuesAfterRetirement()
     .verdict = dedup::DirectoryIssueProbeVerdict::Exists,
   }};
 
-  // Model retirement between the separate load and apply writer turns. The
-  // probe's result must not reinterpret reclaimed frontier as a settled walk.
+  // The session is retired between the separate load and apply writer turns. The probe's result
+  // must not take the reclaimed frontier for a settled walk.
   QVERIFY(exec(database, QStringLiteral("UPDATE scan_discovery_sessions SET state=%1 WHERE id=%2")
                            .arg(sessionState).arg(sessionId)));
   if (gcPhase >= 0)
@@ -8207,9 +8172,8 @@ void DurableScanStateTests::rejectedDirectoryKeepsCoveragePartialAndRemainsTermi
   QCOMPARE(
     scalar(database, QStringLiteral("SELECT retry_count FROM scan_discovery_dirs")), qint64{1});
 
-  // Losing the terminal frontier row must not turn an archived unresolved
-  // issue into proof of complete coverage: the issue row remains the
-  // authoritative partial-coverage blocker until it is resolved.
+  // Losing the terminal frontier row must not turn an archived unresolved issue into proof of
+  // complete coverage. The issue row keeps coverage partial until it is resolved.
   QVERIFY(exec(database, QStringLiteral("DELETE FROM scan_discovery_dirs")));
   error.clear();
   QVERIFY(!dedup::DurableScanState::completeSession(database, sessionId, &error));
@@ -8445,11 +8409,10 @@ void DurableScanStateTests::traversalFailureRetriesWithoutIssueThenArchivesAfter
 
 void DurableScanStateTests::traversalRetryWaitsForDependentsThenRewalksWithoutDuplicates()
 {
-  // A walk that failed after publishing part of the directory cannot return
-  // to Pending while that prefix is in flight: file completion only accounts
-  // directories in state 1 or 2.  The row waits with the pending marker, which
-  // keeps the session incomplete, and is requeued once its child and file
-  // settle.  The re-walk then republishes nothing that already exists.
+  // A walk that failed after publishing part of the directory can't return to Pending while that
+  // prefix is in flight, because file completion only counts directories in state 1 or 2. The row
+  // waits with the pending marker, which keeps the session incomplete, and is requeued once its
+  // child and file finish. The second walk then republishes nothing that already exists.
   TemporaryDatabase fixture;
   QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
   QSqlDatabase& database = fixture.database();
@@ -8526,9 +8489,8 @@ void DurableScanStateTests::traversalRetryWaitsForDependentsThenRewalksWithoutDu
       database, sessionId, &error, true);
   QVERIFY2(volumeActive.has_value(), qPrintable(error));
   QVERIFY(!volumeActive->candidatePlanProvisional);
-  // Once the volume has reached its fence, only the retry-waiting directory
-  // holds the plan open: it stays non-exact, but its total is reported as a
-  // provisional estimate.
+  // Once the volume has reached its fence, only the retry-waiting directory holds the plan open.
+  // The plan is still not exact, but its total is reported as a provisional estimate.
   QSqlQuery settleVolume(database);
   QVERIFY(settleVolume.exec(QStringLiteral(
     "UPDATE scan_discovery_volumes SET state=2,fence_usn=10,cursor_usn=10")));
@@ -8544,8 +8506,8 @@ void DurableScanStateTests::traversalRetryWaitsForDependentsThenRewalksWithoutDu
   QVERIFY(restoreVolume.exec(QStringLiteral(
     "UPDATE scan_discovery_volumes SET state=0,fence_usn=0,cursor_usn=10")));
 
-  // Its last file job settles in a file-completion transaction, which is
-  // where the waiting directory is returned to Pending.
+  // Its last file job finishes in a file-completion transaction, which is where the waiting
+  // directory goes back to Pending.
   const QVector<dedup::DiscoveryFileCandidate> files =
     dedup::DurableScanState::leaseFileCandidates(database, sessionId, 1, &error);
   QCOMPARE(files.size(), 1);
@@ -8599,9 +8561,9 @@ void DurableScanStateTests::traversalRetryWaitsForDependentsThenRewalksWithoutDu
 
 void DurableScanStateTests::traversalRetryOfVanishedDirectoryDropsItWithoutIssue()
 {
-  // The retry's lease re-proves the path.  A directory deleted after its walk
-  // failed is retired like any vanished directory, together with the prefix
-  // its failed walk had published, and nothing is archived.
+  // The retry's lease proves the path again. A directory deleted after its walk failed is dropped
+  // like any vanished directory, along with the prefix that walk had published, and nothing is
+  // archived.
   TemporaryDatabase fixture;
   QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
   QSqlDatabase& database = fixture.database();
@@ -8645,7 +8607,7 @@ void DurableScanStateTests::traversalRetryOfVanishedDirectoryDropsItWithoutIssue
       database, *partial, dedup::DirectoryEnumerationOutcome::TraversalFailed, &error),
     qPrintable(error));
 
-  // Settle the published prefix so the failed directory is requeued.
+  // Finish the published prefix so the failed directory is requeued.
   const auto innerLease =
     dedup::DurableScanState::leaseNextDirectory(database, sessionId, bytes(16, '\x72'), &error);
   QVERIFY2(innerLease.has_value(), qPrintable(error));
@@ -8685,8 +8647,8 @@ void DurableScanStateTests::traversalRetryOfVanishedDirectoryDropsItWithoutIssue
 
 void DurableScanStateTests::traversalRetryMarkerIsRequeuedByInterruptedWorkRecovery()
 {
-  // A waiting retry whose last dependent settled without a queued completion
-  // edge (for example across a crash) is still requeued on the next start.
+  // A waiting retry whose last dependent finished without a queued completion edge (for example
+  // across a crash) is still requeued on the next start.
   TemporaryDatabase fixture;
   QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
   QSqlDatabase& database = fixture.database();
@@ -8920,10 +8882,9 @@ void DurableScanStateTests::incompleteTraversalLocationRestartRejectsLeasesShare
       seedRestartMembership(database, target, QByteArrayLiteral("unrelated-key"), &error),
       qPrintable(error));
 
-    // Admission counters are cumulative fairness history, not durable lease
-    // ownership. A legacy database may retain a positive history value after
-    // the corresponding frontier row has been returned; restart must not
-    // mistake that history for a live lease.
+    // Admission counters are cumulative fairness history and don't prove lease ownership. A legacy
+    // database may keep a positive value after the frontier row was returned, and restart must not
+    // mistake it for a live lease.
     QSqlQuery admission(database);
     admission.prepare(QStringLiteral(
       "INSERT INTO scan_discovery_volume_admission("
@@ -9035,10 +8996,9 @@ void DurableScanStateTests::incompleteTraversalLocationRestartRejectsLeasesShare
       seedRestartMembership(database, target, QByteArrayLiteral("unrelated-key"), &error),
       qPrintable(error));
 
-    // A corrupt/legacy scope may carry a different volume_key while retaining
-    // the physical serial.  Treat the serial as authoritative for overlap
-    // protection; retiring the target journal frontier must not race this
-    // independently included root.
+    // A corrupt/legacy scope may carry a different volume_key with the same physical serial.
+    // Overlap protection trusts the serial: retiring the target journal frontier must not race this
+    // separately included root.
     QSqlQuery aliasedScope(database);
     aliasedScope.prepare(QStringLiteral(
       "INSERT INTO scan_discovery_scopes("
@@ -9152,9 +9112,9 @@ void DurableScanStateTests::incompleteTraversalLocationRestartRejectsStaleIdenti
     seedRestartMembership(database, target, QByteArrayLiteral("unrelated-key"), &error),
     qPrintable(error));
 
-  // The scope's persisted root-volume identity is part of the authorization
-  // contract.  A volume row that still has the expected key is insufficient
-  // when the scope's recorded serial was changed or truncated independently.
+  // The scope's saved root-volume identity is part of the authorization contract. A volume row with
+  // the expected key is not enough when the scope's recorded serial was changed or truncated
+  // separately.
   QVERIFY2(
     exec(
       database,
@@ -9452,10 +9412,9 @@ void DurableScanStateTests::journalQueuePageSelectionIsBoundedAndUsnScoped()
   QVERIFY2(!planText.contains(QStringLiteral("SCAN scan_change_queue"), Qt::CaseInsensitive), qPrintable(planText));
   QVERIFY2(!planText.contains(QStringLiteral("TEMP B-TREE"), Qt::CaseInsensitive), qPrintable(planText));
 
-  // readSince starts at the checkpoint itself and returns a checkpoint just
-  // after the last record.  The first bounded page therefore owns [10,13),
-  // while the next page owns [13,16); neither query may borrow rows from the
-  // other page.
+  // readSince starts at the checkpoint itself and returns a checkpoint just after the last record.
+  // So the first page owns [10,13) and the next page owns [13,16), and neither query may take rows
+  // from the other page.
   const auto firstPage = dedup::DurableScanState::loadPendingJournalChangeIdsForPage(
     database, sessionId, bytes(8, '\x22'), 10, 13, &error);
   QVERIFY2(firstPage.has_value(), qPrintable(error));
@@ -9470,8 +9429,7 @@ void DurableScanStateTests::journalQueuePageSelectionIsBoundedAndUsnScoped()
     queueIdsByUsn.value(13), queueIdsByUsn.value(14), queueIdsByUsn.value(15)};
   QCOMPARE(*secondPage, expectedSecondPage);
 
-  // A terminal/stale row is not part of pending page ownership, even when it
-  // remains inside the same USN interval.
+  // A terminal/stale row is not part of pending page ownership, even inside the same USN interval.
   QVERIFY(exec(
     database,
     QStringLiteral("UPDATE scan_change_queue SET state=1 WHERE id=%1")
@@ -9577,8 +9535,8 @@ void DurableScanStateTests::journalQueueDescriptorLoaderIsBoundedAndStateExplici
     change.changeKind = static_cast<int>(usn - 10);
     changes.push_back(std::move(change));
   }
-  // Keep two records at the same USN so replay must merge the three
-  // state-partitioned queries back into deterministic (usn,id) order.
+  // Rows with the same USN make replay merge the three state-partitioned queries back into (usn,id)
+  // order.
   for (int duplicate = 0; duplicate < 3; ++duplicate)
   {
     dedup::DiscoveryChange change;
@@ -9679,9 +9637,9 @@ void DurableScanStateTests::journalQueueDescriptorLoaderIsBoundedAndStateExplici
   QVERIFY(!bounded.has_value());
   QVERIFY(error.contains(QStringLiteral("limit"), Qt::CaseInsensitive));
 
-  // The overflow probe is per state partition as well as aggregate: one of
-  // the same-USN rows remains Pending while two are moved to Applied, so the
-  // Applied query must reject its second row when only one slot remains.
+  // The overflow probe works per state partition and in total. One of the same-USN rows stays
+  // Pending while two move to Applied, so the Applied query must reject its second row when only
+  // one slot is left.
   QSqlQuery terminalizeSameUsn(database);
   terminalizeSameUsn.prepare(QStringLiteral(
     "UPDATE scan_change_queue SET state=? WHERE id=?"));
@@ -9783,9 +9741,8 @@ void DurableScanStateTests::journalPageUsesHalfOpenUsnBoundary()
   QVERIFY2(nextPage.has_value(), qPrintable(error));
   QCOMPARE(nextPage->size(), 2);
 
-  // The row at the returned checkpoint (USN 13) belongs to the next page.
-  // The first page can therefore commit through cursor 13 while leaving it
-  // pending for the successor page.
+  // The row at the returned checkpoint (USN 13) belongs to the next page, so the first page can
+  // commit through cursor 13 and leave it pending.
   QVERIFY2(
     dedup::DurableScanState::commitJournalPage(
       database, sessionId, bytes(8, '\x22'), *firstPage, {}, 13, &error),
@@ -9803,8 +9760,8 @@ void DurableScanStateTests::journalPageUsesHalfOpenUsnBoundary()
         .arg(sessionId)),
     qint64{0});
 
-  // Passing the boundary row to the old cursor is rejected atomically.  The
-  // failed update cannot mark USN 13 terminal or move the cursor backward.
+  // Passing the boundary row to the old cursor is rejected atomically. The failed update can't mark
+  // USN 13 terminal or move the cursor back.
   error.clear();
   QVERIFY(!dedup::DurableScanState::commitJournalPage(
     database, sessionId, bytes(8, '\x22'), {nextPage->constFirst()}, {}, 13, &error));
@@ -9843,9 +9800,8 @@ void DurableScanStateTests::journalMaterializationWitnessSchemaDefaultsAndFreshR
       "UPDATE scan_discovery_volumes SET fence_usn=20 WHERE session_id=%1")
       .arg(sessionId)));
 
-  // A row written by an older additive schema omits both new proof columns.
-  // SQLite must supply the conservative defaults: its initial cursor is
-  // unknown and it is not eligible to close an exact candidate plan.
+  // A row written by an older additive schema has neither proof column. SQLite must supply the safe
+  // defaults: its initial cursor is unknown and it can't close an exact candidate plan.
   QSqlQuery legacy(database);
   QVERIFY(legacy.prepare(QStringLiteral(
     "INSERT INTO scan_discovery_journal_materialization_witness("
@@ -9951,9 +9907,8 @@ void DurableScanStateTests::journalMaterializationAdmissionInvalidatesProofAndRe
   QCOMPARE(invalidated->materializedCursorUsn, qint64{20});
   QVERIFY(!invalidated->allObligationsOwned);
 
-  // Close the plan after the proof was invalidated.  A duplicate replay of
-  // the same queue row is an idempotent no-op and is allowed, but a newly
-  // admitted row must roll back rather than reopen the exact snapshot.
+  // Close the plan after the proof was invalidated. Replaying the same queue row is an allowed
+  // no-op, but a newly admitted row must roll back and not reopen the exact snapshot.
   QVERIFY(exec(
     database,
     QStringLiteral(
@@ -10173,9 +10128,8 @@ void DurableScanStateTests::journalMaterializationWitnessFreezesIdentityAndCurso
   QCOMPARE(page->witness.materializedCursorUsn, qint64{13});
   QVERIFY(!page->witness.allObligationsOwned);
 
-  // Completing the remaining interval cannot restore the proof after a
-  // deferred obligation.  The sticky bit keeps this session resumable until
-  // a successor generation resolves the ambiguity.
+  // Completing the rest of the interval can't restore the proof after a deferred obligation. The
+  // sticky bit keeps this session resumable until a successor generation resolves it.
   QVERIFY(exec(
     database,
     QStringLiteral(
@@ -10241,9 +10195,8 @@ void DurableScanStateTests::journalMaterializationWitnessFreezesIdentityAndCurso
   QVERIFY(!replay->cursorAdvanced);
   QVERIFY(replay->idempotentReplay);
   QCOMPARE(replay->dispositionsInserted, qint64{0});
-  // The replay is idempotent, so it reports the current durable cursor after
-  // the deferred tail advanced it to the fence; it must not rewind to the
-  // older page boundary.
+  // The replay is idempotent, so it reports the saved cursor, which the deferred tail already
+  // advanced to the fence. It must not go back to the older page boundary.
   QCOMPARE(replay->witness.materializedCursorUsn, qint64{20});
 
   const auto loaded = dedup::DurableScanState::loadJournalMaterializationWitness(
@@ -10405,9 +10358,9 @@ void DurableScanStateTests::journalMaterializationWitnessClosesPlanBeforeApplied
         .arg(sessionId)),
     qint64{1});
 
-  // The queue row and volume applied cursor remain pending at the durable
-  // validation boundary.  The witness nevertheless closes discovery because
-  // every obligation in the fixed [initial,fence) interval is owned.
+  // The queue row and the volume applied cursor are still pending at the validation boundary. The
+  // witness closes discovery anyway, because every obligation in the fixed [initial,fence) interval
+  // is owned.
   const auto closed = dedup::DurableScanState::closeCandidatePlanIfDiscoverySettled(
     database, sessionId, &error);
   QVERIFY2(closed.has_value(), qPrintable(error));
@@ -10509,9 +10462,9 @@ void DurableScanStateTests::journalMaterializationWitnessRejectsPendingOutsideCa
   QVERIFY2(page.has_value(), qPrintable(error));
   QVERIFY(page->witness.allObligationsOwned);
 
-  // The second queue row is at the fixed fence and is outside [10,20).  It
-  // must keep the plan resumable even though validation owns the captured
-  // prefix and the volume's applied cursor has not moved yet.
+  // The second queue row is at the fixed fence, outside [10,20). It must keep the plan resumable
+  // even though validation owns the captured prefix and the volume's applied cursor has not moved
+  // yet.
   const auto open = dedup::DurableScanState::closeCandidatePlanIfDiscoverySettled(
     database, sessionId, &error);
   QVERIFY2(open.has_value(), qPrintable(error));
@@ -10544,8 +10497,8 @@ void DurableScanStateTests::journalMaterializationOwnedValidationDistinguishesCa
     QStringLiteral("UPDATE scan_discovery_dirs SET state=3 WHERE session_id=%1")
       .arg(sessionId)));
 
-  // The additive column is present on fresh databases and defaults old rows
-  // to the normal discovery-file namespace.
+  // Fresh databases have the additive column, and old rows default to the normal discovery-file
+  // namespace.
   QSqlQuery column(database);
   QVERIFY(column.exec(QStringLiteral(
     "PRAGMA table_info(scan_discovery_journal_materialization_dispositions)")));
@@ -10610,8 +10563,8 @@ void DurableScanStateTests::journalMaterializationOwnedValidationDistinguishesCa
     qPrintable(error));
   QCOMPARE(admission.admittedIds.size(), 1);
   const qint64 laneCandidateId = admission.admittedIds.constFirst();
-  // Each table owns its own AUTOINCREMENT namespace.  This is the collision
-  // the discriminator must prevent from being interpreted cross-table.
+  // Each table has its own AUTOINCREMENT namespace, so IDs collide like this. The discriminator
+  // must keep them from being read across tables.
   QCOMPARE(laneCandidateId, normalCandidateId);
 
   QVector<dedup::DiscoveryChange> changes;
@@ -10695,8 +10648,8 @@ void DurableScanStateTests::journalMaterializationOwnedValidationDistinguishesCa
         .arg(sessionId)),
     qint64{1});
 
-  // Replaying with the same kind is idempotent, while treating the lane ID as
-  // a normal-file ID must fail closed even though the numeric IDs collide.
+  // Replaying with the same kind is idempotent. Treating the lane ID as a normal-file ID must be
+  // refused even though the numeric IDs collide.
   error.clear();
   const auto replay = dedup::DurableScanState::recordJournalMaterializationPage(
     database, *witness, 10, 12, queueIds, {normal, lane}, &error);
@@ -10720,9 +10673,8 @@ void DurableScanStateTests::journalMaterializationOwnedValidationDistinguishesCa
         .arg(sessionId)),
     qint64{2});
 
-  // Removing the lane membership invalidates the journal-table proof.  Replay
-  // the already committed page so the failure is isolated to that proof; it
-  // must not move the cursor or delete the earlier dispositions.
+  // Removing the lane membership invalidates the journal-table proof. Replay the committed page so
+  // that only this proof fails. It must not move the cursor or delete the earlier dispositions.
   QCOMPARE(
     deleteMembershipForKey(database, sessionId, QByteArrayLiteral("lane-kind-key")),
     qint64{1});
@@ -10872,8 +10824,8 @@ void DurableScanStateTests::returnLeasedFileJobsCanComposeInCallerTransaction()
       QStringLiteral("SELECT state FROM scan_discovery_files WHERE id=%1").arg(fileId)),
     qint64{1});
 
-  // A composed caller transaction remains the caller's responsibility even
-  // when the bounded return rejects its input before issuing SQL.
+  // The caller still owns its composed transaction, even when the return rejects its input before
+  // issuing SQL.
   error.clear();
   QVERIFY(database.transaction());
   QVERIFY(!dedup::DurableScanState::returnLeasedFileJobs(
@@ -11047,9 +10999,9 @@ void DurableScanStateTests::preparedStageRunMarkerIsAtomicWithExactFileLease()
     qPrintable(error));
   QVERIFY(!dedup::DurableScanState::loadPreparedStageRunMarker(database, owner.scanRunId, &error));
 
-  // A marker owner from a different session must fail the same transaction
-  // that selected the candidate.  In particular, the temporary state=1 lease
-  // and its admission counters must not survive the owner-identity check.
+  // A marker owner from another session must fail the same transaction that selected the candidate.
+  // The temporary state=1 lease and its admission counters must not survive the owner-identity
+  // check.
   const dedup::PreparedStageRunMarkerOwner wrongSessionOwner{
     .scanRunId = 9301,
     .sessionId = sessionId + 1,
@@ -11077,9 +11029,8 @@ void DurableScanStateTests::preparedStageRunMarkerIsAtomicWithExactFileLease()
         .arg(wrongSessionOwner.scanRunId)),
     qint64{0});
 
-  // An invalid owner is rejected after candidate selection but before the
-  // lease transaction commits, so the exact file row remains pending and no
-  // marker is left behind for the rolled-back lease.
+  // An invalid owner is rejected after candidate selection but before the lease transaction
+  // commits, so the file row stays pending and the rolled-back lease leaves no marker.
   const dedup::PreparedStageRunMarkerOwner invalidOwner{
     .scanRunId = 9201,
     .sessionId = sessionId,
@@ -11564,8 +11515,8 @@ void DurableScanStateTests::journalCandidateLaneAdmitsIdempotentlyAndFindsPersis
         .arg(sessionId)),
     qint64{1});
 
-  // A later path inspection must not overwrite the immutable journal event
-  // descriptor.  The read API still returns the original access timestamp.
+  // The journal event descriptor never changes, so a later path inspection must not overwrite it.
+  // The read API still returns the original access timestamp.
   auto changedInspection = original;
   changedInspection.fileAccessedMs += 9000;
   const auto historical = dedup::DurableScanState::findJournalCandidateByEvent(
@@ -11696,8 +11647,8 @@ void DurableScanStateTests::journalCandidateLaneLeasesReturnsAndFinishesExactOwn
     &error);
   QVERIFY2(returned.has_value(), qPrintable(error));
   QCOMPARE(returned->returnedCount, qint64{1});
-  // Returning the lease does not implicitly erase the stage marker; the
-  // caller clears it only after discarding the associated stage rows.
+  // Returning the lease does not erase the stage marker. The caller clears it only after discarding
+  // the matching stage rows.
   QVERIFY2(
     dedup::DurableScanState::clearJournalStageRunMarker(
       database, 501, sessionId, 1, 501, firstToken, &error),
@@ -11773,8 +11724,8 @@ void DurableScanStateTests::journalCandidateLaneLeasesReturnsAndFinishesExactOwn
   QCOMPARE(finish.rejectedCount, qint64{1});
   QCOMPARE(finish.membershipCheck.newlyChecked, qint64{3});
   QCOMPARE(finish.membershipCheck.uniqueCheckedCount, qint64{3});
-  // This fixture models a legacy session: the membership rows are current,
-  // but the aggregate unique-total proof is intentionally still unknown.
+  // A legacy session: the membership rows are current, but the aggregate unique-total proof is
+  // still unknown.
   QVERIFY(!finish.membershipCheck.uniqueCheckedCountValid);
   QCOMPARE(
     scalar(
@@ -11850,10 +11801,9 @@ void DurableScanStateTests::leaseHydratesCheckedGenerationHintsForCompactAndJour
       database, *directory, {}, {first, second}, &error),
     qPrintable(error));
 
-  // Both rows are compact (the full path columns are NULL), and the
-  // membership ledger was written by the same discovery envelope.  Make one
-  // marker non-zero and remove the other row to cover both valid-zero/known
-  // and missing-membership lease hints without weakening writer authority.
+  // Both rows are compact (the full path columns are NULL) and the same discovery envelope wrote
+  // the membership ledger. Make one marker non-zero and remove the other row to cover
+  // valid-zero/known and missing-membership lease hints without weakening writer authority.
   QCOMPARE(
     scalar(
       database,
@@ -11896,9 +11846,7 @@ void DurableScanStateTests::leaseHydratesCheckedGenerationHintsForCompactAndJour
   QVERIFY(!secondLeased->checkedGenerationAtLeaseKnown);
   QCOMPARE(secondLeased->checkedGenerationAtLease, 0);
 
-  // The hint read is a bounded seek over the WITHOUT ROWID primary key.  Keep
-  // this plan assertion next to the lease assertions so a future rewrite does
-  // not accidentally turn it into a session-wide membership scan.
+  // The hint read must seek on the primary key, not scan the whole session.
   QSqlQuery hintPlan(database);
   QVERIFY(hintPlan.prepare(QStringLiteral(
     "EXPLAIN QUERY PLAN SELECT requested.path_key,membership.checked_generation "
@@ -11925,8 +11873,8 @@ void DurableScanStateTests::leaseHydratesCheckedGenerationHintsForCompactAndJour
                            Qt::CaseInsensitive),
     qPrintable(hintPlanText));
 
-  // Journal leases carry the plan generation explicitly.  The same bounded
-  // probe must hydrate the hint before the row is handed to the worker.
+  // Journal leases carry the plan generation explicitly. The same probe must fill in the hint
+  // before the row goes to the worker.
   auto journal = journalCandidateForTest(31);
   journal.path = QStringLiteral("C:/scope/journal-hint.jpg");
   journal.relativePath = QStringLiteral("journal-hint.jpg");
@@ -12060,9 +12008,8 @@ void DurableScanStateTests::journalCandidateLaneRejectsActiveNormalOwnerOnPendin
         .arg(sessionId)),
     qint64{1});
 
-  // Once the journal event is terminal, replay is only a historical receipt;
-  // it does not need to reacquire the path owner even if normal discovery has
-  // since re-admitted the same canonical path.
+  // Once the journal event is terminal, a replay is only a historical receipt. It doesn't need to
+  // own the path again, even if normal discovery has re-admitted the same canonical path since.
   error.clear();
   QVERIFY2(setNormalOwnerState(2), qPrintable(error));
   const auto lease = dedup::DurableScanState::leaseJournalCandidates(
@@ -12178,9 +12125,8 @@ void DurableScanStateTests::journalCandidateLaneRecoversLeasesAndRejectsConflict
         .arg(sessionId)),
     qint64{0});
 
-  // A durable overflow/spool row is still live validation ownership and must
-  // reject a journal event for the same path, even though it has no active
-  // row in scan_discovery_files.
+  // A saved overflow/spool row is still live validation ownership and must reject a journal event
+  // for the same path, even with no active row in scan_discovery_files.
   QVERIFY(insertSuccessorSpoolRow(
     database,
     sessionId,
@@ -12216,10 +12162,9 @@ void DurableScanStateTests::journalCandidateLaneRecoversLeasesAndRejectsConflict
   QVERIFY2(removeSpoolOwner.exec(), qPrintable(removeSpoolOwner.lastError().text()));
   QCOMPARE(static_cast<qint64>(removeSpoolOwner.numRowsAffected()), qint64{1});
 
-  // Terminal normal rows remain an ownership record for the current plan;
-  // they are not active validation ownership.  A later journal event must be
-  // admitted as a fresh validation obligation while retaining the membership
-  // key and its unique discovered count.
+  // Terminal normal rows are an ownership record for the current plan but no longer own active
+  // validation. A later journal event must be admitted as a fresh validation obligation and keep
+  // the membership key and its unique discovered count.
   QVERIFY(exec(
     database,
     QStringLiteral("UPDATE scan_discovery_files SET state=2 WHERE session_id=%1")
@@ -12241,9 +12186,8 @@ void DurableScanStateTests::journalCandidateLaneRecoversLeasesAndRejectsConflict
   QCOMPARE(terminalConflictReceipt.admittedIds.size(), 1);
   const qint64 terminalCandidateId = terminalConflictReceipt.admittedIds.constFirst();
 
-  // A hardlink with a distinct canonical path is a separate discovery
-  // membership and must not be rejected merely because its physical file ID
-  // matches another path.
+  // A hardlink with its own canonical path is a separate discovery membership. Sharing a physical
+  // file ID with another path is no reason to reject it.
   auto hardlinkCandidate = journalCandidateForTest(12);
   hardlinkCandidate.pathKey = QByteArrayLiteral("hardlink-owner-key");
   hardlinkCandidate.fileId = bytes(16, '\x73');
@@ -12290,10 +12234,8 @@ void DurableScanStateTests::journalCandidateLaneRecoversLeasesAndRejectsConflict
       database, 150, sessionId, 1, 150, hardlinkToken, &error),
     qPrintable(error));
 
-  // Settle the terminal-normal replacement explicitly.  This keeps later
-  // lease tests keyed to their intended event instead of accidentally
-  // adopting every unrelated Pending lane row now allowed by the new
-  // terminal-row admission rule.
+  // Finish the terminal-normal replacement here. Otherwise later lease tests would adopt every
+  // unrelated Pending lane row that terminal-row admission allows, and miss their intended event.
   const QByteArray terminalToken = QByteArrayLiteral("journal-terminal-token");
   const auto terminalLease = dedup::DurableScanState::leaseJournalCandidates(
     database,
@@ -12380,9 +12322,8 @@ void DurableScanStateTests::journalCandidateLaneRecoversLeasesAndRejectsConflict
       QStringLiteral(
         "SELECT COUNT(*) FROM scan_discovery_journal_candidates WHERE session_id=%1")
         .arg(sessionId)),
-    // Terminal-normal and ledger-only paths are retained as unique
-    // membership keys while their fresh journal events remain independently
-    // auditable in the lane.
+    // Terminal-normal and ledger-only paths keep their unique membership keys, and their fresh
+    // journal events can still be checked separately in the lane.
     qint64{3});
 
   dedup::JournalCandidateAdmissionResult admission;
@@ -12411,10 +12352,9 @@ void DurableScanStateTests::journalCandidateLaneRecoversLeasesAndRejectsConflict
     {pathConflict},
     &conflict,
     &error));
-  // Membership is the unique plan ledger, not a live validation owner.  A
-  // different event for the same path is rejected here because the original
-  // journal candidate is still Pending; terminal lane rows would be allowed
-  // to admit a fresh event.
+  // Membership is the unique plan ledger and says nothing about a live validation owner. This
+  // different event for the same path is rejected because the original journal candidate is still
+  // Pending. Terminal lane rows would admit a fresh event.
   QVERIFY(error.contains(QStringLiteral("active event"), Qt::CaseInsensitive));
   QCOMPARE(
     scalar(
@@ -12446,8 +12386,8 @@ void DurableScanStateTests::journalCandidateLaneRecoversLeasesAndRejectsConflict
   QVERIFY(
     dedup::DurableScanState::loadJournalStageRunMarker(database, 601, &error).has_value());
 
-  // Recovery returns a leased lane row to Pending; a new operation can adopt
-  // it with a new run/token without using the crashed admission run.
+  // Recovery returns a leased lane row to Pending. A new operation can adopt it with a new
+  // run/token and doesn't need the crashed admission run.
   QVERIFY2(dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
   QCOMPARE(
     scalar(
@@ -12705,8 +12645,8 @@ void DurableScanStateTests::cacheValidationRequeueLeasesSettleAndRetryAcrossOper
       .arg(QString::fromLatin1(secondKey.toHex()))),
     qint64{2});
 
-  // A rejection does not loop within the same operation, but the next scan
-  // operation makes it retryable while preserving its diagnostic error.
+  // A rejection is not retried within the same operation. The next scan operation makes it
+  // retryable and keeps its diagnostic error.
   const auto sameOperation =
     dedup::DurableScanState::leaseCacheValidationRequeue(database, 8, &error);
   QCOMPARE(sameOperation.size(), 1);
@@ -12876,8 +12816,8 @@ void DurableScanStateTests::supersededSessionGcExaminesDirectoryPagesAndSkipsBlo
   QVERIFY(seedIncludedScope(database, old));
   QVERIFY(seedVolumeAndDirectory(database, old));
   const qint64 root = scalar(database, QStringLiteral("SELECT id FROM scan_discovery_dirs"));
-  // A parent before its leaf must advance the examined cursor without deleting
-  // the child via cascade. A self-dependent row models a corrupt/held frontier.
+  // A parent that comes before its leaf must advance the examined cursor without deleting the child
+  // by cascade. The self-dependent row stands for a corrupt/held frontier.
   QVERIFY(exec(database, QStringLiteral(
     "INSERT INTO scan_discovery_dirs(session_id,scope_ordinal,generation,relative_path,"
     "relative_path_key,volume_key,directory_file_id,parent_directory_id,state) "
@@ -12907,8 +12847,8 @@ void DurableScanStateTests::supersededSessionGcExaminesDirectoryPagesAndSkipsBlo
   QVERIFY2(page.has_value(), qPrintable(error));
   QCOMPARE(page->rowsRemoved, qint64{1});
   QCOMPARE(scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_dirs WHERE id=%1").arg(child)), qint64{0});
-  // Turn the remaining parent into a dependency blocker, then require a whole
-  // no-progress sweep (not merely a nonempty suffix) before reporting it.
+  // Make the remaining parent a dependency blocker. It may be reported only after a whole sweep
+  // without progress. A nonempty suffix is not enough.
   QVERIFY(exec(database, QStringLiteral("UPDATE scan_discovery_dirs SET parent_directory_id=id WHERE id=%1").arg(root)));
   bool blocked = false;
   for (int index = 0; index < 6 && !blocked; ++index)
@@ -13070,9 +13010,9 @@ void DurableScanStateTests::supersededSessionGcRepairsCompletionQueueAfterRestar
   QVERIFY(seedSupersededFrontier(database, current, 1, false));
   QVERIFY(seedCanonicalFile(database, current));
 
-  // Reproduce an actual app reopen (schema repair, then interrupted-work
-  // recovery), not merely closing/reopening the SQLite handle as older GC
-  // tests did. Neither startup producer may repopulate a retired frontier.
+  // A real app reopen: schema repair, then interrupted-work recovery. Closing and reopening only
+  // the SQLite handle would not cover this. Neither startup producer may repopulate a retired
+  // frontier.
   database.close();
   QVERIFY(database.open());
   QVERIFY(exec(database, QStringLiteral("PRAGMA foreign_keys=ON")));
@@ -13086,8 +13026,8 @@ void DurableScanStateTests::supersededSessionGcRepairsCompletionQueueAfterRestar
   QCOMPARE(scalar(database, QStringLiteral(
     "SELECT COUNT(*) FROM scan_discovery_dirs WHERE session_id=%1 AND state=2").arg(old)), qint64{2});
 
-  // Keep the compatibility case created by the old executable: queue rows
-  // appeared after GC had already advanced, including below a phase-0 key.
+  // The old executable could leave this state: queue rows that appeared after GC had already
+  // advanced, including below a phase-0 key.
   QVERIFY(exec(database, QStringLiteral(
     "INSERT INTO scan_directory_completion_queue(session_id,directory_id,queued_ms) "
     "SELECT session_id,id,100 FROM scan_discovery_dirs WHERE session_id=%1").arg(old)));
@@ -13335,8 +13275,8 @@ void DurableScanStateTests::supersededSessionGcAtomicBoundaryResumesRemainingPha
   };
   const auto continuationBefore = continuationSnapshot();
 
-  // Abort after deletion but before its durable cursor update. The whole
-  // transaction, including the caller's operation-local cursor, must roll back.
+  // Abort after the delete but before its cursor update is saved. The whole transaction must roll
+  // back, including the caller's operation-local cursor.
   QVERIFY(exec(database, QStringLiteral(
     "CREATE TEMP TRIGGER gc_phase_boundary_abort BEFORE UPDATE ON scan_discovery_gc_cursor "
     "WHEN OLD.session_id=%1 AND (%2)=%3 "
@@ -13523,8 +13463,8 @@ void DurableScanStateTests::supersededSessionGarbageCollectionResumesAfterReopen
         .arg(superseded)),
     qint64{1});
 
-  // A close/reopen boundary must preserve both the retired marker and the
-  // already-deleted prefix; no in-memory cursor is allowed to be authoritative.
+  // Closing and reopening must keep both the retired marker and the already-deleted prefix. No
+  // in-memory cursor may be trusted.
   database.close();
   QVERIFY2(database.open(), qPrintable(database.lastError().text()));
   QVERIFY2(exec(database, QStringLiteral("PRAGMA foreign_keys=ON")), qPrintable(database.lastError().text()));
@@ -13771,9 +13711,9 @@ void DurableScanStateTests::supersededSessionGarbageCollectionRemovesActiveCandi
         .arg(superseded)),
     qint64{10});
 
-  // A database upgraded from the pre-counter GC implementation may already
-  // have a finished cursor. Reinsert a marker/counter pair to model that
-  // state and ensure the compatibility repair reopens only this session.
+  // A database upgraded from the GC without counters may already have a finished cursor. Reinsert a
+  // marker/counter pair to get that state and check that the compatibility repair reopens only this
+  // session.
   QVERIFY(exec(
     database,
     QStringLiteral(
@@ -13957,9 +13897,8 @@ void DurableScanStateTests::supersededSessionGarbageCollectionPreservesUnresolve
     database,
     QStringLiteral("SELECT COUNT(*) FROM scan_change_queue WHERE session_id=%1").arg(superseded));
 
-  // A fresh baseline is allowed to replace an issue-bearing session once all
-  // old leases are gone.  The old frontier is logically retired, but its
-  // issue archive remains independently while GC can reclaim the old frontier.
+  // A fresh baseline may replace a session with issues once all old leases are gone. The old
+  // frontier is logically retired and GC can reclaim it, but its issue archive stays.
   dedup::DiscoverySessionSeed baselineSeed = supersededGcSeed(9);
   baselineSeed.scopes[0].locator = QStringLiteral("C:/scope");
   baselineSeed.scopes[0].pathKey = dedup::binaryPathKeyForDatabase(
@@ -14081,10 +14020,9 @@ void DurableScanStateTests::supersededSessionGarbageCollectionPreservesUnresolve
       QStringLiteral("SELECT COUNT(*) FROM scan_change_queue WHERE session_id=%1").arg(superseded)),
     supersededChangeCount);
 
-  // Repeating baseline creation must not revisit the logically retired
-  // issue-bearing session.  Its cursor/frontier remain a single retained
-  // history, while the previous baseline is retired and the new baseline is
-  // the only resumable session.
+  // Creating a baseline again must not revisit the logically retired session with issues. Its
+  // cursor/frontier stay a single piece of history, the previous baseline is retired, and the new
+  // baseline is the only resumable session.
   error.clear();
   const auto repeatedBaseline = dedup::DurableScanState::createBaselineSession(
     database, baselineSeed, &error);
@@ -14111,8 +14049,8 @@ void DurableScanStateTests::supersededSessionGarbageCollectionPreservesUnresolve
       database,
       QStringLiteral("SELECT state FROM scan_discovery_sessions WHERE id=%1").arg(superseded)),
     qint64{6});
-  // The old logical-retirement cursor is neither duplicated nor advanced by
-  // the repeated baseline transaction.
+  // The repeated baseline transaction neither duplicates nor advances the old logical-retirement
+  // cursor.
   QCOMPARE(
     scalar(
       database,
@@ -14164,8 +14102,8 @@ void DurableScanStateTests::supersededSessionGarbageCollectionPreservesUnresolve
       QStringLiteral("SELECT COUNT(*) FROM scan_change_queue WHERE session_id=%1").arg(superseded)),
     supersededChangeCount);
 
-  // Historical issue evidence survives even though every old work queue is
-  // reclaimed. It no longer prevents bounded maintenance from finishing.
+  // Old issues survive even after every old work queue is reclaimed, and they no longer stop
+  // maintenance from finishing.
   error.clear();
   int iterations = 0;
   bool moreRemaining = true;
@@ -14245,9 +14183,8 @@ void DurableScanStateTests::baselineIgnoresSupersededIssuesOutsideIncludedContra
   QVERIFY(superseded > 0);
   QVERIFY(seedSupersededFrontier(database, superseded, 1, false));
 
-  // This is the path shape produced by the application-directory build/junction
-  // layout. It is an intrinsic policy skip even when a legacy session retained
-  // an issue row from before the policy was installed.
+  // This path shape comes from the application-directory build/junction layout. It is an intrinsic
+  // policy skip even if a legacy session kept an issue row from before the policy.
   const QString applicationDirectory = QCoreApplication::applicationDirPath();
   const QString protectedDirectory =
     QDir(applicationDirectory).filePath(QStringLiteral("pkgRedirects"));
@@ -14261,8 +14198,8 @@ void DurableScanStateTests::baselineIgnoresSupersededIssuesOutsideIncludedContra
     protectedDirectory,
     QStringLiteral("legacy policy predated intrinsic protection")));
 
-  // An issue from a disabled/different volume is historical evidence too. It
-  // must not make a new scan fail or keep the old discovery work alive.
+  // An issue from a disabled/different volume is history too. It must not make a new scan fail or
+  // keep the old discovery work alive.
   QVERIFY(insertDirectoryIssue(
     database,
     superseded,
@@ -14273,9 +14210,8 @@ void DurableScanStateTests::baselineIgnoresSupersededIssuesOutsideIncludedContra
     QStringLiteral("legacy disabled root issue")));
 
   dedup::DiscoverySessionSeed currentSeed = supersededGcSeed(11);
-  // Keep the excluded issue inside the included root as well.  This catches
-  // the distinction between a genuinely covered unresolved issue and one
-  // that is safely suppressed by an enabled physical exclusion.
+  // The excluded issue is also inside the included root. This separates a covered unresolved issue
+  // from one that an enabled physical exclusion safely suppresses.
   currentSeed.scopes[0].locator = QStringLiteral("C:/");
   currentSeed.scopes[0].pathKey = dedup::binaryPathKeyForDatabase(
                                     QStringView(currentSeed.scopes[0].locator))
@@ -14424,9 +14360,8 @@ void DurableScanStateTests::supersededSessionGcLongPathIndexFanoutStaysWithinWal
       "media_type,size_bytes,created_ms,updated_ms) VALUES(?,?,?,?,?,?,1,0,100,100)")),
     qPrintable(files.lastError().text()));
 
-  // Keep a common 64 KiB prefix in both path columns.  This is close to the
-  // Windows maximum path-key payload while also forcing very low b-tree
-  // fan-out in the legacy-compatible uniqueness indexes.
+  // Both path columns share a 64 KiB prefix. That is close to the Windows maximum path-key payload
+  // and forces very low b-tree fan-out in the legacy-compatible uniqueness indexes.
   constexpr int kRows = 256;
   constexpr int kLongPathBytes = 64 * 1024;
   for (int index = 0; index < kRows; ++index)
@@ -14752,8 +14687,8 @@ void DurableScanStateTests::transactionAwareJournalPageRollsBackWithSiblingMutat
 
   dedup::DiscoveryChange change;
   change.volumeKey = bytes(8, '\x22');
-  // The checkpoint is the exclusive end of the page, so USN 10 is the
-  // inclusive first record for a commit through cursor 11.
+  // The checkpoint is the exclusive end of the page, so USN 10 is the first record included in a
+  // commit through cursor 11.
   change.usn = 10;
   change.reasonMask = 1;
   change.fileId = bytes(16, '\x61');
@@ -15015,9 +14950,9 @@ void DurableScanStateTests::pendingFileCapStopsNewDirectoryLeases()
         .arg(sessionId)),
     dedup::kMaximumPendingDiscoveryFiles);
 
-  // Keep a durable prefetch lead well beyond the old 131,072-row guard.  The
-  // spool is deliberately outside the active cap; storage/WAL admission, not
-  // an arbitrary row-count ceiling, is what must provide backpressure.
+  // Keep a saved prefetch lead well past the old 131,072-row guard. The spool is outside the active
+  // cap on purpose: backpressure must come from storage/WAL admission and not from a row-count
+  // ceiling.
   QSqlQuery fillSpool(database);
   const QString spoolSql = QStringLiteral(
     "WITH digit(value) AS ("
@@ -15073,10 +15008,9 @@ void DurableScanStateTests::pendingFileCapStopsNewDirectoryLeases()
   QVERIFY(activeCapacityReached);
   QCOMPARE(scalar(database, QStringLiteral("SELECT state FROM scan_discovery_dirs")), qint64{0});
 
-  // Prefetch discovery is allowed to continue into the durable spool while
-  // the in-memory validation queue is full. Storage/WAL admission remains at
-  // the writer boundary; a fixed candidate-count lead would keep the plan in
-  // "counting" until validation drained the active queue.
+  // Prefetch discovery may keep filling the saved spool while the in-memory validation queue is
+  // full. Storage/WAL admission stays at the writer boundary. A fixed candidate-count lead would
+  // keep the plan in "counting" until validation drained the active queue.
   activeCapacityReached = false;
   const auto prefetched = dedup::DurableScanState::leaseNextDirectory(
     database,
@@ -15149,9 +15083,8 @@ void DurableScanStateTests::activeCandidateCountsExcludeSpoolAndDeferredVolumes(
   QCOMPARE(active->leased, qint64{1});
   QCOMPARE(active->total(), qint64{3});
 
-  // A rolling Head may own all three active rows while discovery has already
-  // published additional overflow rows. First preserve the separate
-  // 2-pending/1-leased counter assertion above, then model the real Head lease
+  // A rolling Head may own all three active rows after discovery has published more overflow rows.
+  // Keep the separate 2-pending/1-leased counter assertion above, then set up the real Head lease
   // before asking the successor proof to find spool work.
   QVERIFY(exec(
     database,
@@ -15185,10 +15118,9 @@ void DurableScanStateTests::activeCandidateCountsExcludeSpoolAndDeferredVolumes(
     !successorPlanText.contains(QStringLiteral("SCAN scan_discovery_file_spool"), Qt::CaseInsensitive),
     qPrintable(successorPlanText));
 
-  // Once the overflow is drained, the same three active rows are exactly the
-  // sealed Head prefix and must not admit a successor. A later durable
-  // publication changes the maintained counter and immediately reopens the
-  // proof without relying on the stale progress snapshot.
+  // Once the overflow is drained, the same three active rows are the sealed Head prefix and must
+  // not admit a successor. A later publication changes the maintained counter and reopens the proof
+  // at once, without the stale progress snapshot.
   QVERIFY(exec(
     database,
     QStringLiteral("DELETE FROM scan_discovery_file_spool WHERE session_id=%1")
@@ -15252,9 +15184,8 @@ void DurableScanStateTests::successorWorkReturnsUnavailableForMissingOrStaleCoun
         "'scan_discovery_active_volume_count_state')")),
     qint64{0});
 
-  // A stale marker must remain an unavailable proof.  In particular it must
-  // not lazily seed counters from the complete frontier while a rolling Head
-  // is deciding whether it may admit its next slot.
+  // A stale marker must stay an unavailable proof. It must not lazily seed counters from the whole
+  // frontier while a rolling Head decides whether it may admit its next slot.
   QVERIFY(seedSuccessorCounterState(database, sessionId, 1));
   error.clear();
   const auto stale = dedup::DurableScanState::successorWork(database, sessionId, &error);
@@ -15350,9 +15281,8 @@ void DurableScanStateTests::successorWorkReturnsUnknownAfterDeferredSpoolPrefix(
   deferred.addBindValue(QStringLiteral("slow volume"));
   QVERIFY2(deferred.exec(), qPrintable(deferred.lastError().text()));
 
-  // The bounded successor probe examines 257 rows.  Keep every row in that
-  // prefix on the deferred volume and place an eligible row immediately after
-  // it; the result must be unknown rather than a false negative/positive.
+  // The successor probe examines 257 rows. Put that whole prefix on the deferred volume and an
+  // eligible row right after it. The result must be unknown, not a false negative or positive.
   for (int index = 0; index < 257; ++index)
   {
     QVERIFY(insertSuccessorSpoolRow(
@@ -15449,9 +15379,8 @@ void DurableScanStateTests::candidateMembershipCheckIsIdempotentAndTransactional
   QVERIFY(seedIncludedScope(database, sessionId));
   QVERIFY(seedVolumeAndDirectory(database, sessionId));
 
-  // Model a freshly created session whose membership ledger is authoritative
-  // for the current generation.  Legacy sessions deliberately retain the
-  // unknown validity bit until a new baseline establishes that proof.
+  // A freshly created session whose membership ledger is trusted for the current generation. Legacy
+  // sessions keep the unknown validity bit until a new baseline proves it.
   QVERIFY(exec(
     database,
     QStringLiteral(
@@ -15512,8 +15441,8 @@ void DurableScanStateTests::candidateMembershipCheckIsIdempotentAndTransactional
         .arg(sessionId)),
     qint64{2});
 
-  // An outer transaction can compose the marker with a larger publication;
-  // rolling that boundary back must roll back both marker and counter.
+  // An outer transaction can combine the marker with a larger publication. Rolling it back must
+  // undo both marker and counter.
   QVERIFY(database.transaction());
   delta = -1;
   QVERIFY2(
@@ -15722,7 +15651,7 @@ void DurableScanStateTests::
         .arg(sessionId)),
     qint64{2});
 
-  // Stale plan identity must still fail closed even when every key is already checked.
+  // A stale plan identity must still be refused even when every key is already checked.
   auto staleIdentity = journalCandidateIdentityForTest();
   staleIdentity.authorizationEpoch += 1;
   qint64 staleDelta = -1;
@@ -15731,7 +15660,7 @@ void DurableScanStateTests::
     database, sessionId, staleIdentity, {zKey1}, &staleDelta, &error));
   QVERIFY(!error.isEmpty());
 
-  // Missing ownership under unique_checked_count_valid=1 must fail closed with exact error.
+  // Missing ownership under unique_checked_count_valid=1 must be refused with the exact error.
   const auto a2Parts = dedup::DurableScanState::compactMembershipKeyParts(aKey2);
   {
     QSqlQuery dropRow(database);
@@ -15798,8 +15727,8 @@ void DurableScanStateTests::
     QVERIFY2(addVol.exec(), qPrintable(addVol.lastError().text()));
   }
 
-  // Initialize spool counter tables first, then deliberately reset initialized=0
-  // and clear counts to model a pre-initialization / legacy session entering promotion.
+  // Initialize the spool counter tables, then reset initialized=0 and clear the counts to get a
+  // pre-initialization / legacy session entering promotion.
   QString error;
   const auto initialSpool = dedup::DurableScanState::spooledCandidateCount(database, sessionId, &error);
   QVERIFY2(initialSpool.has_value(), qPrintable(error));
@@ -15865,9 +15794,9 @@ void DurableScanStateTests::
     QVERIFY2(insCloud.exec(), qPrintable(insCloud.lastError().text()));
   }
 
-  // Lease with desiredActiveCount=4 (> 0 active): triggers promotion -> seeds
-  // scan_discovery_spool_volume_counts (initialized=1), promotes all 3 rows,
-  // and post-promotion rebindCloudWorkInTransaction rebinds the cloud work row.
+  // Lease with desiredActiveCount=4 (> 0 active). This triggers promotion, which seeds
+  // scan_discovery_spool_volume_counts (initialized=1) and promotes all 3 rows.
+  // rebindCloudWorkInTransaction then rebinds the cloud work row.
   error.clear();
   const auto leasedFirst =
     dedup::DurableScanState::leaseFileCandidates(database, sessionId, 1, &error, 4);
@@ -15903,8 +15832,8 @@ void DurableScanStateTests::
         .arg(sessionId)),
     qint64{1});
 
-  // Subsequent lease when active count >= desiredActiveCount (belowPromotionTarget == false)
-  // must skip promotion and second rebind cleanly and still lease remaining active work.
+  // The next lease has active count >= desiredActiveCount (belowPromotionTarget == false). It must
+  // skip promotion and the second rebind and still lease the remaining active work.
   error.clear();
   const auto leasedSecond =
     dedup::DurableScanState::leaseFileCandidates(database, sessionId, 1, &error, 1);
@@ -16045,9 +15974,9 @@ void DurableScanStateTests::activeCandidateCountersSurviveDirectoryCascadeOnShar
   QCOMPARE(beforeDelete->pending, qint64{2});
   QCOMPARE(beforeDelete->leased, qint64{1});
 
-  // Deleting directories directly exercises the FK cascade path used by
-  // fallback recovery.  Both rows share one volume, so the counter must lose
-  // exactly the files owned by each directory, not stop after the first one.
+  // Deleting directories directly goes through the FK cascade that fallback recovery uses. Both
+  // rows share one volume, so the counter must lose the files of each directory and not stop after
+  // the first one.
   QVERIFY(exec(
     database,
     QStringLiteral(
@@ -16081,10 +16010,9 @@ void DurableScanStateTests::preparedLeaseTargetAccountsForHeadAndSpool()
     scalar(database, QStringLiteral("SELECT id FROM scan_discovery_dirs"));
   QVERIFY(directoryId > 0);
 
-  // A rolling Head slot already owns its full 4,096-row prefix.  The
-  // successor target must account for that prefix as well as the durable
-  // spool; using only the Head-sized target would otherwise decide that no
-  // promotion is necessary and return an empty Prepared slot.
+  // A rolling Head slot already owns its full 4,096-row prefix. The successor target must count
+  // that prefix as well as the saved spool. With only the Head-sized target it would decide that no
+  // promotion is needed and return an empty Prepared slot.
   QVERIFY(exec(
     database,
     QStringLiteral(
@@ -16155,8 +16083,8 @@ void DurableScanStateTests::preparedLeaseTargetAccountsForHeadAndSpool()
         .arg(sessionId)),
     qint64{4096});
 
-  // The combined two-slot target promotes the bounded spool page and returns
-  // a real Prepared prefix without disturbing Head's leases.
+  // The combined two-slot target promotes the spool page and returns a real Prepared prefix without
+  // touching Head's leases.
   error.clear();
   const QVector<dedup::DiscoveryFileCandidate> prepared =
     dedup::DurableScanState::leaseFileCandidates(database, sessionId, 256, &error, 8192);
@@ -16190,9 +16118,8 @@ void DurableScanStateTests::preparedLeaseTargetAccountsForHeadAndSpool()
   QCOMPARE(promotedCounts->total(), qint64{8192});
   QVERIFY(promotedCounts->total() <= dedup::kMaximumPendingDiscoveryFiles);
 
-  // Returning exactly the Prepared IDs is the cancellation/restart boundary:
-  // Head remains leased, while the returned prefix becomes resumable pending
-  // work and can be leased again without duplication.
+  // Returning only the Prepared IDs is the cancellation/restart boundary. Head stays leased, and
+  // the returned prefix becomes pending work that can be leased again without duplicates.
   QVector<qint64> preparedIds;
   preparedIds.reserve(prepared.size());
   for (const dedup::DiscoveryFileCandidate& candidate : prepared)
@@ -16335,10 +16262,9 @@ void DurableScanStateTests::leaseMaterializesOnlySelectedCandidatesAcrossVolumes
     }
   }
 
-  // This row is inside volume 2's bounded source page but outside the first
-  // globally fair lease.  Its compact identity is intentionally malformed:
-  // the optimized path must not hydrate or reject it until that row is
-  // actually selected, while the later selection must still fail closed.
+  // This row is inside volume 2's source page but outside the first globally fair lease. Its
+  // compact identity is malformed on purpose: the optimized path must not hydrate or reject it
+  // until the row is selected, and then it must refuse it.
   QSqlQuery malformed(database);
   QVERIFY(malformed.prepare(QStringLiteral(
     "UPDATE scan_discovery_files SET leaf_name=?,leaf_key=? "
@@ -16363,9 +16289,9 @@ void DurableScanStateTests::leaseMaterializesOnlySelectedCandidatesAcrossVolumes
   QVERIFY2(error.isEmpty(), qPrintable(error));
   QCOMPARE(leased.size(), kLeaseLimit);
 
-  // Each source lane has more candidates than the requested lease.  The
-  // result must still be a deterministic round-robin prefix, while only the
-  // selected ten rows can be hydrated and transitioned to state=1.
+  // Each source lane has more candidates than the requested lease. The result must still be a
+  // deterministic round-robin prefix, and only the selected ten rows may be hydrated and moved to
+  // state=1.
   QHash<QByteArray, int> laneOffsets;
   QSet<qint64> leasedIds;
   for (int index = 0; index < leased.size(); ++index)
@@ -16396,8 +16322,8 @@ void DurableScanStateTests::leaseMaterializesOnlySelectedCandidatesAcrossVolumes
         .arg(sessionId)),
     qint64{0});
 
-  // The hydration shape must seek the selected integer primary keys first;
-  // it must not turn the bounded selected-ID set back into a frontier scan.
+  // Hydration must seek the selected integer primary keys first. It must not turn the selected-ID
+  // set back into a frontier scan.
   QSqlQuery hydrationPlan(database);
   QVERIFY(hydrationPlan.prepare(QStringLiteral(
     "EXPLAIN QUERY PLAN SELECT file.id,file.directory_id,file.relative_path,file.path_key,"
@@ -16465,9 +16391,8 @@ void DurableScanStateTests::leaseMaterializesOnlySelectedCandidatesAcrossVolumes
       admissionBeforeRetry.at(volumeIndex));
   }
 
-  // Selecting the malformed row is still a hard failure.  The transaction
-  // must roll back the whole attempted batch, preserving the already leased
-  // prefix and all per-volume admission counters.
+  // Selecting the malformed row is still a hard failure. The transaction must roll back the whole
+  // attempted batch and keep the already leased prefix and all per-volume admission counters.
   error.clear();
   const QVector<dedup::DiscoveryFileCandidate> rejected =
     dedup::DurableScanState::leaseFileCandidates(database, sessionId, 256, &error);
@@ -16600,9 +16525,8 @@ void DurableScanStateTests::deferredPromotionUsesVolumeIndexedDirectorySeekPlan(
     scalar(database, QStringLiteral("SELECT id FROM scan_discovery_dirs"));
   QVERIFY(denseDirectoryId > 0);
 
-  // The sparse target is deliberately inserted after the large volume's
-  // spool.  A plan that starts with spool(session_id,id) must walk all of the
-  // dense rows before it can discover this one-row volume.
+  // The sparse target is inserted after the large volume's spool on purpose. A plan that starts
+  // with spool(session_id,id) must walk all the dense rows before it finds this one-row volume.
   QVERIFY(exec(
     database,
     QStringLiteral(
@@ -16671,9 +16595,8 @@ void DurableScanStateTests::deferredPromotionUsesVolumeIndexedDirectorySeekPlan(
   QCOMPARE(
     scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_file_spool")),
     qint64{60001});
-  // Production enumeration maintains this counter when the directory boundary
-  // is published.  Keep the hand-seeded recovery rows faithful to that
-  // invariant so the lease query can use its sparse pending-directory index.
+  // Production updates this counter when the directory boundary is published. The hand-seeded
+  // recovery rows need it too so the lease query can use its sparse pending-directory index.
   QVERIFY(exec(
     database,
     QStringLiteral(
@@ -16795,10 +16718,9 @@ void DurableScanStateTests::deferredPromotionSkipsCompletedDirectoriesBeforeLimi
     scalar(database, QStringLiteral("SELECT id FROM scan_discovery_dirs"));
   QVERIFY(readyDirectoryId > 0);
 
-  // A volume can retain a very large completed directory frontier.  The
-  // promotion page must seek directly to promotable directories instead of
-  // visiting every completed row before reaching the one directory with
-  // deferred work.
+  // A volume can keep a very large completed directory frontier. The promotion page must seek
+  // straight to promotable directories and not visit every completed row before the one directory
+  // with deferred work.
   QString completedDirectoryError;
   QVERIFY2(
     exec(
@@ -16832,10 +16754,9 @@ void DurableScanStateTests::deferredPromotionSkipsCompletedDirectoriesBeforeLimi
       "UPDATE scan_discovery_dirs SET state=2,pending_file_jobs=1 WHERE id=%1")
       .arg(readyDirectoryId)));
 
-  // Chunked enumeration can publish spool rows while the directory lease is
-  // still in flight.  Its pending counter is intentionally zero until the
-  // terminal boundary, so this row proves the promotion predicate retains
-  // that state=1 lane as well as the enumerated state=2 lane below.
+  // Chunked enumeration can publish spool rows while the directory lease is still in flight. Its
+  // pending counter stays zero until the terminal boundary, so this row shows that the promotion
+  // predicate keeps the state=1 lane as well as the enumerated state=2 lane below.
   QSqlQuery inFlightDirectory(database);
   QVERIFY(inFlightDirectory.prepare(QStringLiteral(
     "INSERT INTO scan_discovery_dirs("
@@ -17063,9 +16984,8 @@ void DurableScanStateTests::deferredPromotionReconcilesCrossTableDuplicateCounte
         .arg(directoryId)),
     qint64{1});
 
-  // Recovery returns the sole active lease without recreating the removed
-  // spool duplicate or losing the reconciled job count.  The resumed job can
-  // then settle the directory exactly once.
+  // Recovery returns the only active lease without recreating the removed spool duplicate or losing
+  // the reconciled job count. The resumed job can then finish the directory once.
   QVERIFY2(
     dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
   QCOMPARE(
@@ -17107,9 +17027,8 @@ void DurableScanStateTests::deferredPromotionUsesIdentityIndexesWithLargeHistory
     scalar(database, QStringLiteral("SELECT id FROM scan_discovery_dirs"));
   QVERIFY(directoryId > 0);
 
-  // Keep a large terminal history in the same directory.  These rows must
-  // not turn the bounded promotion lookup into a scan of all historical
-  // identities before it reaches the two selected spool rows.
+  // A large terminal history in the same directory. The promotion lookup must not scan all of these
+  // old identities before it reaches the two selected spool rows.
   QVERIFY2(
     exec(
       database,
@@ -17135,9 +17054,9 @@ void DurableScanStateTests::deferredPromotionUsesIdentityIndexesWithLargeHistory
     scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_files")),
     qint64{60000});
 
-  // Seed one compact identity and one legacy full-path identity.  Fresh
-  // compact databases support both lanes, and the promotion predicate must
-  // use the matching partial index for each without changing either result.
+  // One compact identity and one legacy full-path identity. Fresh compact databases support both
+  // lanes, and the promotion predicate must use the matching partial index for each without
+  // changing either result.
   QVERIFY2(
     exec(
       database,
@@ -17331,8 +17250,8 @@ void DurableScanStateTests::includedScopeReconciliationPreservesUnaffectedFronti
     QStringLiteral(
       "UPDATE scan_discovery_dirs SET state = 3 WHERE session_id = %1 AND scope_ordinal = 1")
       .arg(created->id)));
-  // Archived issues are keyed by scope path; the reconciliation must follow
-  // the retained location to its new ordinal and close the removed one.
+  // Archived issues are keyed by scope path. The reconciliation must follow the kept location to
+  // its new ordinal and close the removed one.
   QVERIFY(insertDirectoryIssue(
     database, created->id, bytes(4, '"'), QByteArray("retained-child"),
     QStringLiteral("C:/retained"), QStringLiteral("C:/retained/child"),
@@ -17510,8 +17429,8 @@ void DurableScanStateTests::exclusionAddRetiresPendingSubtreeWork()
       database,
       QStringLiteral("SELECT COUNT(*) FROM scan_discovery_dirs WHERE state IN (0,1)")),
     qint64{1}); // Only the unaffected original root remains pending.
-  // The retired subtree's archived issue can no longer be settled; a sibling
-  // that merely shares the name prefix stays active.
+  // The retired subtree's archived issue can no longer be settled. A sibling that only shares the
+  // name prefix stays active.
   QCOMPARE(
     scalar(
       database,
@@ -17967,9 +17886,9 @@ void DurableScanStateTests::exclusionAddOfIssueFolderKeepsExactCandidatePlan()
     TemporaryDatabase fixture;
     QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
     QSqlDatabase& database = fixture.database();
-    // Production exclusions are locator-only.  A locator-only change is
-    // reconciled in place only as a pure add, so the one fixture that also
-    // adds a scan location uses an identity-bearing exclusion.
+    // Production exclusions have only a locator. A locator-only change is reconciled in place only
+    // as a pure add, so the one fixture that also adds a scan location uses an exclusion with an
+    // identity.
     const bool locatorOnly = variant.shape != Shape::LocationAdded;
 
     dedup::DiscoverySessionSeed initial;
@@ -18193,8 +18112,8 @@ void DurableScanStateTests::exclusionAddOfIssueFolderKeepsExactCandidatePlan()
           .arg(created->id))
         == 1,
       variant.name);
-    // Only the two unaffected sibling members remain in the ledger after the
-    // excluded membership range is debited and removed.
+    // Only the two unaffected sibling members are left in the ledger after the excluded membership
+    // range is debited and removed.
     QVERIFY2(
       scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_candidate_membership"))
         == kUnaffectedCount,
@@ -18369,8 +18288,8 @@ void DurableScanStateTests::invalidatedPartialCandidatePlanClosureSkipsFenceProb
       "updated_ms=12345 WHERE id=%1")
       .arg(sessionId),
     &error));
-  // Abort if closeCandidatePlanIfDiscoverySettled attempts any write on an
-  // already-normalized invalid Partial plan.
+  // Abort if closeCandidatePlanIfDiscoverySettled writes anything to an already-normalized invalid
+  // Partial plan.
   QVERIFY(exec(
     database,
     QStringLiteral(
@@ -18394,8 +18313,8 @@ void DurableScanStateTests::invalidatedPartialCandidatePlanClosureSkipsFenceProb
       QStringLiteral("SELECT updated_ms FROM scan_discovery_sessions WHERE id=%1").arg(sessionId)),
     qint64{12345});
 
-  // An un-normalized invalid row (Open with non-zero checked count) must still
-  // normalize once when discovery settles, then hit the zero-write fast path.
+  // An invalid row that is not normalized yet (Open with non-zero checked count) must still
+  // normalize once when discovery settles, then take the zero-write fast path.
   QVERIFY(exec(database, QStringLiteral("DROP TRIGGER temp.trg_forbid_session_update"), &error));
   QVERIFY(exec(
     database,
@@ -18554,8 +18473,8 @@ void DurableScanStateTests::exclusionAddSkipsFrontierOrdinalRewriteAndPagesCance
   const QString scope = QStringLiteral("C:/Scope");
   const QString blocked = QStringLiteral("C:/Scope/Blocked");
 
-  // Part 1: Paged retirement with small page size preserves exact debited plan
-  // and performs zero UPDATEs against scan_discovery_dirs.
+  // Part 1: paged retirement with a small page size keeps the exact debited plan and runs zero
+  // UPDATEs against scan_discovery_dirs.
   {
     TemporaryDatabase fixture;
     QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
@@ -18674,9 +18593,8 @@ void DurableScanStateTests::exclusionAddSkipsFrontierOrdinalRewriteAndPagesCance
     QVERIFY(reconciled->uniqueCheckedCountValid);
   }
 
-  // Part 2: Cancelling between retirement pages stops promptly, leaves the new
-  // exclusion durable and the candidate plan fail-closed, and repairExcludedWork
-  // finishes retiring the remaining rows.
+  // Part 2: cancelling between retirement pages stops promptly, keeps the new exclusion saved and
+  // leaves the candidate plan invalid. repairExcludedWork then retires the remaining rows.
   {
     TemporaryDatabase fixture;
     QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
@@ -18771,8 +18689,8 @@ void DurableScanStateTests::exclusionAddSkipsFrontierOrdinalRewriteAndPagesCance
     QVERIFY(changed);
     QVERIFY2(error.isEmpty(), qPrintable(error));
     QCOMPARE(cancelChecks, 1);
-    // Page 1 retired 2 of 6 files, left the exclusion durable, and failed the
-    // candidate plan closed so a later resume never observes an un-debited count.
+    // Page 1 retired 2 of 6 files, kept the exclusion, and marked the candidate plan invalid so a
+    // later resume never sees an un-debited count.
     QCOMPARE(scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_files")), qint64{4});
     QCOMPARE(
       scalar(
@@ -19096,8 +19014,8 @@ void DurableScanStateTests::
     scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_membership_prefixes")),
     qint64{1});
 
-  // Interrupting and recovering the session afterwards must not resurrect the
-  // removed excluded members into the next generation.
+  // Interrupting and recovering the session afterwards must not bring the removed excluded members
+  // back in the next generation.
   QVERIFY(exec(
     database,
     QStringLiteral("UPDATE scan_discovery_dirs SET state=2 WHERE session_id=%1")
@@ -19492,9 +19410,9 @@ void DurableScanStateTests::rollingPrecommitRejectsPinnedWalReader()
       QStringLiteral(
         "INSERT INTO scan_runs(started_ms,media_mode,is_partial) VALUES(2,0,1)")));
 
-    // 76,458 B/row predicts just under 448 MiB from an empty WAL. The live
-    // WAL frames make the next commit cross the warning threshold, forcing the
-    // precommit checkpoint while this reader pins an older snapshot.
+    // 76,458 B/row predicts just under 448 MiB from an empty WAL. The live WAL frames push the next
+    // commit over the warning threshold and force the precommit checkpoint while this reader pins
+    // an older snapshot.
     dedup::RollingSlotResourceAdmission admission;
     QString error;
     const dedup::RollingWalPreparationResult detailed =
@@ -19507,9 +19425,8 @@ void DurableScanStateTests::rollingPrecommitRejectsPinnedWalReader()
     QVERIFY(!detailed.admission.fitsWalWithoutCheckpoint);
     QVERIFY(detailed.admission.fitsWalAfterCheckpoint);
 
-    // The compatibility wrapper exposes the same fail-closed result to older
-    // callers while preserving the detailed pinned-reader classification for
-    // the rolling worker.
+    // The compatibility wrapper gives older callers the same refusal, and the rolling worker keeps
+    // the detailed pinned-reader classification.
     QVERIFY(!dedup::DurableScanState::prepareWalForRollingCommit(
       writer, writer.databaseName(), 4'096, 76'458, &admission, &error));
     QVERIFY2(error.contains(QStringLiteral("pinned by an active reader")), qPrintable(error));
@@ -19543,9 +19460,8 @@ void DurableScanStateTests::rollingPrecommitTreatsSharedCacheTableLockAsReaderCo
       "INSERT INTO scan_runs(started_ms,media_mode,is_partial) VALUES"
       "(1,0,1),(2,0,1)")));
 
-  // An unfinished statement on the checkpoint connection reproduces the
-  // QSQLITE shared-cache spelling observed in the real scan.  SQLite returns
-  // SQLITE_LOCKED here instead of a busy checkpoint tuple.
+  // An unfinished statement on the checkpoint connection reproduces the QSQLITE shared-cache error
+  // seen in a real scan. SQLite returns SQLITE_LOCKED here instead of a busy checkpoint tuple.
   QSqlQuery activeReader(database);
   QVERIFY(activeReader.exec(QStringLiteral("SELECT id FROM scan_runs ORDER BY id")));
   QVERIFY(activeReader.next());
@@ -19723,9 +19639,8 @@ void DurableScanStateTests::intentionalRestartRecoveryPreservesDistinctMembershi
   QVERIFY2(seeded.has_value(), qPrintable(error));
   const IncompleteTraversalRestartSeed target = *seeded;
 
-  // The location restart is a non-journal fallback marker, while the other
-  // two enabled locations represent already committed journal and
-  // non-journal membership in the same session.
+  // The location restart is a non-journal fallback marker. The other two enabled locations are
+  // already committed journal and non-journal membership in the same session.
   QVERIFY2(
     exec(
       database,
@@ -19787,8 +19702,8 @@ void DurableScanStateTests::intentionalRestartRecoveryPreservesDistinctMembershi
       &error),
     qPrintable(error));
 
-  // Restarting one scope removes only the target prefix and keeps the same
-  // open generation/count for the unrelated membership rows.
+  // Restarting one scope removes only the target prefix. The unrelated membership rows keep the
+  // same open generation/count.
   QCOMPARE(
     scalar(
       database,
@@ -20028,11 +19943,10 @@ void DurableScanStateTests::mixedFreshRestartAndAdmittedVolumeRebasesTogether()
       &error),
     qPrintable(error));
 
-  // The target is now a clean intentional root, but the second volume has an
-  // actual admitted spool row.  Recovery must select the session from the latter and then
-  // rebuild every state=1 non-journal volume together while carrying the
-  // unaffected non-journal scope into the new membership generation, never
-  // leaving the target root stranded in generation 1 after the session advances.
+  // The target is now a clean intentional root, but the second volume has an admitted spool row.
+  // Recovery must select the session because of that row, rebuild every state=1 non-journal volume
+  // together, and carry the unaffected non-journal scope into the new membership generation.
+  // Otherwise the target root is stranded in generation 1 after the session advances.
   QVERIFY2(
     dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
   QCOMPARE(
@@ -20132,10 +20046,9 @@ void DurableScanStateTests::recoveryReopensCandidatePlanAfterNonJournalFrontierR
   QVERIFY2(
     dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
 
-  // Rebuilding an abandoned non-journal frontier creates a new candidate
-  // generation.  Its count is an empty but valid open plan until enumeration
-  // repopulates the membership ledger; it must not remain permanently
-  // invalid after the first process restart.
+  // Rebuilding an abandoned non-journal frontier creates a new candidate generation. Its count is
+  // an empty but valid open plan until enumeration fills the membership ledger again. It must not
+  // stay invalid after the first process restart.
   QCOMPARE(
     scalar(
       database,
@@ -20235,9 +20148,9 @@ void DurableScanStateTests::fallbackMarkerAndAdmissionHistoryDoNotBlockBaseline(
   admission.addBindValue(7);
   QVERIFY2(admission.exec(), qPrintable(admission.lastError().text()));
 
-  // The positive admission value forces the recovery classifier to recognize
-  // the old fallback generation. Rebase must clear only that volume's
-  // fairness history; the sibling volume's ordering history survives.
+  // The positive admission value makes the recovery classifier recognize the old fallback
+  // generation. Rebase must clear only that volume's fairness history and keep the sibling volume's
+  // ordering history.
   QVERIFY2(
     dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
   QCOMPARE(
@@ -20266,11 +20179,10 @@ void DurableScanStateTests::fallbackMarkerAndAdmissionHistoryDoNotBlockBaseline(
         .arg(QString::fromLatin1(unaffectedVolumeKey.toHex()))),
     qint64{12});
 
-  // The rebuilt fallback marker is not an active lease. A new baseline can
-  // retire this old session, while real directory/file/journal leases remain
-  // covered by the separate blocker query and its existing regressions.
-  // A second startup must recognize the freshly seeded root rather than
-  // rebase it again because of historical admission on another volume.
+  // The rebuilt fallback marker is not an active lease, so a new baseline can retire this old
+  // session. The separate blocker query and its tests still cover real directory/file/journal
+  // leases. A second startup must recognize the freshly seeded root and not rebase it again because
+  // of old admissions on another volume.
   QVERIFY2(
     dedup::DurableScanState::recoverInterruptedWork(database, &error), qPrintable(error));
   QCOMPARE(
@@ -20546,9 +20458,8 @@ void DurableScanStateTests::recoveryPreservesCandidateCountAndSeedsLegacyLowerBo
   QSqlDatabase& database = fixture.database();
   QString error;
 
-  // An ordinary directory lease is replayable and does not remove its
-  // current-generation membership rows. Startup recovery must preserve the
-  // live plan counter instead of returning the UI to zero/counting.
+  // An ordinary directory lease can be replayed and keeps its current-generation membership rows.
+  // Startup recovery must keep the live plan counter, or the UI goes back to zero/counting.
   const qint64 validSessionId = seedSession(database, bytes(32, '\x71'), 4);
   QVERIFY(validSessionId > 0);
   QVERIFY(seedIncludedScope(database, validSessionId));
@@ -20596,10 +20507,9 @@ void DurableScanStateTests::recoveryPreservesCandidateCountAndSeedsLegacyLowerBo
         .arg(validSessionId)),
     qint64{0});
 
-  // Older v8 builds could preserve a current-generation membership ledger
-  // while losing the incremental counter. Recovery reconstructs only a lower
-  // bound and deliberately leaves the validity bit clear until the discovery
-  // fence proves an exact total.
+  // Older v8 builds could keep a current-generation membership ledger but lose the incremental
+  // counter. Recovery rebuilds only a lower bound and leaves the validity bit clear until the
+  // discovery fence proves an exact total.
   const qint64 legacySessionId = seedSession(database, bytes(32, '\x72'), 4);
   QVERIFY(legacySessionId > 0);
   QVERIFY(seedIncludedScope(database, legacySessionId, QStringLiteral("D:/scope")));
@@ -20832,8 +20742,8 @@ void DurableScanStateTests::mediaModeWideningRetiresOldFrontierAndDeduplicatesCu
   }
   QCOMPARE(rootIds.size(), 2);
 
-  // Keep a child in the old frontier so the regression covers the full
-  // subtree, not only the two duplicate root rows.
+  // A child in the old frontier makes this cover the full subtree and not only the two duplicate
+  // root rows.
   QSqlQuery child(database);
   QVERIFY(child.prepare(QStringLiteral(
     "INSERT INTO scan_discovery_dirs("
@@ -20927,9 +20837,9 @@ void DurableScanStateTests::mediaModeWideningRetiresOldFrontierAndDeduplicatesCu
         .arg(session->id)),
     qint64{2});
 
-  // Widening resets the current count but retains retired membership history. Replaying
-  // the same paths under the new generation must update each key once, not
-  // fabricate duplicate candidates from the retired frontier.
+  // Widening resets the current count but keeps retired membership history. Replaying the same
+  // paths under the new generation must update each key once and not create duplicate candidates
+  // from the retired frontier.
   QVERIFY2(database.transaction(), qPrintable(database.lastError().text()));
   inserted = 0;
   QVERIFY2(
@@ -21211,8 +21121,8 @@ void DurableScanStateTests::excludedWorkRepairIsBoundedIdempotentAndPreservesIss
     QStringLiteral("C:/scope/blocked-sibling/new.mov"),
     '\x78'));
 
-  // A newer failed compatible session and a newer active incompatible session
-  // do not supersede the requested authoritative compatible session.
+  // A newer failed compatible session and a newer active incompatible one do not supersede the
+  // requested compatible session.
   QSqlQuery newerSession(database);
   QVERIFY(newerSession.prepare(QStringLiteral(
     "INSERT INTO scan_discovery_sessions("
@@ -21365,9 +21275,8 @@ void DurableScanStateTests::excludedWorkRepairUsesIndexedCacheKeyLanes()
   const qint64 runId = scalar(database, QStringLiteral("SELECT MAX(id) FROM scan_runs"));
   QVERIFY(runId > 0);
 
-  // Keep most of the cache unrelated to the exclusion.  The repair query is
-  // expected to seek the four affected key/path lanes rather than inspect
-  // these 60,000 rows before applying its bounded deletion limit.
+  // Most of the cache is unrelated to the exclusion. The repair query should seek the four affected
+  // key/path lanes and not read these 60,000 rows before applying its deletion limit.
   qint64 unrelatedDirId = 0;
   QString unrelatedLeafIgnored;
   QString unrelatedDirError;
@@ -21464,8 +21373,8 @@ void DurableScanStateTests::excludedWorkRepairUsesIndexedCacheKeyLanes()
     }
     QVERIFY2(insertCached(table, sibling), qPrintable(database.lastError().text()));
   }
-  // Keep one non-canonical dir_key row in scan_stage_files so repair covers
-  // malformed-key fallback alongside canonical directory ranges.
+  // One non-canonical dir_key row in scan_stage_files, so repair covers the malformed-key fallback
+  // along with canonical directory ranges.
   const CachedTarget nonCanonicalStage{
     QStringLiteral("c:/SCOPE/BLOCKED/"),
     QByteArrayLiteral("legacy-stage-key"),
@@ -21473,10 +21382,9 @@ void DurableScanStateTests::excludedWorkRepairUsesIndexedCacheKeyLanes()
   QVERIFY2(insertCached(QStringLiteral("scan_stage_files"), nonCanonicalStage),
            qPrintable(database.lastError().text()));
 
-  // Retain one pre-v9/orphaned stage row.  Current connections enforce the
-  // scan-run foreign key, but repair must still be able to clean rows left by
-  // an older connection (or a damaged cache) without silently dropping them
-  // from the stage-run enumeration.
+  // One pre-v9/orphaned stage row. Current connections enforce the scan-run foreign key, but repair
+  // must still clean rows left by an older connection (or a damaged cache) and not silently drop
+  // them from the stage-run enumeration.
   QVERIFY(exec(database, QStringLiteral("PRAGMA foreign_keys=OFF")));
   qint64 orphanDirId = 0;
   QString orphanLeaf;
@@ -21720,10 +21628,9 @@ void DurableScanStateTests::excludedWorkRepairUsesBoundedCanonicalDirectoryRange
     database,
     QStringLiteral("UPDATE scan_discovery_sessions SET generation=2 WHERE id=%1")
       .arg(sessionId)));
-  // Retain a matching canonical frontier row in the current generation as
-  // well.  Journal-backed rows from generation 1 and a rebuilt sibling from
-  // generation 2 must both be repaired without widening either indexed seek
-  // to a generation-independent path scan.
+  // A matching canonical frontier row in the current generation as well. Repair must fix
+  // journal-backed rows from generation 1 and a rebuilt sibling from generation 2 without widening
+  // either indexed seek to a path scan across generations.
   QSqlQuery currentGenerationDirectory(database);
   QVERIFY(currentGenerationDirectory.prepare(QStringLiteral(
     "INSERT INTO scan_discovery_dirs("
@@ -21933,9 +21840,8 @@ void DurableScanStateTests::excludedWorkRepairLeafPageAvoidsDepthSortAndPreserve
   exclusion.addBindValue(bytes(8, '\x22'));
   QVERIFY2(exclusion.exec(), qPrintable(exclusion.lastError().text()));
 
-  // Keep a large unrelated frontier in the same session.  The matching leaf
-  // page must remain bounded and must not pay for a depth sort over all these
-  // directories before applying LIMIT.
+  // A large unrelated frontier in the same session. The matching leaf page must stay limited and
+  // not pay for a depth sort over all these directories before LIMIT applies.
   QVERIFY2(database.transaction(), qPrintable(database.lastError().text()));
   QSqlQuery unrelated(database);
   QVERIFY(unrelated.prepare(QStringLiteral(
@@ -22180,7 +22086,7 @@ void DurableScanStateTests::excludedWorkRepairResolvesCurrentConfigurationSessio
     dedup::ExcludedWorkRepairSessionStatus::NotApplicable);
   QVERIFY(!absent->session.has_value());
 
-  // A failed newer row is not an authoritative repair candidate.
+  // A failed newer row is not a trusted repair candidate.
   QSqlQuery failed(database);
   QVERIFY(failed.prepare(QStringLiteral(
     "INSERT INTO scan_discovery_sessions("
@@ -22380,8 +22286,8 @@ void DurableScanStateTests::cloudFilePostponementPreservesWorkBackoffAndRejectsL
     QCOMPARE(scalar(database, QStringLiteral("SELECT next_retry_ms FROM scan_discovery_cloud_work")),
       timestamp + delays[attempt]);
   }
-  // Returning an in-flight lease must revoke its token before the row can be
-  // re-leased, even if the old helper replies before the next helper starts.
+  // Returning an in-flight lease must revoke its token before the row can be leased again, even if
+  // the old helper replies before the next helper starts.
   const qint64 previousCloudId = cloudId;
   QVERIFY2(exec(database, QStringLiteral(
     "UPDATE scan_discovery_volumes SET journal_supported=0,journal_id=NULL,state=1"), &error),
@@ -22442,8 +22348,8 @@ void DurableScanStateTests::cloudDirectoryPostponementPreservesCommittedChildren
   const QVector<dedup::DiscoveryChildDirectory> children{{
     .relativePath=QStringLiteral("child"), .relativePathKey=QByteArrayLiteral("child"),
     .volumeKey=bytes(8, '\x22'), .directoryFileId=bytes(16, '\x66')}};
-  // Compact frontier rows reconstruct this canonical key from scope + leaf;
-  // the membership ledger must receive the same identity at admission.
+  // Compact frontier rows rebuild this canonical key from scope + leaf. The membership ledger must
+  // get the same identity at admission.
   const auto cloudPathKey = dedup::binaryPathKeyForDatabase(QStringView(u"C:/scope/cloud.jpg"));
   QVERIFY(cloudPathKey.has_value());
   const QVector<dedup::DiscoveryFileCandidate> files{{
@@ -22499,8 +22405,8 @@ void DurableScanStateTests::cloudDirectoryPostponementPreservesCommittedChildren
   QCOMPARE(scalar(database, QStringLiteral("SELECT work_id FROM scan_discovery_cloud_work")), directory->id);
   QCOMPARE(scalar(database, QStringLiteral("SELECT rediscovery_required FROM scan_discovery_cloud_work")),
     qint64{0});
-  // A committed prefix may complete after its parent enumeration times out.
-  // The parked parent remains Pending and must not make that file lease stale.
+  // A committed prefix may complete after its parent enumeration times out. The parked parent stays
+  // Pending and must not make that file lease stale.
   QVERIFY(dedup::DurableScanState::beginCloudAttempt(database, dedup::CloudWorkKind::Directory,
     sessionId, directory->id, QByteArrayLiteral("prefix-attempt"), &error));
   QVERIFY2(dedup::DurableScanState::appendDirectoryEnumerationChunk(database, *directory,
@@ -22512,8 +22418,8 @@ void DurableScanStateTests::cloudDirectoryPostponementPreservesCommittedChildren
   QCOMPARE(prefix.constFirst().pathKey, *cloudPathKey);
   QCOMPARE(prefix.constFirst().attributes, dedup::kFileAttributeReparsePoint);
   QCOMPARE(prefix.constFirst().reparseTag, quint32{0x9000101AU});
-  // The admitted cloud tag must survive append, recovery and spool promotion.
-  // Dropping it would make the real helper reject a reparse-backed media file.
+  // The admitted cloud tag must survive append, recovery and spool promotion. Without it the real
+  // helper rejects a reparse-backed media file.
   dedup::CloudFileWorkerRequest request;
   request.relativePath = prefix.constFirst().relativePath;
   request.expectedIdentity.attributes = prefix.constFirst().attributes;
@@ -22739,9 +22645,8 @@ void DurableScanStateTests::deferredVolumeIsExcludedFromDurableAdmission()
   QCOMPARE(
     scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_files")),
     dedup::kMaximumPendingDiscoveryFiles + 1);
-  // The lease path intentionally trusts the trigger-maintained pending count
-  // and uses its sparse directory index.  Synchronize this hand-seeded
-  // legacy-style fixture before exercising the deferred-volume decision.
+  // The lease path trusts the trigger-maintained pending count and uses its sparse directory index.
+  // Sync the count in this hand-seeded fixture before testing the deferred-volume decision.
   QVERIFY(exec(
     database,
     QStringLiteral(
@@ -23608,7 +23513,7 @@ void DurableScanStateTests::successfulFilePruneSupportsExpandedPageAndPreservesD
       database, sessionId, 1, memberKeys, nullptr, &membershipError, 1),
     qPrintable(membershipError));
 
-  // Default signature must retain 128-file page cap for compatibility.
+  // The default signature must keep the 128-file page cap for compatibility.
   QString error;
   dedup::SuccessfulFilePruneCursor defaultCursor;
   const auto defaultPage = dedup::DurableScanState::pruneSuccessfulFileWorkPage(
@@ -23911,7 +23816,8 @@ void DurableScanStateTests::prefetchDirectoryLeaseEnforcesSpoolWatermarksAndPerV
   QVERIFY(!capacityReached);
   QCOMPARE(lease->volumeKey, vol1);
 
-  // Release directory leases and retire session -> GC must drain spool counters and state cleanly.
+  // Release the directory leases and retire the session. GC must then drain the spool counters and
+  // state.
   QVERIFY(exec(
     database,
     QStringLiteral("UPDATE scan_discovery_dirs SET state=3,lease_token=NULL WHERE session_id=%1")
@@ -24020,8 +23926,8 @@ void DurableScanStateTests::compactCandidateMembershipNormalizesPrefixesAndSuppo
       0);
   }
 
-  // Part 2: Verify scope restart removes target subtree + unreferenced prefixes while
-  // preserving sibling prefix ("C:/Scope2"), and multi-page GC drains both tables.
+  // Part 2: a scope restart removes the target subtree and unreferenced prefixes but keeps the
+  // sibling prefix ("C:/Scope2"). Multi-page GC drains both tables.
   TemporaryDatabase fixture;
   QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
   QSqlDatabase& database = fixture.database();
@@ -24030,8 +23936,8 @@ void DurableScanStateTests::compactCandidateMembershipNormalizesPrefixesAndSuppo
   QVERIFY2(seeded.has_value(), qPrintable(error));
   const IncompleteTraversalRestartSeed target = *seeded;
 
-  // Replace synthetic target scope key with a real binary WL1 key so
-  // compactMembershipScopeRange resolves exact boundaries, and add sibling C:/Scope2.
+  // Use a real binary WL1 key for the target scope so compactMembershipScopeRange finds its
+  // boundaries, and add the sibling C:/Scope2.
   const QByteArray scope1Key = key(QStringLiteral("C:/Scope"));
   const QByteArray scope2Key = key(QStringLiteral("C:/Scope2"));
   QSqlQuery updateScope(database);

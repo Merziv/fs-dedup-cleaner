@@ -94,9 +94,8 @@ private:
         return true;
       }
 
-      // invokeMethod() failure means this context can no longer be used as a
-      // reliable delivery target. Permanently gate the state rather than
-      // accepting packets that can never be observed.
+      // If invokeMethod() fails, this context can't be relied on to deliver. Close the state for
+      // good so it doesn't accept packets nobody will ever see.
       m_callbackPending = false;
       m_closed = true;
       m_cancelled = true;
@@ -220,9 +219,8 @@ private:
             ++m_lastDeliveryId;
           }
           m_currentDeliveryId = m_lastDeliveryId;
-          // m_callbackPending remains true while the callback executes. This
-          // prevents both producer races and nested event-loop processing from
-          // creating another queued drain before this one is complete.
+          // m_callbackPending stays true during the callback, so neither a producer nor a nested
+          // event loop can queue a second drain before this one is done.
         }
       }
 

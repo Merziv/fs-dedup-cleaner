@@ -144,8 +144,8 @@ void checkpoint(QSqlDatabase& database)
   require(query.value(0).toInt() == 0, QStringLiteral("Benchmark checkpoint unexpectedly has a reader."));
 }
 
-// Fixture names are ASCII and at most 16 characters (photo-100000.jpg).
-// Build the application's exact LK-v1 UTF-16LE identity, not an ASCII blob.
+// Fixture names are ASCII and at most 16 characters (photo-100000.jpg). The key has to be the app's
+// LK-v1 UTF-16LE form, not an ASCII blob.
 QString compactAsciiLeafKeySql(const QString& leafExpression)
 {
   QString sql = QStringLiteral("CAST(X'4c4b01'");
@@ -238,9 +238,8 @@ void seed(QSqlDatabase& database, const int candidatesPerSession)
                 {QStringLiteral("footprint"), footprint(database)}});
     execute(database, QStringLiteral("BEGIN IMMEDIATE"));
   }
-  // Canonical rows must reference a completed run. Otherwise normal writer
-  // initialization legitimately recovers them from missing run zero before
-  // the maintenance workload begins, invalidating the preservation baseline.
+  // The rows need a completed run. Writer initialization would otherwise recover them from the
+  // missing run zero and change the baseline.
   execute(database, QStringLiteral(
     "INSERT INTO scan_runs(id,started_ms,finished_ms,media_mode) VALUES(1,0,1,0)"));
 #ifndef FS_DEDUP_CACHE_BENCHMARK_BASELINE
@@ -356,8 +355,8 @@ void maintenance(QSqlDatabase& database, const int maximumSlices, const int maxi
   require(writer->ready(), writer->initializationError());
   require(protectedBefore == preservedDigest(database),
           QStringLiteral("Benchmark fixture changed during writer initialization."));
-  // Keep production Info logging, including its normal synchronous flushing.
-  // Debug transaction detail is deliberately disabled for both compared builds.
+  // Keep production Info logging with its synchronous flushing. Debug transaction detail is off for
+  // both compared builds.
   QLoggingCategory::setFilterRules(QStringLiteral("*.debug=false"));
   dedup::diagnostics::Options logOptions;
   logOptions.directory = path + QStringLiteral(".logs");
@@ -578,8 +577,8 @@ void collect(QSqlDatabase& database, const int maximumTransactions, const int ma
   const QByteArray protectedBefore = preservedDigest(database);
   if (filePrefix)
   {
-    // Prefix mode isolates ordinary terminal compact-file throughput. Full
-    // maintenance/drain fixtures retain the seeded mixture of pending states.
+    // Prefix mode measures plain terminal compact-file throughput. The full maintenance/drain
+    // fixtures keep the seeded mix of pending states.
     execute(database, QStringLiteral("UPDATE scan_discovery_files SET state=2 WHERE session_id=1"));
     execute(database, QStringLiteral(
       "UPDATE scan_discovery_gc_cursor SET phase=4,table_name='scan_discovery_files',"
@@ -922,8 +921,8 @@ void groupsSummarySynthetic(const QString& path, const qint64 rows, const int du
     execute(writer, QStringLiteral(
       "INSERT INTO scan_runs(id,started_ms,finished_ms,media_mode) VALUES(1,0,1,0)"));
     {
-      // Populate normalized file_directories first so every row has canonical
-      // lowercase dir_path and UTF-16LE dir_key before seeding 500k+ files.
+      // Fill file_directories first so every row has a lowercase dir_path and a UTF-16LE dir_key
+      // before 500k+ files are seeded.
       execute(writer, QStringLiteral(
         "CREATE TEMP TABLE bench_dir_map(raw_dir TEXT PRIMARY KEY, dir_id INTEGER NOT NULL)"));
       const qint64 side = static_cast<qint64>(std::ceil(std::sqrt(static_cast<double>(rows))));
@@ -1160,8 +1159,8 @@ int main(int argc, char** argv)
     require(database.open(), database.lastError().text());
     if (mode == QStringLiteral("seed"))
     {
-      // This must precede even application_id: that header write initializes
-      // the database, after which SQLite ignores the auto_vacuum assignment.
+      // Has to come before even application_id: that header write initializes the database, and
+      // SQLite then ignores auto_vacuum.
       execute(database, QStringLiteral("PRAGMA auto_vacuum=INCREMENTAL"));
       require(scalar(database, QStringLiteral("PRAGMA auto_vacuum")) == 2,
               QStringLiteral("Synthetic fixture must support incremental reclamation."));

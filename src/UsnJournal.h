@@ -149,10 +149,8 @@ struct UsnReadOptions
   std::size_t maxRecords{std::size_t{64U} * 1024U};
   std::size_t maxBatches{64U};
   std::uint64_t maxBytes{8ULL * 1024ULL * 1024ULL};
-  // When positive, stop at this previously captured fence rather than
-  // extending the page to changes that arrived after reconciliation began.
-  // The value must lie between the supplied checkpoint and the journal's
-  // current NextUsn.
+  // When positive, stop at this earlier captured fence, so changes made after reconciliation began
+  // stay out of the page. Must lie between the given checkpoint and the journal's current NextUsn.
   std::int64_t targetNextUsn{};
   const std::atomic_bool* cancellationToken{};
 };
@@ -173,20 +171,21 @@ class UsnJournal final
 public:
   UsnJournal() = delete;
 
-  // Probes an existing journal. It never creates, deletes, or modifies a journal and never
-  // enables privileges. Capability failures explicitly require normal full traversal.
+  // Looks at an existing journal. Never creates, deletes or modifies one and never enables
+  // privileges. On a capability failure the caller has to do a normal full traversal.
   [[nodiscard]] static UsnJournalResult<UsnJournalState>
     query(const std::filesystem::path& path, const std::atomic_bool* cancellationToken = nullptr);
 
-  // Resolves a live NTFS file or directory ID without trusting a mutable path. Deleted IDs are
-  // expected to fail; callers can resolve parentKey and append the journal-provided file name.
+  // Resolves a live NTFS file or directory ID without trusting a path that may have changed.
+  // Deleted IDs are expected to fail. Callers can resolve parentKey and append the journal's file
+  // name.
   [[nodiscard]] static UsnJournalResult<std::filesystem::path> resolvePathByFileId(
     const std::filesystem::path& pathOnVolume,
     const VolumeFileId& identity,
     const std::atomic_bool* cancellationToken = nullptr);
 
-  // Reads a bounded page ending at the NextUsn captured by the initial query. A false complete
-  // value is not a fallback: persist checkpoint and call again to continue the same journal.
+  // Reads one page, up to the NextUsn captured by the first query. If complete is false, save
+  // checkpoint and call again to continue the same journal. That is not a fallback.
   [[nodiscard]] static UsnJournalResult<UsnReadPage> readSince(
     const std::filesystem::path& path,
     const UsnCheckpoint& checkpoint,
@@ -197,8 +196,8 @@ public:
 
   [[nodiscard]] static UsnChangeKind classifyReasons(std::uint32_t reasons) noexcept;
 
-  // Parses the exact byte count returned by FSCTL_READ_USN_JOURNAL, including its leading USN.
-  // This entry point is platform-independent so malformed native buffers can be tested directly.
+  // Parses only the bytes FSCTL_READ_USN_JOURNAL returned, including the leading USN.
+  // Platform-independent, so tests can feed it malformed buffers directly.
   [[nodiscard]] static UsnJournalResult<UsnParsedBuffer> parseReadBuffer(
     std::span<const std::byte> buffer,
     VolumeSerial volumeSerial,

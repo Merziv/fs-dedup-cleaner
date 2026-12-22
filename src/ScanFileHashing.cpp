@@ -263,9 +263,8 @@ QSize readImageSizeFromHandle(const dedup::InspectedFile& openedFile)
 [[nodiscard]] bool nativeReadErrorIndicatesDeviceFailure(const std::uint32_t nativeError) noexcept
 {
 #ifdef Q_OS_WIN
-  // Use a positive allowlist of errors that originate from media, a device, or
-  // a transport timeout. Locator disappearance, access policy, placeholders,
-  // sharing, and validation races deliberately remain telemetry-neutral.
+  // List only errors that come from the media, the device or a transport timeout. Missing paths,
+  // access policy, placeholders, sharing and validation races don't affect telemetry.
   switch (nativeError)
   {
     case ERROR_NOT_READY:

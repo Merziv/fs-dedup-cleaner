@@ -20,9 +20,8 @@
 
 namespace scan_internal {
 
-// Keep hash reads at one MiB so the actual queued/read-buffer charge remains small and passive
-// telemetry retains enough samples to judge short, mixed-device scans without inflating I/O tail
-// latency.
+// Read 1 MiB at a time. That keeps the queued buffer charge small and gives passive telemetry
+// enough samples to judge short mixed-device scans without raising I/O tail latency.
 inline constexpr std::uint64_t kHashReadChunkBytes = 1ULL * 1024ULL * 1024ULL;
 
 // True for native read errors that indicate media, device, or transport failure.
@@ -32,10 +31,9 @@ struct HashTask
 {
   bool cloudBacked = false;
   QString cloudAttemptToken;
-  // Monotonic replay admission order within this bounded scan slot.  Metadata
-  // validation may finish out of order, but hard-link canonical selection
-  // must remain a property of the deterministic schedule rather than native
-  // I/O timing.
+  // Replay admission order within this scan slot, always increasing. Metadata validation may finish
+  // out of order, but the canonical hard link has to follow this order so it doesn't depend on
+  // native I/O timing.
   qint64 identityAdmissionSequence = -1;
   qint64 durableJobId = 0;
   int checkedGenerationAtLease = 0;

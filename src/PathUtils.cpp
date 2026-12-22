@@ -604,12 +604,11 @@ ScopeLikeFilter buildScopeLikeFilter(const QStringList& scopes, QStringView colu
       filter.values.push_back(backslashPattern);
     }
 
-    // SQLite LOWER(), LIKE and GLOB fold ASCII only (Qt's SQLite has no ICU). A
-    // scope with a cased non-ASCII letter also gets one GLOB term where each such
-    // letter is a class of its non-ASCII simple case forms. Letters whose only
-    // partner is ASCII (U+212A, U+017F, U+0130) and multi-letter foldings (U+00DF
-    // vs "ss") get none: NTFS ($UpCase) treats those as distinct names. Included
-    // and excluded scopes are built here alike, so both are equally case-blind.
+    // SQLite LOWER(), LIKE and GLOB fold only ASCII (Qt's SQLite has no ICU). A scope with a cased
+    // non-ASCII letter also gets one GLOB term where each such letter is a class of its simple
+    // non-ASCII case forms. Letters whose only partner is ASCII (U+212A, U+017F, U+0130) and
+    // multi-letter foldings (U+00DF vs "ss") get none, because NTFS ($UpCase) treats those as
+    // different names. Included and excluded scopes are both built here.
     const QString separatorClass = QStringLiteral("[/\\]");
     bool hasNonAsciiCase = false;
     QString globPattern =

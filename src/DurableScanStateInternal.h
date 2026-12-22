@@ -11,11 +11,11 @@ Q_DECLARE_LOGGING_CATEGORY(durableScanStateLog)
 
 namespace dedup::durable_scan_internal {
 
-// The smaller charge applies only to compact, small, dependency-free rows
-// whose deletes dirty far fewer index pages than the 1 MiB full-path ceiling.
+// The smaller charge applies only to compact, small rows without dependencies. Deleting them
+// dirties far fewer index pages than the 1 MiB full-path limit allows for.
 inline constexpr int kGcFileSubpageRows = 4096;
-// Each directory candidate runs dependency probes only for tables that still
-// have rows in this session; keep slices bounded so every write yields quickly.
+// Each directory candidate is probed for dependencies only in tables that still have rows in this
+// session. Keep slices small so every write yields quickly.
 inline constexpr int kGcDirectorySubpageRows = 2048;
 inline constexpr qint64 kGcWriterQuantumMs = 25;
 inline constexpr qint64 kGcIdleWriterQuantumMs = 200;
@@ -64,8 +64,8 @@ struct CheckedGenerationLeaseHint final
 
 [[nodiscard]] qint64 nowMs();
 
-// A caller-selected per-transaction projected WAL allowance, bounded to the
-// idle-cleanup maximum. Passive-checkpoint ceilings still apply on top.
+// Clamps the projected WAL allowance a caller asks for per transaction to the idle-cleanup maximum.
+// The passive-checkpoint limits still apply.
 [[nodiscard]] qint64 gcWalGrowthBudget(qint64 requested) noexcept;
 
 [[nodiscard]] std::optional<qint64> databaseWalBytes(

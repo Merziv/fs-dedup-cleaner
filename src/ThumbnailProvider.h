@@ -41,9 +41,8 @@ public:
   QImage requestImage(const QString& id, QSize* size, const QSize& requestedSize) override;
   [[nodiscard]] Diagnostics diagnostics() const;
   static QImage makeMediaPlaceholder(const QString& path, const QSize& size, bool isVideo);
-  // Error text of a failed async preview. Only Qt's QML warning carries it (the
-  // tile shows its own text); main.cpp matches it to log this expected failure
-  // below warning level.
+  // Error text of a failed async preview. It only shows up in Qt's QML warning, where main.cpp
+  // matches it to log this expected failure below warning level. The tile shows its own text.
   static QString previewUnavailableError()
   {
     return QStringLiteral("Preview unavailable");

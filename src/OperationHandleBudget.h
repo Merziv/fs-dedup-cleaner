@@ -8,9 +8,9 @@
 
 namespace dedup {
 
-// Process-operation native-handle admission. Callers compute the complete
-// worst-case reservation for an operation and acquire it once before opening
-// anything; nested acquisition while holding a lease is intentionally unnecessary.
+// Limits the native handles used by operations in this process. Work out the worst case for the
+// whole operation and acquire it once before opening anything. There is no need to acquire again
+// while holding a lease.
 class OperationHandleBudget final
 {
   struct State;
@@ -61,9 +61,9 @@ public:
     {
       return m_count;
     }
-    // Transfers part of this reservation without changing the shared live
-    // handle total. The returned lease becomes the lifetime token for the
-    // handles it protects; invalid requests leave this lease unchanged.
+    // Moves part of this reservation into a new lease without changing the shared live handle
+    // total. The new lease has to live as long as the handles it covers. An invalid request leaves
+    // this lease unchanged.
     [[nodiscard]] Lease splitOff(qsizetype handles) noexcept;
     [[nodiscard]] bool belongsTo(const OperationHandleBudget& budget) const noexcept;
     void release() noexcept;

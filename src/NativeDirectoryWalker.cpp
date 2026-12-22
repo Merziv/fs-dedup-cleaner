@@ -710,9 +710,8 @@ struct SafeAttributeInfo final
     error = win32Error(GetLastError());
     return false;
   }
-  // A filesystem which cannot host reparse points cannot return a meaningful
-  // reparse tag. Seeing the attribute despite the volume proof is an
-  // inconsistent security boundary and must fail closed.
+  // This filesystem can't have reparse points, so it can't return a meaningful tag either. If the
+  // attribute shows up anyway, something is inconsistent and we refuse.
   if ((legacy.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U)
   {
     error = win32Error(ERROR_NOT_SUPPORTED);
@@ -918,10 +917,9 @@ public:
             {
               return AuthorizedCursorAdvance::End;
             }
-            // An information-class capability is stable for an open volume.
-            // Switching record layouts after consuming entries would either
-            // duplicate or omit a portion of the directory, so compatibility
-            // fallback is valid only on the initial restart query.
+            // The supported information class doesn't change for an open volume. Switching the
+            // record layout after reading entries would repeat or skip part of the directory, so
+            // fall back only on the first query.
             if (!m_firstFetch)
             {
               error = win32Error(nativeError);
@@ -2789,12 +2787,9 @@ public:
         m_terminalStatus = AdvanceStatus::Cancelled;
         return result(*m_terminalStatus, quantumEntries, quantumDirectories);
       }
-      // Check only at a cursor boundary.  Calling a pause callback from the
-      // entry callback would block this synchronous advance and prevent the
-      // producer future from becoming ready, which in turn prevents the
-      // coordinator from acknowledging the pause.  A resumable Yielded
-      // result keeps the current cursor and avoids both the deadlock and any
-      // skipped entry.
+      // Check for a pause only between entries. A pause callback inside the entry callback would
+      // block this call, the producer future would never become ready, and the coordinator could
+      // not acknowledge the pause. Yielded keeps the cursor, so no entry is skipped.
       if (yieldRequested(shouldYield))
       {
         return result(AdvanceStatus::Yielded, quantumEntries, quantumDirectories);

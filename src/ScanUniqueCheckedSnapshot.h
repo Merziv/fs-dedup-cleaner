@@ -2,11 +2,10 @@
 
 #include <QtCore/QtGlobal>
 
-// A committed, generation-scoped membership count, not a validation-event
-// counter. A packet without a snapshot is distinct from an authoritative
-// snapshot of a session whose count is unknown (its membership ledger was
-// invalidated, e.g. by a configuration change). Revisions are assigned
-// by the operation-owned durable summary only after transaction completion.
+// Committed membership count for one generation. It does not count validation events.
+// A packet without a snapshot differs from a snapshot with an unknown count, which means the
+// membership ledger was invalidated, for example by a configuration change. The operation's saved
+// summary assigns revisions, and only after the transaction completes.
 struct ScanUniqueCheckedSnapshot final
 {
   qint64 sessionId = 0;
@@ -16,10 +15,8 @@ struct ScanUniqueCheckedSnapshot final
   bool known = false;
   bool authoritative = false;
   quint64 revision = 0;
-  // Distinct candidates completed by currently admitted validation slots but
-  // not yet covered by a durable writer receipt. This is intentionally kept
-  // separate from `count`: callers may show the live provisional prefix, but
-  // `count` remains the committed high-water mark.
+  // Distinct candidates finished by running validation slots but not yet covered by a saved writer
+  // receipt. Callers may show this live prefix. `count` stays the committed high-water mark.
   qint64 provisionalCount = 0;
 
   bool operator==(const ScanUniqueCheckedSnapshot&) const = default;
@@ -35,8 +32,8 @@ struct ScanUniqueCheckedSnapshot final
   }
   if (current.authoritative)
   {
-    // Epoch changes require an explicit reset by the operation owner. Within
-    // an epoch SQLite session IDs and generation numbers only move forward.
+    // The operation owner must reset explicitly when the epoch changes. Within an epoch, SQLite
+    // session IDs and generation numbers only go up.
     if (incoming.dataEpoch != current.dataEpoch || incoming.sessionId < current.sessionId
         || (incoming.sessionId == current.sessionId
             && incoming.generation < current.generation))
@@ -53,8 +50,8 @@ struct ScanUniqueCheckedSnapshot final
     }
   }
   current = incoming;
-  // An invalidated, incrementally repopulated ledger is not an exact total.
-  // Do not expose its partial count as an authoritative zero/total.
+  // A ledger that was invalidated and is being refilled has no exact total yet, so don't show its
+  // partial count as a real zero or total.
   if (!current.known)
   {
     current.count = 0;

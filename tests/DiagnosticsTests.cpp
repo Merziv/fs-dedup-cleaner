@@ -215,7 +215,7 @@ private slots:
     QVERIFY2(dedup::diagnostics::initialize(options, &error), qPrintable(error));
 
     // Each record is ~64 KiB (~16 per 1 MiB file). Writing across ScanHistoryFileCount + 2
-    // rotations exercises archive shifting and oldest-archive eviction cleanly.
+    // rotations covers archive shifting and dropping the oldest archive.
     const QString filler(64 * 1024, QLatin1Char('y'));
     const int totalRecords = (dedup::diagnostics::ScanHistoryFileCount + 2) * 16;
     for (int index = 0; index < totalRecords; ++index)

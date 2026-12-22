@@ -285,8 +285,8 @@ void shellOpenPath(
   const QString nativePath = QDir::toNativeSeparators(absolutePath);
   SHELLEXECUTEINFOW info{};
   info.cbSize = sizeof(info);
-  // NOASYNC: this pool thread has no message loop to finish the launch; NO_UI: no ownerless
-  // error boxes from a worker.
+  // NOASYNC because this pool thread has no message loop to finish the launch. NO_UI because a
+  // worker should not open ownerless error boxes.
   info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
   info.lpFile = widePathData(nativePath); // Null lpVerb: the default action.
   info.nShow = SW_SHOWNORMAL;
@@ -577,9 +577,8 @@ void AppController::loadNextSelectedLocationPage(const QString& locationKey)
   bucket.loading = true;
   bucket.error.clear();
   rebuildSelectedLocationBucketRows();
-  // isRunning() becomes false before the queued finished callback applies the
-  // previous page. Keep one authoritative future until that callback runs so
-  // a second expanded bucket cannot replace and orphan its result.
+  // isRunning() turns false before the queued finished callback applies the previous page. Wait for
+  // that callback, or a second expanded bucket would replace the future and lose its result.
   if (m_selectedLocationPageCompletionPending)
   {
     m_pendingSelectedLocationPages.enqueue(std::move(request));
@@ -606,8 +605,8 @@ void AppController::openFile(const QString& path) const
     return;
   }
 
-  // Stat and shell calls can block for seconds on slow or offline volumes.
-  // Run on a dedicated shell-open pool so a saturated global pool cannot delay opens.
+  // Stat and shell calls can block for seconds on slow or offline volumes. With their own pool, a
+  // full global pool does not delay opens.
   static_cast<void>(
     QtConcurrent::run(&m_shellOpenThreadPool, [path, shellOpenForTesting = m_shellOpenForTesting]() {
       const QFileInfo fileInfo(path);
@@ -678,13 +677,10 @@ void AppController::scheduleSelectedFilesReloadAfterTrashTerminal()
     }
     if (!m_selectedFileModel->isEmpty())
     {
-      // The visible rows can outlive their backing cache entry while a
-      // pre-Trash bulk/selection request is being cancelled.  Keep the
-      // one-shot terminal-status guard armed until the next authoritative
-      // selected-file request consumes it (or the user changes selection).
-      // Clearing it here allowed a queued rebuild to start just after this
-      // callback and replace the Recycle Bin result with "Selected group
-      // details ready.".
+      // The visible rows can outlive their cache entry while a pre-Trash request is being
+      // cancelled. Leave the status guard armed until the next selected-file request uses it or the
+      // selection changes. Clearing it here would let a queued rebuild replace the Recycle Bin
+      // result with "Selected group details ready.".
       return;
     }
 
@@ -765,10 +761,9 @@ void AppController::requestSelectedFilesLoadFromDatabase(
     return;
   }
 
-  // QFutureWatcher::isRunning() becomes false before its queued finished callback is delivered.
-  // Keep the group key authoritative until onSelectedFilesLoadFinished() applies that result;
-  // otherwise an overlapping group refresh can enqueue the same load in that delivery window and
-  // overwrite a newer user-facing status with "Loading selected group details...".
+  // isRunning() turns false before the finished callback runs. Until onSelectedFilesLoadFinished()
+  // applies the result, a group refresh could queue the same load again and overwrite a newer
+  // status with "Loading selected group details...".
   if (
     m_selectedFilesLoadCompletionPending && m_activeSelectedFilesLoadGroupKey == group.key
     && m_activeSelectedFilesLoadSelectionRevision == m_selectedGroupSelectionRevision)
@@ -803,10 +798,8 @@ void AppController::requestSelectedFilesLoadFromDatabase(
   emit selectedGroupDetailsStateChanged();
   notifyCanMoveMarkedToTrashDependencyChanged();
 
-  // Cache verification is deliberately lower priority than direct browsing.
-  // Keep the current model visible while the verifier drains; replacing it with
-  // an empty model here caused a brief flash followed by a second load whenever
-  // maintenance completed near a selection request.
+  // Browsing goes ahead of cache verification. Keep the current rows while the verifier drains:
+  // clearing the model here would cause a flash and a second load.
   if (m_backgroundCleanupWatcher.isRunning() || m_backgroundCleanupInProgress)
   {
     m_selectedFilesWaitingForMaintenance = true;
@@ -814,9 +807,8 @@ void AppController::requestSelectedFilesLoadFromDatabase(
         && (m_cacheVerificationState == CacheVerificationState::Running
             || m_cacheVerificationState == CacheVerificationState::Preparing))
     {
-      // Foreground browsing yields at a completed helper/writer boundary. It
-      // is not a user cancellation and must not turn the saved run into
-      // Interrupted state.
+      // Browsing makes the verifier yield after a finished helper/writer step. This is not a user
+      // cancel, so the saved run must not become Interrupted.
       m_manualCacheVerificationYieldForForeground = true;
       m_manualCacheVerificationResumeAfterForeground = true;
       setCacheVerificationState(
@@ -941,9 +933,9 @@ void AppController::startSelectedFilesLoad(SelectedFilesLoadRequest request)
         return result;
       }
 
-      // Publish only the visible page; bulk marking owns its own full-group query.
-      // Record a global survivor only when this page is the complete group; the
-      // location manifest supplies it later for larger groups.
+      // Publish only the visible page. Bulk marking runs its own full-group query. Record a
+      // survivor only when this page is the whole group. For larger groups the location manifest
+      // supplies it later.
       if (request.group.occurrences <= result.files.size())
       {
         result.fullFiles = result.files;
@@ -1004,8 +996,8 @@ void AppController::onSelectedFilesLoadFinished()
       if (result.files.size() < 2)
       {
         const auto reconciliation = m_duplicateReconciliationCursors.constFind(result.groupKey);
-        // A finished Keep best leaves its foreground cursor behind; only a
-        // still-pending verification has marks to finish and explain.
+        // A finished Keep best leaves its foreground cursor behind. Only a verification still in
+        // progress has marks to finish and explain.
         if (reconciliation != m_duplicateReconciliationCursors.cend() && reconciliation->foreground
             && groupVerificationInProgress())
           finishReconciledMarks(result.groupKey, reconciliation->generation,
@@ -1040,8 +1032,7 @@ void AppController::onSelectedFilesLoadFinished()
             m_recommendedKeepPathByGroupKey.insert(result.groupKey, keepKey);
           }
         }
-        // Republish the row's checkmark for the group whose files just loaded;
-        // selectGroup() may have computed it before any paths were available.
+        // selectGroup() may have computed this row's checkmark before any paths were loaded.
         refreshMarkedStateForGroup(result.groupKey);
         refreshGroupVariantForKey(result.groupKey);
         rebuildSelectedFiles();
@@ -1059,9 +1050,8 @@ void AppController::onSelectedFilesLoadFinished()
     }
     else
     {
-      // A maintenance-triggered revalidation must not blank an already visible
-      // group while its replacement query fails.  Keep the old rows read-only
-      // and expose the failure in the selected-group state instead.
+      // If a maintenance revalidation fails, don't blank a group that is already visible. Keep the
+      // old rows read-only and show the error in the selected-group state.
       if (!m_finalFilesByGroup.contains(result.groupKey) && !m_selectedFileModel->isEmpty())
       {
         m_selectedFileModel->clear(false);
@@ -1247,9 +1237,8 @@ void AppController::clearSelectedGroupAfterAuthoritativeRemoval(
   emit selectedGroupChanged();
   emit selectedGroupDetailsStateChanged();
   notifyCanMoveMarkedToTrashDependencyChanged();
-  // Losing the selected group is significant even during a passive refresh.
-  // Only the reload that follows a Recycle Bin operation is silent: its
-  // result already explains why the group is gone and must stay visible.
+  // Losing the selected group matters even in a passive refresh. Stay silent only after a Recycle
+  // Bin operation, whose result already explains why the group is gone.
   if (!silent)
   {
     setStatus(QStringLiteral("This group no longer has duplicates. Nothing was marked."));
@@ -1318,12 +1307,11 @@ void AppController::startSelectedLocationIndex(
   m_selectedLocationIndexCompletionPending = true;
   auto cancelToken = std::make_shared<std::atomic_bool>(false);
   m_selectedLocationIndexCancelToken = cancelToken;
-  // The helper only flags this group's files and they all have the group's
-  // size, so a mark recorded with another size cannot match.  A size <= 0
-  // means "not recorded" (path-only marking) and must stay.
-  // When same-size marks exceed the helper wire count or byte budget, leave
-  // markedPaths empty on the wire and count exact matches against the returned
-  // manifest's covering (location_key, path_key) index on this worker thread.
+  // All files in the group have the same size, so a mark recorded with another size cannot match. A
+  // size <= 0 means "not recorded" (path-only marking) and stays.
+  // If the same-size marks exceed the helper's count or byte limit, send markedPaths empty and
+  // count exact matches on this worker thread through the manifest's covering (location_key,
+  // path_key) index.
   constexpr qsizetype kInlineMarkedPathsWireBudgetBytes =
     dedup::kDatabaseQueryHelperMaxRequestBytes / 2;
   QStringList groupMarks;
@@ -1407,10 +1395,9 @@ void AppController::onSelectedLocationIndexFinished()
   if (result.trashMarksResetGeneration != m_trashMarksResetGeneration
       && !m_markedForTrash.isEmpty() && !result.index.error.has_value())
   {
-    // The query captured marks before Unmark all, and new marks now exist.
-    // Requery the same group; location alone cannot establish group membership.
-    // Keep the current selection generation, buckets and expansion state while
-    // the replacement query obtains exact counts for the new mark snapshot.
+    // The query used marks from before Unmark all, and there are new marks now. Query the same
+    // group again, since the location alone does not say which group a mark belongs to. Keep the
+    // selection generation, buckets and expansion state meanwhile.
     if (const dedup::DuplicateGroup* group = findGroupByKey(m_selectedGroupKey))
     {
       DuplicateQueryService::removeLocationManifest(result.index.manifestPath);
@@ -1758,8 +1745,8 @@ void AppController::rebuildSelectedFiles(const bool preserveLoadStatus)
   QVector<dedup::DuplicateFile> files;
   if (m_selectedGroupKey.isEmpty())
   {
-    // Avoid emitting unchanged empty selections on every live snapshot update.
-    // This prevents unnecessary QML model churn while scanning.
+    // Skip empty-to-empty updates, which would churn the QML model on every live snapshot during a
+    // scan.
     if (!m_selectedFileModel->isEmpty())
     {
       m_selectedFileModel->clear(false);
@@ -1777,11 +1764,9 @@ void AppController::rebuildSelectedFiles(const bool preserveLoadStatus)
     }
     else
     {
-      // A committed group can remain visible while a scan is producing
-      // newer results, so do not leave a valid selection stuck at "0 of N"
-      // during the scan.  Start the same bounded authoritative database load
-      // used after a scan; its generation/selection checks make a late
-      // completion harmless if the user changes groups.
+      // A committed group can stay visible during a scan. Load its files the same way as after a
+      // scan, or the selection would be stuck at "0 of N". The generation and selection checks drop
+      // a late result if the user changes groups.
       const dedup::DuplicateGroup* selected = findGroupByKey(m_selectedGroupKey);
       if (selected != nullptr && !m_selectedGroupDetailsLoading)
       {
@@ -1802,16 +1787,12 @@ void AppController::rebuildSelectedFiles(const bool preserveLoadStatus)
       const dedup::DuplicateGroup* selected = findGroupByKey(m_selectedGroupKey);
       if (selected != nullptr)
       {
-        // This path is an automatic cache/model rebuild (for example after
-        // location indexing or mark-state refresh), not a new user selection.
-        // Preserve any newer user-facing status while the replacement rows
-        // load; explicit selection/retry actions still request their own
-        // status updates directly.
+        // This is an automatic rebuild (for example after location indexing or a mark refresh), so
+        // keep any newer status text. Explicit selection and retry set their own status.
         requestSelectedFilesLoadFromDatabase(*selected, preserveLoadStatus);
       }
-      // Keep a previously published group visible while an authorized refresh
-      // is in flight.  Selection changes clear the model explicitly in
-      // selectGroup(); maintenance revalidation must not flash an empty pane.
+      // Keep the group visible during a refresh so maintenance does not flash an empty pane.
+      // selectGroup() clears the model when the selection changes.
       if (!m_selectedGroupDetailsLoading && !m_selectedFileModel->isEmpty())
       {
         m_selectedFileModel->clear(false);
@@ -1999,9 +1980,9 @@ QVariantMap AppController::fileToVariant(
   map.insert(QStringLiteral("recommendedKeepCandidate"), recommendedKeep);
   const dedup::DuplicateGroup* selectedGroup = findGroupByKey(m_selectedGroupKey);
   Q_UNUSED(selectedGroup);
-  // Every displayed row originates from a finished scan run and has a valid
-  // SHA-256. Partial provenance records incomplete coverage only; the Trash
-  // pipeline independently reopens and rehashes selected files and a peer.
+  // Every displayed row comes from a finished scan run and has a valid SHA-256. A partial run only
+  // means incomplete coverage. The Trash pipeline reopens and rehashes the selected files and a
+  // peer on its own.
   const bool exactDuplicateVerified = true;
   map.insert(QStringLiteral("exactDuplicateVerified"), exactDuplicateVerified);
   const dedup::TrashCapability trashCapability =

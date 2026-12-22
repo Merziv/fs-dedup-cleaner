@@ -1665,10 +1665,9 @@ public:
     m_scanDisplayCheckedKnown = true;
     m_scanProvisionalCheckedCount = 0;
     m_scanTotal = total;
-    // Keep the fixture's extended telemetry in step with the legacy progress
-    // helper.  Production controllers always publish these fields; leaving
-    // them at their zero defaults would make QML treat the legacy total as a
-    // zero-sized discovery plan.
+    // Keep the fixture's extended telemetry in step with the legacy progress helper. Production
+    // controllers always publish these fields. Left at zero, they would make QML treat the legacy
+    // total as a zero-sized discovery plan.
     m_scanDiscoveredCandidates = qMax<qint64>(processed, total);
     m_scanPlannedTotal = m_scanDiscoveredCandidates;
     m_scanPlannedTotalFinal = false;
@@ -1832,9 +1831,8 @@ public:
 
   void setFinishedWhileResultsReloading()
   {
-    // A real scan can finish before the terminal duplicate-group reader
-    // reload returns. Keep the non-idle phase to model that short-lived
-    // controller state without presenting stale live telemetry.
+    // A real scan can finish before the final duplicate-group reload returns. The non-idle phase
+    // reproduces that short controller state without stale live telemetry.
     m_scanning = false;
     m_scanPaused = false;
     emit scanningChanged();
@@ -2598,8 +2596,8 @@ public:
   {
     m_directoryIssuesOpenedHistory = includeHistory;
     m_directoryIssuesOpenedScope = scopeLocator;
-    // Mirror the row schema AppController::onDirectoryIssuesLoadFinished()
-    // publishes so the contract exercises the keys the real dialog receives.
+    // Same row schema as AppController::onDirectoryIssuesLoadFinished() publishes, so the test uses
+    // the keys the real dialog receives.
     if (m_directoryIssues.rowCount() == 0)
       m_directoryIssues.setRows({QVariantMap{
         {QStringLiteral("id"), 1},
@@ -2625,9 +2623,8 @@ public:
         {QStringLiteral("id"), 2},
         {QStringLiteral("sessionId"), 4},
         {QStringLiteral("scope"), QStringLiteral("C:/fixture")},
-        // A long path, retry history and full timestamps reproduce the
-        // densest real row: every metadata line is populated beside a
-        // four-action (restartable) action column.
+        // A long path, retry history and full timestamps give the densest real row: every metadata
+        // line is filled next to a four-action (restartable) action column.
         {QStringLiteral("path"),
          QStringLiteral("C:/fixture/partial/messages/marcelinaRajzer_bdb7474d9f_archive")},
         {QStringLiteral("category"), 2},
@@ -3913,8 +3910,8 @@ private slots:
     QVERIFY(lowWarningText != nullptr);
     QVERIFY(freeSpaceToolTip != nullptr);
 
-    // Layout contract: slider + manual field + "GB" unit must fit cleanly inside
-    // settingsFlickable with full clearance from the vertical scrollbar.
+    // Layout contract: slider + manual field + "GB" unit must fit inside settingsFlickable and
+    // fully clear the vertical scrollbar.
     QObject* settingsFlickable = findRequired(window, "settingsFlickable");
     QObject* verticalScrollBar = findRequired(window, "settingsVerticalScrollBar");
     auto* flickableItem = qobject_cast<QQuickItem*>(settingsFlickable);
@@ -3984,7 +3981,7 @@ private slots:
     QCOMPARE(slider->property("value").toDouble(), 1.0);
     QCOMPARE(field->property("text").toString(), QStringLiteral("0.5"));
 
-    // Invalid input shows inline error and preserves previous saved threshold.
+    // Invalid input shows an inline error and keeps the last saved threshold.
     field->setProperty("text", QStringLiteral("0.1"));
     QVERIFY(QMetaObject::invokeMethod(field, "textEdited"));
     QVERIFY(errorText->property("visible").toBool());
@@ -4004,8 +4001,8 @@ private slots:
     QVERIFY(qFuzzyCompare(fixture.controller.minimumFreeDiskSpaceGiB(), 25.0));
     QTRY_VERIFY(!settingsDialog->property("visible").toBool());
 
-    // With Settings closed and free space below limit, OperationStrip surfaces the low-space
-    // warning visibly in the main window alongside disabled Start/Restart buttons.
+    // With Settings closed and free space below the limit, OperationStrip shows the low-space
+    // warning in the main window next to disabled Start/Restart buttons.
     constexpr qint64 kGiB = 1024LL * 1024LL * 1024LL;
     fixture.controller.setDatabaseFreeBytes(10 * kGiB);
     QTRY_VERIFY(operationStrip->property("visible").toBool());
@@ -4205,8 +4202,8 @@ private slots:
              && rowRect.height() >= 24 && rowWindowRect.bottom() <= footerWindowRect.top() + 1;
     };
 
-    // Model an actual scrollbar drag/release so the bottom-follow decision is
-    // owned by the user position rather than by a programmatic restoration.
+    // Acts as a real scrollbar drag and release, so the user's position decides bottom-follow. A
+    // programmatic restore must not.
     settingsFlickable->setProperty("viewportInteractionActive", true);
     settingsFlickable->setProperty(
       "contentY",
@@ -4222,8 +4219,8 @@ private slots:
     QVERIFY2(actionRowFitsInViewport(),
              qPrintable(QStringLiteral("storage-maintenance actions are clipped at normal width")));
 
-    // A real layout change must keep the bottom anchored and leave the row
-    // above the fixed footer instead of restoring an obsolete contentY.
+    // A real layout change must keep the bottom anchored and the row above the fixed footer,
+    // without restoring an old contentY.
     window->setMinimumWidth(320);
     window->setWidth(520);
     QTRY_VERIFY(settingsFlickable->property("width").toReal() < 600);
@@ -4238,8 +4235,7 @@ private slots:
     QVERIFY2(actionRowFitsInViewport(),
              qPrintable(QStringLiteral("storage-maintenance actions are clipped at minimum width")));
 
-    // Verify that the footer itself remains a separate, visible surface while
-    // the action row is fully above it.
+    // The footer must stay a separate, visible surface with the action row fully above it.
     QVERIFY(settingsFooter->property("visible").toBool());
     QVERIFY(settingsFooter->property("height").toReal() >= 48);
 
@@ -4403,8 +4399,8 @@ private slots:
     QVERIFY(refreshButton->property("accessibleDescription").toString().contains(
       QStringLiteral("scanning")));
 
-    // Pausing and reopening the dialog must not admit the expensive reader:
-    // it would otherwise pin the WAL as soon as the scan is resumed.
+    // Pausing and reopening the dialog must not start the expensive reader. It would pin the WAL as
+    // soon as the scan resumes.
     fixture.controller.setScanPaused(true);
     QVERIFY(QMetaObject::invokeMethod(dialog, "close"));
     QTRY_VERIFY(!dialog->property("visible").toBool());
@@ -4908,8 +4904,8 @@ private slots:
     QTRY_COMPARE(fixture.controller.cacheVerificationState(), 6);
     QVERIFY(findRequired(window, "closeCacheHealthButton")->property("enabled").toBool());
 
-    // Closing the parent must also dismiss the separate overlay-owned restart
-    // confirmation; otherwise Escape/title-bar close leaves an orphan modal.
+    // Closing the parent must also dismiss the restart confirmation, which belongs to the overlay.
+    // Otherwise Escape or title-bar close leaves an orphan modal.
     QVERIFY(QMetaObject::invokeMethod(restartButton, "click"));
     QObject* restartConfirmation = findRequired(window, "restartCacheVerificationConfirmation");
     QVERIFY(restartConfirmation != nullptr);
@@ -4920,8 +4916,8 @@ private slots:
 
     QVERIFY(QMetaObject::invokeMethod(cacheButton, "click"));
     QTRY_VERIFY(dialog->property("visible").toBool());
-    // Refresh only reloads the durable summary; it must not start another
-    // verifier or block closing this restartable background-work dialog.
+    // Refresh only reloads the saved summary. It must not start another verifier or block closing
+    // this restartable background-work dialog.
     QVERIFY(QMetaObject::invokeMethod(refreshButton, "click"));
     QVERIFY(!fixture.controller.cacheHealthVerificationInProgress());
 
@@ -5672,11 +5668,10 @@ private slots:
       return true;
     };
 
-    // Width changes can invalidate the nested GridLayout polish in separate
-    // event-loop turns.  Waiting only for a positive row height can therefore
-    // sample the old one-row geometry while a wrapped action is still being
-    // positioned.  Wait for the complete containment contract to settle;
-    // the assertions below remain the final, detailed geometry checks.
+    // Width changes can redo the nested GridLayout polish over several event-loop turns. Waiting
+    // only for a positive row height can catch the old one-row geometry while a wrapped action is
+    // still being placed. Wait until everything is contained. The assertions below do the detailed
+    // geometry checks.
     const auto actionGeometrySettled = [&]() {
       if (!actionRow->isVisible() || actionRow->width() <= 0
           || actionRow->height() <= 0)
@@ -5691,9 +5686,9 @@ private slots:
       const QRectF actionInBody = itemRectIn(actionRow, issueBody);
       const QRectF bodyBounds = itemRectIn(issueBody, issuesListItem);
       const QRectF actionBounds = itemRectIn(actionRow, issuesListItem);
-      // The second delegate may be vertically outside the ListView viewport;
-      // that is normal scrolling, not an overflow.  Keep the strict local
-      // row/border checks and constrain only the horizontal viewport edge.
+      // The second delegate may be outside the ListView viewport vertically, which is normal
+      // scrolling. Check the row and its borders strictly, but only the horizontal edge of the
+      // viewport.
       if (!contained(bodyInRow, rowBounds)
           || !contained(actionInBody, QRectF(0, 0, issueBody->width(), issueBody->height()))
           || !horizontallyContained(bodyBounds, listBounds)
@@ -5716,10 +5711,9 @@ private slots:
       }
       return true;
     };
-    // Layout rectangles alone cannot catch a Text that paints past its cell:
-    // an un-elided line keeps its layout width while drawing its full
-    // content.  Collect the metadata texts (not the button labels) so their
-    // painted extent can be checked against their own cell.
+    // Layout rectangles miss a Text that paints past its cell: an un-elided line keeps its layout
+    // width while drawing its full content. Collect the metadata texts (not the button labels) to
+    // check their painted extent against their own cell.
     const auto metadataTexts = [&]() {
       QList<QQuickItem*> texts;
       const std::function<void(QQuickItem*)> collect = [&](QQuickItem* item) {
@@ -5739,8 +5733,8 @@ private slots:
     scopeField->setProperty("text", QStringLiteral("C:/fixture"));
     QTRY_VERIFY(retryScope->property("visible").toBool());
     window->setMinimumWidth(0);
-    // 1280 px leaves the dialog at its 1120 px maximum: the four-column row
-    // the screenshot regression came from.  The others are compact.
+    // 1280 px leaves the dialog at its 1120 px maximum, which gives the four-column row. The others
+    // are compact.
     for (const int width : {360, 520, 820, 1280})
     {
       window->setWidth(width);
@@ -5767,11 +5761,10 @@ private slots:
                                  .arg(itemRectIn(actionRow, issuesListItem).x())
                                  .arg(itemRectIn(actionRow, issuesListItem).y())
                                  .arg(actionRow->width()).arg(actionRow->height())));
-      // Popup/window resizes can polish the action grid after its
-      // containment geometry has already become valid.  Wait for the compact
-      // wrapping contract itself before sampling the final row heights;
-      // otherwise a transient one-row layout can fail this assertion even
-      // though the settled 360 px layout wraps the actions correctly.
+      // Popup/window resizes can polish the action grid after its containment geometry is already
+      // valid. Wait for the compact wrap itself before reading the final row heights. A brief
+      // one-row layout would fail this assertion even though the settled 360 px layout wraps
+      // correctly.
       if (width == 360)
       {
         QTRY_VERIFY2(
@@ -6160,8 +6153,8 @@ private slots:
     QCOMPARE(copiesField->property("text").toString(), QString());
     QVERIFY(!clearCopies->property("enabled").toBool());
 
-    // An already queued model-reset restoration must not undo the new filter's
-    // scroll reset. The following reset must also publish the first page at top.
+    // An already queued model-reset restore must not undo the new filter's scroll reset. The next
+    // reset must also show the first page at the top.
     fixture.controller.setScanning(false);
     fixture.controller.setDuplicateGroupRowCount(40);
     QTRY_VERIFY(groupsList->property("contentHeight").toReal() > groupsList->height() + 500);
@@ -6172,8 +6165,8 @@ private slots:
     QTRY_COMPARE(groupsList->property("contentY").toReal(), qreal(0));
     QCOMPARE(copiesField->property("text").toString(), QStringLiteral("3"));
 
-    // Copies >= 2 can finish with identical rows and no model reset. A stale
-    // idle notification has no current count authority and must not settle it.
+    // Copies >= 2 can finish with identical rows and no model reset. A stale idle notification says
+    // nothing about the current count and must not settle it.
     fixture.controller.setMinimumDuplicateCopies(2);
     fixture.controller.setDuplicateGroupsLoadState(2, true, QStringLiteral("Loading…"));
     fixture.controller.setDuplicateGroupsLoadState(0, false, QString());
@@ -6233,9 +6226,8 @@ private slots:
     QTRY_VERIFY(retry->property("visible").toBool());
     QVERIFY(!emptyState->property("visible").toBool());
 
-    // A startup reader may be intentionally preempted when scan admission
-    // drains database snapshots.  That is a neutral deferred state, not a
-    // failed load and not an invitation to show an empty-results pane.
+    // Scan admission may preempt a startup reader when it drains database snapshots. That is a
+    // neutral deferred state. It is no failed load and must not show an empty-results pane.
     fixture.controller.setDuplicateGroupsLoadState(
       5, false, QStringLiteral("Results will appear after the scan."));
     QTRY_VERIFY(loadBanner->property("visible").toBool());
@@ -6371,9 +6363,8 @@ private slots:
     QVERIFY(selectedBanner != nullptr);
     QVERIFY(selectedStatus != nullptr);
 
-    // A selected-file query is a separate foreground lifecycle.  It must not
-    // be represented as a duplicate-group reload, and the already visible
-    // model remains available while the query is pending.
+    // A selected-file query has its own foreground lifecycle. It must not look like a
+    // duplicate-group reload, and the visible model stays available while the query is pending.
     QCOMPARE(fixture.controller.selectedFileCount(), 1);
     QVERIFY(!groupsBanner->property("visible").toBool());
     fixture.controller.setSelectedGroupDetailsState(true);
@@ -6384,8 +6375,8 @@ private slots:
       selectedStatus->property("text").toString(),
       QStringLiteral("Loading group…"));
 
-    // A genuine group-page refresh may show its own banner, but it still must
-    // not erase selected rows or disable the group list's current results.
+    // A real group-page refresh may show its own banner, but it must not erase selected rows or
+    // disable the group list's current results.
     fixture.controller.setDuplicateGroupsLoadState(
       2, true, QStringLiteral("Loading duplicate groups…"));
     QTRY_VERIFY(groupsBanner->property("visible").toBool());
@@ -6793,8 +6784,8 @@ private slots:
     QVERIFY(fileMarkCheck != nullptr);
     QVERIFY(startScanButton != nullptr);
 
-    // Routine partial-results status stays out of the top OperationStrip and
-    // is surfaced cleanly via the Review subtitle, safety line, and status pill.
+    // Routine partial-results status stays out of the top OperationStrip. It shows in the Review
+    // subtitle, safety line, and status pill.
     QTRY_VERIFY(!operationStrip->property("visible").toBool());
     fixture.controller.setDirectoryIssueCounts(0, 0);
     QTRY_COMPARE(statusPillButton->property("text").toString(), QStringLiteral("Partial results"));
@@ -7192,9 +7183,8 @@ private slots:
     QTRY_VERIFY(diagnosticText->property("text")
                   .toString()
                   .contains(QStringLiteral("Saving the sealed Head slot")));
-    // The Head save and the next Prepared validation can overlap.  Keep the
-    // normal strip focused on the moving validation work instead of flashing
-    // a writer implementation state between packets.
+    // The Head save and the next Prepared validation can overlap. The normal strip should follow
+    // the moving validation work and not flash a writer state between packets.
     fixture.controller.setScanProgressSecondsSinceUpdate(0);
     fixture.controller.setScanContract(2, 1, false, 42, 8, 0, 0);
     fixture.controller.setRollingPipelineTelemetry(
@@ -7312,8 +7302,8 @@ private slots:
     countingFixture.controller.setProperty(
       "scanRemainingKnown", QVariant::fromValue<qint64>(224));
     countingFixture.controller.setProperty("scanElapsedMs", QVariant::fromValue<qint64>(6'000));
-    // An estimate may already exist while discovery is still open, but it is
-    // not user-facing until the plan has closed.
+    // An estimate may exist while discovery is still open, but users don't see it until the plan
+    // has closed.
     countingFixture.controller.setProperty(
       "scanEstimatedRemainingMs", QVariant::fromValue<qint64>(120'000));
     countingFixture.controller.setProperty("scanEtaStable", true);
@@ -7323,8 +7313,8 @@ private slots:
     QVERIFY(countingStrip != nullptr);
     const QString countingDetail = countingStrip->property("detail").toString();
     QVERIFY(countingDetail.contains(QStringLiteral("32 files checked")));
-    // The open plan count is shown as a running total so the user can judge
-    // how far along the scan is; it is never presented as final.
+    // The open plan count is shown as a running total so the user can judge how far along the scan
+    // is. It is never shown as final.
     QVERIFY(countingDetail.contains(QStringLiteral("256 found so far")));
     QVERIFY(!countingDetail.contains(QStringLiteral("remaining")));
     QVERIFY(!countingDetail.contains(QStringLiteral("about ")));
@@ -7389,27 +7379,26 @@ private slots:
     QVERIFY(!exactDetail.contains(QStringLiteral("counting")));
     QVERIFY(!exactStrip->property("indeterminate").toBool());
 
-    // Discovery can publish the closed membership fence before the worker
-    // advances its visible phase out of baseline discovery.  The exact plan
-    // must make the progress bar determinate immediately; phase 1 alone is
-    // not evidence that the total remains unknown.
+    // Discovery can publish the closed membership fence before the worker's visible phase leaves
+    // baseline discovery. The exact plan must make the progress bar determinate at once. Phase 1
+    // alone does not mean the total is unknown.
     exactFixture.controller.setScanContract(1, 1, true, 0, 0, 0, 0);
     QTRY_VERIFY(!exactStrip->property("indeterminate").toBool());
 
-    // Closing the plan must remain determinate through the finalizing phase;
-    // the phase alone is not evidence that the total is still unknown.
+    // Once the plan is closed, the bar must stay determinate through the finalizing phase. The
+    // phase alone does not mean the total is still unknown.
     exactFixture.controller.setScanContract(6, 1, true, 0, 0, 0, 0);
     QTRY_VERIFY(!exactStrip->property("indeterminate").toBool());
 
-    // Do not round a sub-minute estimate up to a misleading one-minute
-    // claim.  The label should remain user-facing and approximate.
+    // Rounding a sub-minute estimate up to one minute would mislead. The label should stay
+    // user-facing and approximate.
     exactFixture.controller.setProperty(
       "scanEstimatedRemainingMs", QVariant::fromValue<qint64>(30'000));
     QTRY_VERIFY(exactStrip->property("detail").toString().contains(
       QStringLiteral("less than a minute left")));
 
-    // A previously stable ETA becomes misleading while the worker has not
-    // reported progress for a prolonged native or database wait.
+    // A stable ETA becomes misleading when the worker has reported no progress during a long native
+    // or database wait.
     exactFixture.controller.setScanProgressSecondsSinceUpdate(16);
     QTRY_VERIFY(!exactStrip->property("detail").toString().contains(QStringLiteral(" left")));
   }
@@ -7447,10 +7436,9 @@ private slots:
     QVERIFY(!exactDetail.contains(QStringLiteral("17 of 100 files")));
     QVERIFY(!exactDetail.contains(QStringLiteral("checks completed")));
 
-    // A closed total is not enough for an exact denominator when the unique
-    // committed snapshot is unavailable.  Keep the event counter visible, but
-    // suppress exact remaining/ETA language rather than presenting it as a
-    // unique checked count.
+    // A closed total is not enough for an exact denominator when the unique committed snapshot is
+    // unavailable. Keep the event counter visible but hide exact remaining/ETA text, because the
+    // counter is not a unique checked count.
     fixture.controller.setProperty("scanDisplayCheckedKnown", false);
     QTRY_VERIFY(operationStrip->property("detail").toString().contains(
       QStringLiteral("100 files to check")));
@@ -7583,8 +7571,8 @@ private slots:
       QTRY_VERIFY(statusWithinBanner());
     }
 
-    // Loading failures belong to the groups pane and must expose retry,
-    // without returning the already cancelled scan to Finishing.
+    // Load failures belong to the groups pane and must offer retry, without putting the already
+    // cancelled scan back to Finishing.
     fixture.controller.setDuplicateGroupsLoadState(
       4, false, QStringLiteral("Results could not be loaded. Retry."));
     QTRY_COMPARE(groupsStatus->property("text").toString(),
@@ -7940,8 +7928,8 @@ private slots:
       QVERIFY(QMetaObject::invokeMethod(copyButton, "clicked"));
       QCOMPARE(fixture.controller.capturedClipboardText().count(updatedFailure), 1);
 
-      // A later scan owns a new diagnostic history even before termination
-      // reason and other controller notifications have finished resetting.
+      // A later scan has its own diagnostic history, even before the termination reason and other
+      // controller notifications have finished resetting.
       fixture.controller.setScanning(true);
       QTRY_VERIFY(detailsDialog->property("terminalFailureText").toString().isEmpty());
       QTRY_VERIFY(!failureCard->isVisible());
@@ -7957,10 +7945,9 @@ private slots:
   {
     UiFixture fixture;
     fixture.controller.setProgressState(100, 400);
-    // Pending stage rows can be buffered while discovery/validation is still
-    // moving. They are not evidence that the SQLite writer currently owns
-    // the critical path; an explicit wait reason or committing slot is
-    // required before the strip says that progress is being saved.
+    // Stage rows can be pending while discovery/validation is still moving, so they don't prove
+    // that the SQLite writer is the bottleneck. The strip may say that progress is being saved only
+    // with an explicit wait reason or a committing slot.
     fixture.controller.setProperty("scanStageRowsPending", QVariant::fromValue<qint64>(32));
     fixture.controller.setTypedPipelineTelemetry(
       0,
@@ -8016,9 +8003,9 @@ private slots:
         QStringLiteral("Preparing scan phase %1.").arg(phase));
     }
 
-    // A terminal rejection is no longer preparation.  The controller may
-    // accept a fresh request, so the normal action label and enabled state
-    // must return while the exact rejection remains accessible and visible.
+    // A terminal rejection ends preparation. The controller may accept a fresh request, so the
+    // normal action label and enabled state must come back while the rejection text stays
+    // accessible and visible.
     const QString blockReason = QStringLiteral("The scan could not be started for this configuration.");
     fixture.controller.setScanStartState(6, true, blockReason);
     QTRY_COMPARE(startButton->property("text").toString(), QStringLiteral("Start scan"));
@@ -8036,9 +8023,8 @@ private slots:
       startButton->property("text").toString(), QStringLiteral("Rescan folders"));
     QCOMPARE(startButton->property("accessibleDescription").toString(), blockReason);
 
-    // If a legacy/rejected callback supplies no reason, retain the normal
-    // action affordance and use a clear user-facing fallback instead of
-    // claiming that preparation is still underway.
+    // If a legacy/rejected callback gives no reason, keep the normal action and show a clear
+    // fallback message. Don't claim that preparation is still running.
     fixture.controller.setScanContract(0, 0, false, 0, 0, 0, 0);
     fixture.controller.setScanStartState(6, true);
     QTRY_COMPARE(startButton->property("text").toString(), QStringLiteral("Start scan"));
@@ -8050,8 +8036,8 @@ private slots:
       operationStrip->property("detail").toString(),
       QStringLiteral("Scan could not be started. Try again."));
 
-    // A rejected request can still be non-retryable because another gate is
-    // active; that is distinct from the terminal label state.
+    // A rejected request can still be non-retryable because another gate is active. That is
+    // separate from the terminal label state.
     fixture.controller.setScanStartState(6, false, blockReason);
     QTRY_VERIFY(!startButton->property("enabled").toBool());
     QTRY_COMPARE(startButton->property("text").toString(), QStringLiteral("Start scan"));
@@ -8191,8 +8177,8 @@ private slots:
     fixture.controller.setProgressBreakdown({}, {});
     fixture.controller.setScanning(false);
     fixture.controller.setScanContract(0, 1, false, 2'000'000'001, 11, 0, 0);
-    // After a normal scan finishes with Ready status, the top OperationStrip hides
-    // cleanly while retained diagnostics stay reachable from Health -> Scan details.
+    // After a normal scan finishes with Ready status, the top OperationStrip hides, and its
+    // diagnostics are still reachable from Health -> Scan details.
     QTRY_VERIFY(!operationStrip->property("visible").toBool());
     QObject* navHealth = findRequired(window, "navHealthButton");
     QObject* openDetailsButton = findRequired(window, "healthOpenScanDetailsButton");
@@ -8285,8 +8271,8 @@ private slots:
                 <= checkedCard->height());
 
     fixture.controller.setScanDiscoveredCandidates(9'000'000'000'000'000);
-    // Overview telemetry replaces the Repeater model, and therefore its
-    // delegates. Never retain a raw item across a model update.
+    // Overview telemetry replaces the Repeater model and so its delegates. Never keep a raw item
+    // across a model update.
     const auto refreshCheckedItems = [&]() {
       checkedCard = qobject_cast<QQuickItem*>(findRequired(window, "scanDetailsCheckedCard"));
       checkedValue = qobject_cast<QQuickItem*>(findRequired(window, "scanDetailsCheckedValue"));
@@ -8325,8 +8311,8 @@ private slots:
       }
     }
 
-    // Once discovery closes, only the secondary context changes; the primary
-    // checked count remains a stable, independently readable value.
+    // Once discovery closes, only the secondary context changes. The primary checked count stays
+    // stable and readable on its own.
     fixture.controller.setProperty(
       "scanPlannedTotal", QVariant::fromValue<qint64>(500'000));
     fixture.controller.setProperty("scanPlannedTotalFinal", true);
@@ -8341,10 +8327,9 @@ private slots:
       checkedDetail->property("text").toString(),
       QStringLiteral("of ") + fixture.controller.formatCountForUi(500'000)
         + QStringLiteral(" files"));
-    // Repeater delegates are replaced when the plan closes.  In a Release
-    // build the new delegate can be discoverable for one event turn before
-    // GridLayout has assigned its geometry; wait for the actual layout before
-    // asserting the readable two-line card contract.
+    // Repeater delegates are replaced when the plan closes. In a Release build the new delegate can
+    // be found one event turn before GridLayout gives it a geometry, so wait for the layout before
+    // checking the readable two-line card.
     QVERIFY(checkedCard->height() >= 82.0);
   }
 
@@ -8443,10 +8428,9 @@ private slots:
     QVERIFY(textRect.right() <= volumeCard->width() + 1.0);
     QVERIFY(textRect.bottom() <= volumeCard->height() + 1.0);
 
-    // A terminal/current packet can lose its scheduler snapshot. The UI must
-    // not retain the previous active/trial values or silently display them as
-    // current; it should expose the bounded unavailable state in Advanced
-    // details only.
+    // A terminal/current packet can lose its scheduler snapshot. The UI must not keep the old
+    // active/trial values or silently show them as current. It should show the unavailable state in
+    // Advanced details only.
     fixture.controller.setProgressBreakdown(
       {},
       {QVariantMap{
@@ -8625,8 +8609,8 @@ private slots:
               >= pipelineHeading->property("contentHeight").toReal());
     }
 
-    // A paused controller has no compact live-wait fallback. Resuming may
-    // legitimately supply "Checking files" from the retained validator state.
+    // A paused controller has no compact live-wait fallback. Resuming may bring back "Checking
+    // files" from the kept validator state.
     fixture.controller.setScanPauseStateForTesting(2);
     fixture.controller.setTypedPipelineTelemetry(6, 3, 0, {}, 0, 81, 64);
     QTRY_VERIFY(!pipelineWait->isVisible());
@@ -8681,8 +8665,8 @@ private slots:
     QVERIFY(QMetaObject::invokeMethod(detailsButton, "clicked"));
     QTRY_VERIFY(detailsDialog->property("visible").toBool());
 
-    // AppController intentionally exposes 0.0 before a completed Head commit
-    // exists. That default is not evidence of a zero-overlap save.
+    // AppController reports 0.0 on purpose until a Head commit has completed. That default is no
+    // evidence of a zero-overlap save.
     QTRY_VERIFY(!overlapSummary->property("hasCoverage").toBool());
     QVERIFY(!overlapSummary->property("text").toString().contains(
       QStringLiteral("Last overlap:")));
@@ -8719,8 +8703,8 @@ private slots:
     QVERIFY(validAccessible->text(QAccessible::Description).contains(
       QStringLiteral("Last overlap: 37.5%")));
 
-    // A later packet with no completed commit must clear the old claim even
-    // though the controller's overlap property has returned to its 0.0 default.
+    // A later packet with no completed commit must clear the old claim even though the controller's
+    // overlap property is back at its 0.0 default.
     fixture.controller.setRollingPipelineTelemetry(
       7,
       QStringLiteral("committed"),
@@ -8753,18 +8737,16 @@ private slots:
   void resumedScanUsesCumulativeCheckedCountInMainAndDetails()
   {
     UiFixture fixture;
-    // The operation has processed 25 files, but 400 files were already
-    // checked before this resumable take began.  The user-facing count must
-    // remain cumulative while the rate continues to use the operation-local
-    // progress supplied by the controller.
+    // The operation has processed 25 files, but 400 were already checked before this resumable take
+    // began. The count the user sees must stay cumulative, while the rate keeps using the
+    // operation-local progress from the controller.
     fixture.controller.setProgressState(25, 1000);
     fixture.controller.setScanChecked(425);
     fixture.controller.setScanDiscoveredCandidates(1000);
     fixture.controller.setScanPlannedTotal(1000);
     fixture.controller.setScanPlannedTotalFinal(true);
-    // Exercise the QML fallback: the controller has the authoritative checked
-    // high-water mark and plan, but this older-shaped fixture does not publish
-    // a remaining value.
+    // Covers the QML fallback: the controller has the real checked high-water mark and plan, but
+    // this older-shaped fixture does not publish a remaining value.
     fixture.controller.setScanRemainingKnown(-1);
     fixture.controller.setScanTelemetry(25, 0, 0, 0, 25.0, 0.0, 0.0);
 
@@ -8877,9 +8859,9 @@ private slots:
     QVERIFY(QMetaObject::invokeMethod(detailsFlickable, "captureAnchor"));
     QTRY_VERIFY(qAbs(detailsFlickable->property("contentY").toReal() - maximumContentY()) <= 2.0);
 
-    // Same-shape telemetry changes must update the existing card rather than
-    // recreating it. Sample every event-loop turn as well as the settled state
-    // so a transient jump away from the bottom cannot pass unnoticed.
+    // Telemetry changes of the same shape must update the existing card without recreating it.
+    // Sample every event-loop turn as well as the settled state so a brief jump away from the
+    // bottom gets caught.
     QObject* const stableTechnicalDetailsButton = technicalDetailsButton;
     QObject* const stableVolumeDiagnosticCard = volumeDiagnosticCard;
     const qreal stableExpandedHeight = detailsFlickable->property("contentHeight").toReal();
@@ -8924,9 +8906,8 @@ private slots:
                                    verticalScrollBar->height() * 0.42))
                                  .toPoint();
 
-    // Exercise the actual attached ScrollBar rather than assigning contentY.
-    // A telemetry update while the thumb is held must not override the user's
-    // drag, and release must establish the new authoritative anchor.
+    // Uses the attached ScrollBar instead of assigning contentY. A telemetry update while the thumb
+    // is held must not override the user's drag, and release must set the new anchor.
     QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, startPoint);
     QTRY_VERIFY(verticalScrollBar->property("pressed").toBool());
     QTest::mouseMove(window, middlePoint, 20);
@@ -8956,8 +8937,8 @@ private slots:
       }
     }
 
-    // Genuine content growth is the one case where a bottom-following view
-    // should move. It must settle at the new bottom and remain there.
+    // Real content growth is the one case where a bottom-following view should move. It must settle
+    // at the new bottom and stay there.
     detailsFlickable->setProperty("contentY", maximumContentY());
     QVERIFY(QMetaObject::invokeMethod(detailsFlickable, "captureAnchor"));
     const qreal heightBeforeGrowth = detailsFlickable->property("contentHeight").toReal();
@@ -9210,8 +9191,8 @@ private slots:
     // Scope rows only contribute height when scope details are shown.
     strip->setProperty("showScopeDetails", true);
 
-    // Scope context can be present before the operation flips to busy.  The
-    // busy transition must still capture that already-laid-out height.
+    // Scope context can be there before the operation turns busy. The busy transition must still
+    // capture the height that is already laid out.
     const QVariantList scopes = {
       QVariantMap{{
         QStringLiteral("summary"),
@@ -9223,9 +9204,9 @@ private slots:
       }},
     };
     strip->setProperty("scopeSummaries", scopes);
-    // Let the first layout pass and any queued delegate polish settle before
-    // capturing the natural baseline. A positive implicit height alone is
-    // true even before that queued work runs.
+    // Let the first layout pass and any queued delegate polish finish before capturing the natural
+    // baseline. A positive implicit height is not enough, because it is true even before that work
+    // runs.
     QTest::qWait(50);
     QTRY_VERIFY_WITH_TIMEOUT(strip->property("naturalHeight").toReal() > 0.0, 1000);
     const qreal naturalHeightBeforeBusy = strip->property("naturalHeight").toReal();
@@ -9239,9 +9220,8 @@ private slots:
     const qreal naturalHeightWhileBusy = strip->property("naturalHeight").toReal();
     QVERIFY(naturalHeightWhileBusy >= naturalHeightBeforeBusy - 1.0);
 
-    // A width change that preserves the same line count still fires the
-    // layout path.  The deferred re-measure must reseed the floor even when
-    // the natural height itself does not emit a change.
+    // A width change that keeps the same line count still fires the layout path. The deferred
+    // re-measure must reseed the floor even when the natural height itself emits no change.
     strip->setWidth(521);
     QTest::qWait(50);
     const qreal naturalHeightAfterResize = strip->property("naturalHeight").toReal();
@@ -9251,8 +9231,8 @@ private slots:
                    .arg(naturalHeightWhileBusy)
                    .arg(naturalHeightAfterResize)));
 
-    // A transient packet may remove all scope rows.  The reserved floor keeps
-    // the action row stationary until the operation ends.
+    // A packet may briefly drop all scope rows. The reserved floor keeps the action row in place
+    // until the operation ends.
     strip->setProperty("scopeSummaries", QVariantList{});
     QTest::qWait(50);
     QTRY_VERIFY_WITH_TIMEOUT(
@@ -9300,8 +9280,8 @@ private slots:
     QVERIFY(cancelButton != nullptr);
     QTRY_VERIFY(operationStrip->property("visible").toBool());
     QTRY_VERIFY(cancelButton->property("visible").toBool());
-    // Visibility can settle before the first polished layout has positioned
-    // the action row; sample geometry only after that pass.
+    // Visibility can settle before the first polished layout has placed the action row. Sample
+    // geometry only after that pass.
     QTest::qWait(50);
 
     const QList<int> widths{360, 520, 820};
@@ -9317,8 +9297,8 @@ private slots:
         itemRectIn(cancelButton, window->contentItem()).top();
       const qreal stripHeightWithScope = operationStrip->height();
 
-      // A Prepared packet may temporarily contain no scope rows.  This must
-      // not move the action row while the same scan remains active.
+      // A Prepared packet may briefly have no scope rows. The action row must not move while the
+      // same scan is active.
       fixture.controller.setProgressBreakdown({}, {});
       QTRY_VERIFY_WITH_TIMEOUT(cancelButton->property("visible").toBool(), 1000);
       QTest::qWait(50);
@@ -9652,8 +9632,8 @@ private slots:
     fixture.controller.setIdleState();
     fixture.controller.setStatusMessage(QStringLiteral("Ready"));
     fixture.controller.setBackgroundCleanup(true, QStringLiteral("Cleaning cached index..."));
-    // A completed scan may leave its retained diagnostics in the strip.  A
-    // routine cleanup slice must not replace that user-facing context.
+    // A finished scan may leave its diagnostics in the strip. A routine cleanup slice must not
+    // replace them.
     QTRY_VERIFY(
       !operationStrip->property("title").toString().contains(QStringLiteral("Cleaning")));
     QTRY_VERIFY(
@@ -9950,7 +9930,8 @@ private slots:
     fixture.controller.setCacheHealthCounts(0, 0, 0, 0);
     QTRY_VERIFY(!healthDot->property("visible").toBool());
 
-    // HealthPage's "Last scan details" card turns red on scan failure; nav dot reflects it as critical.
+    // HealthPage's "Last scan details" card turns red when a scan fails, and the nav dot shows it
+    // as critical.
     window->setProperty("retainedScanFailureText", QStringLiteral("Drive disconnected during scan."));
     QTRY_VERIFY(healthDot->property("visible").toBool());
     QVERIFY(navHealth->property("attentionActive").toBool());
@@ -10064,8 +10045,8 @@ private slots:
     QTRY_VERIFY(cleanupToggle->property("checked").toBool());
     QTRY_VERIFY(settingsCleanupToggle->property("checked").toBool());
 
-    // After clicking, the CheckBox binding must remain live when updated externally
-    // or from Settings -> Scanning.
+    // After a click, the CheckBox binding must still follow updates from outside or from Settings
+    // -> Scanning.
     fixture.controller.setCleanupModeEnabled(false);
     QTRY_VERIFY(!cleanupToggle->property("checked").toBool());
     QTRY_VERIFY(!settingsCleanupToggle->property("checked").toBool());
@@ -10140,7 +10121,6 @@ private slots:
       QTRY_VERIFY_WITH_TIMEOUT(!dialog->property("visible").toBool(), 1000);
     }
 
-    // SettingsDialog category navigation preserves every existing control contract.
     QObject* settingsButton = findRequired(window, "settingsButton");
     QObject* settingsDialog = findRequired(window, "settingsDialog");
     QVERIFY(settingsButton != nullptr);
@@ -10759,8 +10739,8 @@ private slots:
     styleHints->setColorScheme(Qt::ColorScheme::Light);
     if (styleHints->colorScheme() == Qt::ColorScheme::Unknown)
     {
-      // QT_QPA_PLATFORM=offscreen ignores setColorScheme overrides, so drive
-      // FluentTheme's SystemPalette fallback deterministically for both modes.
+      // QT_QPA_PLATFORM=offscreen ignores setColorScheme overrides, so set FluentTheme's
+      // SystemPalette fallback directly for both modes.
       QPalette lightPalette = priorPalette;
       lightPalette.setColor(QPalette::Window, QColor(240, 240, 240));
       QGuiApplication::setPalette(lightPalette);
@@ -11027,7 +11007,8 @@ private slots:
         && reasonText.contains(QStringLiteral("High"), Qt::CaseInsensitive),
       qPrintable(QStringLiteral("Expected KEEP reason to include Oldest and High, got: %1").arg(reasonText)));
 
-    // Verify CheckBox and FluentToggle clicks never break controller-driven checked bindings.
+    // Clicks on CheckBox and FluentToggle must never break the checked bindings the controller
+    // drives.
     QObject* locationToggle = findRequired(window, "groupByLocationToggle");
     QVERIFY(locationToggle != nullptr);
     QVERIFY(!locationToggle->property("checked").toBool());
@@ -11169,7 +11150,7 @@ private slots:
     QVERIFY(!overlay->property("visible").toBool());
     QCOMPARE(fixture.controller.autoMarkRequests(), 0);
 
-    // Clear text-input focus so subsequent checks genuinely exercise modal and mark guards.
+    // Clear text-input focus so the checks below really hit the modal and mark guards.
     copiesField->setFocus(false);
     QTRY_VERIFY(!copiesField->hasActiveFocus());
     QVERIFY(!searchField->hasActiveFocus());
@@ -11707,8 +11688,8 @@ private slots:
     window->resize(1024, 640);
     QTRY_COMPARE(window->size(), QSize(1024, 640));
 
-    // 3. Step 2 CheckBox carries label directly and aligns flush with Start scan;
-    //    Locations CheckBoxes stay compact (no 73px dead gap) and clicking labels toggles them.
+    // 3. The step 2 CheckBox carries its label directly and lines up with Start scan. Locations
+    //   CheckBoxes stay compact (no 73px dead gap) and clicking a label toggles them.
     auto* overviewToggle = qobject_cast<QQuickItem*>(findRequired(window, "overviewCleanupModeToggle"));
     auto* onboardingStartItem = qobject_cast<QQuickItem*>(onboardingStartButton);
     QVERIFY(overviewToggle != nullptr && onboardingStartItem != nullptr);
@@ -11846,11 +11827,10 @@ private slots:
 
   void reviewComboBoxBackgroundsFillControlHeight()
   {
-    // Regression: in Qt 6.11 FluentWinUI3, setting an explicit `height: 32` equal to
-    // ComboBox's implicitHeight leaves ItemGroup's visible StyleImage background child at
-    // height 0 (BorderImage clamped to 8 px), which renders as a stray empty pill bar above
-    // the ComboBox text. Verify both ReviewPage's groupSortCombo and GroupInspectorPane's
-    // fileSortCombo size their visible background child to match the full control box.
+    // In Qt 6.11 FluentWinUI3, an explicit `height: 32` equal to ComboBox's implicitHeight leaves
+    // ItemGroup's visible StyleImage background child at height 0 (BorderImage clamped to 8 px),
+    // which draws a stray empty pill bar above the ComboBox text. ReviewPage's groupSortCombo and
+    // GroupInspectorPane's fileSortCombo must size that child to the full control box.
     auto checkCombosAtSize = [](const QSize& windowSize) {
       UiFixture fixture;
       QQuickWindow* window = fixture.load();
@@ -11921,7 +11901,8 @@ private slots:
     QTRY_VERIFY(shutdownDialog->property("visible").toBool());
     QTRY_VERIFY(keepOpenButton->property("enabled").toBool());
 
-    // Re-entering close/exit paths while shutdown is active must preserve the declarative binding.
+    // Entering the close/exit paths again while shutdown is active must keep the declarative
+    // binding.
     window->close();
     QVERIFY(QMetaObject::invokeMethod(window, "handleApplicationExitRequest"));
     QTRY_VERIFY(shutdownDialog->property("visible").toBool());
@@ -11975,8 +11956,8 @@ private slots:
     QVERIFY(hashCheckBox != nullptr);
     QVERIFY(cacheOldestCheckBox != nullptr);
 
-    // 1. settingsThemeComboBox: user selection (imperative currentIndex write + activated)
-    //    must not break subsequent external updates (controller or AppTitleBar menu).
+    // 1. settingsThemeComboBox: a user selection (imperative currentIndex write + activated) must
+    //   not break later updates from the controller or the AppTitleBar menu.
     QVERIFY(QMetaObject::invokeMethod(settingsButton, "click"));
     QTRY_VERIFY(settingsDialog->property("visible").toBool());
     QCOMPARE(settingsThemeComboBox->property("currentIndex").toInt(), 0);
@@ -11989,8 +11970,8 @@ private slots:
     QTRY_COMPARE(settingsThemeComboBox->property("currentIndex").toInt(), 1);
     QCOMPARE(settingsThemeComboBox->property("currentText").toString(), QStringLiteral("Light"));
 
-    // 2. minimizeToTrayCheckBox & recycleCompletionSoundCheckBox: imperative checked write +
-    //    toggled must keep tracking external tray/controller updates.
+    // 2. minimizeToTrayCheckBox & recycleCompletionSoundCheckBox: after an imperative checked write
+    //   + toggled, they must still follow tray/controller updates.
     QVERIFY(QMetaObject::invokeMethod(findRequired(window, "settingsNavGeneral"), "click"));
     QTRY_COMPARE(settingsDialog->property("activeCategoryIndex").toInt(), 1);
     fixture.trayController.setTrayAvailable(true);
@@ -12014,8 +11995,8 @@ private slots:
     fixture.controller.setRecycleCompletionSoundEnabled(false);
     QTRY_VERIFY(!soundCheckBox->property("checked").toBool());
 
-    // 3. hashDuringDiscoveryCheckBox: accepted toggle preserves binding AND rejected write
-    //    (while scanning) snaps checked back to controller state.
+    // 3. hashDuringDiscoveryCheckBox: an accepted toggle keeps the binding, and a rejected write
+    //   (while scanning) snaps checked back to the controller state.
     QVERIFY(QMetaObject::invokeMethod(findRequired(window, "settingsNavScanning"), "click"));
     QTRY_COMPARE(settingsDialog->property("activeCategoryIndex").toInt(), 2);
     QVERIFY(!hashCheckBox->property("checked").toBool());
@@ -12050,8 +12031,8 @@ private slots:
     QTRY_COMPARE(settingsThemeComboBox->property("currentIndex").toInt(), 0);
     QCOMPARE(settingsThemeComboBox->property("currentText").toString(), QStringLiteral("System"));
 
-    // 4. cacheVerificationOldestFirstCheckBox: imperative checked write + toggled preserves
-    //    binding to controller.cacheVerificationPrioritizeOldest.
+    // 4. cacheVerificationOldestFirstCheckBox: an imperative checked write + toggled keeps the
+    //   binding to controller.cacheVerificationPrioritizeOldest.
     QObject* navHealth = findRequired(window, "navHealthButton");
     QObject* cacheButton = findRequired(window, "healthOpenCacheButton");
     QObject* cacheDialog = findRequired(window, "cacheHealthDialog");

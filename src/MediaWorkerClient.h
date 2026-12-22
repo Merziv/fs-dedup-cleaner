@@ -36,9 +36,8 @@ public:
   {
     QString helperPath;
     qint64 imageTimeoutMs = 1500;
-    // Video decoding includes the Qt attempt and the Windows thumbnail
-    // handler fallback. Keep the complete helper lifetime bounded to four
-    // seconds by default.
+    // Covers both the Qt attempt and the fallback to the Windows thumbnail handler. By default the
+    // helper gets four seconds in total.
     qint64 videoTimeoutMs = 4000;
     // When set and true at launch, the helper lowers itself to background CPU
     // and I/O priority so a running scan keeps precedence on shared devices.

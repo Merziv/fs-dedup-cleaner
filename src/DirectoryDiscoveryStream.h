@@ -17,10 +17,9 @@
 
 namespace dedup {
 
-// Streams one authorized native traversal from a single producer thread.  The
-// session, its no-follow handles, and the associated handle lease are owned by
-// that producer until the thread has stopped.  Consumers only observe copied
-// entries in bounded batches; they never call into NativeDirectoryWalker.
+// Streams one authorized native traversal from a single producer thread. That thread owns the
+// session, its no-follow handles and the handle lease until it stops. Consumers only get copied
+// entries in limited batches and never call NativeDirectoryWalker.
 class DirectoryDiscoveryStream final
 {
 public:
@@ -31,10 +30,10 @@ public:
   {
     QVector<NativeDirectoryEntry> entries;
     NativeDirectoryWalker::AuthorizedAdvanceResult advance;
-    // Reserved for unexpected producer/resource failures. Native failures
-    // retain their typed operation/status/code in advance.error.
+    // Only for unexpected producer or resource failures. Native failures keep their operation,
+    // status and code in advance.error.
     QString error;
-    // Cloud failures are postponements, never terminal traversal rejections.
+    // Cloud failures are postponed and never reject the traversal for good.
     std::optional<CloudFileStatus> cloudStatus;
   };
 
@@ -44,20 +43,17 @@ public:
     PauseCallback paused = {},
     std::size_t maxBufferedEntries = 4096U,
     std::size_t maxBufferedBytes = std::size_t{8U} * 1024U * 1024U,
-    // Narrow test seam: production callers leave this empty. It lets the
-    // stream regression force a producer exception after a published quantum
-    // without introducing a process-global fault injector.
+    // For tests: lets one throw in the producer after a published quantum. Empty in production.
     std::function<void()> afterNonTerminalAdvanceForTesting = {},
-    // Operation-owned pause gate. The producer checks this under its queue
-    // mutex before starting a native quantum or publishing a queued batch.
-    // Keeping it separate from the callback lets the coordinator close the
-    // boundary even while the stream owns the continuation on its thread.
+    // Pause gate owned by the operation. The producer checks it under its queue mutex before
+    // starting a native quantum or publishing a batch. It is separate from the callback, so the
+    // coordinator can pause even while the stream's thread is running.
     std::shared_ptr<std::atomic_bool> pauseGate = {},
-    // Optional operation-owned activity telemetry. Zero means idle, one means
-    // native traversal, and two means bounded queue publication.
+    // Optional activity value owned by the operation: 0 idle, 1 native traversal, 2 publishing to
+    // the queue.
     std::shared_ptr<std::atomic_int> activity = {},
-    // Shared with the operation coordinator so the gate claim, native
-    // activity claim, and final queue push have one lock ordering.
+    // Shared with the coordinator so the gate, the native activity and the final queue push use one
+    // lock order.
     std::shared_ptr<std::mutex> pauseMutex = {});
 
   DirectoryDiscoveryStream(
@@ -79,51 +75,44 @@ public:
 
   ~DirectoryDiscoveryStream();
 
-  // Removes one immutable producer batch.  An empty optional means that no
-  // batch is currently available; it does not mean that the stream finished.
+  // Takes one batch. Empty means none is available right now. The stream may still be running.
   [[nodiscard]] std::optional<Batch> tryTake();
 
-  // Waits until a batch is available or the producer has finished.  Returns
-  // true for either condition and false only when the timeout expires.
+  // Waits for a batch or for the producer to finish. Returns true for either and false only on
+  // timeout.
   [[nodiscard]] bool waitForData(std::chrono::milliseconds timeout);
 
-  // Requests cooperative cancellation.  Already published batches remain
-  // available. Exactly one cancellation terminal follows that prefix; when
-  // the queue is full it is retained as scalar state until the prefix drains.
-  // Destruction never waits for a consumer to drain a full queue.
+  // Requests cancellation. Batches already published stay available, followed by one cancellation
+  // terminal. When the queue is full that terminal is kept aside until the queue drains, so
+  // destruction never waits for a consumer.
   void requestStop() noexcept;
 
-  // Number of entries successfully published into the bounded queue.  This
-  // is monotonic and intentionally does not decrease when a batch is taken.
+  // Entries published to the queue so far. Does not go down when a batch is taken.
   [[nodiscard]] std::size_t publishedEntries() const noexcept;
 
   // Number of entries currently retained by queued batches.
   [[nodiscard]] std::size_t bufferedEntries() const noexcept;
 
-  // True when at least one batch is queued, including a terminal batch with
-  // zero entries.  This is intentionally distinct from bufferedEntries(): an
-  // empty terminal batch is still progress that the coordinator must consume.
+  // True when a batch is queued, including a terminal one with no entries. bufferedEntries() is
+  // zero for an empty terminal batch, which still has to be consumed.
   [[nodiscard]] bool hasQueuedBatches() const noexcept;
 
-  // Bytes retained by queued batches.  This includes the copied entry array,
-  // path string capacities, and batch/vector bookkeeping; the producer's
-  // staged batch is admitted against the same limit before publication.
+  // Bytes held by queued batches: the entry array, path string capacities and batch/vector
+  // bookkeeping. The batch being built is checked against the same limit before it is published.
   [[nodiscard]] std::size_t bufferedBytes() const noexcept;
 
   // True after the producer has stopped and destroyed its native session.
   [[nodiscard]] bool finished() const noexcept;
 
-  // True once tryTake() has returned a terminal batch (published or deferred).
-  // Lets the consumer distinguish an already-consumed terminal boundary from a
-  // producer that finished without ever publishing one.
+  // True once tryTake() has returned a terminal batch (published or deferred). Tells a consumed
+  // terminal from a producer that finished without publishing one.
   [[nodiscard]] bool terminalConsumed() const noexcept;
 
-  // Returns true at an idle cursor boundary or while the producer is parked
-  // in a bounded publication wait with the operation gate closed. In the
-  // latter case its current batch remains on the producer stack.
+  // True at an idle cursor boundary, or while the producer waits to publish with the gate closed.
+  // Its current batch then stays on the producer's stack.
   [[nodiscard]] bool pauseBoundaryQuiescent() const noexcept;
 
-  // Wakes a producer parked by the operation-owned pause gate after Resume.
+  // Wakes a producer that the pause gate stopped, after Resume.
   void wakeForResume() noexcept;
 
 private:

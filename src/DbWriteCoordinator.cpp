@@ -73,18 +73,17 @@ bool configureWriterPragmas(QSqlDatabase& database, QString* errorMessage)
       QStringLiteral("PRAGMA busy_timeout"),
       100,
       QStringLiteral("SQLite busy timeout")},
-    // The single writer repeatedly touches discovery/spool index pages on a
-    // multi-GB database.  SQLite's ~2 MB default evicts those hot interior
-    // pages between transactions; a bounded 64 MiB cache keeps them resident
-    // without changing WAL durability or synchronous semantics.
+    // The single writer keeps returning to the discovery/spool index pages of a multi-GB database.
+    // SQLite's default of about 2 MB evicts them between transactions, but 64 MiB keeps them in
+    // memory. WAL durability and synchronous mode do not change.
     PragmaSetting{
       QStringLiteral("PRAGMA cache_size = -65536"),
       QStringLiteral("PRAGMA cache_size"),
       -65536,
       QStringLiteral("SQLite writer page cache")},
-    // Match the 64 MiB writer cache (far below kWalCheckpointWarningBytes = 448 MiB)
-    // so 8-24 MiB progressive scan commits coalesce instead of forcing a PASSIVE
-    // checkpoint and random main-DB flushes inside every single COMMIT.
+    // Same size as the 64 MiB writer cache, far below kWalCheckpointWarningBytes = 448 MiB.
+    // Otherwise every scan commit of 8-24 MiB would force a PASSIVE checkpoint and random main-DB
+    // flushes inside its COMMIT.
     PragmaSetting{
       QStringLiteral("PRAGMA wal_autocheckpoint = %1").arg(walAutocheckpointPages),
       QStringLiteral("PRAGMA wal_autocheckpoint"),
@@ -127,20 +126,18 @@ bool configureNewDatabaseAutoVacuum(QSqlDatabase& database, QString* errorMessag
     return false;
   }
 
-  // SQLite requires auto_vacuum to be selected before the first table is
-  // created.  More importantly, switching to WAL first makes this assignment
-  // a no-op on a fresh file.  user_version zero means an empty or
-  // uninitialized database; every initialized cache carries a non-zero
-  // version and keeps its established mode.
+  // SQLite needs auto_vacuum set before the first table, and switching to WAL first makes it a
+  // no-op on a fresh file. user_version zero means empty or uninitialized. Every initialized cache
+  // has a version and keeps its mode.
   if (schemaVersion.value(0).toInt() != 0)
   {
     return true;
   }
   schemaVersion.finish();
 
-  // A version-zero file that already has tables (an interrupted baseline
-  // initialization or a foreign file) keeps its mode; the schema layout gate
-  // decides whether it is completed or routed to the confirmed reset.
+  // A version-zero file that already has tables (an interrupted initialization or a foreign file)
+  // keeps its mode. The schema layout gate decides whether to complete it or send it to the
+  // confirmed reset.
   QSqlQuery userTables(database);
   if (!userTables.exec(QStringLiteral(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema "
@@ -214,7 +211,7 @@ void logDatabaseWriterInitializationTiming(
   }
   catch (...)
   {
-    // Startup timing is advisory and must never affect writer initialization.
+    // The timing is only a log entry and must not affect writer startup.
   }
 }
 
@@ -470,8 +467,8 @@ bool DbWriteCoordinator::close(const std::chrono::milliseconds waitBudget)
   }
   if (!stopped)
   {
-    // Keep ownership of the still-joinable worker.  A later close()/stopAndJoin() or the destructor
-    // must join it; detaching would allow a callback and SQLite connection to outlive this owner.
+    // Keep the worker joinable. A later close(), stopAndJoin() or the destructor joins it. If it
+    // were detached, a callback and the SQLite connection could outlive this object.
     return false;
   }
   m_thread.join();
@@ -525,8 +522,8 @@ void DbWriteCoordinator::cancelPending(
 
 void DbWriteCoordinator::run(const std::shared_ptr<State>& state)
 {
-  // Initialization timing is advisory.  Operation-id generation allocates a UUID and must not be
-  // allowed to turn an otherwise usable writer startup into an uncaught worker-thread exception.
+  // Timing is only logged. Creating the operation id allocates a UUID, and an exception there must
+  // not escape the worker thread and break a working writer.
   QString initializationOperationId;
   try
   {
@@ -535,7 +532,7 @@ void DbWriteCoordinator::run(const std::shared_ptr<State>& state)
   }
   catch (...)
   {
-    // Keep the empty id; the timing logger is best effort and swallows the corresponding record.
+    // Keep the empty id. The timing logger then drops the record.
   }
   {
     std::lock_guard lock(state->mutex);

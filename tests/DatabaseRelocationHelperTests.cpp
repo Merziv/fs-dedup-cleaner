@@ -567,8 +567,8 @@ private slots:
     QVERIFY(result.helperFailed);
     QCOMPARE(result.errorCode, dedup::DatabaseRelocationHelperClient::ErrorCode::TimedOut);
     QCOMPARE(result.exceededLimit, QStringLiteral("wall time"));
-    // The client must not enter an unbounded post-deadline wait while killing
-    // an uncooperative helper; the 50 ms test grace leaves a tight bound.
+    // The client must not wait forever after the deadline while killing a helper that ignores it.
+    // The 50 ms test grace keeps this limit tight.
     QVERIFY2(timer.elapsed() < 2000, qPrintable(QString::number(timer.elapsed())));
   }
 

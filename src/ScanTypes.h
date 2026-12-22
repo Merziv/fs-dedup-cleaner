@@ -51,9 +51,9 @@ enum class ScanKind : std::uint8_t
   FallbackTraversal = 3
 };
 
-// Typed rolling-pipeline state is deliberately separate from the
-// human-readable display strings kept in ScanProgress.  The numeric values are stable because they cross the worker/controller
-// boundary and are exposed to QML as read-only integer properties.
+// Rolling-pipeline state as numbers, separate from the display strings in ScanProgress. Keep the
+// values stable: they cross the worker/controller boundary and QML reads them as integer
+// properties.
 enum class RollingSlotState : std::uint8_t
 {
   Empty = 0,
@@ -68,9 +68,8 @@ enum class RollingSlotState : std::uint8_t
   Aborted = 9,
 };
 
-// A specific reason makes a visible plateau diagnosable without parsing a
-// localized status string. `detail` remains optional for a named volume or
-// native operation.
+// Explains why progress has stalled without parsing a localized status string. `detail` can name a
+// volume or native operation.
 enum class ScanWaitReason : std::uint8_t
 {
   None = 0,
@@ -81,14 +80,11 @@ enum class ScanWaitReason : std::uint8_t
   SlowVolumeDeferred = 5,
   Finalization = 6,
   CancellationPersistence = 7,
-  // A WAL checkpoint is waiting for an application-owned reader to leave.
-  // This is deliberately distinct from ordinary database commit backpressure
-  // so the UI can explain that result refreshes are being drained for scan
-  // progress.
+  // A WAL checkpoint is waiting for one of the app's own readers to leave. Separate from ordinary
+  // commit backpressure so the UI can say that result refreshes are being drained.
   AppDatabaseReaderDrain = 8,
-  // Application-owned readers have been closed, but SQLite still reports a
-  // busy WAL checkpoint.  The worker is retrying for the bounded external-pin
-  // grace window rather than shrinking a healthy slot or cancelling.
+  // The app's readers are closed but SQLite still reports a busy WAL checkpoint. The worker keeps
+  // retrying for a limited grace period and doesn't shrink a healthy slot or cancel.
   ExternalDatabaseReaderRetry = 9,
 };
 

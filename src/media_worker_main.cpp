@@ -140,9 +140,8 @@ QImage decodeWindowsShellThumbnail(const QString& path, const QSize& targetSize)
     }
     else
     {
-      // A few thumbnail handlers return opaque pixels with a zero alpha
-      // channel. Treat an entirely zero channel as opaque; preserve real
-      // alpha when the handler supplies it.
+      // Some thumbnail handlers return opaque pixels with a zero alpha channel. If the whole
+      // channel is zero, treat the image as opaque. Otherwise keep the handler's alpha.
       bool hasAlpha = false;
       for (int y = 0; y < image.height() && !hasAlpha; ++y)
       {
@@ -313,9 +312,9 @@ int main(int argc, char* argv[])
 #ifdef Q_OS_WIN
   if (application.arguments().contains(QStringLiteral("--background")))
   {
-    // A scan is running: yield CPU, I/O and memory priority to its reads.
-    // Background mode can only be entered by the process itself. A failure
-    // leaves normal priority, which must never fail the preview.
+    // A scan is running, so yield CPU, I/O and memory priority to its reads. Only the process
+    // itself can enter background mode. If that fails, priority stays normal and the preview must
+    // still work.
     static_cast<void>(SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN));
   }
   if (_setmode(_fileno(stdin), _O_BINARY) == -1 || _setmode(_fileno(stdout), _O_BINARY) == -1)

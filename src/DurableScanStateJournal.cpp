@@ -243,13 +243,10 @@ bool validJournalMaterializationRecord(
   {
     return fail(QStringLiteral("A journal materialization disposition enum is invalid."), errorMessage);
   }
-  // A conflict/deferred disposition is an explicit proof that the event was
-  // examined but could not be represented as a candidate yet.  Native USN
-  // resolution can legitimately leave both locators empty (for example a
-  // deleted/ambiguous identity), so requiring a path key for those typed
-  // obligations would prevent the materializer from advancing its bounded
-  // witness without fabricating a path.  Owned/ignored rows still require
-  // the exact path identity appropriate to their operation.
+  // Conflict and deferred mean the event was examined but can't be represented as a candidate yet.
+  // USN resolution can leave both locators empty, for example for a deleted/ambiguous identity.
+  // Requiring a path key for those would keep the witness from advancing. Owned/ignored rows still
+  // need the path key that fits their operation.
   if (record.pathKey.isEmpty()
       && record.disposition != JournalMaterializationDisposition::DeferredNextGeneration
       && record.disposition != JournalMaterializationDisposition::Conflict
@@ -475,11 +472,9 @@ bool DurableScanState::enqueueJournalChanges(
   }
   if (insertedChanges > 0)
   {
-    // A closed candidate plan is an immutable snapshot.  Mutating it here
-    // would invalidate the published total and let a late journal producer
-    // mutate the current generation.  The caller must route these changes to
-    // a successor session instead; rollback also removes the just-inserted
-    // queue rows, so no hidden partial producer state remains.
+    // A closed candidate plan is fixed. Changing it here would invalidate the published total and
+    // let a late journal producer change the current generation. The caller has to send these
+    // changes to a successor session. Rollback also removes the queue rows inserted above.
     QSqlQuery planState(database);
     planState.prepare(QStringLiteral(
       "SELECT candidate_plan_state FROM scan_discovery_sessions "
@@ -501,11 +496,9 @@ bool DurableScanState::enqueueJournalChanges(
   }
   if (insertedChanges == 0)
   {
-    // INSERT OR IGNORE may receive an empty page or a replay of rows that are
-    // already durable. Such a replay is a no-op: it must not reopen a
-    // completed session or clear the completion metadata of an exact plan.
-    // Still validate the session so an empty page cannot silently succeed for
-    // a retired or unknown session id.
+    // The page may be empty or a replay of saved rows. Neither may reopen a completed session or
+    // clear the completion metadata of an exact plan. Still validate the session, so an empty page
+    // can't succeed for a retired or unknown session id.
     QSqlQuery session(database);
     session.prepare(QStringLiteral(
       "SELECT 1 FROM scan_discovery_sessions WHERE id=? AND state<>6 LIMIT 1"));
@@ -535,17 +528,14 @@ bool DurableScanState::enqueueJournalChanges(
           : session.lastError().text());
     }
   }
-  // A newly queued journal record changes the candidate universe or its
-  // tombstone set.  An open plan is dirtied only when INSERT OR IGNORE
-  // actually admitted a new queue item; closed plans were rejected above and
-  // duplicate journal replay must not dirty an already exact plan.
+  // Only a queue row that was really inserted changes the set of candidates or tombstones, so only
+  // that marks an open plan dirty. Closed plans were rejected above, and a duplicate replay must
+  // not dirty an exact plan.
   if (insertedChanges > 0)
   {
-    // A newly admitted row below the materialized cursor is a durable
-    // obligation that was not covered by the previous proof.  Clear only
-    // the affected volume witness and leave the applied queue cursor alone;
-    // the next bounded page/replay must own the row before closure can be
-    // considered again.
+    // A new row below the materialized cursor wasn't covered by the earlier proof. Clear only the
+    // affected volume's witness and leave the applied queue cursor alone. The next page/replay has
+    // to own the row before the plan can close.
     QSqlQuery invalidateProof(database);
     invalidateProof.prepare(QStringLiteral(
       "UPDATE scan_discovery_journal_materialization_witness "
@@ -614,11 +604,9 @@ std::optional<JournalMaterializationWitness>
   if (expectedVolume != nullptr
       && (expectedVolume->state < 0 || expectedVolume->state > 3
           || expectedVolume->cursorUsn < 0 || expectedVolume->fenceUsn < 0
-          // fence_usn=0 is the schema's provisional/no-fence sentinel.  A
-          // discovery volume can legitimately retain that sentinel while its
-          // applied cursor is already nonzero during bootstrap.  Any concrete
-          // fence must still be at or beyond the cursor, matching the durable
-          // volume CHECK constraint.
+          // fence_usn=0 means there is no fence yet. During bootstrap a volume can have that while
+          // its applied cursor is already nonzero. Any other fence must be at or beyond the cursor,
+          // as in the volume CHECK constraint.
           || (expectedVolume->fenceUsn != 0
               && expectedVolume->fenceUsn < expectedVolume->cursorUsn)))
   {
@@ -753,9 +741,8 @@ std::optional<JournalMaterializationWitness>
     return existing;
   }
 
-  // A pre-existing unapplied queue row before the first materialization
-  // cursor is an ownership gap.  Refuse to create a witness that would make
-  // a later bounded page appear complete while that row remains replayable.
+  // An unapplied queue row from before the first materialization cursor has no owner. Refuse the
+  // witness, or a later page would look complete while that row can still be replayed.
   QSqlQuery stalePending(database);
   stalePending.prepare(QStringLiteral(
     "SELECT EXISTS(SELECT 1 FROM scan_change_queue INDEXED BY idx_scan_change_queue_pending "
@@ -928,10 +915,9 @@ std::optional<JournalMaterializationPageResult>
   {
     return failPage(QStringLiteral("The journal materialization witness identity is stale."));
   }
-  // The sidecar witness is immutable, but the owning session/volume can be
-  // retired, reauthorized, or physically replaced after it was created.
-  // Revalidate that live identity before accepting a page; otherwise a stale
-  // writer could advance an old witness after a restartScope transition.
+  // The witness doesn't change, but its session/volume may have been retired, reauthorized or
+  // physically replaced since. Check the live identity before accepting a page, or a stale writer
+  // could advance an old witness after restartScope.
   QSqlQuery liveIdentity(database);
   liveIdentity.prepare(QStringLiteral(
     "SELECT sessions.generation,sessions.authorization_epoch,sessions.configuration_digest,"
@@ -1023,11 +1009,9 @@ std::optional<JournalMaterializationPageResult>
     return failPage(QStringLiteral("A journal materialization page contains a stale queue id."));
   }
 
-  // The queue id is the durable identity of a change, while the disposition
-  // carries a copied USN for bounded replay.  Validate that copied value
-  // against the queue row before accepting the page; otherwise a stale
-  // resolver could attach a valid disposition to the wrong USN interval and
-  // still advance the materialization cursor.
+  // The queue id identifies the change, and the disposition carries a copy of its USN. Compare that
+  // copy with the queue row before accepting the page. Otherwise a stale resolver could attach a
+  // valid disposition to the wrong USN interval and still advance the cursor.
   QSqlQuery queueUsn(database);
   if (!queueUsn.prepare(QStringLiteral(
         "SELECT usn,old_path_key,new_path_key FROM scan_change_queue "
@@ -1364,11 +1348,9 @@ std::optional<QVector<qint64>> DurableScanState::loadPendingJournalChangeIdsForP
     return std::nullopt;
   }
 
-  // Ask SQLite for one extra row so an oversized interval is rejected rather
-  // than quietly handing the caller an incomplete ownership set.  The
-  // leading equality columns and the usn/id order match
-  // idx_scan_change_queue_pending, so this remains bounded by the page cap
-  // and never scans unrelated sessions, volumes, or terminal history.
+  // Read one extra row so an oversized interval is rejected and the caller never gets an incomplete
+  // set. The equality columns and usn/id order match idx_scan_change_queue_pending, so the read is
+  // limited by the page cap and doesn't scan other sessions, volumes or terminal history.
   QSqlQuery query(database);
   if (!query.prepare(QStringLiteral(
         "SELECT id FROM scan_change_queue INDEXED BY idx_scan_change_queue_pending "
@@ -1451,9 +1433,8 @@ std::optional<QVector<JournalChangeDescriptor>>
     return std::nullopt;
   }
 
-  // Revalidate the live session/volume identity at read time.  A delayed
-  // producer must not read queue descriptors from a retired or physically
-  // replaced journal volume merely because its sidecar witness still exists.
+  // Check the live session/volume identity at read time. A late producer must not read queue rows
+  // of a retired or replaced journal volume just because its witness still exists.
   QSqlQuery liveIdentity(database);
   if (!liveIdentity.prepare(QStringLiteral(
         "SELECT sessions.generation,sessions.authorization_epoch,"
@@ -1494,18 +1475,14 @@ std::optional<QVector<JournalChangeDescriptor>>
     return std::nullopt;
   }
 
-  // Keep this SELECT active until all state-partitioned queue reads finish.
-  // SQLite then keeps the session/volume identity read snapshot open while
-  // the bounded replay queries are merged below; do not finish it between
-  // partitions or a writer could make one replay page observe mixed identity.
+  // Keep this SELECT open until all per-state queue reads are done. It holds the session/volume
+  // read snapshot, and without it a writer could make one replay page mix identities.
   QVector<JournalChangeDescriptor> descriptors;
   descriptors.reserve(maximumCount);
 
-  // The queue index is state-partitioned.  Keeping one equality-bound query
-  // per state lets SQLite satisfy both ORDER BY columns from
-  // idx_scan_change_queue_pending.  A single `state IN (...)` query can lose
-  // that ordering and build a temp B-tree before LIMIT, which makes replay
-  // proportional to all terminal history rather than the bounded page.
+  // One query per state lets SQLite get both ORDER BY columns from idx_scan_change_queue_pending. A
+  // single `state IN (...)` query can lose that order and build a temp B-tree before LIMIT, so
+  // replay would cost as much as the whole terminal history.
   const QVector<int> states = includeTerminal
     ? QVector<int>{
         static_cast<int>(DiscoveryChangeState::Pending),
@@ -1530,9 +1507,8 @@ std::optional<QVector<JournalChangeDescriptor>>
     query.bindValue(2, state);
     query.bindValue(3, fromUsnInclusive);
     query.bindValue(4, toUsnExclusive);
-    // The extra row is a fail-closed overflow probe.  When earlier state
-    // partitions already consumed part of the page, only the remaining
-    // capacity plus one row is needed to detect aggregate overflow.
+    // One extra row detects overflow. When earlier states already used part of the page, the
+    // remaining capacity plus one row is enough.
     query.bindValue(5, remaining + 1);
     if (!query.exec())
     {
@@ -1615,8 +1591,8 @@ std::optional<bool> DurableScanState::hasActiveNormalJournalPathOwner(
     fail(QStringLiteral("The journal ownership lookup identity is invalid."), errorMessage);
     return std::nullopt;
   }
-  // Full-path rows live behind partial indexes.  Spell out their complete
-  // predicate so SQLite cannot scan the whole session instead.
+  // Full-path rows are in partial indexes. Repeat their whole predicate, or SQLite may scan the
+  // entire session.
   const QString fullPathPredicate =
     QStringLiteral(" AND leaf_key IS NULL AND path_key IS NOT NULL AND length(path_key)>0");
   QSqlQuery fullPath(database);
@@ -1876,20 +1852,19 @@ bool DurableScanState::admitJournalCandidates(
     }
     replayExisting.finish();
 
-    // Membership records the unique scan plan, not an active validation owner.
-    // A later journal event for a completed path needs a fresh validation while
-    // retaining its original membership (and unique checked count). Only live
-    // normal/spooled work or another active journal event may block admission.
+    // Membership records the scan plan. It doesn't say that anyone is validating the path. A later
+    // journal event for a completed path needs a new validation but keeps its membership and unique
+    // checked count. Only live normal/spooled work or another active journal event may block
+    // admission.
     const auto normalOwner = hasActiveNormalJournalPathOwner(
       database, sessionId, expectedIdentity, input, errorMessage);
     if (!normalOwner.has_value())
     {
       return failAdmission(errorMessage != nullptr ? *errorMessage : QStringLiteral("The normal path owner lookup failed."));
     }
-    // A retry of an active journal event still owns the path and cannot be
-    // allowed to coexist with a normal/spooled owner.  A terminal historical
-    // journal row is only an idempotent receipt and need not reacquire that
-    // path owner, so preserve the replay fast path for terminal states.
+    // A retried active journal event still owns the path and can't coexist with a normal/spooled
+    // owner. A finished journal row is only a receipt and doesn't need the path again, so its
+    // replay takes the fast path.
     if (*normalOwner && (!sameEventReplay || activeEventReplay))
     {
       if (result != nullptr)
@@ -2274,10 +2249,9 @@ std::optional<JournalCandidateLeaseResult> DurableScanState::leaseJournalCandida
     candidate.leaseToken = currentLeaseToken;
   }
 
-  // Stage rows can be written immediately after this transaction returns.
-  // Install the marker before handing the exact lease to the worker so crash
-  // recovery can discard an unfinished journal stage instead of promoting it
-  // as an ordinary partial scan.
+  // Stage rows can be written as soon as this transaction returns. Set the marker before handing
+  // out the lease, so crash recovery discards an unfinished journal stage and doesn't promote it as
+  // an ordinary partial scan.
   if (!candidates.isEmpty()
       && !markJournalStageRunInTransaction(
         database,
@@ -2452,10 +2426,9 @@ bool DurableScanState::finishJournalCandidates(
                                           : update.lastError().text());
   }
 
-  // Accepted and rejected journal candidates both reached a secure terminal
-  // validation boundary.  Resolve their current-generation membership keys
-  // from this bounded ID page before marking them; do not infer membership
-  // from the journal queue or scan the whole candidate ledger.
+  // Accepted and rejected journal candidates have both finished secure validation. Get their
+  // current-generation membership keys from this ID page before marking them. Don't infer them from
+  // the journal queue or scan the whole ledger.
   CandidateMembershipCheckDelta localMembershipCheck;
   const bool collectMembership = !uniqueIds.isEmpty();
   if (collectMembership)
@@ -2546,10 +2519,9 @@ bool DurableScanState::finishJournalCandidates(
           : QStringLiteral("The journal membership receipt could not be read."));
     }
   }
-  // The normal caller invokes this method inside the page-publication
-  // transaction (manageTransaction=false).  Only that atomic boundary may
-  // clear the marker; a standalone finish leaves it for explicit publication
-  // or cancellation cleanup.
+  // Callers normally run this inside the page-publication transaction (manageTransaction=false),
+  // and only there may the marker be cleared. A standalone finish leaves it for publication or
+  // cancellation cleanup.
   bool leaseRowsRemain = false;
   bool stageRowsRemain = false;
   if (!manageTransaction)
@@ -2616,9 +2588,8 @@ bool DurableScanState::finishJournalCandidates(
   }
   if (membershipCheck != nullptr)
   {
-    // With manageTransaction=false the surrounding page-publication
-    // transaction owns durability; this is a provisional receipt until that
-    // caller commits.  A standalone finish publishes only after our commit.
+    // Provisional when manageTransaction=false, until the caller commits. A standalone finish
+    // publishes only after our commit.
     *membershipCheck = localMembershipCheck;
   }
   if (result != nullptr)
@@ -3263,10 +3234,9 @@ std::optional<JournalQueuePruneResult> DurableScanState::pruneJournalQueue(
     return std::nullopt;
   };
 
-  // Keep the delete bounded and keyed by the same ordering used by the
-  // pending-queue index. Only terminal rows at or before the already
-  // committed cursor qualify; a pending tombstone can never be removed by
-  // maintenance and therefore continues to fence the next checkpoint.
+  // Delete in the order of the pending-queue index, with a row limit. Only terminal rows at or
+  // before the committed cursor qualify. A pending row is never removed here, so it still blocks
+  // the next checkpoint.
   QSqlQuery prune(database);
   if (!prune.prepare(QStringLiteral(
         "DELETE FROM scan_change_queue WHERE id IN ("

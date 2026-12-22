@@ -1,8 +1,7 @@
 #pragma once
 
-// Bounded, cancellable execution of USN journal queries for the scan worker.
-// Every native journal call runs on a scheduler-admitted worker with a hard
-// return deadline; a non-cooperative call is quarantined instead of blocking
+// Runs USN journal queries for the scan worker with limits and cancellation. Each native call runs
+// on a scheduler worker with a hard deadline. A call that hangs is quarantined and doesn't block
 // the scan.
 
 #include "OperationHandleBudget.h"
@@ -47,9 +46,8 @@ struct BoundedUsnResult final
 
   BoundedUsnCompletion completion = BoundedUsnCompletion::InternalFailure;
   BoundedUsnValue value;
-  // Keeps the scope/device-bound external memory reservation alive for the
-  // accumulated journal result until the scan caller has consumed it. This
-  // lease intentionally owns no device reader.
+  // Keeps the external memory reservation (bound to scope and device) for the collected journal
+  // result until the scan caller has used it. Doesn't own a device reader.
   dedup::WorkScheduler::DescriptorLease resultMemoryLease;
 
   [[nodiscard]] bool completed() const noexcept

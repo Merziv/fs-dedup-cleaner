@@ -696,7 +696,7 @@ Item {
                     }
                 }
 
-                // Single inline filter / sort / pagination row on wide panes; wraps cleanly when narrow.
+                // Filter, sort and pagination in one row on wide panes, wrapped on narrow ones.
                 Flow {
                     id: reviewFilterBar
                     objectName: "reviewFilterBar"

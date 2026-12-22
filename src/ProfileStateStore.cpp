@@ -106,13 +106,10 @@ std::expected<QString, QString> canonicalWindowsPath(
 QString canonicalIdentityKey(const QString& canonicalPath)
 {
 #ifdef Q_OS_WIN
-  // Windows normally compares path components case-insensitively, but NTFS
-  // can opt an individual directory into POSIX case-sensitive names.  The
-  // profile must preserve two such scopes instead of collapsing them merely
-  // because their display paths have the same lower-case spelling.  Prefer a
-  // no-follow physical identity when the object is present; an unavailable
-  // path keeps its textual key so opening a profile never turns a
-  // transiently offline scope into a new configuration.
+  // NTFS can make a single directory case-sensitive, so two scopes whose paths differ only in case
+  // may be different folders. Use the no-follow physical identity when the folder exists. An
+  // unavailable path keeps its text key, so opening a profile while a scope is offline doesn't turn
+  // it into a new configuration.
   const QString nativePath = QDir::toNativeSeparators(canonicalPath);
   const DWORD attributes = GetFileAttributesW(
     reinterpret_cast<LPCWSTR>(nativePath.utf16()));
@@ -183,9 +180,8 @@ std::expected<QByteArray, QString> capturePhysicalIdentity(
 
 #ifdef Q_OS_WIN
   const QString nativePath = QDir::toNativeSeparators(info.absoluteFilePath());
-  // The database path is an application-owned fixed locator.  Open it with
-  // normal sharing so SQLite can operate, then bind the physical object
-  // rather than trusting the locator text on later accesses.
+  // The database path is fixed and belongs to the application. Open it with normal sharing so
+  // SQLite can work, then bind to the physical file and don't trust the path on later accesses.
   const DWORD attributes = directory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL;
   HANDLE handle = CreateFileW(
     reinterpret_cast<LPCWSTR>(nativePath.utf16()),
@@ -237,9 +233,8 @@ std::expected<QByteArray, QString> capturePhysicalIdentity(
   }
   return result;
 #else
-  // Keep the store buildable on non-Windows hosts used for static tests.  The
-  // inode plus size/change time is the strongest identity available through
-  // Qt alone; Windows uses the volume serial and complete file ID above.
+  // Lets the store build on non-Windows hosts for static tests. Inode, size and change time are the
+  // best identity Qt alone offers. Windows uses the volume serial and full file ID above.
   QByteArray result(kPhysicalIdentityBytes, '\0');
   const quint64 inode = static_cast<quint64>(info.fileInode());
   const quint64 size = static_cast<quint64>(qMax<qint64>(0, info.size()));
@@ -553,10 +548,9 @@ void absorbIntrinsicProtectedConfiguration(ProfileConfigurationSnapshot* snapsho
     return;
   }
   const auto isProtected = [](const QString& path) {
-    // Profile rows are user-controlled configuration. Resolve aliases here so
-    // a junction, DOS 8.3 spelling, or volume-GUID spelling of the executable
-    // directory is absorbed before it can reach scan authorization. The hot
-    // traversal policy remains the cheap no-follow check.
+    // The user controls profile rows. Resolve aliases here so a junction, DOS 8.3 or volume-GUID
+    // spelling of the executable's directory is caught before scan authorization. The traversal
+    // policy on the hot path only does the cheap no-follow check.
     return dedup::isIntrinsicProtectedRootFilesystemPath(
       dedup::nativePath(path), true);
   };
@@ -759,9 +753,8 @@ bool loadRowsFromDatabase(
   ProfileConfigurationSnapshot* snapshot,
   QString* errorMessage)
 {
-  // Count through a LIMIT subquery so a malformed database cannot make the
-  // profile loader materialize an unbounded number of policy rows before the
-  // in-memory validation limits are applied.
+  // Count through a LIMIT subquery so a malformed database can't make the loader read an unlimited
+  // number of policy rows before the in-memory limits apply.
   if (!tableRowCountWithinLimit(
         database, QStringLiteral("profile_scopes"), kMaximumScopeRows, errorMessage)
       || !tableRowCountWithinLimit(
@@ -1097,9 +1090,8 @@ bool ProfileStateStore::open(QString* errorMessage)
   m_createdOnOpen = false;
   if (!QFileInfo::exists(m_databasePath))
   {
-    // Claim creation atomically.  A file which appears between the existence
-    // check and NewOnly is treated as pre-existing and therefore cannot gain
-    // a trusted identity merely by presenting valid profile tables.
+    // Create the file atomically. If one appears between the existence check and NewOnly, treat it
+    // as already there. Having valid profile tables doesn't make it trusted.
     QFile created(m_databasePath);
     if (created.open(QIODevice::WriteOnly | QIODevice::NewOnly))
     {
@@ -1136,10 +1128,9 @@ bool ProfileStateStore::open(QString* errorMessage)
     return false;
   }
 #ifdef Q_OS_WIN
-  // A profile can outlive the executable that first accepted a protected
-  // root.  Remove those rows as an additive, revisioned configuration change
-  // before the caller can load or use the snapshot.  This is deliberately
-  // profile-only; cache rows are handled by bounded cache maintenance.
+  // An older executable may have accepted a protected root into this profile. Remove those rows as
+  // a revisioned configuration change before the caller can load the snapshot. Only the profile is
+  // changed here. Cache maintenance handles the cache rows.
   ProfileConfigurationSnapshot loaded;
   QString snapshotError;
   if (!loadCheckedSnapshotFromDatabase(m_database, &loaded, &snapshotError))
@@ -1520,10 +1511,9 @@ bool ProfileStateStore::createSchema(QString* errorMessage)
   }
   if (success)
   {
-    // Profile paths are a security boundary, not display strings.  Rewrite
-    // persisted rows to the shared Windows locator spelling in this same
-    // schema transaction.  Invalid syntax or conflicting canonical
-    // duplicates abort the open and roll back.
+    // Profile paths are a security boundary, so rewrite saved rows to the shared Windows spelling
+    // in this same schema transaction. Invalid syntax or conflicting duplicates abort the open and
+    // roll back.
     success = canonicalizePersistedConfiguration(m_database, errorMessage);
   }
   if (success && !m_database.commit())
@@ -1661,10 +1651,9 @@ bool ProfileStateStore::replaceConfigurationInTransaction(
     setError(errorMessage, std::move(validationError));
     return false;
   }
-  // Protected Windows roots are intrinsic policy, not user configuration.
-  // Absorb persisted/imported entries transactionally so they never become
-  // visible or participate in a scan contract.  Nested lookalikes are left
-  // untouched by the exact root-component policy.
+  // Protected Windows roots are built-in policy, so drop saved or imported entries for them in this
+  // transaction. They never show up or take part in a scan. Nested folders with the same names are
+  // left alone.
   absorbIntrinsicProtectedConfiguration(&canonicalDesired);
   ProfileConfigurationSnapshot current;
   if (!loadCheckedSnapshotFromDatabase(m_database, &current, errorMessage))

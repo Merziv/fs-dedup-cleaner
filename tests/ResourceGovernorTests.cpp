@@ -991,9 +991,8 @@ void ResourceGovernorTests::schedulerMetadataValidationLimitsMatchBalancedPolicy
     Policy{Governor::VolumeClass::UsbSsd, 2U},
     Policy{Governor::VolumeClass::Rotational, 1U},
     Policy{Governor::VolumeClass::Network, 1U},
-    // Unknown media has no trustworthy queue-depth signal; start with the
-    // conservative single-validator lane and let clean measurements promote
-    // it through the adaptive policy.
+    // Unknown media has no reliable queue-depth signal. Start with a single validator and let clean
+    // measurements raise it through the adaptive policy.
     Policy{Governor::VolumeClass::Unknown, 1U},
   };
   for (const Policy& policy : policies)
@@ -1225,9 +1224,8 @@ void ResourceGovernorTests::schedulerNonValidationWorkDoesNotPolluteMetadataAdap
       .rootPath = QStringLiteral("D:\\"),
       .volumeClass = Governor::VolumeClass::Nvme}})));
 
-  // Keep work queued when the second synthetic window closes.  The adaptive
-  // +1 admission requires current saturation with queued metadata, not only
-  // two historical saturated windows.
+  // Keep work queued when the second synthetic window closes. The adaptive +1 admission needs
+  // saturation with queued metadata at that moment. Two earlier saturated windows are not enough.
   for (int index = 0; index < 48; ++index)
   {
     QCOMPARE(
@@ -1344,9 +1342,8 @@ void ResourceGovernorTests::schedulerMetadataValidationRetainsMeasuredGrowth()
       .rootPath = QStringLiteral("D:\\"),
       .volumeClass = Governor::VolumeClass::Unknown}})));
 
-  // Keep work queued when the second synthetic window closes.  The adaptive
-  // +1 admission requires current saturation with queued metadata, not only
-  // two historical saturated windows.
+  // Keep work queued when the second synthetic window closes. The adaptive +1 admission needs
+  // saturation with queued metadata at that moment. Two earlier saturated windows are not enough.
   for (int index = 0; index < 33; ++index)
   {
     QCOMPARE(
@@ -1389,10 +1386,9 @@ void ResourceGovernorTests::schedulerMetadataValidationDoesNotTrialAfterQueueDra
       .rootPath = QStringLiteral("D:\\"),
       .volumeClass = Governor::VolumeClass::Unknown}})));
 
-  // With one validator, the first 31 completions observe queued metadata and
-  // establish two saturated synthetic windows.  The 32nd completion closes
-  // the second window after the queue has drained; historical saturation must
-  // not start a new trial without current queued work.
+  // With one validator, the first 31 completions see queued metadata and give two saturated
+  // synthetic windows. The 32nd completion closes the second window after the queue has drained,
+  // and past saturation must not start a new trial without queued work.
   for (int index = 0; index < 32; ++index)
   {
     QCOMPARE(
@@ -1426,8 +1422,8 @@ void ResourceGovernorTests::schedulerMetadataValidationPromotesAfterTwoImproving
   config.workerCount = 16;
   config.descriptorLimit = 256;
   config.metadataMetricsForTesting = [](const std::uint64_t evaluation) {
-    // The first two windows establish the saturated baseline and start a +1
-    // trial.  Two subsequent windows prove the increase before it is kept.
+    // The first two windows set the saturated baseline and start a +1 trial. The next two prove the
+    // increase before it is kept.
     return Scheduler::Config::MetadataValidationMetrics{
       .throughputPerSecond = evaluation < 3U ? 100U : 111U,
       .p95Nanoseconds = 100U,
@@ -1442,13 +1438,12 @@ void ResourceGovernorTests::schedulerMetadataValidationPromotesAfterTwoImproving
       .rootPath = QStringLiteral("D:\\"),
       .volumeClass = Governor::VolumeClass::Nvme}})));
 
-  // Hold every callback until the main thread releases exactly one completion.
-  // This makes each synthetic window boundary observe the real active lane and
-  // a queued tail, even when worker completion and replacement dispatch race.
-  // The initial Nvme lane is eight validators; after the +1 trial the ninth
-  // worker must become observable before the next token is released.
-  // Keep cleanup releases below the semaphore's maximum even if an assertion
-  // fires while a previously released token is still waiting to be consumed.
+  // Hold every callback until the main thread releases one completion. Each synthetic window
+  // boundary then sees the real active lane and a queued tail, even when worker completion and
+  // replacement dispatch race. The initial Nvme lane is eight validators. After the +1 trial the
+  // ninth worker must become visible before the next token is released. Keep cleanup releases below
+  // the semaphore's maximum even if an assertion fires while an earlier token is still waiting to
+  // be consumed.
   std::counting_semaphore<1024> releaseOne{0};
   const auto releaseSchedulerOnExit = qScopeGuard([&]() {
     releaseOne.release(64);
@@ -1510,10 +1505,9 @@ void ResourceGovernorTests::schedulerMetadataValidationDownshiftRetainsBestLimit
   config.workerCount = 1;
   config.descriptorLimit = 512;
   config.metadataMetricsForTesting = [](const std::uint64_t evaluation) {
-    // Establish the seed baseline, promote +1 after the two trial windows,
-    // then make one later window regress by more than 15%. The active limit should fall back
-    // to the previously proven setting while the per-operation best remains
-    // visible as the promoted value.
+    // Set the seed baseline, promote +1 after the two trial windows, then make one later window
+    // regress by more than 15%. The active limit should fall back to the last proven setting, while
+    // the per-operation best still shows the promoted value.
     return Scheduler::Config::MetadataValidationMetrics{
       .throughputPerSecond = evaluation < 3U ? 100U : evaluation < 5U ? 111U : 70U,
       .p95Nanoseconds = 100U,
@@ -1556,9 +1550,9 @@ void ResourceGovernorTests::schedulerMetadataValidationAcceptsInitialBaselineAnd
   config.workerCount = 2;
   config.descriptorLimit = 256;
   config.metadataMetricsForTesting = [](const std::uint64_t evaluation) {
-    // Window 1 establishes the initial baseline at the UsbSsd seed limit (2).
-    // Window 2 degrades throughput by 50% before any +1 trial ever starts or
-    // promotes, proving the initial baseline was accepted and drives downshift.
+    // Window 1 sets the initial baseline at the UsbSsd seed limit (2). Window 2 cuts throughput by
+    // 50% before any +1 trial starts or promotes. A downshift then proves that the initial baseline
+    // was accepted.
     return Scheduler::Config::MetadataValidationMetrics{
       .throughputPerSecond = evaluation == 1U ? 100U : 50U,
       .p95Nanoseconds = 100U,
@@ -1599,8 +1593,8 @@ void ResourceGovernorTests::schedulerMetadataValidationAcceptsInitialBaselineAnd
       Scheduler::SubmitOutcome::Accepted);
   }
 
-  // Wait for both UsbSsd seed lanes to fill, then complete exactly 16 tasks
-  // (Window 1) and verify the initial baseline is accepted without promotion.
+  // Wait for both UsbSsd seed lanes to fill, then complete exactly 16 tasks (Window 1). The initial
+  // baseline must be accepted without promotion.
   QVERIFY(callbackStarted.try_acquire_for(2s));
   QVERIFY(callbackStarted.try_acquire_for(2s));
   for (int completion = 0; completion < 16; ++completion)
@@ -1621,8 +1615,8 @@ void ResourceGovernorTests::schedulerMetadataValidationAcceptsInitialBaselineAnd
     afterBaseline.metadataValidationDecisionReason,
     QStringLiteral("baseline validation window accepted"));
 
-  // Release the remaining tasks so Window 2 (completions 17..32) evaluates the
-  // 50% throughput regression against the accepted initial baseline and downshifts 2 -> 1.
+  // Release the remaining tasks so Window 2 (completions 17..32) sees the 50% throughput regression
+  // against the accepted initial baseline and downshifts 2 -> 1.
   releaseCallback.release(kSubmittedTasks - 16);
   QVERIFY(scheduler.waitForIdle(5s));
 
@@ -1651,9 +1645,9 @@ void ResourceGovernorTests::schedulerMetadataValidationTrialRollsBackAfterSingle
   config.workerCount = 1;
   config.descriptorLimit = 512;
   config.metadataMetricsForTesting = [trialThroughput](const std::uint64_t evaluation) {
-    // Two clean saturated windows establish the baseline and start the
-    // Unknown-volume +1 trial.  The next clean window loses at least 15%, so
-    // one significant regression must roll the active limit back immediately.
+    // Two clean saturated windows set the baseline and start the Unknown-volume +1 trial. The next
+    // clean window loses at least 15%, and that one regression must roll the active limit back at
+    // once.
     return Scheduler::Config::MetadataValidationMetrics{
       .throughputPerSecond = evaluation < 3U
         ? 100U
@@ -1670,10 +1664,9 @@ void ResourceGovernorTests::schedulerMetadataValidationTrialRollsBackAfterSingle
       .rootPath = QStringLiteral("D:\\"),
       .volumeClass = Governor::VolumeClass::Unknown}})));
 
-  // Release one callback at a time.  WorkerCount=1 makes the next callback's
-  // start signal a completion barrier for the previous callback, so the 49th
-  // callback can be held while the 48th completion's rollback telemetry is
-  // inspected before any later window can overwrite its decision reason.
+  // Release one callback at a time. With WorkerCount=1, the next callback's start signals that the
+  // previous one completed. The 49th can then be held while we read the 48th completion's rollback
+  // telemetry, before a later window overwrites its decision reason.
   std::counting_semaphore<1024> releaseCallback{0};
   std::counting_semaphore<1024> callbackStarted{0};
   const auto releaseSchedulerOnExit = qScopeGuard([&]() {
@@ -1708,9 +1701,8 @@ void ResourceGovernorTests::schedulerMetadataValidationTrialRollsBackAfterSingle
     QVERIFY(callbackStarted.try_acquire_for(2s));
   }
 
-  // The 49th callback is now blocked.  Its predecessor completed the third
-  // clean synthetic window and rolled the active +1 trial back, while no
-  // later completion has had a chance to replace the exact decision reason.
+  // The 49th callback is now blocked. The one before it completed the third clean synthetic window
+  // and rolled the +1 trial back, and no later completion could replace the decision reason yet.
   const Scheduler::DeviceTelemetry rollbackDevice =
     scheduler.telemetrySnapshot().devices.constFirst();
   QCOMPARE(rollbackDevice.completedMetadataValidations, std::uint64_t{kRollbackCompletion});
@@ -1729,9 +1721,9 @@ void ResourceGovernorTests::schedulerMetadataValidationTrialRollsBackAfterSingle
     rollbackDevice.metadataValidationDecisionReason,
     QStringLiteral("rolled back after a significant throughput regression"));
 
-  // Permit the remaining callbacks only after the rollback boundary has been
-  // observed.  The cooldown must prevent an immediate retrial during this
-  // tail, while the final limit and best-limit remain conservative.
+  // Release the remaining callbacks only after the rollback was seen. The cooldown must prevent
+  // another trial right away during this tail, and the final limit and best-limit stay
+  // conservative.
   releaseCallback.release(kSubmittedTasks - kRollbackCompletion);
   QVERIFY(scheduler.waitForIdle(5s));
   const Scheduler::DeviceTelemetry device = scheduler.telemetrySnapshot().devices.constFirst();
@@ -1793,10 +1785,9 @@ void ResourceGovernorTests::schedulerMetadataValidationIgnoresStarvedTrialWindow
   config.workerCount = 2;
   config.descriptorLimit = 128;
   config.metadataMetricsForTesting = [](const std::uint64_t evaluation) {
-    // Establish a clean baseline and start the Unknown-volume 1 -> 2 trial.
-    // The third window represents a discovery/Prepared producer stall: its
-    // throughput is lower, but the scheduler must not treat that unavailable
-    // work as evidence against the trial.
+    // Set a clean baseline and start the Unknown-volume 1 -> 2 trial. The third window is a
+    // discovery/Prepared producer stall. Its throughput is lower, but the scheduler must not count
+    // missing work as evidence against the trial.
     return Scheduler::Config::MetadataValidationMetrics{
       .throughputPerSecond = evaluation < 3U ? 100U : 50U,
       .p95Nanoseconds = 100U,
@@ -1812,12 +1803,10 @@ void ResourceGovernorTests::schedulerMetadataValidationIgnoresStarvedTrialWindow
       .rootPath = QStringLiteral("D:\\"),
       .volumeClass = Governor::VolumeClass::Unknown}})));
 
-  // Hold the first metadata operation until the complete producer burst has
-  // been queued.  The Unknown-volume starts at one validator, so this leaves
-  // a deterministic queued-work tail for the completion that closes each
-  // synthetic saturation window.  Without the gate, very fast test workers
-  // can drain the queue before that completion and correctly refuse to start
-  // a trial, making this test timing-dependent.
+  // Hold the first metadata operation until the whole producer burst is queued. The Unknown-volume
+  // starts at one validator, so this leaves queued work for the completion that closes each
+  // synthetic saturation window. Without the gate, very fast test workers can drain the queue first
+  // and correctly refuse to start a trial, which makes this test timing-dependent.
   std::promise<void> releaseFirst;
   const std::shared_future<void> releaseFirstFuture = releaseFirst.get_future().share();
   const auto firstStarted = std::make_shared<std::atomic_int>(0);
@@ -2136,8 +2125,8 @@ void ResourceGovernorTests::schedulerReportsMetadataDispatchBlockerAndClearsAfte
   QCOMPARE(blockedDevice.queuedMetadataValidations, std::uint64_t{1});
   QVERIFY(blockedDevice.metadataDispatchBlockCount >= std::uint64_t{1});
 
-  // Advance the injected clock only after observing the blocked state so the
-  // snapshot proves a real interval rather than merely a transition count.
+  // Advance the injected clock only after seeing the blocked state, so the snapshot covers a real
+  // interval and not only a transition count.
   fakeNanoseconds.store(5'000'000, std::memory_order_release);
   const Scheduler::MetadataAdmissionSnapshot admission =
     scheduler.metadataAdmissionSnapshot(0);
@@ -2316,11 +2305,10 @@ void ResourceGovernorTests::schedulerRetainsResourceDispatchBlockerUntilMetadata
   QCOMPARE(blocked.activeMetadataValidations, std::uint32_t{0});
   QCOMPARE(blocked.queuedMetadataValidations, std::uint64_t{1});
 
-  // The second scope shares the device but is not metadata work. Its failing
-  // completion invokes the callback after finishTask() has refreshed the
-  // device telemetry, before the worker gets another dispatch attempt. This
-  // makes the retention assertion deterministic rather than sampling a
-  // transient state between two worker wakeups.
+  // The second scope shares the device but is not metadata work. Its failing completion invokes the
+  // callback after finishTask() has refreshed the device telemetry and before the worker gets
+  // another dispatch attempt. That way the retention assertion doesn't sample a transient state
+  // between two worker wakeups.
   QCOMPARE(
     scheduler.submit(
       Scheduler::TaskRequest{
@@ -2344,9 +2332,9 @@ void ResourceGovernorTests::schedulerRetainsResourceDispatchBlockerUntilMetadata
     observedDuringUnrelatedFailure.load(std::memory_order_acquire),
     static_cast<int>(Scheduler::MetadataDispatchBlocker::DeviceAdmissionBudget));
 
-  // An external governor reservation does not own the scheduler condition;
-  // this tiny scope-1 task is only the explicit wake that lets the queued
-  // metadata request retry after the external reservation is released.
+  // An external governor reservation does not own the scheduler condition. This tiny scope-1 task
+  // is the explicit wake that lets the queued metadata request retry after the external reservation
+  // is released.
   external.permit.release();
   externalBlocker.permit.release();
   QCOMPARE(
@@ -2472,9 +2460,8 @@ void ResourceGovernorTests::schedulerMetadataUtilizationAccountsTransitionsWithF
       secondReleased = true;
       releaseSecond.set_value();
     }
-    // Join while the start/release promises and their shared futures are
-    // still alive. This keeps an assertion-failure path from letting a
-    // worker race destruction of a promise captured by reference.
+    // Join while the start/release promises and their shared futures are still alive. Otherwise a
+    // failed assertion lets a worker race the destruction of a promise captured by reference.
     scheduler.close();
   });
 
@@ -2522,8 +2509,8 @@ void ResourceGovernorTests::schedulerMetadataUtilizationAccountsTransitionsWithF
   QCOMPARE(device.metadataValidatorBusyNanoseconds, std::uint64_t{20'000'000});
   QCOMPARE(device.metadataValidatorCapacityNanoseconds, std::uint64_t{20'000'000});
   QCOMPARE(device.metadataWorkAvailableNanoseconds, std::uint64_t{20'000'000});
-  // Only the five-millisecond interval with the second validation queued is
-  // demand evidence.  The other fifteen milliseconds were active-only work.
+  // Only the five-millisecond interval with the second validation queued counts as demand. The
+  // other fifteen milliseconds had only active work.
   QCOMPARE(device.metadataQueuedDemandNanoseconds, std::uint64_t{5'000'000});
   QCOMPARE(device.metadataQueuedDemandBusyNanoseconds, std::uint64_t{5'000'000});
   QCOMPARE(device.metadataQueuedDemandCapacityNanoseconds, std::uint64_t{5'000'000});
@@ -2650,9 +2637,8 @@ void ResourceGovernorTests::schedulerMetadataUtilizationTracksCancellation()
   QCOMPARE(raw.metadataWorkAvailableNanoseconds, std::uint64_t{20'000'000});
   QVERIFY(!raw.devices.isEmpty());
   const Scheduler::MetadataUtilizationDeviceSnapshot& device = raw.devices.constFirst();
-  // The cancelled queued task contributes only the five milliseconds during
-  // which it remained queued; the active task's cancellation tail is not
-  // demand evidence after that queue drains.
+  // The cancelled queued task counts only for the five milliseconds it was queued. After that queue
+  // drains, the active task's cancellation tail is not demand.
   QCOMPARE(device.metadataQueuedDemandNanoseconds, std::uint64_t{5'000'000});
   QCOMPARE(device.metadataQueuedDemandBusyNanoseconds, std::uint64_t{5'000'000});
   QCOMPARE(device.metadataQueuedDemandCapacityNanoseconds, std::uint64_t{5'000'000});
@@ -2701,9 +2687,8 @@ void ResourceGovernorTests::schedulerMetadataUtilizationIgnoresOutOfOrderClockSa
 
   fakeNanoseconds.store(10'000'000, std::memory_order_release);
   static_cast<void>(scheduler.metadataUtilizationSnapshot());
-  // This sample is older than the already-accounted boundary.  It must not
-  // rewind the timestamp and cause the final ten milliseconds to be charged
-  // twice when the worker completes.
+  // This sample is older than the boundary already accounted for. It must not rewind the timestamp,
+  // or the final ten milliseconds are charged twice when the worker completes.
   fakeNanoseconds.store(5'000'000, std::memory_order_release);
   static_cast<void>(scheduler.metadataUtilizationSnapshot());
   fakeNanoseconds.store(20'000'000, std::memory_order_release);
@@ -2788,10 +2773,9 @@ void ResourceGovernorTests::schedulerMetadataUtilizationAdjustsForLimitChanges()
   QVERIFY(
     device.metadataQueuedDemandCapacityNanoseconds
     >= device.metadataQueuedDemandBusyNanoseconds);
-  // The unknown-volume lane starts with one slot, is promoted to two while
-  // queued work remains nonempty, and later rolls back after the unchanged
-  // trial window. A capacity integral equal to only one slot would prove
-  // that the limit transition was not accounted.
+  // The unknown-volume lane starts with one slot, goes to two while queued work is nonempty, and
+  // later rolls back after the unchanged trial window. A capacity integral worth only one slot
+  // would mean the limit change was not accounted for.
   QVERIFY(device.metadataValidatorCapacityNanoseconds > device.metadataWorkAvailableNanoseconds);
   QVERIFY(raw.metadataValidatorCapacityNanoseconds <= raw.metadataWorkAvailableNanoseconds);
 }
@@ -2846,8 +2830,8 @@ void ResourceGovernorTests::schedulerMetadataUtilizationExcludesIdleConfiguredDe
       secondReleased = true;
       releaseSecond.set_value();
     }
-    // Assertion failure also returns through this guard. Join callbacks
-    // before their referenced promises/futures are destroyed below us.
+    // A failed assertion also returns through this guard. Join callbacks before the
+    // promises/futures they reference are destroyed below us.
     scheduler.close();
   });
 
@@ -2884,9 +2868,8 @@ void ResourceGovernorTests::schedulerMetadataUtilizationExcludesIdleConfiguredDe
   QCOMPARE(activeAndQueued.devices.size(), qsizetype{3});
   QCOMPARE(activeAndQueued.activeMetadataValidations, std::uint64_t{1});
   QCOMPARE(activeAndQueued.queuedMetadataValidations, std::uint64_t{1});
-  // Only the active/queued rotational device contributes one configured
-  // validator slot. The two configured-but-idle devices must not dilute the
-  // global conditional denominator with their unused limits.
+  // Only the active/queued rotational device adds one configured validator slot. The two configured
+  // but idle devices must not dilute the global conditional denominator with their unused limits.
   QCOMPARE(
     activeAndQueued.metadataValidatorBusyNanoseconds,
     std::uint64_t{20'000'000});
@@ -2962,13 +2945,13 @@ void ResourceGovernorTests::schedulerReadSampleBytesAreLightweightAndResetForCon
   scheduler.recordReadSample(deviceKey, nativeReadSample(1024ULL, origin, 1ms));
   scheduler.recordReadSample(
     deviceKey, nativeReadSample(2048ULL, origin + 1ms, 1ms));
-  // These accepted samples occur before the governor's diagnostic cadence
-  // boundary, so the lightweight counter must still include them.
+  // These accepted samples come before the governor's diagnostic cadence boundary. The lightweight
+  // counter must include them anyway.
   QCOMPARE(
     scheduler.metadataUtilizationSnapshot().sampledReadBytes, std::uint64_t{3072});
 
-  // Invalid intervals and unknown devices are rejected by the governor and
-  // must not make the scheduler's accepted-byte total appear to advance.
+  // The governor rejects invalid intervals and unknown devices. They must not advance the
+  // scheduler's accepted-byte total.
   scheduler.recordReadSample(
     deviceKey,
     Governor::NativeReadSample{
@@ -2978,9 +2961,8 @@ void ResourceGovernorTests::schedulerReadSampleBytesAreLightweightAndResetForCon
   QCOMPARE(
     scheduler.metadataUtilizationSnapshot().sampledReadBytes, std::uint64_t{3072});
 
-  // Reconfiguration starts a new scheduler/scan telemetry epoch.  The
-  // cumulative accepted-byte counter must not leak samples from the prior
-  // operation into that epoch.
+  // Reconfiguring starts a new scheduler/scan telemetry epoch. The cumulative accepted-byte counter
+  // must not carry samples from the previous operation into it.
   QVERIFY(scheduler.configure(VolumePlan::fromResolvedScopes({VolumePlan::ResolvedScope{
     .scopeIndex = 0,
     .deviceKey = deviceKey,
@@ -3082,9 +3064,8 @@ void ResourceGovernorTests::schedulerWeightsFastDevicesWithoutStarvingSlowDevice
         .volumeClass = Governor::VolumeClass::Rotational},
     })));
 
-  // Hold the only worker until both device queues are complete. Dispatch is
-  // then deterministic and measures the scheduler policy rather than producer
-  // timing.
+  // Hold the only worker until both device queues are complete. Dispatch is then deterministic, and
+  // producer timing doesn't affect the measured scheduler policy.
   std::promise<void> sentinelStarted;
   std::promise<void> releaseSentinel;
   const std::shared_future<void> releaseFuture = releaseSentinel.get_future().share();
@@ -3136,9 +3117,9 @@ void ResourceGovernorTests::schedulerWeightsFastDevicesWithoutStarvingSlowDevice
   QCOMPARE(std::count(order.cbegin(), order.cbegin() + 50, 0), qsizetype{40});
   QCOMPARE(std::count(order.cbegin(), order.cbegin() + 50, 1), qsizetype{10});
 
-  // A ready one-reader device receives one dispatch in every five-device
-  // weighted round. This is the bounded-aging/non-starvation guarantee for a
-  // continuously runnable slow device, not merely an eventual-drain check.
+  // A ready one-reader device gets one dispatch in every five-device weighted round. This
+  // guarantees that a slow device with constant work never starves, which an eventual-drain check
+  // would not show.
   qsizetype previousSlow = -1;
   for (qsizetype index = 0; index < 50; ++index)
   {
@@ -4826,8 +4807,8 @@ void ResourceGovernorTests::schedulerWorkerCancellationCallbackDefersJoinWithout
     callbackReturnedFuture.wait_for(500ms) == std::future_status::ready,
     "A worker-thread cancellation callback deadlocked while requesting scheduler close.");
 
-  // An external owner retains the documented full join barrier, including the
-  // scheduler-owned closer used to avoid self-joining the callback worker.
+  // An external owner keeps the documented full join barrier, including the scheduler-owned closer
+  // that avoids self-joining the callback worker.
   scheduler.close();
   QCOMPARE(cancellationCallbacks.load(std::memory_order_acquire), 1);
   QVERIFY(scheduler.isClosed());
@@ -5922,8 +5903,8 @@ void ResourceGovernorTests::adaptiveReaderLimitUsesBoundedLatencyWindows()
   QVERIFY(third);
   QCOMPARE(third.permit.beginRead(), Governor::AcquireOutcome::Acquired);
 
-  // The provisional third reader is retained only when the following window
-  // proves at least five percent more throughput without a p95 regression.
+  // The provisional third reader is kept only if the next window shows at least five percent more
+  // throughput without a p95 regression.
   recordSerialReads(governor, volumeKey, 16, 8ULL * 1024ULL * 1024ULL, 20ms, &nextRead);
   telemetry = governor.telemetrySnapshot();
   QCOMPARE(telemetry.volumes.constFirst().readerLimit, std::uint32_t{3});
@@ -6066,8 +6047,8 @@ void ResourceGovernorTests::adaptiveReaderCooldownPreventsTransientRegressionBou
   auto second = governor.reserveWork(requestFor(volumeKey, 1, 1, true));
   QVERIFY(second);
   QCOMPARE(second.permit.beginRead(), Governor::AcquireOutcome::Acquired);
-  // The first +1 trial is proven, which arms the post-change settling
-  // interval. A single noisy window must not immediately undo the change.
+  // The first +1 trial is proven, which arms the settling interval after the change. One noisy
+  // window must not undo the change right away.
   recordSerialReads(governor, volumeKey, 16, BytesPerRead, 20ms, &nextRead);
   QVERIFY2(
     governor.telemetrySnapshot().volumes.constFirst().readerLimit == std::uint32_t{2},
@@ -6078,9 +6059,9 @@ void ResourceGovernorTests::adaptiveReaderCooldownPreventsTransientRegressionBou
     governor.telemetrySnapshot().volumes.constFirst().readerLimit == std::uint32_t{2},
     "after first regression");
 
-  // A second consecutive regressed window is enough to protect the volume,
-  // but the four-window/eight-second cooldown prevents an immediate +1/-1
-  // oscillation while the reduced limit re-establishes a clean baseline.
+  // A second regressed window in a row is enough to protect the volume. The
+  // four-window/eight-second cooldown prevents an immediate +1/-1 oscillation while the lower limit
+  // builds a clean baseline again.
   recordSerialReads(governor, volumeKey, 16, BytesPerRead, 30ms, &nextRead);
   QVERIFY2(
     governor.telemetrySnapshot().volumes.constFirst().readerLimit == std::uint32_t{1},
@@ -6091,8 +6072,8 @@ void ResourceGovernorTests::adaptiveReaderCooldownPreventsTransientRegressionBou
     governor.telemetrySnapshot().volumes.constFirst().readerLimit == std::uint32_t{1},
     "during cooldown");
 
-  // Once both floors have elapsed, two new stable windows may start one fresh
-  // trial again. This proves the hysteresis is a delay, not a permanent cap.
+  // Once both floors have passed, two new stable windows may start one fresh trial. The hysteresis
+  // only delays the next trial and does not cap the limit for good.
   recordSerialReads(governor, volumeKey, 16, BytesPerRead, 200ms, &nextRead);
   QVERIFY2(
     governor.telemetrySnapshot().volumes.constFirst().readerLimit == std::uint32_t{1},
@@ -6145,10 +6126,9 @@ void ResourceGovernorTests::readFailureCooldownStartsAtFailureTime()
   QVERIFY(reader);
   QCOMPARE(reader.permit.beginRead(), Governor::AcquireOutcome::Acquired);
 
-  // Build enough clean evidence to promote from the conservative seed of one
-  // reader to two.  The synthetic timestamps deliberately look old relative
-  // to the real failure clock below, as they do in deterministic governor
-  // tests; a stale sample must never make the failure cooldown already expire.
+  // Build enough clean evidence to promote from the seed of one reader to two. The synthetic
+  // timestamps look old next to the real failure clock below, as they do in deterministic governor
+  // tests. A stale sample must never make the failure cooldown look expired.
   TestClock::time_point oldSamples = TestClock::time_point{} + 1s;
   constexpr std::uint64_t BytesPerRead = 8ULL * 1024ULL * 1024ULL;
   recordSerialReads(governor, volumeKey, 48, BytesPerRead, 32ms, &oldSamples);
@@ -6157,10 +6137,9 @@ void ResourceGovernorTests::readFailureCooldownStartsAtFailureTime()
   governor.recordReadFailure(volumeKey);
   QCOMPARE(governor.telemetrySnapshot().volumes.constFirst().readerLimit, std::uint32_t{1});
 
-  // These samples are only about one second after the real failure.  The
-  // sample-count floor has elapsed, but the eight-second wall-clock floor has
-  // not.  A cooldown based on the stale old sample timestamp would promote
-  // here; one based on the failure timestamp must keep the floor at one.
+  // These samples are only about one second after the real failure. The sample-count floor has
+  // passed, but the eight-second wall-clock floor has not. A cooldown based on the stale sample
+  // timestamp would promote here. One based on the failure timestamp must keep the floor at one.
   TestClock::time_point samplesAfterFailure = std::chrono::steady_clock::now() + 1s;
   recordSerialReads(governor, volumeKey, 32, BytesPerRead, 1ms, &samplesAfterFailure);
   QCOMPARE(governor.telemetrySnapshot().volumes.constFirst().readerLimit, std::uint32_t{1});
@@ -6300,7 +6279,7 @@ void ResourceGovernorTests::unsaturatedTailDoesNotDownshiftReaderLimit()
 
 void ResourceGovernorTests::conservativeStorageClassesNeverAdapt()
 {
-  // Unknown media now adapts like Rotational; only Network stays single-file.
+  // Unknown media adapts like Rotational. Only Network stays single-file.
   for (const auto& [key, volumeClass] :
        {std::pair{QStringLiteral("test:network"), Governor::VolumeClass::Network}})
   {

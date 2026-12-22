@@ -10,11 +10,9 @@
 #include <memory>
 #include <optional>
 
-// Coordinates application-owned SQLite readers with writer checkpoint
-// boundaries.  A lease is deliberately independent of QSqlDatabase: the
-// caller owns the connection and uses the lease to make its lifetime visible
-// to checkpoint coordination.  This keeps the coordinator usable by both
-// in-process queries and a future query-helper process.
+// Coordinates our SQLite readers with writer checkpoints. A lease knows nothing about QSqlDatabase:
+// the caller owns the connection and holds the lease while it is open. That way in-process queries
+// and a query helper process can both use it.
 enum class DatabaseReadKind : std::uint8_t
 {
   ProgressiveGroups,
@@ -44,9 +42,8 @@ struct DatabaseReadRegistration final
   DatabaseReadKind kind = DatabaseReadKind::Other;
   QString operationId;
   qint64 generation = 0;
-  // Zero means the coordinator records the current process/thread.  Non-zero
-  // values let a supervising process register a read performed by a bounded
-  // query helper and retain the helper PID in diagnostics.
+  // Zero records the current process/thread. A supervising process sets it when registering a read
+  // done by a query helper, so diagnostics show the helper's PID.
   qint64 processId = 0;
   quintptr threadId = 0;
   std::function<void()> cancellationCallback;
@@ -88,14 +85,12 @@ public:
     [[nodiscard]] DatabaseReadOwner owner() const;
     [[nodiscard]] bool cancellationRequested() const noexcept;
 
-    // Updates the recorded owner after a supervising process starts a query
-    // helper.  A zero threadId keeps the thread recorded at acquisition time.
-    // Returns false when this lease has already been released or processId is
+    // Updates the recorded owner after a query helper was started. A zero threadId keeps the thread
+    // recorded at acquisition. Returns false when the lease was already released or processId is
     // invalid.
     [[nodiscard]] bool updateProcessIdentity(qint64 processId, quintptr threadId = 0) noexcept;
 
-    // Idempotent.  It is safe to release a lease from a cancellation callback
-    // invoked by cancelActiveReaders().
+    // Idempotent. Safe to call from a cancellation callback run by cancelActiveReaders().
     void release() noexcept;
 
   private:
@@ -120,14 +115,12 @@ public:
     [[nodiscard]] bool isActive() const noexcept;
     [[nodiscard]] QString id() const;
 
-    // Requests cancellation from every active application-owned reader.  The
-    // callbacks execute without the coordinator mutex held.  A callback may
-    // therefore close its database and release its lease synchronously.
+    // Asks every active reader to cancel. Callbacks run without the coordinator mutex, so they may
+    // close their database and release their lease synchronously.
     [[nodiscard]] bool cancelActiveReaders() const noexcept;
 
-    // Cancels readers and waits for all leases to leave, up to timeout.  A
-    // timeout is a diagnostic result; it never forcefully invalidates a live
-    // lease or SQLite connection.
+    // Cancels readers and waits up to timeout for all leases to be released. A timeout is only
+    // reported. It never invalidates a live lease or SQLite connection.
     [[nodiscard]] DatabaseReadBarrierResult cancelAndWait(
       std::chrono::milliseconds timeout = kDefaultDrainTimeout) const;
 
@@ -152,10 +145,8 @@ public:
   DatabaseReadCoordinator(DatabaseReadCoordinator&&) = delete;
   DatabaseReadCoordinator& operator=(DatabaseReadCoordinator&&) = delete;
 
-  // Admission is rejected while one or more barriers are active.  The
-  // callback is optional; if supplied it must close the underlying reader and
-  // release the lease (directly or asynchronously) when cancellation is
-  // requested.
+  // Refused while a barrier is active. The callback is optional. If given, it must close the reader
+  // and release the lease, directly or asynchronously, when cancellation is requested.
   [[nodiscard]] std::optional<Lease> tryAcquire(
     DatabaseReadKind kind,
     QString operationId,
@@ -183,7 +174,5 @@ private:
   std::shared_ptr<State> m_state;
 };
 
-// Public names used by services that do not need to spell the coordinator's
-// nested implementation types.
 using DatabaseReadLease = DatabaseReadCoordinator::Lease;
 using DatabaseReadBarrier = DatabaseReadCoordinator::Barrier;

@@ -1036,10 +1036,8 @@ void AppController::restartDirectoryIssueLocation(const qint64 issueId)
         return result;
       }
 
-      // A cancellation observed after this point cannot undo the committed
-      // atomic frontier replacement. Report the durable success so the
-      // controller refreshes its contract and issue count instead of hiding a
-      // completed mutation behind a cancellation result.
+      // The frontier replacement is committed, so a cancellation from here on can't undo it. Report
+      // success so the controller refreshes its contract and issue count.
       result.success = true;
       result.locationRestarted = true;
     }
@@ -1068,9 +1066,8 @@ void AppController::onDirectoryIssueRetryFinished()
       QTimer::singleShot(0, this, &AppController::resumeDeferredScanStartAfterDatabaseReader);
     }
   });
-  // Both the issue-action controls and the scan-start gate depend on this
-  // shared lifecycle flag. Notify them before handling stale/cancelled
-  // results so a completed watcher never leaves either side disabled.
+  // The issue actions and the scan-start gate both depend on this flag. Notify them before handling
+  // stale or cancelled results, or one of them stays disabled.
   emit scanStartStateChanged();
   notifyDirectoryIssueActionsAllowedChanged();
   if (result.dataEpoch != m_dataEpoch)
@@ -1086,9 +1083,8 @@ void AppController::onDirectoryIssueRetryFinished()
   }
   if (result.cachedRowsPruned)
   {
-    // Pruned rows are not reported per group, so only a full rebuild of the
-    // summary can drop them from the duplicate list; cached per-group file
-    // lists may still name the pruned files.
+    // Pruned rows aren't reported per group, so only a full summary rebuild removes them from the
+    // duplicate list. Cached per-group file lists may still name pruned files.
     clearGroupFileCaches(true);
     invalidateGroupsSummary();
     refreshGroupsFromDatabase(true, false, true, true);
@@ -1254,15 +1250,13 @@ void AppController::requestDirectoryIssueCountRefresh()
   {
     return;
   }
-  // The aggregate reader must not race the paged issue reader.  Keep only a
-  // single coalesced request; the completion handler dispatches it after the
-  // active reader has released its SQLite snapshot.
+  // The count reader must not run alongside the paged issue reader. Keep one merged request, and
+  // the completion handler starts it after the active reader has released its SQLite snapshot.
   if (m_directoryIssuesLoadWatcher.isRunning() || m_directoryIssueCountWatcher.isRunning())
   {
-    // Advance the request generation even while the single reader is busy.
-    // The in-flight result may have captured an older session/exclusion
-    // configuration; it must be settled as stale before the coalesced request
-    // is dispatched.
+    // Advance the generation even while the reader is busy. The running request may have used an
+    // older session or exclusion configuration, so its result has to count as stale before the
+    // merged request starts.
     ++m_directoryIssueCountGeneration;
     m_directoryIssueCountRefreshPending = true;
     return;
@@ -1272,9 +1266,8 @@ void AppController::requestDirectoryIssueCountRefresh()
   request.databasePath = m_database.databasePath();
   request.sessionId = m_directoryIssueSessionId;
   request.enabledExcludedScopes = m_enabledExcludedScopes;
-  // Keep the live Scan Issues badge cheap while scans are running and while
-  // the dialog is closed. The archive total is loaded by the dialog's page
-  // query (or by an explicit refresh while the dialog is visible).
+  // Keep the badge cheap during scans and while the dialog is closed. The archive total comes from
+  // the dialog's page query or an explicit refresh with the dialog open.
   request.includeHistory = m_directoryIssuesDialogOpen;
   request.generation = ++m_directoryIssueCountGeneration;
   request.scanGeneration = m_scanGeneration;
@@ -1402,8 +1395,8 @@ void AppController::onDirectoryIssueCountFinished()
   }
   else if (!m_directoryIssuesDialogOpen)
   {
-    // Keep the last known badge count on a transient read failure, but expose
-    // the exact error to diagnostics instead of presenting a false zero.
+    // On a temporary read failure keep the last badge count and put the error in diagnostics.
+    // Showing zero would be wrong.
     m_directoryIssueError = result.counts.errorMessage;
     emit directoryIssuesChanged();
   }

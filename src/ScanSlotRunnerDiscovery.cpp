@@ -187,11 +187,9 @@ std::optional<bool> PipelineSlotRunner::reapRetiredPrepared(const bool waitForRe
   }
   if ((retired->runId > 0 || retiredPendingLeaseReturn.has_value()) && retiredCoordinator)
   {
-    // The old implementation submitted this DELETE and immediately waited
-    // for it before the next Head commit.  That made a non-critical cleanup
-    // task part of the Head critical path and allowed a cleanup error to
-    // discard an otherwise valid Head boundary.  Queue it once and let the
-    // next rolling boundary observe completion without blocking this one.
+    // Queue this delete once and let the next rolling boundary pick up the result. Waiting for it
+    // here would hold up Head's next commit, and a cleanup error would discard a valid Head
+    // boundary.
     if (!retired->cleanupFuture.valid())
     {
       invokeBeforePreparedLeaseCleanupForTesting(request, retired->runId);
@@ -207,9 +205,8 @@ std::optional<bool> PipelineSlotRunner::reapRetiredPrepared(const bool waitForRe
                 QSqlDatabase& writeDatabase) {
                 if (beforeReturnCurrentTakeFileLeasesForTesting)
                 {
-                  // The reaper is the first safe owner after the
-                  // Prepared future settles.  Keep the same test seam so
-                  // a failed first exact return proves this retry path.
+                  // First safe place to return the leases once the Prepared future is done. The
+                  // test hook runs here too, so a failed first return exercises this retry.
                   beforeReturnCurrentTakeFileLeasesForTesting(true);
                 }
                 return cleanupPreparedLeaseAndRun(
@@ -225,9 +222,8 @@ std::optional<bool> PipelineSlotRunner::reapRetiredPrepared(const bool waitForRe
           << QStringLiteral("Could not queue empty prepared rolling slot %1 cleanup: %2")
                .arg(retired->runId)
                .arg(QString::fromUtf8(error.what()));
-        // Keep the retired slot occupied.  The terminal guard will make one
-        // final synchronous cleanup attempt; this boundary must still allow
-        // its valid Head publication to proceed.
+        // Keep the retired slot occupied and let Head publish. The terminal guard makes one last
+        // synchronous cleanup attempt.
         return std::nullopt;
       }
     }
@@ -255,9 +251,8 @@ std::optional<bool> PipelineSlotRunner::reapRetiredPrepared(const bool waitForRe
       }
       if (retiredLeaseRecovery && retiredPendingLeaseReturn.has_value())
       {
-        // The exact return and any reserved-run cleanup completed in the
-        // same serialized cleanup future.  Only now release the retained
-        // recovery proof.
+        // The lease return and any run cleanup finished in the same cleanup future, so the recovery
+        // proof can go now.
         retiredLeaseRecovery->clear();
       }
     }
@@ -291,9 +286,8 @@ void PipelineSlotRunner::settleQueuedPrepared()
   std::shared_ptr<OperationResources::RollingPreparedHandoff::QueuedSlot> queuedSlot;
   {
     std::lock_guard lock(operationResources->rollingPreparedHandoff->mutex);
-    // Leave ownership in the operation handoff.  The outer terminal
-    // retirement path must still see this exact slot so it can retry its
-    // lease proof after the future settles.
+    // Leave ownership in the handoff. The outer retirement path has to find this slot there to
+    // retry its lease proof once the future is done.
     queuedSlot = operationResources->rollingPreparedHandoff->queued;
   }
   if (!queuedSlot || !queuedSlot->resources)
@@ -369,9 +363,8 @@ bool PipelineSlotRunner::retirePreparedAfterReadinessDeadline()
     const auto& queued = operationResources->rollingPreparedHandoff->queued;
     if (queued && queued->resources == preparedResources)
     {
-      // The predecessor resource is about to retire. Transfer this exact
-      // return obligation through the operation handoff, never promote its
-      // timed-out future back into an active slot.
+      // The predecessor resource is about to go away. Pass this return obligation on through the
+      // handoff and never promote its timed-out future back into an active slot.
       retired->runId = queued->runId;
       retired->sequence = queued->sequence;
       queued->retired = retired;
@@ -444,14 +437,13 @@ void PipelineSlotRunner::serviceForwardedDiscovery()
       }
       if (completed.plan && completed.plan->candidatePlanIdentityStale)
       {
-        // This immutable ticket cannot become valid by retrying. Settle
-        // the old operation at its safe boundary; a fresh request owns
-        // whatever generation/configuration replaced this plan.
+        // Retrying can't make this ticket valid again. End the old operation at its safe boundary.
+        // A fresh request owns whatever generation/configuration replaced this plan.
         forwarded->cancelled = true;
         ++forwarded->revision;
         ticket->retryNotBefore = {};
-        // stop callbacks execute inline and may acquire other coordinator
-        // locks; never run them while holding the forwarded-state mutex.
+        // Stop callbacks run inline and may take other coordinator locks. Never run them while
+        // holding the forwarded-state mutex.
         lock.unlock();
         ticketLock.unlock();
         if (scanControl)
@@ -473,8 +465,8 @@ void PipelineSlotRunner::serviceForwardedDiscovery()
         forwarded->discoveredCandidates = qMax(
           forwarded->discoveredCandidates, forwarded->exactCandidateCount);
         forwarded->frontierClosedGeneration = completed.identity.generation;
-        // Retain frontierDrained for the normal foreground reducer, but
-        // exactness no longer waits for the current validator to return.
+        // Keep frontierDrained for the foreground reducer. The exact count no longer waits for the
+        // current validator to return.
         ++forwarded->revision;
       }
       else
@@ -484,9 +476,8 @@ void PipelineSlotRunner::serviceForwardedDiscovery()
           && completed.plan->candidatePlanState == dedup::DiscoveryCandidatePlanState::Partial;
         if (completed.plan)
         {
-          // An open fence that ran to completion is authoritative about
-          // whether only traversal retries remain; deferred proofs keep
-          // the last estimate.
+          // A fence that ran to the end but stayed open knows whether only traversal retries are
+          // left. Deferred proofs keep the last estimate.
           const qint64 provisional =
             completed.plan->candidateCountValid && completed.plan->candidatePlanProvisional
               ? completed.plan->discoveredCandidates : qint64{-1};
@@ -503,15 +494,14 @@ void PipelineSlotRunner::serviceForwardedDiscovery()
         }
         if (invalidPlanSettled)
         {
-          // An invalidated plan can never close in this plan generation;
-          // latch retries until a new session, epoch, or generation starts.
+          // An invalidated plan can't close in this generation. Stop retrying until a new session,
+          // epoch or generation starts.
           ticket->retryNotBefore = SteadyClock::time_point::max();
         }
         else
         {
-          // Root-proof contention or a not-yet-committed producer fence is
-          // not a terminal rejection. Retry this immutable context without
-          // spinning on the native probe or the single writer.
+          // Root-proof contention or an uncommitted producer fence doesn't mean rejection. Retry
+          // the same context later without spinning on the native probe or the single writer.
           ticket->retryNotBefore = SteadyClock::now() + ticket->retryDelay;
           ticket->retryDelay = std::min(
             ticket->retryDelay * 2, std::chrono::milliseconds{60'000});
@@ -557,11 +547,10 @@ void PipelineSlotRunner::serviceForwardedDiscovery()
     ticket->attemptedEpoch = identity.authorizationEpoch;
     ticket->attemptedGeneration = identity.generation;
     ticket->stopSource = std::stop_source{};
-    // The consumed FrontierDrained service plus drained event mailbox owns
-    // the final membership acknowledgement. No new producer command is
-    // admitted while needsForegroundFence() is true. The ticket re-proves
-    // all physical roots, then checks immutable context inside the same
-    // transaction as the existing directory/journal/volume closure fence.
+    // The consumed FrontierDrained service and the drained event mailbox give the final membership
+    // acknowledgement. No new producer command is admitted while needsForegroundFence() is true.
+    // The ticket proves all physical roots again, then checks the context inside the same
+    // transaction as the directory/journal/volume closure fence.
     ticket->future = std::async(
       std::launch::async,
       [inputs = producer->inputs(), sessionId, identity,
@@ -645,8 +634,8 @@ void PipelineSlotRunner::serviceForwardedDiscovery()
             if (!revalidateScanScope(
                   std::move(options), snapshot, index, u"async_candidate_plan").matches())
             {
-              // An occupied/mismatched root is not proof. The existing
-              // foreground quarantine/recovery path owns that outcome.
+              // An occupied or mismatched root proves nothing. The foreground quarantine/recovery
+              // path deals with it.
               return outcome;
             }
           }
@@ -683,8 +672,8 @@ void PipelineSlotRunner::serviceForwardedDiscovery()
           materializationInputs.authorizationSnapshot = snapshot;
           materializationInputs.scanControl = scanControl;
           materializationInputs.nativeOptions = nativeOptions;
-          // The fence ticket is a short-lived poll, not the producer's
-          // lifetime. Only the operation/pause token owns the actor.
+          // The fence ticket is a short poll. Only the operation/pause token controls the actor's
+          // lifetime.
           materializationInputs.nativeOptions.stopToken = inputs.stopToken;
           materializationInputs.sessionId = sessionId;
           materializationInputs.identity = identity;
@@ -953,9 +942,8 @@ void PipelineSlotRunner::serviceForwardedDiscovery()
             std::is_same_v<Payload, DurableDiscoveryProducer::DirectoryDisposition>)
           {
             forwarded->durableMutation = true;
-            // A vanished directory left the frontier without a rejection,
-            // and a replaced one is simply pending again: neither skips
-            // coverage nor counts as rejected.
+            // A vanished directory left the frontier without a rejection and a replaced one is
+            // pending again, so neither counts as rejected or as skipped coverage.
             if (!payload.vanished && !payload.replaced)
             {
               forwarded->skippedDirectories = add64(forwarded->skippedDirectories, 1);
@@ -1097,10 +1085,8 @@ BoundedUsnOptions PipelineSlotRunner::boundedUsnOptions()
 
 void PipelineSlotRunner::captureProcessedBaseline(const dedup::DiscoveryProgress& progress)
 {
-  // DiscoveryProgress is session-scoped and does not carry the generation
-  // column itself. The ScanResult generation is refreshed immediately after
-  // each durable session/fallback boundary, so it is the authoritative
-  // generation for this snapshot.
+  // DiscoveryProgress covers the session and has no generation column. The ScanResult generation is
+  // refreshed right after each session/fallback boundary, so use that one.
   const int generation = qMax(0, result.candidatePlanGeneration);
   const int baselineGeneration = generation;
   if (operationResources != nullptr)
@@ -1119,11 +1105,10 @@ void PipelineSlotRunner::captureProcessedBaseline(const dedup::DiscoveryProgress
         currentPassProcessed > std::numeric_limits<qint64>::max() - priorPassProcessed
           ? std::numeric_limits<qint64>::max()
           : priorPassProcessed + currentPassProcessed;
-      // `filesProcessed` is an absolute durable session count, whereas
-      // `result.processed` is operation-local.  At a replacement-generation
-      // boundary the durable count can include the old generation's work;
-      // remove the work that this operation will already expose through its
-      // local counter before latching the new baseline.
+      // `filesProcessed` is the session's saved total, while `result.processed` counts this
+      // operation only. After a generation change the total can include work from the old
+      // generation. Subtract what this operation already shows in its local counter before latching
+      // the new baseline.
       operationResources->processedBaseline = durableProcessed > operationLocalProcessed
         ? durableProcessed - operationLocalProcessed
         : 0;
@@ -1135,10 +1120,9 @@ void PipelineSlotRunner::captureProcessedBaseline(const dedup::DiscoveryProgress
     return;
   }
 
-  // All production calls retain OperationResources across bounded takes. A
-  // local fallback keeps direct/test invocation safe without allowing later
-  // snapshots from the same generation to turn newly completed rows into a
-  // second baseline.
+  // Production keeps OperationResources across takes. The local fallback is for direct/test calls,
+  // so later snapshots of the same generation don't turn newly finished rows into a second
+  // baseline.
   if (!result.processedBaselineKnown)
   {
     result.processedBaseline = qMax<qint64>(0, progress.filesProcessed);
@@ -1188,10 +1172,9 @@ void PipelineSlotRunner::retainDurableProgressCache()
 
 void PipelineSlotRunner::clearInvalidatedCandidatePlanProgress()
 {
-  // The durable invalidation deliberately retains the old membership rows
-  // for bounded cleanup, but those rows no longer describe this scan plan.
-  // Drop every in-memory lower-bound/cache copy at the same boundary so a
-  // subsequent progress packet cannot resurrect the superseded count.
+  // The old membership rows stay in the database for later cleanup but no longer describe this
+  // plan. Drop every in-memory copy of the count here, or the next progress packet would bring the
+  // old number back.
   cachedDurableProgress.reset();
   cachedDurableProgressCommittedAppendSequence = 0;
   durableCandidateCountForProgress.store(0, std::memory_order_release);
@@ -1233,12 +1216,9 @@ void PipelineSlotRunner::publishDurableCandidatePlan(const dedup::DiscoveryProgr
   {
   }
   durableCandidateCountKnown.store(true, std::memory_order_release);
-  // discovered_candidates is a transactionally maintained session-wide
-  // lower bound even while candidate_count_valid is false.  Only exactness
-  // depends on the validity fence.  Dropping the lower bound here made each
-  // durable continuation restart its visible plan from the candidates found
-  // in that one take, while the database correctly retained the cumulative
-  // membership count.
+  // discovered_candidates is a session-wide lower bound kept up to date in the transactions, even
+  // while candidate_count_valid is false. Only exactness depends on that flag. Ignoring the bound
+  // would make every continuation restart the visible plan from the files found in that one take.
   if (progress.candidateCountValid && progress.discoveredCandidatesExact)
   {
     durableCandidateExactCountForProgress.store(candidateCount, std::memory_order_release);
@@ -1268,22 +1248,20 @@ std::optional<dedup::DiscoveryProgress> PipelineSlotRunner::durableProgress(bool
     }
     forceAuthoritative = true;
   }
-  // All durable frontier mutations for one foreground operation are
-  // serialized by the write coordinator and mirrored into this cache below.
-  // Re-running the session-wide aggregates after every 2,048-file take scans
-  // millions of frontier rows and was the measured 25-80 second redispatch
-  // plateau. Authoritative refreshes remain available at recovery and phase
-  // boundaries; normal continuation uses the transactionally maintained
-  // counters retained in OperationResources.
+  // All frontier changes of a foreground operation go through the write coordinator and are
+  // mirrored into this cache below. Running the session-wide aggregates after every 2,048-file take
+  // scans millions of frontier rows and cost 25-80 seconds per redispatch when measured. Recovery
+  // and phase boundaries can still force a full refresh. Normal continuation uses the counters kept
+  // in OperationResources.
   if (!forceAuthoritative && cachedDurableProgress.has_value())
   {
     captureProcessedBaseline(*cachedDurableProgress);
     publishDurableCandidatePlan(*cachedDurableProgress);
     return cachedDurableProgress;
   }
-  // Only an invalidation racing the first read requires another query.
-  // Normal continuations and receipt races with an existing cache never
-  // add aggregate work; a matching shared snapshot covers first-read races.
+  // Only an invalidation racing the first read needs another query. Normal continuations, and
+  // receipts that race an existing cache, add no aggregate work. A matching shared snapshot covers
+  // races on the first read.
   for (int queryAttempt = 0; queryAttempt < 3; ++queryAttempt)
   {
     const quint64 beforeQueryRevision =
@@ -1352,10 +1330,9 @@ std::optional<dedup::DiscoveryProgress> PipelineSlotRunner::durableProgress(bool
           progressResponse.committedAppendSequence,
           beforeQueryRevision))
       {
-        // Never consume the rejected SQL response. A slot without its own
-        // cache can use the newer matching operation snapshot instead; its
-        // acknowledgement sequence must travel with it. Otherwise retain the
-        // prior local cache so subsequent receipts remain exactly-once.
+        // Never use the rejected SQL response. A slot without its own cache can take the newer
+        // matching operation snapshot, together with its acknowledgement sequence. Otherwise keep
+        // the old local cache so later receipts are still applied only once.
         if (!cachedDurableProgress)
         {
           const auto current = operationResources->durableBreakdown->currentSnapshot(
@@ -1407,11 +1384,9 @@ void PipelineSlotRunner::publishLocalActiveCandidateEstimate()
   {
     return;
   }
-  // A lease only moves rows from Pending to Leased.  Keep the estimate
-  // monotonic with that atomic transition without issuing another writer
-  // task.  Any spool promotion performed inside leaseFileCandidates() is
-  // deliberately not guessed here: the lower-bound queue estimate is safer
-  // than advertising work that may have been filtered or deferred.
+  // A lease only moves rows from Pending to Leased, so adjust the estimate here without another
+  // writer task. Spool promotion inside leaseFileCandidates() isn't included. A queue estimate that
+  // is too low is safer than promising work that may have been filtered or deferred.
   const qint64 activeReady = qMin<qint64>(
     8'192, qMax<qint64>(0, activeCandidateEstimate->total()));
   operationResources->rollingQueueReadyCandidates = activeReady;
@@ -1450,13 +1425,10 @@ void PipelineSlotRunner::applyLocalDurableDelta(const int scopeOrdinal, const qi
     return value >= -delta ? value + delta : qint64{0};
   };
   dedup::DiscoveryProgress& progress = *cachedDurableProgress;
-  // A forced authoritative progress read can observe an append transaction
-  // after it commits but before its mailbox acknowledgement is drained.  In
-  // that case applying the acknowledgement as another delta double-counts
-  // both candidate and directory movement. The operation-owned writer
-  // serializes progress reads with appends and snapshots the last committed
-  // append sequence, so an acknowledgement at or below that watermark is
-  // already represented by the aggregate snapshot.
+  // A forced progress read can see an append after its commit but before its acknowledgement leaves
+  // the mailbox. Applying that acknowledgement would count candidates and directories twice. The
+  // writer serializes progress reads with appends and records the last committed append sequence,
+  // so anything at or below it is already in the snapshot.
   const bool appendAlreadyObserved =
     appendSequence > 0
     && appendSequence <= cachedDurableProgressCommittedAppendSequence;
@@ -1535,9 +1507,8 @@ void PipelineSlotRunner::applyDetailedDurableProgress(const dedup::DiscoveryProg
       candidatePlanClosed = true;
     }
   }
-  // The durable snapshot computes this aggregate in the same query that
-  // populates the per-scope breakdown.  Keep it on the ScanResult so every
-  // progress packet can update the badge without opening the issue dialog.
+  // The progress query computes this together with the per-scope breakdown. Keep it in the
+  // ScanResult so every progress packet can update the badge without opening the issue dialog.
   result.activeDirectoryIssues = qMax<qint64>(0, progress.activeIssues);
   if (!refreshBreakdown)
   {
@@ -1665,20 +1636,15 @@ void PipelineSlotRunner::applyDetailedDurableProgress(const dedup::DiscoveryProg
 
 bool PipelineSlotRunner::refreshDurableProgressForGeneration()
 {
-  // restartScope can replace the affected scope's directory frontier.
-  // Never relabel its old counts as a current-generation snapshot. This
-  // rare generation boundary owns one authoritative refresh; normal
-  // bounded slot continuation still uses receipt deltas only.
+  // restartScope can replace the scope's directory frontier, so never relabel its old counts as the
+  // current generation. This is rare enough for one full refresh. Normal slot continuation uses
+  // receipt deltas only.
   cachedDurableProgress.reset();
   cachedDurableProgressCommittedAppendSequence = 0;
-  // The ScanResult is reused while a consistency restart continues inside
-  // one foreground operation.  Reset every discovery-side projection before
-  // loading the replacement generation: the durable query below may report
-  // a smaller exact membership count after a deleted path is retired, and a
-  // max-only carry-over here would turn that exact count back into the old
-  // generation's high-water mark.  Operation-local validation counters are
-  // intentionally preserved; only the plan identity and its discovery
-  // snapshot are replaced.
+  // The same ScanResult continues through a consistency restart. Reset all discovery numbers before
+  // loading the new generation. The query below may report a smaller exact count after a deleted
+  // path is dropped, and carrying over the maximum would bring the old high-water mark back. Local
+  // validation counters stay. Only the plan identity and its discovery snapshot change.
   durableCandidateCountForProgress.store(0, std::memory_order_release);
   knownCandidatesForProgress.store(0, std::memory_order_release);
   durableCandidateExactCountForProgress.store(-1, std::memory_order_release);
@@ -1738,10 +1704,9 @@ bool PipelineSlotRunner::tryCloseCandidatePlan(const bool revalidatedFallbackTra
   {
     request.observeCandidatePlanClosureDecisionForTesting(preparedRollingPass, skipClosure);
   }
-  // Prepared is a replay-only consumer of the Head-owned membership
-  // prefix. It must never enqueue a session-wide closure query: while Head
-  // owns the single writer, that query can sit ahead of further Prepared
-  // feeder work and turn an open-plan replay into a self-inflicted stall.
+  // Prepared only replays files whose membership Head owns. Never queue a session-wide closure
+  // query from it. Head has the only writer, so the query can sit ahead of Prepared's own feeder
+  // work and stall an open-plan replay.
   if (skipClosure)
   {
     return true;
@@ -1755,11 +1720,9 @@ bool PipelineSlotRunner::tryCloseCandidatePlan(const bool revalidatedFallbackTra
            revalidatedFallbackTraversalBarrier,
            beforeCandidatePlanClosureForTesting =
              request.beforeCandidatePlanClosureForTesting](QSqlDatabase& writeDatabase) {
-            // Keep the plan-fence observation serialized with every prior
-            // discovery writer.  Running this seam on the producer thread
-            // allowed an already-queued membership write to land between
-            // the observation and close, reopening an ostensibly frozen
-            // plan.
+            // Run this hook in order with all earlier discovery writes. On the producer thread a
+            // queued membership write could land between the observation and the close and reopen a
+            // frozen plan.
             if (beforeCandidatePlanClosureForTesting)
             {
               beforeCandidatePlanClosureForTesting();
@@ -1868,9 +1831,9 @@ bool PipelineSlotRunner::drainProducerEvents()
       forwarded->touchedScopes.clear();
       forwardedMutation = std::exchange(forwarded->durableMutation, false);
       forwardedPartialAttention = std::exchange(forwarded->partialAttention, false);
-      // Frontier closure is a one-shot request for the next foreground
-      // consistency fence. Once that foreground reducer owns it, do not
-      // keep aborting every later Prepared validator in the same plan.
+      // Closing the frontier asks for the next foreground consistency fence once. After the
+      // foreground reducer has taken it, it must not keep aborting later Prepared validators of the
+      // same plan.
       forwardedFrontierDrained = std::exchange(forwarded->frontierDrained, false);
       forwardedCancelled = forwarded->cancelled;
       forwardedStorageBlocked = forwarded->storageBlocked;
@@ -1955,10 +1918,9 @@ bool PipelineSlotRunner::drainProducerEvents()
   }
   for (const auto& event : events)
   {
-    // The producer validates its own immutable identity when events leave
-    // its mailbox, but a rolling handoff can advance the coordinator's
-    // session/epoch after that producer was created.  Reject such an event
-    // before diagnostics or accounting can observe stale durable work.
+    // The producer checks its own identity when events leave the mailbox, but a rolling handoff can
+    // move the coordinator to a newer session/epoch after the producer was created. Reject such
+    // events before diagnostics or accounting see them.
     if (event.sessionId != durableSession.sessionId
         || event.authorizationEpoch != request.context.dataEpoch)
     {
@@ -1977,10 +1939,8 @@ bool PipelineSlotRunner::drainProducerEvents()
         using Payload = std::decay_t<decltype(payload)>;
         if constexpr (std::is_same_v<Payload, DurableDiscoveryProducer::DirectoryLeased>)
         {
-          // The service actor is the sole owner of the lease transition.
-          // Mirror the old pump's scope-touch marker from its immutable
-          // lease event so an empty directory still proves that an
-          // included scope completed enumeration.
+          // Only the service actor handles lease transitions. Mark the scope as touched from its
+          // lease event, so that even an empty directory proves an included scope was enumerated.
           if (payload.directory.has_value() && payload.directory->scopeOrdinal >= 0)
           {
             durableTouchedScopeIndices.insert(payload.directory->scopeOrdinal);
@@ -2044,9 +2004,8 @@ bool PipelineSlotRunner::drainProducerEvents()
             && payload.mutationSequence <= cachedDurableProgressCommittedAppendSequence;
           if (payload.scopeIndex >= 0)
           {
-            // Keep this redundant with DirectoryLeased intentionally: a
-            // drained completion is also a safe immutable proof when an
-            // earlier lease event was left behind a bounded event mailbox.
+            // DirectoryLeased does this too. A drained completion is just as safe a proof when the
+            // earlier lease event is still stuck behind the limited mailbox.
             durableTouchedScopeIndices.insert(payload.scopeIndex);
           }
           if (payload.traversalIncomplete)
@@ -2167,9 +2126,8 @@ bool PipelineSlotRunner::drainProducerEvents()
   }
   if (nativeProgressObserved)
   {
-    // Publish one metadata-only packet for the drained event prefix. The
-    // UI still coalesces packets at its normal cadence; no duplicate-group
-    // snapshot or filesystem read is needed for live directory counters.
+    // Send one metadata-only packet for all drained events. The UI merges packets at its normal
+    // rate, and live directory counters need no duplicate-group snapshot or filesystem read.
     emitProgress(QStringLiteral("Enumerating directory..."),
                  result.processed, result.total);
   }
@@ -2184,8 +2142,8 @@ bool PipelineSlotRunner::pumpDurableDiscovery(const int directoryBudget, const b
   }
   [[maybe_unused]] auto feederPhase = preparedFeederPhaseScope(
     RollingPreparedFeederPhase::DiscoveryControl);
-  // This describes only the current service quantum, so a prior yield must
-  // not suppress the successor result that has since settled.
+  // Applies to this service quantum only. An earlier yield must not hide a successor result that
+  // has finished since.
   durableDiscoveryChunkYielded = false;
   durableDiscoveryNeedValidationLease = false;
   if (durableFrontierDrained || result.cancelled)
@@ -2195,9 +2153,8 @@ bool PipelineSlotRunner::pumpDurableDiscovery(const int directoryBudget, const b
   if (operationResources != nullptr && operationResources->forwardedDiscovery
       && operationResources->forwardedDiscovery->needsForegroundFence())
   {
-    // An operation-owned forwarded terminal/fence must be reduced before
-    // admitting another producer command. This preserves the foreground
-    // error/cancellation boundary and consumes frontier closure exactly once.
+    // Handle a forwarded stop or fence before admitting another producer command. This keeps the
+    // foreground error/cancellation boundary and uses up the frontier closure only once.
     return drainProducerEvents();
   }
   const auto serviceRequest = DurableDiscoveryProducer::AdvanceRequest{
@@ -2238,11 +2195,9 @@ bool PipelineSlotRunner::pumpDurableDiscovery(const int directoryBudget, const b
     {
       return false;
     }
-    // The actor may have stopped at a foreground pause boundary with a
-    // plain Progressed result (rather than a validation/writer wait).  Make
-    // that immutable hand-off visible to the seed/replay caller so it can
-    // reach waitIfPaused() and publish the snapshot instead of polling the
-    // same retained continuation indefinitely.
+    // The actor may have stopped for a foreground pause and returned plain Progressed, without a
+    // validation/writer wait. Report it to the seed/replay caller so it can reach waitIfPaused()
+    // and publish the snapshot. Otherwise it keeps polling the same continuation forever.
     if (scanControl != nullptr
         && scanControl->pauseRequested.load(std::memory_order_acquire))
     {
@@ -2302,9 +2257,8 @@ bool PipelineSlotRunner::pumpDurableDiscovery(const int directoryBudget, const b
     return result.errorMessage.isEmpty() && !result.cancelled;
   };
 
-  // Reap a previous command before submitting another.  This is important
-  // for the exact two-ticket service mailbox and prevents a ready native
-  // terminal result from being hidden behind a new request.
+  // Reap the previous command before submitting another. The service mailbox holds only two
+  // tickets, and a finished native result must not get hidden behind a new request.
   DurableDiscoveryProducer::ServicePoll previous =
     durableDiscoveryProducerOwner->pollService(false);
   if (previous.status == DurableDiscoveryProducer::PollStatus::Ready
@@ -2320,9 +2274,8 @@ bool PipelineSlotRunner::pumpDurableDiscovery(const int directoryBudget, const b
     }
     if (durableDiscoveryChunkYielded)
     {
-      // Deliver this handoff once before admitting its successor. In
-      // particular, NeedValidationLease must give the feeder its writer
-      // boundary instead of immediately replacing it with another pump.
+      // Deliver this handoff once before admitting the next. After NeedValidationLease the feeder
+      // has to get its turn at the writer, so don't start another pump right away.
       return result.errorMessage.isEmpty();
     }
   }
@@ -2334,8 +2287,8 @@ bool PipelineSlotRunner::pumpDurableDiscovery(const int directoryBudget, const b
   }
   if (!durableDiscoveryProducerOwner->enqueueService(serviceRequest))
   {
-    // A full mailbox is a bounded wait, not a producer failure.  The next
-    // foreground/validation boundary will poll the already-owned command.
+    // A full mailbox only means waiting. The next foreground/validation boundary polls the command
+    // we already own.
     if (durableDiscoveryProducerOwner->mailboxFailed()
         || durableDiscoveryProducerOwner->eventContractFailed())
     {
@@ -2369,9 +2322,8 @@ bool PipelineSlotRunner::advanceDiscoveryWhileWaitingImpl()
   {
     return false;
   }
-  // The final native/append boundary can settle while the last validators
-  // are still running. Publish the closed plan at that boundary, even if
-  // no further candidate admission occurs to trigger the regular probe.
+  // The last native/append step can finish while the last validators are still running. Publish the
+  // closed plan then, since no further candidate may come to trigger the regular probe.
   return candidatePlanClosed
     || tryCloseCandidatePlan(discoveryFallbackBarrierRevalidated);
 }
@@ -2395,10 +2347,9 @@ bool PipelineSlotRunner::servicePreparedDiscoveryWhileWaitingImpl()
     return true;
   }
 
-  // This loop deliberately remains on the foreground runPipelineSlot
-  // stack. The retained continuation and every lambda used by its pump are
-  // local to this invocation, so no callback is installed in
-  // OperationResources and no stack reference can survive the return.
+  // Keep this loop on the foreground runPipelineSlot stack. The continuation and every lambda used
+  // by its pump are local to this call, so no callback goes into OperationResources and no stack
+  // reference outlives the return.
   const std::shared_future<ScanResult> preparedFuture =
     operationResources->rollingPreparedFuture;
   bool discoveryQuantumServiced = false;
@@ -2412,8 +2363,8 @@ bool PipelineSlotRunner::servicePreparedDiscoveryWhileWaitingImpl()
       beginCancellationMode();
       return false;
     }
-    // Let the ordinary pass-boundary pause path retire the local Prepared
-    // successor. Do not hold a native directory lease across a user pause.
+    // The normal pause path at the pass boundary retires the local Prepared successor. Don't hold a
+    // native directory lease across a user pause.
     if (scanControl != nullptr
         && scanControl->pauseRequested.load(std::memory_order_acquire))
     {
@@ -2432,18 +2383,15 @@ bool PipelineSlotRunner::servicePreparedDiscoveryWhileWaitingImpl()
       return false;
     }
 
-    // A discovery quantum is bounded by the pump itself. Give the
-    // Prepared worker a short scheduling opportunity before taking another
-    // quantum, including when the retained stream has no immediately
-    // consumable batch.
+    // The pump limits each discovery quantum. Give the Prepared worker a short turn before the next
+    // one, also when the stream has no batch ready.
     static_cast<void>(preparedFuture.wait_for(std::chrono::milliseconds{10}));
   }
-  // A ready Prepared slot leaves no validation to overlap here, and Head's
-  // transaction is already durable. Service one bounded producer quantum
-  // before promoting another tiny prefix. A quantum can span several async
-  // lease/native/append acknowledgements: merely submitting a lease is not
-  // useful discovered membership. Never synchronously get a pending future;
-  // yield in short, cancellable intervals and retain ownership at the cap.
+  // Prepared is already done, so there is no validation to overlap with, and Head's transaction is
+  // saved. Run one limited producer quantum before promoting another small prefix. It can span
+  // several async lease/native/append acknowledgements, because a submitted lease alone adds no
+  // files. Never call get() on a pending future. Yield in short, cancellable steps and keep
+  // ownership when the time limit is reached.
   if (!discoveryQuantumServiced && !durableFrontierDrained
       && !result.cancelled && !cancellationRequested()
       && (scanControl == nullptr
@@ -2476,9 +2424,9 @@ bool PipelineSlotRunner::servicePreparedDiscoveryWhileWaitingImpl()
       {
         break;
       }
-      // The writer/native producer can finish without signalling a local
-      // validator future. A short backoff prevents both a busy poll and an
-      // accidental wait on the validator whose completion may be held.
+      // The writer or native producer can finish without signalling a local validator future. A
+      // short sleep avoids a busy poll, and also avoids waiting on a validator whose completion may
+      // be held.
       QThread::msleep(2);
     }
     if (!candidatePlanClosed && !tryCloseCandidatePlan(discoveryFallbackBarrierRevalidated))
@@ -2486,10 +2434,9 @@ bool PipelineSlotRunner::servicePreparedDiscoveryWhileWaitingImpl()
       return false;
     }
   }
-  // Prepared can settle between the last token check and the ready probe.
-  // Cancellation still belongs to this foreground discovery owner: handing
-  // a successful Head result back would bypass its directory-lease guard,
-  // while the replay-only Prepared cleanup can return only file leases.
+  // Prepared can finish between the last token check and the ready probe. This foreground discovery
+  // owner still has to handle a cancel. Passing on a successful Head result would skip its
+  // directory-lease guard, and the replay-only Prepared cleanup can return only file leases.
   if (cancellationRequested())
   {
     durableLeaseRecoveryRequested = true;
@@ -3031,8 +2978,8 @@ bool PipelineSlotRunner::tryAdmitPendingTraversalScopes()
       admittedTraversal = true;
       continue;
     }
-    // Queue pressure is transient. Keep the exact startup lease out of the
-    // pending list so other operations can make progress before retrying.
+    // Queue pressure is temporary. Don't hold the startup lease in the pending list, so other
+    // operations can make progress before the retry.
     job->startupLease.release();
     job->releaseAdmission();
     if (submitOutcome == dedup::WorkScheduler::SubmitOutcome::QueueFull)
@@ -3116,10 +3063,9 @@ bool PipelineSlotRunner::joinScopeEnumeration()
 
 void PipelineSlotRunner::reportDiscoveryProgress(const bool force)
 {
-  // The private eligibility spool is a bounded replay buffer for this take;
-  // it can contain duplicate/replayed records and is not the scan-wide
-  // membership ledger.  Only report the count acknowledged by the durable
-  // writer so a replay can never make the user-visible plan jump ahead.
+  // The private eligibility spool is a replay buffer for this take. It can hold repeated records
+  // and doesn't know the scan-wide membership. Report only the count the writer has acknowledged,
+  // so a replay can't make the visible plan jump ahead.
   const qint64 discovered = qMax<qint64>(
     0, durableCandidateCountForProgress.load(std::memory_order_acquire));
   knownCandidatesForProgress.store(discovered, std::memory_order_release);
@@ -3268,9 +3214,8 @@ else
   const QString journalVolumeKey = usnVolumeKey(state->volumeSerial);
   if (probedJournalVolumes.contains(journalVolumeKey))
   {
-    // Drive letters and mount points naming the same authorized volume share
-    // one checkpoint, while separate partitions on one physical scheduler
-    // device retain independent journals.
+    // Drive letters and mount points of the same authorized volume share one checkpoint. Separate
+    // partitions on one physical device keep their own journals.
     continue;
   }
   probedJournalVolumes.insert(journalVolumeKey);
@@ -3322,8 +3267,8 @@ for (qsizetype index = 0; index < static_cast<qsizetype>(authorizedScopes.size()
     .enabled = true,
     .locatorOnly = false,
   });
-  // Only included roots seed discovery volumes. Exclusion sentinels below
-  // have no directory frontier or physical volume to keep the plan open.
+  // Only included roots seed discovery volumes. The exclusion sentinels below have no frontier or
+  // physical volume to keep the plan open.
   if (!volumeSeeds.contains(volumeKey))
   {
     dedup::DiscoveryVolumeSeed volume;
@@ -3391,19 +3336,16 @@ const auto beforeDurableStartupRecovery = request.beforeDurableStartupRecoveryFo
 const auto afterDurableStartupRecovery = request.afterDurableStartupRecoveryForTesting;
 if (preparedRollingPass)
 {
-  // Prepared receives the immutable session descriptor from the foreground
-  // coordinator. It cannot perform startup recovery, configuration
-  // reconciliation, session bootstrap, or mutate the parent's descriptor.
+  // Prepared gets a fixed session descriptor from the foreground coordinator. It can't run startup
+  // recovery, configuration reconciliation or session bootstrap, or change the parent's descriptor.
   durableSession = operationResources->durableSession;
   durableSession.created = false;
 }
 else if (operationResources != nullptr && operationResources->durableSessionOpened)
 {
-  // Startup recovery and configuration reconciliation are intentionally a
-  // one-time operation.  Session phase and coverage are not: a prior take
-  // may have atomically moved the baseline into journal reconciliation or
-  // advanced a journal cursor.  Refresh that single row before deciding
-  // which journal table and fence semantics apply to this continuation.
+  // Startup recovery and configuration reconciliation run once. Session phase and coverage can
+  // change: an earlier take may have moved the baseline into journal reconciliation or advanced a
+  // journal cursor. Reload that one row before deciding which journal table and fence rules apply.
   try
   {
     const auto refreshed =
@@ -3452,9 +3394,8 @@ else if (operationResources != nullptr && operationResources->durableSessionOpen
     result.errorMessage = QString::fromUtf8(error.what());
     return result;
   }
-  // `created` is meaningful only for the first setup pass. A continuation
-  // must never replay the new-session fallback branch merely because it
-  // reuses the same in-process session descriptor.
+  // `created` only means something in the first setup pass. A continuation that reuses the same
+  // descriptor must not run the new-session fallback again.
   durableSession.created = false;
   qCInfo(dedup::diagnostics::scan)
     << "Durable continuation reusing established session" << durableSession.sessionId;
@@ -3494,9 +3435,8 @@ else
                 started.errorMessage = QStringLiteral("The scan generation limit was reached.");
                 return started;
               }
-              // Session selection orders generation before id. A replacement
-              // must follow the current generation, including any increment
-              // performed by the preceding media transition.
+              // Sessions are picked by generation first, then id. A replacement has to follow the
+              // current generation, including any bump from the media transition just before.
               nextSeed.generation = std::max(nextSeed.generation, latest->generation + 1);
             }
             const auto created = dedup::DurableScanState::createBaselineSession(
@@ -3534,8 +3474,8 @@ else
           }
           if (restartFromBeginning)
           {
-            // Only this unopened-session branch consumes restart intent.
-            // Later Head and Prepared slots share the created session.
+            // Only this branch, before any session is open, uses the restart intent. Later Head and
+            // Prepared slots share the new session.
             return createBaseline(durableSeed);
           }
           if (const auto latest =
@@ -3563,12 +3503,10 @@ else
             }
             if (hasExclusions)
             {
-              // Locator-only exclusions cannot participate in physical
-              // frontier reconciliation. Preserve the media transition's
-              // cache pruning, but bind it to the existing scope identities
-              // before creating the desired baseline. Using the desired
-              // digest here would falsely label old physical exclusion rows
-              // as locator-only during an upgrade.
+              // Locator-only exclusions can't take part in physical frontier reconciliation. Keep
+              // the media transition's cache pruning, but tie it to the existing scope identities
+              // before creating the new baseline. With the desired digest, an upgrade would label
+              // old physical exclusion rows as locator-only.
               QVector<dedup::DiscoveryScopeSeed> existingScopes;
               QSqlQuery scopeIdentities(writeDatabase);
               scopeIdentities.prepare(QStringLiteral(
@@ -3638,16 +3576,16 @@ else
             {
               return started;
             }
-            // A non-reconcilable contract needs a new baseline. Do not
-            // rediscover the just-stamped digest as a compatible session.
+            // This contract can't be reconciled and needs a new baseline. Don't pick up the digest
+            // just stamped as a compatible session.
             return createBaseline(durableSeed);
           }
           if (const auto existing = dedup::DurableScanState::findCompatibleSession(
                 writeDatabase, durableSeed.configurationDigest, &started.errorMessage))
           {
-            // Compatibility preserves the durable plan, not the previous
-            // operation's authorization epoch. Recovery has drained its
-            // leases; transfer the identity before admitting any new work.
+            // A compatible session keeps the saved plan but still has the previous operation's
+            // authorization epoch. Recovery has drained its leases, so update the identity before
+            // admitting new work.
             if (existing->authorizationEpoch != durableSeed.authorizationEpoch
                 && !dedup::DurableScanState::rebindCompatibleSessionAuthorization(
                   writeDatabase, *existing, durableSeed.authorizationEpoch, &started.errorMessage))
@@ -3703,9 +3641,8 @@ else
                 existingIncluded == configuredIncludedScopeKeys
                 && existingExcluded == configuredExcludedScopeKeys)
               {
-                // Authorization failure is not a configuration removal.
-                // Keep the unavailable root and its committed rows in the
-                // durable session while healthy roots continue.
+                // The scope wasn't removed from the configuration, it only lost authorization. Keep
+                // the unavailable root and its committed rows while healthy roots continue.
                 started.sessionId = latest->id;
                 started.generation = latest->generation;
                 started.state = latest->state;
@@ -3993,10 +3930,9 @@ if (!preparedRollingPass && !journalBaselines.isEmpty())
     const qsizetype journalIndex = (firstJournalVolume + journalOffset) % journalBaselines.size();
     ScanJournalBaseline& baseline = journalBaselines[journalIndex];
     const QByteArray baselineVolumeKey = baseline.durableVolumeKey;
-    // A prior bounded pass may have restarted this volume for a full or
-    // proven-subtree fallback.  Its journal interval is intentionally held
-    // until that traversal drains; reading the same volume-journal checkpoint here
-    // would replay the triggering page on every continuation.
+    // An earlier pass may have restarted this volume for a full or subtree fallback. Its journal
+    // interval waits on purpose until that traversal drains. Reading the volume-journal checkpoint
+    // here would replay the triggering page on every continuation.
     if (journalFallbackVolumeKeys.contains(baselineVolumeKey))
     {
       continue;
@@ -4004,9 +3940,8 @@ if (!preparedRollingPass && !journalBaselines.isEmpty())
     const auto markJournalFallback = [&]() {
       journalFastPathAvailable = false;
       journalFallbackVolumeKeys.insert(baselineVolumeKey);
-      // The stored cursor may belong to a wrapped or replaced journal.
-      // Restart only this volume at the current journal's independently
-      // captured J0; final fallback traversal later captures J1.
+      // The stored cursor may belong to a wrapped or replaced journal. Restart only this volume at
+      // the current journal's own J0. The final fallback traversal captures J1 later.
       baseline.cursorUsn = baseline.state.nextUsn;
       baseline.fenceUsn = baseline.state.nextUsn;
     };
@@ -4034,10 +3969,9 @@ if (!preparedRollingPass && !journalBaselines.isEmpty())
     if (!useDurableJournalCheckpoint
         && durableSession.coverage == dedup::DiscoveryCoverageState::Partial)
     {
-      // restartScope() returns the session to baseline discovery, but only
-      // resets the affected volume. Healthy siblings still own their
-      // captured J1; selecting a checkpoint from the session phase alone
-      // would import a newer native head on every fallback take.
+      // restartScope() puts the session back into baseline discovery but resets only the affected
+      // volume. Healthy siblings keep their captured J1. Choosing a checkpoint by session phase
+      // alone would import a newer native head on every fallback take.
       QSqlQuery volumePhase(db);
       if (!volumePhase.prepare(QStringLiteral(
             "SELECT state FROM scan_discovery_volumes "
@@ -4062,9 +3996,8 @@ if (!preparedRollingPass && !journalBaselines.isEmpty())
     }
     if (useDurableJournalCheckpoint)
     {
-      // Revalidate journal identity and retention on each bounded page,
-      // but do not move the captured J1 endpoint. Later changes belong to
-      // the next scan generation, not this immutable membership snapshot.
+      // Check journal identity and retention again on every page, but don't move the captured J1
+      // endpoint. Later changes belong to the next scan generation.
       BoundedUsnResult refreshedState = executeScheduledUsn(
         workScheduler,
         operationHandleBudget,
@@ -4089,11 +4022,9 @@ if (!preparedRollingPass && !journalBaselines.isEmpty())
       }
       if (refreshedValue->value().journalId != baseline.state.journalId)
       {
-        // The volume identity is unchanged, but its former journal no
-        // longer exists. Start fallback at the new journal's observed J0;
-        // retaining the old identity here makes every final-fence retry
-        // reject the same replacement forever. This does not complete or
-        // advance the volume: its full traversal still has to settle.
+        // Same volume, but its old journal is gone. Start the fallback at the new journal's J0.
+        // With the old identity, every final-fence retry would reject the same replacement forever.
+        // The volume isn't complete yet and still needs its full traversal.
         baseline.state = refreshedValue->value();
         markJournalFallback();
         continue;
@@ -4193,9 +4124,8 @@ if (!preparedRollingPass && !journalBaselines.isEmpty())
     }
     if (journalRecordsRemaining == 0)
     {
-      // Capture every volume's fixed endpoint even when this envelope's
-      // global record budget is full. Its remaining interval belongs to the
-      // next fair take, not a newly observed journal head.
+      // Capture every volume's fixed endpoint even when this envelope's record budget is used up.
+      // The next take finishes the interval and must not pick a newer journal head.
       journalReconciliationMorePending = true;
       continue;
     }
@@ -4234,12 +4164,10 @@ if (!preparedRollingPass && !journalBaselines.isEmpty())
     }
     if (materializedReplay && materializedReplay->deferred)
     {
-      // The immutable queue row is already owned by another validator. Do
-      // not fall through to native journal resolution, which could admit a
-      // second candidate for the same USN/path. This boundary occurs before
-      // the ordinary local-to-result continuation fields are copied. Return
-      // a named resumable wait, not an apparent terminal success or an
-      // immediate loop over the unchanged lease/cursor.
+      // Another validator already owns this queue row. Don't fall through to native journal
+      // resolution, which could admit a second candidate for the same USN/path. This runs before
+      // the local continuation fields are copied to the result, so return a named resumable wait.
+      // Otherwise it looks like a finished scan, or loops at once over the same lease and cursor.
       journalReconciliationActive = true;
       journalReconciliationMorePending = true;
       result.journalReconciliationMorePending = true;
@@ -4261,14 +4189,13 @@ if (!preparedRollingPass && !journalBaselines.isEmpty())
       materializedReplay && materializedReplay->nativeFallback;
     if (boundedNativeFallback)
     {
-      // A bounded marker is not an applied empty page. It only caps the
-      // native reader at the first later queued USN so unresolved effects
-      // cannot cause a later owned event to disappear in coalescing.
+      // This marker doesn't mean an empty page was applied. It stops the native reader at the first
+      // later queued USN, so unresolved effects can't make a later owned event disappear when
+      // events are coalesced.
       readOptions.targetNextUsn = materializedReplay->page.checkpoint.nextUsn;
     }
-    // Keep the read page's exact result-memory admission alive while its
-    // records are resolved. The lease owns no device reader, so file-ID
-    // resolution can still use a single-reader volume without deadlocking.
+    // Hold the page's memory reservation while its records are resolved. The lease has no device
+    // reader, so resolving file IDs on a single-reader volume doesn't deadlock.
     [[maybe_unused]] dedup::WorkScheduler::DescriptorLease retainedJournalPageMemory;
     UsnReadResult delta = materializedReplay && !boundedNativeFallback
       ? UsnReadResult{materializedReplay->page}
@@ -4328,16 +4255,15 @@ if (!preparedRollingPass && !journalBaselines.isEmpty())
     }
     if (delta->checkpoint.nextUsn < baseline.fenceUsn)
     {
-      // Apply this bounded page and persist its lossless resume cursor.
-      // The session remains Partial and the next take continues from that
-      // cursor instead of abandoning the journal for a whole-root traversal.
+      // Apply this page and save its lossless resume cursor. The session stays Partial and the next
+      // take continues from there without falling back to a whole-root traversal.
       journalReconciliationMorePending = true;
     }
     else
     {
-      // After the last page commits, a no-read continuation revalidates
-      // journal identity/retention and settles the captured fence. It must
-      // not extend that fence to a newer head observed during publication.
+      // After the last page commits, a continuation without a read checks journal
+      // identity/retention again and finishes the captured fence. It must not extend the fence to a
+      // newer head seen during publication.
       journalReconciliationMorePending = true;
     }
 
@@ -4379,13 +4305,10 @@ if (!preparedRollingPass && !journalBaselines.isEmpty())
       journalCursorEligibleVolumes.insert(baseline.durableVolumeKey);
       journalFastPathAvailable = false;
       journalDeltaAvailable = true;
-      // A page read from a closed/complete session is a journal delta, not
-      // baseline candidate input.  Route its bounded mutations through the
-      // atomic delta publication path so that the session stays in journal
-      // reconciliation and the cursor advances past the page.  Without
-      // this late-mode transition the page fell through the baseline
-      // pipeline, reset the session to a partial state, and was replayed
-      // from the same checkpoint on every continuation.
+      // A page read from a complete session is a journal delta. Send it through the atomic delta
+      // publication so the session stays in journal reconciliation and the cursor moves past the
+      // page. In the baseline pipeline it would reset the session to partial and be replayed from
+      // the same checkpoint on every continuation.
       if (durableSession.coverage == dedup::DiscoveryCoverageState::Complete
           || useDurableJournalCheckpoint)
       {
@@ -4393,20 +4316,17 @@ if (!preparedRollingPass && !journalBaselines.isEmpty())
         journalReconciliationActive = true;
       }
       baseline.state = delta->journal;
-      // Keep the observed journal head in `state`; the bounded applied
-      // cursor is tracked independently.  Collapsing nextUsn to the page
-      // cursor makes the already-persisted final fence look impossible on
-      // the next rolling continuation and incorrectly forces a full
-      // fallback traversal.
+      // Keep the observed journal head in `state` and track the applied cursor separately. If
+      // nextUsn became the page cursor, the saved final fence would look impossible on the next
+      // continuation and force a full fallback traversal.
       baseline.cursorUsn = delta->checkpoint.nextUsn;
       if (operationResources != nullptr)
       {
         operationResources->nextJournalVolumeIndex = (journalIndex + 1) % journalBaselines.size();
       }
-      // Remaining volumes can still close empty intervals, or contribute
-      // records within the remaining global page budget. Stopping at the
-      // first relevant row stranded healthy siblings' already-captured
-      // fences when the first volume fell back on the next take.
+      // Other volumes can still close empty intervals or add records within the global page budget.
+      // Stopping at the first relevant row would strand their captured fences if the first volume
+      // falls back on the next take.
       continue;
     }
 
@@ -4420,13 +4340,11 @@ if (!preparedRollingPass && journalDeltaModeRequested
     && durableSession.coverage == dedup::DiscoveryCoverageState::Complete
     && journalFallbackVolumeKeys.isEmpty())
 {
-  // The previous plan is a frozen snapshot, not a mutable inventory of the
-  // cache. A subsequent journal-only scan owns a new, initially empty plan;
-  // copying the full membership or reopening the old plan would respectively
-  // reintroduce a global writer pause or change an already confirmed total.
-  // Keep the old cursor until the new session's atomic delta commit. Capture
-  // its J1 endpoints in the reservation transaction so cancellation before
-  // that first delta commit cannot lose the successor's intended interval.
+  // The previous plan is a frozen snapshot. A later journal-only scan gets its own plan, empty at
+  // first. Copying the full membership would pause the writer globally, and reopening the old plan
+  // would change a total already confirmed. Keep the old cursor until the new session's delta
+  // commit. Capture the J1 endpoints in the reservation transaction so a cancel before that commit
+  // can't lose the interval.
   QHash<QByteArray, qint64> successorFences;
   for (const ScanJournalBaseline& baseline : std::as_const(journalBaselines))
   {
@@ -4522,10 +4440,8 @@ if (operationResources != nullptr && operationResources->forwardedDiscovery)
     durableSession.configurationDigest);
 }
 successfulFilePruner->bind(durableSession.sessionId, durableSession.generation);
-// Native inputs must be installed only after recovery has selected the
-// final session. Configuration is not admission, but keeping both behind
-// this boundary prevents a rolling successor from retaining provisional
-// session state or bypassing the producer's finalized-identity guard.
+// Install the native inputs only after recovery has picked the final session. Otherwise a rolling
+// successor could keep provisional session state or get around the producer's identity check.
 if (!durableDiscoveryProducerOwner->configureNativeInputs(
       DurableDiscoveryProducer::NativeInputs{
         .scanControl = scanControl,
@@ -4546,16 +4462,16 @@ if (!durableDiscoveryProducerOwner->configureNativeInputs(
 }
 if (!preparedRollingPass && journalFastPathAvailable && durableJournalReconciliation)
 {
-  // Even a no-change reconciliation must durably install the captured fence
-  // and transition the session from Partial to Complete.
+  // Even with no changes, the captured fence has to be saved and the session moved from Partial to
+  // Complete.
   journalCheckpointNeedsAdvance = true;
 }
 if (
   durableSession.coverage == dedup::DiscoveryCoverageState::Partial
   && durableSession.state != dedup::DiscoverySessionState::JournalReconciliation)
 {
-  // Selective configuration changes may have seeded a bounded frontier even
-  // when the journal itself has no new records.
+  // Selective configuration changes may have seeded a small frontier even when the journal has no
+  // new records.
   journalFastPathAvailable = false;
 }
 if (
@@ -4594,10 +4510,9 @@ if (!preparedRollingPass && journalFastPathAvailable)
     }
     if (!revalidation.matches())
     {
-      // A stale include cannot use or advance the all-scope checkpoint, but
-      // it also must not suppress healthy siblings. Fall through to the
-      // retained-handle traversal and quarantine it at the content-open
-      // barrier.
+      // A stale include can't use or advance the all-scope checkpoint, but it must not hold back
+      // healthy siblings. Fall through to the retained-handle traversal and quarantine it at the
+      // content-open barrier.
       journalFastPathAvailable = false;
       journalCheckpointNeedsAdvance = false;
       break;
@@ -4607,10 +4522,9 @@ if (!preparedRollingPass && journalFastPathAvailable)
 
 if (!preparedRollingPass && journalFastPathAvailable)
 {
-  // A new no-change operation can reuse an already-completed checkpoint,
-  // but that checkpoint's old membership is not new work for this scan.
-  // A resumed partial generation, or a final no-read take after this
-  // operation did validation, still owns its full durable plan.
+  // A new operation without changes can reuse a completed checkpoint, but the old membership there
+  // isn't work of this scan. A resumed partial generation, or a last take without a read after this
+  // operation did validation, still owns its whole plan.
   const bool reusesCompletedPlan =
     durableSession.coverage == dedup::DiscoveryCoverageState::Complete
     && !durableSession.created
@@ -4628,10 +4542,9 @@ if (!preparedRollingPass && journalFastPathAvailable)
       operationResources->processedBaselineGeneration = durableSession.generation;
     }
   }
-  // Journal-only takes return before the general durable-progress callback
-  // is installed. Capture the existing session prefix once so a resumed
-  // journal operation can still expose an exact checked count; this is a
-  // single bounded-operation snapshot, not a per-page/hot-path COUNT.
+  // Journal-only takes return before the general progress callback is installed. Read the session's
+  // existing prefix once so a resumed journal operation can still show an exact checked count. That
+  // is one snapshot per operation and no COUNT per page.
   if (!reusesCompletedPlan
       && (operationResources == nullptr || !operationResources->processedBaselineKnown))
   {
@@ -4794,9 +4707,9 @@ if (!preparedRollingPass && journalFastPathAvailable)
                                                         1,
                                                         dedup::volumeSerialBytes(
                                                           baseline.state.journalId));
-                                                      // The observed head can lie beyond this
-                                                      // bounded page. Only the applied cursor
-                                                      // may become a durable checkpoint.
+                                                      // The observed head can be past this page.
+                                                      // Only the applied cursor may be saved as a
+                                                      // checkpoint.
                                                       update.bindValue(2, baseline.cursorUsn);
                                                       update.bindValue(
                                                         3, QDateTime::currentMSecsSinceEpoch());
@@ -4811,17 +4724,16 @@ if (!preparedRollingPass && journalFastPathAvailable)
                                                       }
                                                       if (update.numRowsAffected() != 1)
                                                       {
-                                                        // A fresh baseline may have a durable
+                                                        // A fresh baseline may have a saved
                                                         // materialization witness before any
-                                                        // completed scan run has created the
-                                                        // scan_volume_journals checkpoint row.  In
-                                                        // that narrow journal-reconciliation
-                                                        // case, accept the missing checkpoint row
-                                                        // only after proving the immutable
-                                                        // witness and the matching durable
-                                                        // volume row in this same transaction.
-                                                        // Never INSERT a checkpoint row or invent a
-                                                        // completed_run value.
+                                                        // completed scan run created the
+                                                        // scan_volume_journals row. Accept the
+                                                        // missing row only in this
+                                                        // journal-reconciliation case, and only
+                                                        // after checking the witness and the
+                                                        // matching volume row in this same
+                                                        // transaction. Never INSERT a checkpoint
+                                                        // row or invent a completed_run value.
                                                         if (!journalReconciliationActive)
                                                         {
                                                           return rollback(
@@ -4915,19 +4827,18 @@ if (!preparedRollingPass && journalFastPathAvailable)
                                                         }
                                                       }
                                                       update.finish();
-                                                      // Keep the per-volume durable cursor in
-                                                      // lockstep with the volume-journal checkpoint even
-                                                      // while the session remains Complete. An
-                                                      // irrelevant page is still an applied,
-                                                      // bounded page; if a later page is cancelled,
-                                                      // its predecessor must not be replayed.
+                                                      // Move the per-volume cursor together with
+                                                      // the volume-journal checkpoint even while
+                                                      // the session is Complete. An irrelevant page
+                                                      // still counts as applied. If a later page is
+                                                      // cancelled, this one must not be replayed.
                                                       const QByteArray durableVolumeKey =
                                                         baseline.durableVolumeKey;
-                                                      // A no-change checkpoint is held to the same
-                                                      // tombstone fence as a normal journal page.
-                                                      // This catches a queued delete that was not
-                                                      // represented by the current read page before
-                                                      // the durable cursor can pass it.
+                                                      // A checkpoint without changes goes through
+                                                      // the same tombstone fence as a normal
+                                                      // journal page. It catches a queued delete
+                                                      // that wasn't in the page just read before
+                                                      // the cursor can pass it.
                                                       QSqlQuery pendingTombstone(writeDatabase);
                                                       pendingTombstone.prepare(QStringLiteral(
                                                         "SELECT EXISTS(SELECT 1 FROM "
@@ -5098,11 +5009,10 @@ if (!preparedRollingPass && journalFastPathAvailable)
     result.cancelled = true;
     return result;
   }
-  // The fast path has no eligibility spool. Its resolved change list is
-  // not the current generation's candidate ledger (and is normally empty
-  // for an irrelevant page). Read the durable plan after the checkpoint,
-  // including for intermediate pages, so an empty final page cannot erase
-  // earlier membership or invent exactness from an open plan snapshot.
+  // The fast path has no eligibility spool, and its change list isn't this generation's candidate
+  // ledger (it is normally empty for an irrelevant page). Read the plan after the checkpoint, also
+  // for intermediate pages, so an empty last page can't erase earlier membership or make an open
+  // plan look exact.
   std::optional<dedup::DiscoveryProgress> journalPlan;
   try
   {
@@ -5145,8 +5055,8 @@ if (!preparedRollingPass && journalFastPathAvailable)
     }
     if (response.first->candidatePlanIdentityStale)
     {
-      // The request no longer owns this plan. Do not publish an empty
-      // session-wide count or continue journal work in a stale generation.
+      // This request no longer owns the plan. Don't publish an empty session-wide count or continue
+      // journal work in a stale generation.
       result.cancelled = true;
       return result;
     }
@@ -5182,11 +5092,9 @@ if (!preparedRollingPass && journalFastPathAvailable)
     result.committedResultsAvailable = true;
   }
   result.changedFilesProcessed = static_cast<qint64>(resolvedJournalChanges.size());
-  // A page read from an otherwise Complete session still needs a
-  // continuation when its bounded cursor has not yet reached the captured
-  // fence.  `journalReconciliationActive` controls the durable session
-  // state transition; it must not suppress this independent cursor signal
-  // for an irrelevant intermediate page.
+  // A page read from a Complete session still needs a continuation while its cursor is short of the
+  // captured fence. `journalReconciliationActive` only controls the saved session state and must
+  // not hide this signal for an irrelevant intermediate page.
   result.journalReconciliationMorePending = journalReconciliationMorePending;
   if (result.journalReconciliationMorePending)
   {
@@ -5249,10 +5157,8 @@ if (
   !preparedRollingPass && !fallbackTraversalRequired && !durableSession.created
   && !baselineStartedWithinThisOperation && !journalFallbackVolumeKeys.isEmpty())
 {
-  // A partial session whose affected frontier is already drained has
-  // reached the boundary between its resumable baseline and the required
-  // consistency traversal. Seed that traversal now instead of returning an
-  // empty "resume" take and asking the user to start the scan again.
+  // A partial session with a drained frontier is done resuming and now needs its consistency
+  // traversal. Seed it here, or the take returns empty and the user has to start the scan again.
   QSqlQuery activeFallbackFrontier(db);
   if (!activeFallbackFrontier.prepare(QStringLiteral(
         "SELECT 1 "
@@ -5309,10 +5215,9 @@ if (
       allFallbackVolumesHaveConsistencyState && (volumeState == 1 || volumeState == 3);
     fallbackVolumeState.finish();
   }
-  // The previous foreground pass can mark a drained consistency volume
-  // complete while its asynchronously committed Prepared tail is still
-  // being promoted.  The terminal foreground fence must not interpret the
-  // now-empty directory frontier as a request to seed the same root again.
+  // The previous foreground pass can mark a drained consistency volume complete while its Prepared
+  // tail is still being promoted. The empty directory frontier seen here must not make the final
+  // fence seed the same root again.
   fallbackConsistencyStateEstablished = allFallbackVolumesHaveConsistencyState;
   fallbackTraversalRequired =
     !affectedFrontierActive && !allFallbackVolumesHaveConsistencyState;
@@ -5374,10 +5279,9 @@ if (fallbackTraversalRequired && !journalFallbackVolumeKeys.isEmpty())
       result.errorMessage = fallbackError;
       return result;
     }
-    // restartScope() has installed a new durable membership generation.
-    // Update the in-memory descriptor before this take emits any more
-    // progress; otherwise the remainder of the pass is labelled with the
-    // superseded plan and can be merged as stale by the controller.
+    // restartScope() has installed a new membership generation. Update the descriptor before this
+    // take emits more progress, or the rest of the pass is labelled with the old plan and the
+    // controller may treat it as stale.
     durableSession.generation = durableSession.generation + 1;
     successfulFilePruner->bind(durableSession.sessionId, durableSession.generation);
     result.candidatePlanGeneration = durableSession.generation;
@@ -5437,10 +5341,9 @@ else
 cpuHashWorkerLimit = qMin(cpuHashWorkerLimit, 16);
 const int computedHashWorkerCount =
   qMax(1, qMin(cpuHashWorkerLimit, aggregateVolumeReaderCapacity));
-// Validation and hashing can overlap, so retain two scheduler descriptors
-// per in-flight slot plus two replay descriptors. This makes even a
-// deliberately tiny test scheduler progress without a submit/replay
-// admission cycle; production's >=512-descriptor policy is unchanged.
+// Validation and hashing can overlap, so keep two scheduler descriptors per in-flight slot plus two
+// for replay. Even a tiny test scheduler then makes progress without a submit/replay cycle.
+// Production has at least 512.
 const int schedulerHashSlotLimit = qMax<int>(
   1,
   static_cast<int>(qMin<std::size_t>(
@@ -5475,13 +5378,11 @@ const int requestedMaxInFlightCandidateValidations =
       : maxInFlightHashTasks + maxInFlightCandidateValidations;
 if (scanControl != nullptr)
 {
-  // ScanControl publishes its stop token from the caller's thread.  Do the
-  // scheduler cancellation from that callback as well as waking this slot's
-  // local loops: a slot can be blocked inside a synchronous native read (or
-  // while waiting for the other rolling slot) and therefore cannot reach
-  // beginCancellationMode() on its own.  Group cancellation is the bounded
-  // path that both invalidates queued work and issues CancelSynchronousIo to
-  // active workers without cancelling another operation's task group.
+  // ScanControl fires its stop token on the caller's thread. Cancel the scheduler group there too,
+  // as well as waking this slot's loops: a slot blocked in a synchronous native read, or waiting
+  // for the other rolling slot, can't reach beginCancellationMode() itself. Group cancellation
+  // drops queued work and issues CancelSynchronousIo to active workers without touching another
+  // operation's group.
   const std::shared_ptr<dedup::WorkScheduler> schedulerForStopCallback = workScheduler;
   schedulerStopForwarder =
     std::make_unique<SchedulerStopCallback>(
@@ -5495,11 +5396,9 @@ if (
   operationResources != nullptr && operationResources->deferRollingTailCommit
   && operationResources->rollingCommitGate)
 {
-  // A Prepared slot can be stopped before it reaches its validation gate:
-  // its initial replay scratch reservation may be waiting on descriptors
-  // held by Head. Bridge the slot-local readiness stop source to this
-  // pass's descriptor wait so the watchdog does not depend on the saturated
-  // scheduler freeing a slot first.
+  // A Prepared slot can be stopped before its validation gate, while its first replay scratch
+  // reservation waits for descriptors held by Head. Connect the slot's readiness stop source to
+  // that wait, so the watchdog doesn't depend on a saturated scheduler freeing a slot.
   const std::shared_ptr<dedup::WorkScheduler> schedulerForPreparedStop = workScheduler;
   const dedup::WorkScheduler::TaskGroupId preparedTaskGroupId = schedulerTaskGroupId;
   const std::shared_ptr<RollingSlotCommitGate> preparedGate =
@@ -5723,12 +5622,10 @@ if (journalDeltaMode)
       }
     };
 
-    // Prefer the journal's exact rename-from locator.  Identity lookup can
-    // return no row (pruned cache row) or multiple hard-link aliases; deleting
-    // the first identity match would be unsafe.  If the old locator cannot
-    // be reconstructed, a delete event's resolved parent/name is the only
-    // exact tombstone available.  Other cached aliases remain untouched and
-    // are revalidated by the normal next scan.
+    // Prefer the journal's rename-from locator. Looking up by identity can return nothing (pruned
+    // cache row) or several hard-link aliases, and deleting the first match would be unsafe. If the
+    // old locator can't be rebuilt, the resolved parent/name of a delete event is the only exact
+    // tombstone. Other cached aliases are left alone and checked again by the next normal scan.
     if (!resolved.renameFromPath.isEmpty())
     {
       appendDeletePathIfScoped(resolved.renameFromPath, resolved.directoryChange);
@@ -5741,8 +5638,8 @@ if (journalDeltaMode)
     }
     else if (resolved.indexedInScope && !resolved.indexedPath.isEmpty())
     {
-      // This serves delete/modify records without a rename-from record.  It is deliberately the sole selected locator,
-      // never every same-identity hard-link alias.
+      // For delete/modify records without a rename-from record. Only this one locator, never every
+      // hard-link alias with the same identity.
       appendDeletePathIfScoped(resolved.indexedPath, resolved.directoryChange);
     }
     const bool hardLinkChange =
@@ -5882,10 +5779,9 @@ if (journalDeltaMode)
     {
       continue;
     }
-    // Intrinsic Windows roots are never reopened from journal-derived
-    // paths.  The directory walker enforces the same rule for fresh
-    // discovery; this guard also covers a journal event whose destination
-    // lies under such a root.
+    // Never reopen intrinsic Windows roots from journal paths. The directory walker has the same
+    // rule for fresh discovery. This also covers journal events whose destination is under such a
+    // root.
     if (dedup::isIntrinsicProtectedRootFilesystemPath(
           dedup::nativePath(resolved.resolvedPath)))
     {
@@ -5901,10 +5797,10 @@ if (journalDeltaMode)
       fallbackScopeIndices.insert(scopeIndex);
       continue;
     }
-    // A journal leaf identity does not prove that its ancestors are local.
-    // Route the changed media through durable discovery before opening it:
-    // only that path can retain a cloud-provider failure as pending work.
-    // Keep the old indexed row until traversal publishes a verified result.
+    // A journal leaf identity doesn't prove that its ancestors are local. Send changed media
+    // through durable discovery before opening it, because only that path can keep a cloud-provider
+    // failure as pending work. The old indexed row stays until the traversal publishes a verified
+    // result.
     const QString& parentPath = resolved.provenDirectoryPath;
     const QString parentRelative = QDir(scanScopes.at(scopeIndex)).relativeFilePath(parentPath);
     const auto parentKey = dedup::binaryPathKeyForDatabase(QStringView(parentPath));
@@ -5955,11 +5851,10 @@ if (journalDeltaMode)
   collectJournalPathKeys(journalDeltaUpsertPaths, &journalDeltaUpsertPathKeys);
   if (!fallbackScopeIndices.isEmpty() || !provenSubtreeFallbacks.isEmpty())
   {
-    // A fallback retires this journal page without publishing its delta
-    // tombstones. Cover their old locations before advancing the checkpoint,
-    // including a rename source outside the destination subtree. Normal
-    // traversal completion retires stale rows; unresolved cloud work keeps
-    // the old records until that coverage is complete.
+    // A fallback drops this journal page without publishing its delta tombstones. Cover their old
+    // locations before advancing the checkpoint, including a rename source outside the destination
+    // subtree. A finished traversal removes stale rows. Unresolved cloud work keeps the old records
+    // until that coverage is complete.
     fallbackScopeIndices.unite(fileTombstoneFallbackScopeIndices);
     QSet<QByteArray> fullFallbackVolumeKeys;
     for (const int scopeIndex : std::as_const(fallbackScopeIndices))
@@ -5993,9 +5888,8 @@ if (journalDeltaMode)
         }
       }
     }
-    // A volume that is being restarted from a complete scope owns the
-    // entire stale-row retirement decision.  Do not let a directory-change
-    // marker for the same volume accidentally suppress that full cleanup.
+    // A volume restarted from a complete scope decides about all its stale rows itself. A
+    // directory-change marker for the same volume must not suppress that cleanup.
     localizedJournalFallbackVolumeKeys.subtract(fullFallbackVolumeKeys);
     localizedJournalFallback = !localizedJournalFallbackVolumeKeys.isEmpty();
     journalDeltaMode = false;
@@ -6129,9 +6023,9 @@ if (journalDeltaMode)
         return result;
       }
     }
-    // The localized restart above created a new durable membership fence.
-    // Publish that generation before rebuilding the candidate plan so a
-    // concurrent Prepared callback cannot be mistaken for the old plan.
+    // The localized restart above created a new membership fence. Publish its generation before
+    // rebuilding the candidate plan, so a concurrent Prepared callback isn't taken for the old
+    // plan.
     durableSession.generation = fallbackGeneration;
     successfulFilePruner->bind(durableSession.sessionId, durableSession.generation);
     result.candidatePlanGeneration = fallbackGeneration;
@@ -6206,9 +6100,8 @@ if (journalDeltaMode)
         result.errorMessage = queueRows.second;
         return result;
       }
-      // A validation take owns only the interval it actually resolved.
-      // Pending records from a later materialized page must remain pending
-      // until that page's own row publication and cursor commit succeed.
+      // A validation take owns only the interval it resolved. Records from a later materialized
+      // page stay pending until that page publishes its rows and commits its cursor.
       journalQueueIdsByVolume = queueRows.first;
     }
     catch (const DbWriteCoordinator::Cancelled&)
@@ -6287,9 +6180,8 @@ if (journalDeltaMode && !durableBatchCandidates.isEmpty())
               outcome.error = QStringLiteral("The replayed journal event still has a validation owner.");
               return outcome;
             }
-            // Re-opening a file can change incidental access timestamps.
-            // Replay the durable event snapshot, not newly observed values;
-            // actual validation still uses the freshly inspected descriptor.
+            // Opening a file again can change its access time. Replay the saved event snapshot. The
+            // validation itself still uses the freshly inspected descriptor.
             candidate = *previous;
             candidate.admissionScanRunId = 0;
             candidate.operationId.clear();
@@ -6313,8 +6205,8 @@ if (journalDeltaMode && !durableBatchCandidates.isEmpty())
           dedup::kMaximumJournalPageRecords, admission.admittedIds, &outcome.error);
         return outcome;
       }, scanStopToken, DbWriteCoordinator::RunningCancellationPolicy::WaitForCompletion).get();
-    // Record every returned lease before interpreting the receipt, so a
-    // short/malformed page also returns its exact owned prefix on unwind.
+    // Record every returned lease before reading the receipt, so a short or malformed page still
+    // returns the leases it got on unwind.
     if (admitted.lease)
     {
       QHash<QByteArray, const dedup::JournalCandidateRecord*> checkedHints;
@@ -6518,12 +6410,10 @@ if (!rollingTerminalFinalizationPass
           if (directoryRequests.lastError().isValid())
             return std::pair{scopes, directoryRequests.lastError().text()};
           directoryRequests.finish();
-          // restartScope orphans these obligations atomically. Orphans are
-          // deliberately not another restart request: durable rediscovery
-          // rebinds them, or clears confirmed absence after full coverage.
-          // Queued reparse entries without a tag cannot be sent to the
-          // helper. Rediscover their scopes rather than weakening the
-          // helper's request validation.
+          // restartScope orphans these obligations atomically. Orphans don't ask for another
+          // restart. Rediscovery binds them again, or clears confirmed absence after full coverage.
+          // Queued reparse entries without a tag can't go to the helper. Rediscover their scopes
+          // and don't loosen the helper's request validation.
           QByteArray cursor = QByteArrayLiteral("");
           while (true)
           {
@@ -6643,24 +6533,19 @@ if (!rollingTerminalFinalizationPass
 
 if (rollingTerminalFinalizationPass)
 {
-  // Prepared's indexed terminal probe is the authority for entering this
-  // foreground-only fence.  Do not let an old foreground continuation
-  // lease another directory here: that would manufacture new work after
-  // the probe, then let the terminal path finalize against its earlier
-  // empty snapshot.  Besides reopening an already completed root, the
-  // operation-scope lease guard would return that fresh lease and replay
-  // every candidate in the directory on the next pass.
-  // The foreground producer may still retain the already-completed native
-  // continuation whose directory-finish future drained while Prepared was
-  // validating.  Reap that local checkpoint before discarding its handles
-  // so completed-scope bookkeeping stays in sync with the durable rows.
-  // `settleCurrentDirectoryOnly` prevents this terminal pass from leasing
-  // or walking a successor directory.
+  // Prepared's indexed probe decides when to enter this foreground-only fence. Don't let an old
+  // foreground continuation lease another directory here. That would create new work after the
+  // probe and let the final path finish on its earlier empty snapshot. It would also reopen a
+  // completed root, and the lease guard would return the lease and replay every candidate of that
+  // directory on the next pass.
+  // The producer may still hold the finished native continuation whose directory-finish future
+  // drained while Prepared was validating. Reap it before dropping its handles so completed-scope
+  // bookkeeping matches the saved rows. `settleCurrentDirectoryOnly` keeps this pass from leasing
+  // or walking another directory.
   if (preparedRollingPass)
   {
-    // A Prepared slot has no discovery continuation by contract.  If a
-    // stale terminal marker ever reaches this role, preserve the replay
-    // boundary instead of invoking the filesystem producer.
+    // A Prepared slot has no discovery continuation. If a stale terminal marker ever gets here,
+    // keep the replay boundary and don't call the filesystem producer.
     durableFrontierDrained = true;
   }
   while (!preparedRollingPass && durableDiscoveryProducerOwner->snapshot().hasPendingWork)
@@ -6683,22 +6568,18 @@ if (rollingTerminalFinalizationPass)
 }
 else if (preparingRollingSuccessor)
 {
-  // Prepared may consume only the already-published candidate frontier.
-  // Directory discovery belongs exclusively to the foreground coordinator;
-  // allowing the helper to lease/enumerate a directory recreates the copied
-  // mutable-session ownership that caused duplicate continuation chains.
-  // Do not refresh the session-wide progress aggregate here.  It is a
-  // coverage query owned by Head and can sit behind its directory
-  // completion transaction for a long time.  The reserved candidate lease
-  // below is the authoritative admission boundary for this slot; an empty
-  // lease simply causes the foreground continuation to re-check the
-  // frontier after promotion.
+  // Prepared may only use candidates that are already published. Directory discovery belongs to the
+  // foreground coordinator. A helper that leases or enumerates a directory needs its own copy of
+  // mutable session state, and that causes duplicate continuation chains.
+  // Don't refresh the session-wide progress aggregate here either. Head owns that query and it can
+  // sit behind Head's directory completion transaction for a long time. The candidate lease below
+  // decides what this slot gets. An empty lease just makes the foreground check the frontier again
+  // after promotion.
   if (cachedDurableProgress.has_value())
   {
-    // Prepared inherits the sealed Head snapshot, not ownership of its
-    // discovery fence. Publish that in-memory plan before replay starts;
-    // skipping the closure query must not turn absolute session counters
-    // into local slot counts or lose the existing exact-plan latch.
+    // Prepared inherits the sealed Head snapshot but doesn't own its discovery fence. Publish that
+    // plan before replay starts. Skipping the closure query must not turn session counters into
+    // slot counts or lose the exact-plan latch.
     captureProcessedBaseline(*cachedDurableProgress);
     publishDurableCandidatePlan(*cachedDurableProgress);
     durableDirectoriesCompleted = cachedDurableProgress->directoriesCompleted;
@@ -6710,25 +6591,17 @@ else if (preparingRollingSuccessor)
 }
 else
 {
-  // By default discovery runs to completion before any candidate is
-  // validated or hashed.  Cleanup ordering depends on a complete cohort
-  // view, and a complete plan lets every later replay slot consume only the
-  // sealed frontier.  The bounded disk-backed producer keeps memory flat
-  // while the traversal drains.
-  //
-  // With the opt-in hashDuringDiscovery request (never in Cleanup mode) the
-  // loop instead stops once a full take of files is waiting, or after a
-  // short time budget with any files waiting.  This take then validates and
-  // hashes that prefix while the producer keeps traversing; the frontier
-  // stays undrained, so the end of the take schedules a durable
-  // continuation that resumes discovery exactly where it stopped.
-  //
-  // This loop polls the producer every few milliseconds.  The scalar
-  // counters are refreshed on every pass, but the per-scope/per-volume
-  // breakdown is rebuilt at most every kSeedBreakdownRefreshMs (and at a
-  // pause boundary): rebuilding it on every poll kept a core busy and
-  // contended with the discovery writer for the heap.  The post-seed
-  // refresh below always applies the full breakdown.
+  // By default discovery finishes before any candidate is validated or hashed. Cleanup ordering
+  // needs the complete cohort view, and with a complete plan the later replay slots only read the
+  // sealed frontier. The disk-backed producer keeps memory flat meanwhile.
+  // With hashDuringDiscovery (never in Cleanup mode) the loop stops once a full take of files is
+  // waiting, or after a short time budget if any files are waiting. This take validates and hashes
+  // that prefix while the producer keeps traversing. The frontier isn't drained, so the end of the
+  // take schedules a continuation that resumes discovery where it stopped.
+  // The loop polls the producer every few milliseconds. Scalar counters are refreshed each time,
+  // but the per-scope/per-volume breakdown only every kSeedBreakdownRefreshMs and at a pause.
+  // Rebuilding it on every poll keeps a core busy and fights the discovery writer for the heap. The
+  // refresh after the loop always applies the full breakdown.
   constexpr qint64 kSeedBreakdownRefreshMs = 100;
   QElapsedTimer seedBreakdownRefreshTimer;
   const bool interleaveDiscoveryWithHashing =
@@ -6775,9 +6648,8 @@ else
     if (scanControl != nullptr
         && scanControl->pauseRequested.load(std::memory_order_acquire))
     {
-      // Acknowledge the pause at this cooperative boundary (the service
-      // actor retains its lease/futures) and continue traversal on Resume;
-      // a partial prefix is never validated early.
+      // Acknowledge the pause here and continue the traversal on Resume. The service actor keeps
+      // its lease and futures. A partial prefix is never validated early.
       if (!refreshSeedBreakdown)
       {
         applyDetailedDurableProgress(*pendingBeforeSeed);
@@ -6794,9 +6666,8 @@ else
     if (producerState.nativeAdmissionPending || producerState.nativeAdvancePending
         || producerState.pendingDirectoryLease)
     {
-      // Back off while another task holds the shared descriptor bytes or a
-      // bounded native/filter command or lease write settles, instead of
-      // spinning through progress queries.
+      // Back off while another task holds the shared descriptor bytes, or a native/filter command
+      // or lease write is still running. Otherwise this spins through progress queries.
       std::this_thread::sleep_for(std::chrono::milliseconds{5});
       continue;
     }
@@ -6815,8 +6686,8 @@ else
     }
     if (interleaveDiscoveryWithHashing && pendingBeforeSeed->filesPending > 0)
     {
-      // The producer is idle between bounded commands here, so stopping
-      // now leaves no half-applied directory lease behind.
+      // The producer is idle between commands here, so stopping now leaves no half-applied
+      // directory lease.
       const bool batchFull = pendingBeforeSeed->filesPending >= durableFrontierTakeFileLimit;
       if (batchFull || discoveryInterleaveTimer.hasExpired(discoveryInterleaveTimeBudgetMs))
       {
@@ -6847,12 +6718,10 @@ qint64 replayLeaseActiveCountNs = 0;
 qint64 replayLeaseCandidateBuildNs = 0;
 qint64 replayLeaseBatchCount = 0;
 qint64 replayLeaseWriterTurnCount = 0;
-// leaseFileCandidates counts only active Pending/Leased rows.  A Prepared
-// replay therefore sees the Head's leases in that count, while its private
-// spool rows are not counted until promoted.  Ask the durable promotion
-// path for the combined two-slot target so Head occupancy cannot suppress
-// the Prepared prefix.  Each slot remains capped at 8,192 and the combined
-// active target remains bounded by the existing two-slot 16,384 budget.
+// leaseFileCandidates counts only active Pending/Leased rows. Prepared therefore sees Head's leases
+// in that count, but its own spool rows only once they are promoted. Ask for the combined target of
+// both slots so Head's rows can't crowd out the Prepared prefix. Each slot stays capped at 8,192
+// and both together at 16,384.
 const qint64 preparedActivePromotionTarget =
   preparingRollingSuccessor && operationResources != nullptr
     ? qMin<qint64>(
@@ -6890,10 +6759,9 @@ const bool forceEmptyPreparedReplay =
   && request.forceEmptyRollingPreparedReplayForTesting();
 if (forceEmptyPreparedReplay)
 {
-  // Keep this test seam before the durable lease transaction.  The real
-  // worker still owns the normal empty-page path, while the fixture can
-  // deterministically exercise a finished Prepared successor without
-  // manufacturing a lease or changing foreground frontier state.
+  // This test hook sits before the lease transaction. The worker still takes its normal empty-page
+  // path, and a fixture can test a finished Prepared successor without faking a lease or changing
+  // foreground frontier state.
   qCInfo(dedup::diagnostics::scan).noquote()
     << QStringLiteral("rolling_prepared_replay_test_forced_empty");
 }
@@ -6936,11 +6804,9 @@ while (
            leaseSubmittedAt,
            remainingInSlot = qMax<qint64>(
              1, durableFrontierTakeFileLimit - durableBatchCandidates.size()),
-           // Explicit test limits model a bounded fixed-size take and must not
-           // change its promotion semantics.  Production/adaptive slots
-           // have no override and use the immutable target to pre-promote
-           // enough durable spool rows for the combined Head+Prepared
-           // active target.
+           // Test limits mean a fixed-size take and must not change how it promotes rows.
+           // Production/adaptive slots have no override and use the target to promote enough spool
+           // rows ahead of time for Head and Prepared together.
            desiredActiveCount =
              request.rollingPipelinePhysicalLeaseLimitOverrideForTesting > 0
                || request.durableFrontierTakeFileLimitOverrideForTesting > 0
@@ -6964,14 +6830,11 @@ while (
             leaseQuantumTimer.start();
             try
             {
-              // Prepared needs a bounded prefix before the Head commits.
-              // Re-entering the FIFO writer for every 256-row page lets
-              // discovery interleave sixteen times during a 4,096-row
-              // reservation. Amortize only one extra page per writer turn:
-              // preserve each existing atomic lease transaction, check
-              // cancellation between them, and yield after 75 ms rather
-              // than starting another page behind a slow first transaction.
-              // Head admission and all writer priorities remain unchanged.
+              // Prepared needs its prefix before Head commits. Going back to the FIFO writer for
+              // every 256-row page lets discovery cut in sixteen times during a 4,096-row
+              // reservation. So lease one extra page per writer turn. Each page keeps its own
+              // transaction, cancellation is checked in between, and after 75 ms no second page is
+              // started. Head admission and writer priorities stay the same.
               const int maximumLeasePages = preparedSlot ? 2 : 1;
               constexpr qint64 kPreparedLeaseQuantumMs = 75;
               snapshot.files.reserve(qMin<qint64>(
@@ -7008,13 +6871,11 @@ while (
                 {
                   break;
                 }
-                // Read the trigger-maintained per-volume counters on the
-                // same writer turn. This includes spool promotion by the
-                // lease without scanning files or queuing a second task.
-                // Keep this exception boundary inside the writer callable:
-                // the lease transaction has already committed, and the
-                // caller must receive the exact rows so Prepared can return
-                // only its own prefix rather than losing those leases.
+                // Read the per-volume counters, which triggers maintain, in the same writer turn.
+                // They include rows the lease just promoted, so no file scan or second task is
+                // needed. Catch exceptions inside the writer callable: the lease is already
+                // committed, and the caller needs the rows so that Prepared can return its own
+                // prefix.
                 if (beforeCandidateCount)
                 {
                   beforeCandidateCount(preparedSlot);
@@ -7055,10 +6916,9 @@ while (
   }
   catch (const std::exception& error)
   {
-    // A coordinator-level failure should not bypass the operation's lease
-    // recovery latch. Exceptions from the writer callable itself are
-    // converted into FileLeaseSnapshot above so the exact leased IDs can
-    // still be returned, especially for Prepared.
+    // A failure in the coordinator itself must still go through the lease recovery latch.
+    // Exceptions from the writer callable already arrive in the FileLeaseSnapshot above with the
+    // leased IDs, so those can be returned. This matters most for Prepared.
     result.errorMessage = QStringLiteral(
                             "Durable candidate lease failed: %1")
                             .arg(QString::fromUtf8(error.what()));
@@ -7091,10 +6951,9 @@ while (
   {
     preparedWorkGate->notePreparedLeaseCount(leasedFiles.size());
   }
-  // Register the durable lease before any pause wait or subsequent cache
-  // lookup.  Cancellation can arrive while paused; the exact IDs must then
-  // be returned by the current-take cleanup instead of relying on the
-  // broader startup recovery pass.
+  // Register the lease before any pause wait or cache lookup. A cancel can arrive while paused, and
+  // the current-take cleanup then has to return these IDs without waiting for the broader startup
+  // recovery.
   for (const dedup::DiscoveryFileCandidate& durable : std::as_const(leasedFiles))
   {
     durableLeasedJobIds.insert(durable.id);
@@ -7108,13 +6967,10 @@ while (
     result.errorMessage = leaseSnapshot.error.isEmpty()
       ? QStringLiteral("Active durable candidate capacity could not be loaded.")
       : leaseSnapshot.error;
-    // Head has already reserved a scan run before leasing its first
-    // candidate.  Do not return directly here: the normal rollback path
-    // removes that still-empty reservation (and leaves the lease-return
-    // guard to restore the exact leased jobs).  A direct return used to
-    // leave an unfinished scan_runs row behind after a post-lease writer
-    // exception.  Prepared has a separate run/lease retirement path and
-    // must retain its existing exact-prefix handling.
+    // Head reserved a scan run before leasing its first candidate. Don't return directly here, or
+    // an unfinished scan_runs row stays behind after a writer exception. The normal rollback path
+    // deletes the empty reservation and the lease-return guard restores the leased jobs. Prepared
+    // retires its run and leases separately and has to keep its exact-prefix handling.
     if (!preparedRollingPass)
     {
       return rollbackAndClose(result.errorMessage);
@@ -7129,9 +6985,8 @@ while (
   {
     break;
   }
-  // A context-only caller has no ScanControl pause gate. Recheck the
-  // operation/local cancellation after retaining the exact durable prefix
-  // so it cannot admit another quantum or materialize returned work.
+  // A context-only caller has no ScanControl pause gate. Check for cancellation again after
+  // recording the leased prefix, so it can't admit another quantum or materialize returned work.
   if (cancellationRequested()
       || !waitIfPausedDuringDiscovery(result.processed, result.total))
   {
@@ -7144,22 +6999,21 @@ while (
     request.observeRollingSlotCandidateLeaseForTesting(
       operationResources->rollingHeadSlotSequence, leasedFiles.size());
   }
-  // Capacity above already reflects this lease. Do not apply its
-  // Pending -> Leased transition a second time to the local snapshot.
+  // The capacity above already includes this lease. Don't apply its Pending -> Leased move to the
+  // local snapshot twice.
   QElapsedTimer candidateBuildTimer;
   candidateBuildTimer.start();
   for (const dedup::DiscoveryFileCandidate& durable : std::as_const(leasedFiles))
   {
-    // The fair durable lease already joins the owning directory.  Reusing
-    // its scope and volume binding avoids a read-only SQLite lookup per
-    // candidate, while this independent identity check still denies any
-    // stale or mixed directory/file row before it reaches the scheduler.
+    // The lease query already joins the owning directory. Using its scope and volume binding saves
+    // a read-only SQLite lookup per candidate, and this check still rejects a stale or mixed
+    // directory/file row before it reaches the scheduler.
     const int scopeIndex = durable.scopeOrdinal;
     if (scopeIndex < 0 || scopeIndex >= scanScopes.size())
     {
       result.errorMessage = QStringLiteral("A durable candidate lost its scope binding.");
-      // File leases were acquired before validating the scope binding.
-      // Keep lease recovery independent from the returned QString.
+      // These file leases were taken before the scope binding was checked. Lease recovery must not
+      // depend on the returned QString.
       if (!preparedRollingPass)
       {
         return rollbackAndClose(result.errorMessage);
@@ -7168,11 +7022,9 @@ while (
       durableLeaseRecoveryRequested = true;
       return result;
     }
-    // A directory's durable pending_file_jobs includes both active and
-    // private-spool rows until they are accepted or rejected. Leasing
-    // changes only the active row state, so do not decrement the cached
-    // directory-work aggregate here. Discovery admission uses the separate
-    // active-candidate count rather than this coverage/progress metric.
+    // A directory's pending_file_jobs covers active and spool rows until they are accepted or
+    // rejected. Leasing only changes the active row's state, so don't lower the cached directory
+    // count here. Discovery admission uses the separate active-candidate count.
     if (
       durable.volumeKey.isEmpty()
       || durable.volumeKey
@@ -7278,11 +7130,9 @@ while (
   replayLeaseCandidateBuildNs += candidateBuildTimer.nsecsElapsed();
 }
 
-// The Prepared lease loop is bounded by the exact per-slot take limit.  If
-// that quota was reached, this slot's durable prefix is closed to any
-// further lease/admission even though its replay validation may still be
-// running.  Do not infer closure from a short/empty page: that can also be
-// a temporary active-capacity boundary, so such slots remain unclassified.
+// The Prepared lease loop stops at this slot's take limit. If it got that far, no more leases can
+// come even though validation may still be running. A short or empty page doesn't prove that,
+// because the active capacity may just be full for now, so those slots stay unclassified.
 if (preparedWorkGate && preparingRollingSuccessor && !result.cancelled
     && !cancellationRequested() && durableFrontierTakeFileLimit > 0
     && durableBatchCandidates.size() >= durableFrontierTakeFileLimit)
@@ -7302,9 +7152,8 @@ if (preparingRollingSuccessor)
          .arg(operationResources != nullptr ? operationResources->rollingHeadSlotSequence : 0)
          .arg(durableBatchCandidates.size())
          .arg(preparedReplayLeaseTimer.isValid() ? preparedReplayLeaseTimer.elapsed() : 0);
-  // Separate writer admission from bounded SQL and local materialization.
-  // The enclosing replay timer also includes pause/control boundaries;
-  // it is not evidence that its entire duration was a SQLite transaction.
+  // Log writer admission, SQL and local materialization separately. The enclosing replay timer also
+  // covers pauses and control boundaries, so its full duration isn't all SQLite time.
   qCInfo(dedup::diagnostics::scan).noquote()
     << QStringLiteral(
          "{\"event\":\"rolling_prepared_replay_lease_summary\","
@@ -7361,18 +7210,16 @@ if (journalDeltaMode)
 }
 else if (result.cancelled || cancellationRequested())
 {
-  // Cancellation can arrive after directory work was committed but before
-  // the final progress snapshot. The snapshot uses the scan stop token, so
-  // its cancellation is not a database failure. Preserve the already
-  // committed frontier and continue into the normal cancellation path,
-  // which returns any leased file jobs and publishes validated rows.
+  // A cancel can arrive after directory work was committed but before the last progress snapshot.
+  // The snapshot uses the scan stop token, so this isn't a database failure. Keep the committed
+  // frontier and take the normal cancellation path, which returns leased file jobs and publishes
+  // validated rows.
   result.cancelled = true;
 }
 else if (preparingRollingSuccessor)
 {
-  // Head owns coverage progress and plan closure.  Prepared only leased the
-  // bounded membership prefix above, so do not enqueue another session-wide
-  // aggregate query on its way to validation admission.
+  // Head owns coverage progress and plan closure. Prepared only leased the prefix above, so don't
+  // queue another session-wide aggregate before its validation.
   durableFrontierDrained = false;
 }
 else if (const auto remaining = durableProgress(false))
@@ -7380,12 +7227,10 @@ else if (const auto remaining = durableProgress(false))
   durableDirectoriesCompleted = remaining->directoriesCompleted;
   durableDirectoriesPending = remaining->directoriesPending;
   applyDetailedDurableProgress(*remaining);
-  // The terminal foreground pass is entered only after Prepared's indexed
-  // `outstandingWork()` probe has observed no real directory/file/spool work.
-  // `progress()` intentionally uses asynchronously maintained aggregate
-  // counters for telemetry; those counters can lag the just-committed
-  // Prepared transaction and must not recreate already-published work here.
-  // A second indexed probe below remains the terminal authority.
+  // This pass starts only after Prepared's indexed `outstandingWork()` probe found no directory,
+  // file or spool work. The `progress()` counters are for telemetry and update asynchronously. They
+  // can lag behind the Prepared commit and must not bring published work back. The second indexed
+  // probe below has the final say.
   durableFrontierDrained =
     durableFrontierDrained
     && !durablePartialAttentionRequired
@@ -7396,9 +7241,8 @@ else if (const auto remaining = durableProgress(false))
 else
 {
   result.errorMessage = QStringLiteral("Durable discovery progress could not be finalized.");
-  // File leases may have been registered before progress finalization.  The
-  // finalization failure is an abnormal foreground exit, so return them
-  // even if the ScanResult is moved before the local scope guard runs.
+  // Leases may already be registered when progress finalization fails. Return them now, because the
+  // ScanResult may be moved before the local scope guard runs.
   settlePreparedLeasesBeforeEarlyReturn();
   durableLeaseRecoveryRequested = true;
   return result;
@@ -7431,9 +7275,8 @@ if (preparedCacheSnapshotAvailable)
   preparedCacheTimer.start();
   preparedCacheSnapshot.reserve(durableBatchCandidates.size());
   bool snapshotDeadlineExpired = false;
-  // Do not spend the complete two-second readiness allowance on an
-  // optional optimization. A slow snapshot falls back to ordinary bounded
-  // batch reads; cancellation still uses the existing owned-lease return.
+  // Don't spend the whole two-second readiness allowance on an optional speedup. If the snapshot is
+  // slow, fall back to normal batch reads. Cancellation still returns the owned leases.
   if (!loadCachedEntriesForCandidates(
         durableBatchCandidates, &preparedCacheSnapshot, 250, &snapshotDeadlineExpired))
   {
@@ -7540,8 +7383,8 @@ while (true)
   {
     request.observeEligibilityAppendForTesting(candidate.path);
   }
-  // The locator-bearing descriptor is now durable in the private spool.
-  // Release its shared scheduler admission before traversal continues.
+  // The descriptor and its locator are saved in the private spool now. Release its scheduler
+  // admission before traversal continues.
   candidateDescriptorLease.release();
   if (!tryAdmitPendingTraversalScopes())
   {
@@ -7587,13 +7430,10 @@ if (request.afterTraversalCompleteForTesting)
   request.afterTraversalCompleteForTesting();
 }
 
-// The first discovery hand-off deliberately yields before queuing the
-// directory-finalization transaction so the file lease can enter the
-// writer FIFO ahead of that completion.  Once the candidate queue and
-// traversal workers have joined, make that terminal completion visible
-// before asking the durable candidate-plan fence for an exact count.  This
-// keeps the plan-closure query from observing a stale pending directory and
-// unnecessarily postponing the exact total until validation has drained.
+// The first discovery hand-off yields before queuing the directory-finalization transaction, so the
+// file lease gets into the writer FIFO first. Once the candidate queue and traversal workers have
+// joined, apply that completion before asking the plan fence for an exact count. Otherwise the
+// query sees a stale pending directory and the exact total waits until validation has drained.
 const DurableDiscoveryProducer::ProducerSnapshot terminalProducerSnapshot =
   durableDiscoveryProducerOwner->snapshot();
 if (
@@ -7616,9 +7456,8 @@ if (
         : result.errorMessage);
   }
 }
-// Prepared has not traversed the filesystem; it replays the durable
-// membership prefix reserved by Head. Keep that distinction in telemetry
-// so a long-running producer is not misdiagnosed as a Prepared bootstrap.
+// Prepared replays the files Head reserved and never walks the filesystem. Log that separately so a
+// slow producer isn't mistaken for Prepared startup.
 logScanStage(rollingPreparedReplayOnly ? "prepared_replay_ready" : "traversal_barrier");
 
 if (!result.cancelled && !rollingPreparedReplayOnly && cancellationRequested())
@@ -7628,12 +7467,10 @@ if (!result.cancelled && !rollingPreparedReplayOnly && cancellationRequested())
   return commitCancelledRun();
 }
 
-// `completedScopeIndices` describes work represented by this bounded take;
-// it is not proof that every absent scope failed traversal. Journal
-// tombstones, cross-scope moves, and an affected-volume fallback can all
-// leave healthy scopes absent while their retained roots are still required
-// by the next reconciliation continuation. Only the explicit per-scope
-// revalidation failures below retire a root handle.
+// `completedScopeIndices` lists the scopes covered by this take. A missing scope hasn't necessarily
+// failed. Journal tombstones, moves across scopes and a volume fallback can all leave healthy
+// scopes out, and the next reconciliation still needs their roots. Only the revalidation failures
+// below drop a root handle.
 
 QVector<int> invalidatedCompletedScopes;
 if (operationResources != nullptr)
@@ -7675,10 +7512,9 @@ for (const int scopeIndex : std::as_const(completedScopeIndices))
   }
   if (!revalidation.matches())
   {
-    // Any non-cancellation outcome is an inability to prove this included
-    // root. Quarantine only that scope: no candidate content handle has
-    // opened yet, its staged candidates are ignored, and its previously
-    // published rows remain intact.
+    // Any result other than cancelled means this root couldn't be proven. Quarantine only this
+    // scope. No candidate content is open yet, its staged candidates are ignored and its published
+    // rows stay.
     invalidatedCompletedScopes.push_back(scopeIndex);
     if (operationResources != nullptr)
     {
@@ -7732,9 +7568,8 @@ if (!invalidatedCompletedScopes.isEmpty())
       retired, authorizationSnapshot->retainedHandleReservation());
   }
 
-  // Candidate membership was collected under a root proof that no longer
-  // matches.  Keep the old rows for bounded maintenance, but make the count
-  // non-authoritative before any later terminal boundary can publish it as
+  // These candidates were collected under a root proof that no longer matches. Keep the old rows
+  // for later maintenance, but invalidate the count before a final boundary can publish it as
   // exact.
   try
   {
@@ -7780,20 +7615,14 @@ if (!invalidatedCompletedScopes.isEmpty())
 
 discoveryFallbackBarrierRevalidated =
   !result.cancelled && invalidatedCompletedScopes.isEmpty() && !journalDeltaMode;
-// The durable producer has joined and every included root represented by
-// this take has just been revalidated.  This is the earliest safe boundary
-// at which an active non-journal fallback volume can expose its exact
-// session-wide membership count while file validation continues.
+// The producer has joined and every included root in this take was just revalidated. This is the
+// earliest safe point for a non-journal fallback volume to publish its exact session-wide count
+// while file validation continues.
 if (
   !result.cancelled && invalidatedCompletedScopes.isEmpty() && !journalDeltaMode
-  // This point is reached only after the current take's included traversal
-  // has joined and every included root has been revalidated.  That is the
-  // required membership fence for both a new baseline and a resumed
-  // non-journal consistency pass; validation rows may continue draining
-  // after the exact plan is published.  The durable discovery producer has
-  // already joined above even when the rolling replay path represents no
-  // local `completedScopeIndices`; the database fence remains authoritative
-  // and simply keeps the plan open until all producers are settled.
+  // Applies to new baselines and resumed non-journal consistency passes. The producer has joined
+  // even when a rolling replay has no `completedScopeIndices` of its own. The database fence keeps
+  // the plan open until all producers are done.
   && !candidatePlanClosed && !tryCloseCandidatePlan(true))
 {
   return rollbackAndClose(result.errorMessage);
@@ -7814,19 +7643,15 @@ if (eligibilitySpool.recordCount() > std::numeric_limits<int>::max())
   return rollbackAndClose(QStringLiteral("Scan candidate count exceeds the supported limit."));
 }
 result.total = static_cast<int>(completedCandidateCount);
-// The traversal barrier has joined, so this is the last known candidate
-// count for the bounded take.  Publish it before the scheduling progress
-// packet; the outer operation will only latch an exact total when all
-// durable/journal continuations are closed.
+// Traversal has joined, so this is the last known candidate count for the take. Publish it before
+// the scheduling packet. The outer operation marks the total exact only once all discovery/journal
+// continuations are closed.
 knownCandidatesForProgress.store(
   qMax<qint64>(0, durableCandidateCountForProgress.load(std::memory_order_acquire)),
   std::memory_order_release);
-// Traversal joining gives us a complete *known* count for this take, but it
-// is not yet an exact user-visible plan unless the discovery-side fence has
-// already closed.  Preserve an earlier closure marker: a closed membership
-// ledger is a fenced snapshot and cannot be reopened by a duplicate replay.
-// The terminal publication boundary will still re-check the durable fence
-// before reporting the final result.
+// The count is complete for this take, but the plan is exact only if the discovery fence has
+// closed. Keep an earlier closed marker, because a repeated replay can't reopen a closed plan. The
+// final publication checks the fence again before reporting the result.
 if (!result.cancelled)
 {
   emitProgress(

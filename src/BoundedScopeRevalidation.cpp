@@ -153,10 +153,8 @@ public:
         BoundedScopeRevalidationResult plainResult;
         try
         {
-          // The outer bounded worker owns all accepted temporary handles. The
-          // inner authorization coordinator remains responsible for native-open
-          // cancellation/quarantine, while this worker also bounds a pathological
-          // accepted-result CloseHandle tail.
+          // This outer worker owns the accepted temporary handles and limits how long closing them
+          // can take. The inner coordinator handles cancelling and quarantining native opens.
           options.stopToken = workerStopToken;
           options.waitForHandleBudget = true;
           QVector<PersistedScope> persisted;
@@ -183,8 +181,8 @@ public:
                   ? BoundedScopeRevalidationCompletion::Matches
                   : BoundedScopeRevalidationCompletion::Changed;
             }
-            // `reopened` and every temporary handle/lease are deliberately
-            // destroyed here, on this worker, before completion is published.
+            // `reopened` and its temporary handles and leases are destroyed here, on this worker,
+            // before the result is published.
           }
         }
         catch (...)
@@ -292,9 +290,8 @@ private:
 
 [[nodiscard]] RevalidationQuarantine& revalidationQuarantine()
 {
-  // A broken provider can make CloseHandle itself non-cooperative. Keep one
-  // process-lifetime slot so shutdown remains bounded and retained
-  // handles/leases remain strictly capped.
+  // With a broken provider even CloseHandle can hang. One process-lifetime slot keeps shutdown from
+  // waiting on it and caps the handles and leases held.
   static auto* const quarantine = new RevalidationQuarantine;
   return *quarantine;
 }

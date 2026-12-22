@@ -58,10 +58,9 @@ void normalizeScanPlanTelemetry(
   remainingKnown = qMax<qint64>(qint64{0}, plannedTotal - safeProcessed);
 }
 
-// Plan totals are durable session snapshots, while `processed` intentionally
-// remains an operation-local delta for rate/ETA compatibility.  Use the
-// optional durable prefix only when deriving denominator/remaining telemetry;
-// never feed it back into the operation's throughput counters.
+// Plan totals are session snapshots, while `processed` counts only this operation, for rate and
+// ETA. Use the optional saved prefix only for the denominator and the remaining count. Never feed
+// it back into the throughput counters.
 [[nodiscard]] qint64 planProcessedWithBaseline(
   const qint64 processed,
   const qint64 processedBaseline,
@@ -80,8 +79,8 @@ void normalizeScanPlanTelemetry(
 
 [[nodiscard]] bool routineScanWaitAllowsEta(const dedup::ScanWaitReason reason) noexcept
 {
-  // These labels can describe Head while Prepared continues useful work.
-  // The ETA estimator separately requires recent candidate completions.
+  // These labels can describe Head while Prepared is still doing useful work. The ETA estimator
+  // separately needs recent candidate completions.
   switch (reason)
   {
     case dedup::ScanWaitReason::None:
@@ -842,8 +841,8 @@ void RollingOperationCoordinator::appendProgressSample(
     }
   }
   progressSamples.push_back(ProgressSample{elapsedMs, processed});
-  // Retain a little history beyond the advertised 60-second window so the
-  // first sample on the boundary remains a useful stable-rate anchor.
+  // Keep a little more than the 60-second window so the first sample at its edge can still anchor a
+  // stable rate.
   const qint64 cutoff = qMax<qint64>(0, elapsedMs - 60'000);
   while (progressSamples.size() > 3 && progressSamples.at(1).elapsedMs <= cutoff)
   {
@@ -873,12 +872,10 @@ RollingOperationCoordinator::ProgressEtaSnapshot RollingOperationCoordinator::pr
   {
     return snapshot;
   }
-  // Heartbeats and routine pipeline wait labels must not keep an old rate
-  // alive through a stalled native call or writer. Judge freshness from both
-  // strictly advancing unique-checked samples and strictly advancing
-  // validation/hashing counters so a slow slot whose 8,192-key live tracker
-  // is full keeps its ETA while real validation events are still arriving,
-  // yet still blanks after 15 s of genuine inactivity.
+  // Heartbeats and wait labels must not keep an old rate alive while a native call or the writer is
+  // stalled. Count both new unique-checked samples and rising validation/hashing counters as
+  // activity. A slow slot whose 8,192-key live tracker is full then keeps its ETA while validation
+  // events arrive, and the ETA still goes blank after 15 s without activity.
   qint64 lastActivityMs = progressSamples.constLast().elapsedMs;
   if (!rateSamples.isEmpty())
   {
@@ -963,10 +960,8 @@ void PreparedLeaseRecoveryState::capture(const qint64 newSessionId, const qint64
     pending = PreparedLeaseRecoverySnapshot{newSessionId, newRunId, std::move(ids)};
     return;
   }
-  // A Prepared resource has one bounded exact-prefix return. A different
-  // session or reserved run here would indicate that the resource was
-  // reused incorrectly; keep the first proof rather than replacing it with
-  // a later successor.
+  // A Prepared resource returns its prefix only once. A different session or run here means the
+  // resource was reused by mistake, so keep the first proof.
   if (pending->sessionId != newSessionId || pending->runId != newRunId)
   {
     qCWarning(dedup::diagnostics::scan).noquote()
@@ -1016,10 +1011,9 @@ void ScanWorker::OperationResources::DurableBreakdown::bindContext(const qint64 
       || (dataEpoch == epoch && sessionId < session)
       || (dataEpoch == epoch && sessionId == session && planGeneration < generation))
   {
-    // A late Prepared/Head slot from an older context must not erase a
-    // newer operation's committed frontier. Context replacement is
-    // monotonic by authorization epoch, then durable session, then plan
-    // generation; a genuinely new operation advances the epoch.
+    // A late Prepared or Head slot from an older context must not erase a newer operation's
+    // committed frontier. Contexts only move forward, by authorization epoch, then session, then
+    // plan generation. A new operation advances the epoch.
     return;
   }
   if (session == sessionId && epoch == dataEpoch && generation == planGeneration)
@@ -1064,8 +1058,8 @@ bool ScanWorker::OperationResources::DurableBreakdown::seed(const dedup::Discove
       || (value && session == sessionId && epoch == dataEpoch
           && generation == planGeneration && sequence < appendSequence))
   {
-    // A producer receipt overtook this query's delivery. Retain that
-    // newer summary instead of relabelling a stale read with a new version.
+    // A producer receipt got here before this query's result. Keep the newer summary and don't give
+    // a stale read a new version.
     return false;
   }
   const bool sameIdentity = session == sessionId && epoch == dataEpoch
@@ -1087,9 +1081,8 @@ bool ScanWorker::OperationResources::DurableBreakdown::seed(const dedup::Discove
     && progress.candidatePlanState == dedup::DiscoveryCandidatePlanState::Partial
     && !progress.uniqueCheckedCountValid;
   uniqueReceiptAdmissionOpen = !invalidatedPlan;
-  // Retired frontier rows need not remain in the database aggregate.
-  // Preserve observed operation-local commits, never invent historical
-  // per-volume counts that the aggregate did not supply.
+  // Dropped frontier rows may be missing from the database aggregate. Keep the commits this
+  // operation saw, but never invent per-volume history that the aggregate didn't supply.
   for (auto& volume : value->volumes)
   {
     volume.filesProcessed = qMax(volume.filesProcessed, knownCommittedFiles.value(volume.volumeKey));
@@ -1127,11 +1120,10 @@ bool ScanWorker::OperationResources::DurableBreakdown::seed(const dedup::Discove
   uniqueProgress.bindContext({sessionId, dataEpoch, planGeneration});
   if (invalidatedPlan)
   {
-    // This fresh, revision-checked SQL response explicitly revokes the
-    // plan proof. Unlike an unknown-count receipt, it must retract the
-    // previous known count and every live slot token. Late writer/slot
-    // callbacks cannot reopen admission until a valid durable seed or a
-    // newer context is accepted.
+    // This fresh, revision-checked SQL answer withdraws the plan proof. Unlike a receipt with an
+    // unknown count, it must also take back the last known count and every live slot token. Late
+    // writer or slot callbacks can't reopen admission until a valid saved seed or a newer context
+    // is accepted.
     uniqueProgress.invalidate({sessionId, dataEpoch, planGeneration});
   }
   else
@@ -1167,10 +1159,9 @@ void ScanWorker::OperationResources::DurableBreakdown::applyUniqueCheckedReceipt
   const QVector<QByteArray>& committedKeys,
   const bool cancellationBoundary){
   std::lock_guard lock(mutex);
-  // The membership receipt is an independent committed ledger.  Journal
-  // fast paths can settle a candidate page without producing a directory
-  // frontier snapshot, so do not discard a valid receipt merely because
-  // the optional detailed `value` has not been seeded for this context.
+  // The membership receipt is its own committed ledger. Journal fast paths can finish a candidate
+  // page without a directory frontier snapshot, so accept a valid receipt even if the optional
+  // `value` has no seed for this context yet.
   if (!uniqueReceiptAdmissionOpen
       || session != sessionId || epoch != dataEpoch || generation != planGeneration)
   {
@@ -1188,8 +1179,7 @@ void ScanWorker::OperationResources::DurableBreakdown::applyUniqueCheckedReceipt
   if (uniqueChecked.authoritative && uniqueChecked.known
       && (!known || count < uniqueChecked.count))
   {
-    // A delayed/unknown receipt must not roll back a committed high-water
-    // count from the same plan identity.
+    // A late or unknown receipt must not lower a committed count from the same plan.
     return;
   }
   const bool changed =
@@ -1206,22 +1196,20 @@ void ScanWorker::OperationResources::DurableBreakdown::applyUniqueCheckedReceipt
   };
   if (cancellationBoundary)
   {
-    // No new validation is admissible after this terminal boundary.
-    // Invalidate old tokens and retract both unpublished slot prefixes;
-    // the successful cancellation receipt is now the entire known base.
+    // No new validation can be admitted after this point. Invalidate the old tokens and take back
+    // both unpublished slot prefixes. The cancellation receipt is now the entire known base.
     uniqueProgress.invalidate({sessionId, dataEpoch, planGeneration});
   }
-  // This method is called on the sole writer immediately after COMMIT.
-  // Reconcile the exact committed prefix before publishing its count, so
-  // a reader can never combine a new durable base with those same keys
-  // still counted as provisional validation work.
+  // Called on the only writer right after COMMIT. Reconcile the committed prefix before publishing
+  // its count, so a reader never sees the new base with the same keys still counted as provisional
+  // work.
   const bool reconciled = slot
     ? uniqueProgress.reconcileCommitted(*slot, durable, committedKeys)
     : uniqueProgress.seedDurable(durable);
   if (slot && !reconciled && !uniqueProgress.isInvalidated())
   {
-    // A telemetry failure cannot interfere with a successful data commit.
-    // Drop the live prefix rather than count its keys a second time.
+    // A telemetry failure can't interfere with a successful data commit. Drop the live prefix so
+    // its keys aren't counted twice.
     uniqueProgress.invalidate({sessionId, dataEpoch, planGeneration});
     qCWarning(dedup::diagnostics::scan)
       << "unique_checked_live_prefix_invalidated" << sessionId << planGeneration;
@@ -1407,9 +1395,8 @@ void ScanWorker::OperationResources::RollingProgressSink::refreshExactPlanEta(Sc
   }
   if (!authoritativeProcessed.has_value())
   {
-    // A final denominator without an exact committed membership snapshot
-    // cannot produce a trustworthy ETA. Keep the samples intact for the
-    // next authoritative publication.
+    // Without a committed membership snapshot, even a final denominator can't give a trustworthy
+    // ETA. Keep the samples for the next trusted publication.
     packet.estimatedRemainingMs = -1;
     packet.etaStable = false;
     return;
@@ -1447,9 +1434,9 @@ void ScanWorker::OperationResources::RollingProgressSink::publishFinal(ScanProgr
   bool ownsPublication = false;
   {
     std::lock_guard lock(mutex);
-    // Internal worker packets normally have no controller provenance yet.
-    // Bind it here before retaining the packet: discovery notifications
-    // must work with the nonzero epoch used by the real controller too.
+    // Internal worker packets usually have no controller provenance yet. Set it here before keeping
+    // the packet, so discovery notifications also work with the nonzero epoch the real controller
+    // uses.
     if ((!packet.operationId.isEmpty() && packet.operationId != operationId)
         || (packet.dataEpoch != 0 && packet.dataEpoch != dataEpoch))
     {
@@ -1460,8 +1447,8 @@ void ScanWorker::OperationResources::RollingProgressSink::publishFinal(ScanProgr
     if (latestFinalProgress.has_value() && packet.candidatePlanGeneration > 0
         && packet.candidatePlanGeneration < latestFinalProgress->candidatePlanGeneration)
     {
-      // In particular, an old invalidation marker must not retire a
-      // replacement plan that has already reached the foreground.
+      // For example, an old invalidation marker must not retire a replacement plan that has already
+      // reached the foreground.
       return;
     }
     if (packet.candidatePlanInvalidated)
@@ -1479,8 +1466,8 @@ void ScanWorker::OperationResources::RollingProgressSink::publishFinal(ScanProgr
     }
     else if (invalidatedPlanGeneration >= 0)
     {
-      // A late packet from a retired plan may still carry validation
-      // progress, but cannot reinstate that plan's denominator or ETA.
+      // A late packet from a retired plan may still carry validation progress, but it can't bring
+      // back that plan's denominator or ETA.
       packet.discoveredCandidates = qMax<qint64>(0, packet.processed);
       packet.plannedTotal = packet.discoveredCandidates;
       packet.remainingKnown = 0;
@@ -1509,8 +1496,8 @@ void ScanWorker::OperationResources::RollingProgressSink::publishFinal(ScanProgr
       else if (!packet.plannedTotalFinal
                && latestFinalProgress->plannedTotalProvisional)
       {
-        // Only the discovery overlay owns the provisional marker; a
-        // validation packet keeps the last accepted provisional total.
+        // Only the discovery overlay owns the provisional marker. A validation packet keeps the
+        // last accepted provisional total.
         packet.plannedTotalProvisional = true;
         packet.plannedTotal = qMax(packet.plannedTotal, latestFinalProgress->plannedTotal);
       }
@@ -1750,8 +1737,8 @@ void ScanWorker::OperationResources::CandidatePlanFenceTicket::stopAndJoin() noe
     source = stopSource;
     pending = std::exchange(future, {});
   }
-  // Stop callbacks and native/writer completion can re-enter coordinator
-  // code. Neither is allowed to run under the ticket-state mutex.
+  // Stop callbacks and native or writer completions can re-enter coordinator code. Never run either
+  // one while holding the ticket-state mutex.
   source.request_stop();
   if (pending.valid())
   {
@@ -1801,9 +1788,8 @@ JournalPlanMaterializationResult ScanWorker::OperationResources::JournalMaterial
   sessionId = inputs.sessionId;
   identity = inputs.identity;
   stopSource = std::stop_source{};
-  // Keep both the actor-local stop and operation lifetime stop. A pause
-  // returns this actor at its bounded writer boundary; Resume admits a
-  // new actor from the persisted materialization cursor.
+  // Watch both the actor's own stop and the operation's. A pause makes this actor return at its
+  // next writer step, and Resume starts a new actor from the saved materialization cursor.
   const auto parentToken = inputs.nativeOptions.stopToken;
   inputs.nativeOptions.stopToken = stopSource.get_token();
   future = std::async(std::launch::async,

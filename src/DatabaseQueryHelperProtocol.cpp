@@ -910,8 +910,7 @@ QJsonObject encodeDirectoryIssueCounts(const DatabaseManager::DirectoryIssueCoun
   QJsonObject object{{QStringLiteral("activeCount"), integer(counts.activeCount)},
                     {QStringLiteral("totalHistoryCount"), integer(counts.totalHistoryCount)},
                     {QStringLiteral("errorMessage"), counts.errorMessage}};
-  // Omit the default value so a v3 helper/client from before the lazy-history
-  // field remains able to exchange the ordinary full-count response.
+  // Sent only when false. A missing field means the full history count is included.
   if (!counts.historyCountIncluded)
     object.insert(QStringLiteral("historyCountIncluded"), false);
   return object;
@@ -1169,10 +1168,8 @@ QJsonObject encodeCacheCleanup(const DatabaseManager::CacheCleanupResult& cleanu
           {QStringLiteral("removedPaths"), integer(cleanup.removedPaths)},
           {QStringLiteral("changedPaths"), integer(cleanup.changedPaths)},
           {QStringLiteral("unresolvedPaths"), integer(cleanup.unresolvedPaths)},
-          // Keep the manual-run identity on every streamed row frame as well
-          // as on the terminal aggregate.  The parent uses it when applying
-          // cache_validation_file_state; dropping it here makes a resumed
-          // ManualFull run see the same rows again indefinitely.
+          // Send the run id on every row frame, too. The parent stores it with the validation
+          // state. Without it a resumed ManualFull run would see the same rows forever.
           {QStringLiteral("validationRunId"), integer(cleanup.validationRunId)},
           {QStringLiteral("targetGeneration"), integer(cleanup.targetGeneration)},
           {QStringLiteral("moreRemaining"), cleanup.moreRemaining},
@@ -2154,11 +2151,9 @@ std::expected<QByteArray, QString> encodeDatabaseQueryHelperEvent(
   const QString type = eventTypeName(event.type);
   if (operation.isEmpty() || type.isEmpty() || event.sequence < 0)
     return std::unexpected(QStringLiteral("The query helper event is incomplete."));
-  // Keep the producer-side contract as strict as the decoder.  In particular,
-  // LoadBulkFiles may carry one overflow sentinel, while every other file
-  // operation remains bounded at the actionable limit.  Without this check a
-  // future helper/resolver could serialize an oversized file chunk successfully
-  // and rely on the receiver to reject it only after doing unnecessary work.
+  // Check the same limits as the decoder: LoadBulkFiles may carry one extra row, other file
+  // operations stay at the normal limit. Otherwise an oversized chunk would be serialized and only
+  // rejected by the receiver.
   if (event.files.size() > maxFilesForOperation(event.operation))
     return std::unexpected(QStringLiteral("The query helper file chunk is invalid."));
   if (event.groupMemberScopes.size() > kDatabaseQueryHelperMaxScopes
@@ -2240,9 +2235,8 @@ std::expected<QByteArray, QString> encodeDatabaseQueryHelperEvent(
     object.insert(QStringLiteral("groupScopeDiscoveryComplete"), event.groupScopeDiscoveryComplete);
     object.insert(QStringLiteral("groupMemberScopes"), encodeStrings(event.groupMemberScopes));
   }
-  // VerifyCachePage emits bounded completed-result chunks before its final
-  // summary.  Keeping the same payload shape for Data and Result lets the
-  // parent retain rows that were finished before a helper timeout.
+  // Data and Result use the same payload, so the parent can keep rows finished before a helper
+  // timeout.
   if (isCacheVerificationOperation(event.operation)
       && (event.type == EventType::Data || event.type == EventType::Result))
   {

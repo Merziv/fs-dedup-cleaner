@@ -42,12 +42,10 @@ Button {
     ToolTip.delay: 600
     ToolTip.text: text
 
-    // Glyph and label centred together; the label elides when the button is
-    // narrower than its content.  Positioned by hand (no layout) because every
-    // button in the window carries one.
+    // Glyph and label centred together. The label elides when the button is too narrow. Positioned
+    // without a layout because every button in the window has one.
     contentItem: Item {
-        // Exposed so layout contracts can check the label without knowing the
-        // composition of this content item.
+        // For layout tests that check the label.
         readonly property bool truncated: label.truncated
         readonly property real glyphSpace: glyphIcon.visible
                                            ? glyphIcon.implicitWidth + (label.visible ? FluentTheme.space8 : 0)

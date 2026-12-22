@@ -31,8 +31,7 @@ struct BoundedTrashCapabilityOptions final
   static constexpr std::chrono::milliseconds MaximumPlanTimeout{400};
 
   std::stop_token stopToken;
-  // Shared ownership is required because a pathologically blocked provider
-  // may safely outlive the initiating destructive operation.
+  // Shared, because a blocked provider can outlive the operation that started it.
   std::shared_ptr<const std::atomic_bool> cancellationToken;
   std::chrono::milliseconds planTimeout{MaximumPlanTimeout};
 };
@@ -41,8 +40,8 @@ struct BoundedTrashCapabilityResult final
 {
   TrashCapability capability{TrashCapability::ScanOnly};
   BoundedTrashCapabilityCompletion completion{BoundedTrashCapabilityCompletion::Completed};
-  // True only when a non-cooperative provider is retained in the single
-  // process-lifetime quarantine so the initiating call can return boundedly.
+  // True only when a hung provider was moved to the process-lifetime quarantine so that this call
+  // could return.
   bool workerQuarantined = false;
 
   [[nodiscard]] bool completed() const noexcept
@@ -51,12 +50,11 @@ struct BoundedTrashCapabilityResult final
   }
 };
 
-// Runs only the copied resolver (or the native default classifier) against a
-// copied locator. No scope is opened by this coordinator itself. At most one
-// provider is active; a non-cooperative provider occupies one process-lifetime
-// quarantine and every later call fails closed until it completes. A custom
-// resolver which may block must own every state captured by its std::function;
-// the copied resolver can outlive the initiating call while quarantined.
+// Runs the copied resolver (or the native default classifier) on a copied path and opens no scope
+// itself. Only one provider runs at a time. A hung one occupies the single quarantine slot, and
+// later calls are refused until it finishes.
+// A custom resolver that may block must own everything its std::function captures, because the copy
+// can outlive this call.
 [[nodiscard]] BoundedTrashCapabilityResult boundedTrashCapabilityForLocator(
   const BoundedTrashCapabilityOptions& options,
   QString locator,

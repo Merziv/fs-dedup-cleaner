@@ -29,8 +29,8 @@ function(fs_dedup_configure_windows_runtime_deployment)
       "${CMAKE_CURRENT_BINARY_DIR}/generated/DeployWindowsRuntime.cmake")
   file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
-  # clang-cl fuzzers use a separate static sanitizer runtime and do not need a
-  # product deployment tree. Keep their configure path independent of VS Redist.
+  # clang-cl fuzzers use a separate static sanitizer runtime and are never deployed, so they can
+  # configure without the VS Redist.
   if(NOT WIN32 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" OR
      FS_DEDUP_BUILD_FUZZERS)
     configure_file(
@@ -187,10 +187,8 @@ set(CPACK_PACKAGE_CHECKSUM "SHA256")
 set(CPACK_MONOLITHIC_INSTALL ON)
 set(CPACK_STRIP_FILES OFF)
 
-# The default package target and the production package preset must remain usable
-# without an optional WiX Toolset installation.  The dedicated
-# windows-x64-release-wix package preset selects WIX explicitly when an MSI is
-# required.
+# ZIP by default so packaging works without the WiX Toolset. The windows-x64-release-wix package
+# preset selects WIX when an MSI is needed.
 set(CPACK_GENERATOR "ZIP")
 set(CPACK_PACKAGE_EXECUTABLES "fs_dedup_cleaner" "FS Dedup Cleaner")
 set(CPACK_CREATE_DESKTOP_LINKS "fs_dedup_cleaner")
@@ -283,9 +281,9 @@ if(FS_DEDUP_PACKAGE_PRE_BUILD_SCRIPTS)
   list(APPEND CPACK_PRE_BUILD_SCRIPTS ${FS_DEDUP_PACKAGE_PRE_BUILD_SCRIPTS})
 endif()
 
-# Signing is deliberately package-time only. Configure never checks a certificate,
-# token, timestamp service, or signtool path. The optional script receives CPack's
-# CPACK_PACKAGE_FILES list and can resolve credentials from the release environment.
+# Signing happens only while packaging. Configure doesn't check the certificate, token, timestamp
+# service or signtool path. The optional script gets CPACK_PACKAGE_FILES and can read credentials
+# from the release environment.
 if(FS_DEDUP_PACKAGE_SIGNING_SCRIPT)
   list(APPEND CPACK_POST_BUILD_SCRIPTS "${FS_DEDUP_PACKAGE_SIGNING_SCRIPT}")
 endif()

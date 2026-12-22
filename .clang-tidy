@@ -1,6 +1,5 @@
 # Off: hicpp-* (repeats other rules) and style rules with mass hits, such as braces,
 # auto, const parameters and designated initializers.
-# Run on all of src with tools/analysis/Invoke-ClangTidy.ps1.
 Checks: >
   bugprone-*,
   -bugprone-easily-swappable-parameters,

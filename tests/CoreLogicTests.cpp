@@ -1814,11 +1814,9 @@ bool isOnlyWindowsThreadPoolInfrastructureExpansion(
       return false;
     }
   }
-  // The Windows thread pool may provision several worker/event pairs during
-  // an ordered test run.  All additions must still be attributable to those
-  // pairs; no unrelated operation-owned handle is tolerated.  The stable
-  // floor is intentionally only a lower bound because one worker may retire
-  // between the baseline samples and the final sample.
+  // The Windows thread pool may add worker/event pairs during a test run, and every added handle
+  // has to belong to such a pair. The floor is only a lower bound because a worker can retire
+  // between the baseline and final samples.
   return workerThreadCount > 0 && workerThreadCount == poolEventCount
          && finalCount - baseline <= static_cast<qsizetype>(added.size());
 }
@@ -3160,9 +3158,8 @@ void CoreLogicTests::scopeLikeFilterEscapesWildcardsAndSkipsEmptyScopes()
   QVERIFY(filter.values.contains(QStringLiteral("c:\\\\photos\\_\\%2026\\\\%")));
   QCOMPARE(filter.values.size(), 2);
 
-  // Pin: an ASCII scope with capitals keeps exactly one spelling (the SQL and
-  // the two binds below). A GLOB term is added only for a scope with a cased
-  // non-ASCII letter.
+  // An ASCII scope with capitals gets one spelling (the SQL and the two binds below). A GLOB term
+  // is added only for a cased non-ASCII letter.
   const dedup::ScopeLikeFilter asciiFilter =
     dedup::buildScopeLikeFilter({QStringLiteral("C:/Scope/Blocked")});
   QCOMPARE(
@@ -3172,8 +3169,8 @@ void CoreLogicTests::scopeLikeFilterEscapesWildcardsAndSkipsEmptyScopes()
     QStringLiteral("c:/scope/blocked/%"), QStringLiteral("c:\\\\scope\\\\blocked\\\\%")};
   QCOMPARE(asciiFilter.values, asciiValues);
 
-  // Pin: a typed U+0142 becomes a class with U+0141, either separator matches,
-  // and '[' is bracketed because GLOB has no ESCAPE clause.
+  // A typed U+0142 becomes a class with U+0141, either separator matches, and '[' is bracketed
+  // because GLOB has no ESCAPE clause.
   const dedup::ScopeLikeFilter nonAsciiFilter = dedup::buildScopeLikeFilter(
     {QStringLiteral("C:/Scope/") + QChar(0x0142) + QStringLiteral("ad[1]")});
   QVERIFY(nonAsciiFilter.clause.endsWith(QStringLiteral(" OR LOWER(path) GLOB ?)")));
@@ -3182,16 +3179,15 @@ void CoreLogicTests::scopeLikeFilterEscapesWildcardsAndSkipsEmptyScopes()
     nonAsciiFilter.values.at(2),
     QStringLiteral("c:[/\\]scope[/\\][") + QChar(0x0142) + QChar(0x0141)
       + QStringLiteral("]ad[[]1][/\\]*"));
-  // Pin: a typed capital sigma (U+03A3) also matches final sigma (U+03C2),
-  // which no upper/lower mapping of U+03A3 reaches.
+  // A typed capital sigma (U+03A3) also matches final sigma (U+03C2), which no upper/lower mapping
+  // of U+03A3 reaches.
   const dedup::ScopeLikeFilter sigmaFilter =
     dedup::buildScopeLikeFilter({QStringLiteral("C:/Scope/") + QChar(0x03A3)});
   QCOMPARE(sigmaFilter.values.size(), 3);
   QVERIFY(sigmaFilter.values.at(2).contains(QChar(0x03C2)));
-  // Pin: dotted capital I (U+0130), long s (U+017F), and the Kelvin sign
-  // (U+212A) pair only with ASCII letters, which NTFS treats as other names:
-  // LIKE keeps their exact code point and emits no GLOB term, so the folder
-  // itself matches while sibling folders spelled with i/s/k do not.
+  // Dotted capital I (U+0130), long s (U+017F) and the Kelvin sign (U+212A) pair only with ASCII
+  // letters, which NTFS treats as other names. So LIKE keeps the code point and there is no GLOB
+  // term: the folder itself matches, siblings spelled with i/s/k don't.
   for (const char16_t letter : {char16_t{0x0130}, char16_t{0x017F}, char16_t{0x212A}})
   {
     const dedup::ScopeLikeFilter asciiPartnerFilter =
@@ -4161,9 +4157,9 @@ void CoreLogicTests::databaseDeleteFilesByPathFromDatabaseIgnoresStalePathOnlyRo
 
     const QString removePath = QStringLiteral("c:/scope/remove.jpg");
     const QString stalePath = QStringLiteral("c:/scope/stale.jpg");
-    // A stale/legacy row whose dir_path || leaf_name text equals the request's
-    // normalized locator but whose dir_key identifies another directory.
-    // Display path text is not identity: only the binary key may select rows.
+    // A stale row whose dir_path || leaf_name text equals the request's locator but whose dir_key
+    // belongs to another directory. Path text is not identity, so only the binary key may select
+    // rows.
     const auto staleLocator = dedup::parseWindowsAbsoluteLocator(QStringView(stalePath));
     QVERIFY(staleLocator.has_value());
     const auto removeSplit = dedup::splitCanonicalFilePath(QStringView(removePath));
@@ -5070,9 +5066,9 @@ void CoreLogicTests::databaseTrashValidationIgnoresRowsFromUnfinishedScanRuns()
     QStringList unsafe = DatabaseManager::validateTrashCandidatesFromDatabase(db, {candidate});
     QCOMPARE(unsafe, QStringList{candidate});
 
-    // A finished partial run is incomplete coverage, not an unverified hash.
-    // It must be eligible as the independent survivor; the physical files are
-    // still re-opened and SHA-256 rechecked by TrashService before a move.
+    // A finished partial run means incomplete coverage, but its hashes are verified, so its file
+    // can be the survivor. TrashService still re-opens the files and rechecks SHA-256 before a
+    // move.
     QSqlQuery partialRunQuery(db);
     QVERIFY(partialRunQuery.prepare(QStringLiteral(
       "INSERT INTO scan_runs(started_ms, finished_ms, is_partial, media_mode) VALUES(?, ?, ?, ?)")));
@@ -5318,9 +5314,9 @@ void CoreLogicTests::databaseTrashValidationIgnoresStalePathOnlyRows()
     const auto otherSplit = dedup::splitCanonicalFilePath(u"c:/elsewhere/other.jpg");
     const auto peerSplit = dedup::splitCanonicalFilePath(QStringView(peer));
     QVERIFY(candidateSplit.has_value() && otherSplit.has_value() && peerSplit.has_value());
-    // The candidate's only row is stale: its dir_path || leaf_name text matches
-    // but its dir_key identifies another directory. A same-signature peer exists,
-    // so the candidate would wrongly look safe if path text could select its row.
+    // The candidate's only row is stale: its dir_path || leaf_name text matches but its dir_key is
+    // another directory's. A same-signature peer exists, so matching by path text would wrongly
+    // make the candidate look safe.
     QVERIFY(insertFile(candidateSplit->dirPath, otherSplit->dirKey, candidateSplit->leafName));
     QVERIFY(insertFile(peerSplit->dirPath, peerSplit->dirKey, peerSplit->leafName));
 
@@ -5608,7 +5604,7 @@ void CoreLogicTests::validateTrashCandidatesLargeMultiGroupBatchAndCancellation(
     QCOMPARE(
       QSet<QString>(unsafeWithActiveToken.cbegin(), unsafeWithActiveToken.cend()), expectedUnsafe);
 
-    // Pre-cancelled token must fail closed and report every candidate path unsafe.
+    // A token cancelled up front must report every candidate path as unsafe.
     std::atomic_bool cancelToken{true};
     const QStringList cancelledUnsafe =
       DatabaseManager::validateTrashCandidatesFromDatabase(db, candidatePaths, &cancelToken);
@@ -6073,9 +6069,8 @@ void CoreLogicTests::excludedScopeFilterMatchesStoredNonAsciiCapital()
     QCOMPARE(visible({}), QStringLiteral("a2 b2 c2 d2"));
     // ASCII letters already fold on both sides.
     QCOMPARE(visible({QStringLiteral("c:/scope/blocked")}), QStringLiteral("a2 b2 d2"));
-    // Red before the fix ("a2 b2 c2"): the row stored with the capital stays
-    // in its group. Group d, stored in lower case, is hidden before and after.
-    // Group b holds the prefix and wildcard lookalikes and must stay.
+    // Group a has the row stored with the capital and group d the lower-case one, so both are
+    // hidden. Group b holds the prefix and wildcard lookalikes and must stay.
     QCOMPARE(visible({excluded}), QStringLiteral("b2 c2"));
 
     const QVector<dedup::DuplicateGroup> all = DatabaseManager::loadDuplicateGroupsFromDatabase(
@@ -6100,9 +6095,9 @@ void CoreLogicTests::excludedScopeFilterMatchesStoredNonAsciiCapital()
     QVERIFY(!moreRemaining);
     QCOMPARE(visible({excluded}), QStringLiteral("b2 c2")); // the lookalikes survived
 
-    // A scan location stored with U+0141 and an exclusion typed with U+0142 in
-    // the location part (the folder dialog can return either case).  The
-    // included filter matches the stored capital, so the exclusion must too.
+    // The scan location is stored with U+0141 and the exclusion typed with U+0142 (the folder
+    // dialog can return either case). The included filter matches the stored capital, so the
+    // exclusion must too.
     const QString capitalRoot = QStringLiteral("C:/Root") + QChar(0x0141);
     for (const QString& path :
          {capitalRoot + QStringLiteral("/Skip/e.jpg"), capitalRoot + QStringLiteral("/Keep/e.jpg")})
@@ -6125,8 +6120,8 @@ void CoreLogicTests::excludedScopeFilterMatchesStoredNonAsciiCapital()
     };
     // Control: the location's own rows form one group (red before B-1 too).
     QCOMPARE(groupsUnderCapitalRoot({}), QStringLiteral("1"));
-    // Red with B-1 alone ("1"): the exclusion lowered to the same text as its
-    // Qt-lowered prefix, got no second term and missed the stored capital.
+    // The exclusion lowers to the same text as its Qt-lowered prefix. It still needs a second term
+    // to match the stored capital.
     QCOMPARE(
       groupsUnderCapitalRoot({QStringLiteral("C:/Root") + QChar(0x0142) + QStringLiteral("/Skip")}),
       QStringLiteral("0"));
@@ -6164,7 +6159,7 @@ void CoreLogicTests::databaseSchemaCreatesCleanupIndexes()
       return indexQuery.value(0).toString();
     };
 
-    // Retired cleanup/path_key indexes are replaced by the canonical unique dir_id+leaf_name index.
+    // The unique dir_id+leaf_name index replaces the old cleanup/path_key indexes.
     const QString cleanupWalkSql = loadIndexSql(QStringLiteral("idx_files_cleanup_walk"));
     QVERIFY(cleanupWalkSql.isEmpty());
     const QString retiredCursorSql = loadIndexSql(QStringLiteral("idx_files_cleanup_cursor"));
@@ -6684,8 +6679,8 @@ void CoreLogicTests::scanSuccessfulCompletionPreservesProofForRemainingIdleClean
   ScanRequest request;
   request.databasePath = QDir(tempDir.path()).filePath(QStringLiteral("scan.sqlite"));
   request.scopes = {scope};
-  // Exercise the direct baseline finalization which used to synchronously
-  // drain every completed frontier page before returning the terminal result.
+  // Direct baseline finalization. It must not drain every completed frontier page before returning
+  // the result.
   request.rollingPipelineSuccessorEnabledOverrideForTesting = false;
   request.usnQueryOverrideForTesting = [](const std::filesystem::path&, const std::atomic_bool*)
     -> dedup::UsnJournalResult<dedup::UsnJournalState> {
@@ -6773,9 +6768,8 @@ void CoreLogicTests::scanSuccessfulCompletionPreservesProofForRemainingIdleClean
         qPrintable(pragma.lastError().text()));
     }
     dedup::SupersededSessionGcContinuation continuation;
-    // Equivalent subsequent scans can leave a newly retired predecessor. Drain
-    // its bounded pages before the current-completed pages, as idle maintenance
-    // does, and verify that no historical frontier accumulates across scans.
+    // Repeat scans can leave a newly dropped predecessor. Drain its pages before the current
+    // completed ones, as idle maintenance does, and check that old frontiers don't pile up.
     bool retiredMore = true;
     int retiredPages = 0;
     while (retiredMore && retiredPages < 200)
@@ -6907,10 +6901,9 @@ void CoreLogicTests::scanDurableDiscoveryPauseStopsLeasingAndResumesValidation()
   const QString scope = root.filePath(QStringLiteral("scope"));
   QVERIFY(root.mkpath(QStringLiteral("scope")));
 
-  // Keep the complete fixture below the normal 4,096-candidate admission
-  // target.  The pause therefore has to resume into validation rather than
-  // waiting for another discovery take.  Each child fits one native chunk,
-  // and the pause lands in the middle of the first child's chunk.
+  // Keep the fixture below the normal 4,096-candidate admission target so the pause resumes into
+  // validation without waiting for another discovery take. Each child fits one native chunk, and
+  // the pause lands in the middle of the first child's chunk.
   constexpr int kDirectoryCount = 4;
   constexpr int kFilesPerDirectory = 128;
   constexpr int kPauseAfterEnumerationEntries = 64;
@@ -7000,11 +6993,8 @@ void CoreLogicTests::scanDurableDiscoveryPauseStopsLeasingAndResumesValidation()
         },
         control);
     });
-    // Keep every callback capture alive until the worker has actually joined,
-    // including when a later pause-boundary assertion fails.  Without this
-    // guard, a QtTest early return could leave the concurrent scan using the
-    // loop's stack-backed mutex, condition, and stage string while the next
-    // scenario is already running.
+    // Join the worker before the callback captures go away. If an assertion returns early, the scan
+    // would still be using this loop's mutex, condition and stage string on the stack.
     const auto cleanup = qScopeGuard([&]() {
       releaseEnumerationBatch.store(true, std::memory_order_release);
       wakeObservers();
@@ -7041,10 +7031,8 @@ void CoreLogicTests::scanDurableDiscoveryPauseStopsLeasingAndResumesValidation()
                      .arg(lastStage)));
     }
 
-    // The producer is deliberately held inside one native batch after the
-    // pause request.  A coordinator snapshot cannot be acknowledged until
-    // that already-admitted batch returns; this makes the in-flight quantum
-    // ordering deterministic instead of relying on a timing-sensitive sleep.
+    // The producer is held inside one native batch after the pause request. The coordinator can't
+    // acknowledge the pause until that batch returns, so the order is deterministic.
     QTest::qWait(300);
     QVERIFY2(
       !sawPausedAcknowledgement.load(std::memory_order_acquire),
@@ -7075,10 +7063,8 @@ void CoreLogicTests::scanDurableDiscoveryPauseStopsLeasingAndResumesValidation()
                      .arg(lastStage)));
     }
 
-    // A pause requested in the middle of the first enumeration chunk must
-    // stop the durable frontier before all four child directories
-    // are leased.  The old implementation kept leasing until discovery was
-    // exhausted, which is exactly the regression this test exposes.
+    // A pause in the middle of the first enumeration chunk must stop the frontier before all four
+    // child directories are leased.
     const int leasesAtPause = directoryLeases.load(std::memory_order_acquire);
     QVERIFY2(
       leasesAtPause < kDirectoryCount + 1,
@@ -7140,12 +7126,10 @@ void CoreLogicTests::scanDurableDiscoveryRapidResumeAcrossScopes()
   std::atomic_bool pauseIssued = false;
   std::atomic_bool resumedBeforePauseSnapshot = false;
   std::atomic_bool pausedAcknowledgementObserved = false;
-  // This callback runs on the producer's native-advance actor after a batch
-  // has been copied from DirectoryDiscoveryStream.  Hold the shared pause for
-  // only one short interval, then resume before the coordinator can publish a
-  // paused acknowledgement.  The two roots ensure the resumed continuation still
-  // services more than one scope rather than accidentally finishing the first
-  // scope and masking a stranded handoff.
+  // Runs on the producer's native-advance actor after a batch has been copied from
+  // DirectoryDiscoveryStream. Pause only briefly, then resume before the coordinator can publish a
+  // paused acknowledgement. Two roots, so finishing just the first scope can't hide a stranded
+  // handoff.
   request.observeDurableEnumerationBufferedEntriesForTesting =
     [&](const qsizetype bufferedEntries) {
       if (bufferedEntries <= 0 || pauseIssued.exchange(true, std::memory_order_acq_rel))
@@ -7261,9 +7245,8 @@ void CoreLogicTests::scanDurableDiscoveryPauseCancellationReturnsLeases()
     request.observeDurableDirectoryLeaseForTesting =
       [&](const int, const QString&) {
         const int leaseCount = directoryLeases.fetch_add(1, std::memory_order_acq_rel) + 1;
-        // The first lease is the scope root.  Pause immediately after the
-        // next durable lease so cancellation exercises a leased frontier
-        // rather than the pre-start snapshot path.
+        // The first lease is the scope root. Pause right after the next one so cancellation hits a
+        // leased frontier.
         if (leaseCount >= 2 && !pauseIssued.exchange(true, std::memory_order_acq_rel))
         {
           control->pauseRequested.store(true, std::memory_order_release);        }
@@ -7283,9 +7266,8 @@ void CoreLogicTests::scanDurableDiscoveryPauseCancellationReturnsLeases()
         },
         control);
     });
-    // Always reap the worker before this iteration's stack-backed callbacks
-    // and synchronization objects leave scope, even if a pause observation
-    // or lease assertion fails.
+    // Join the worker before this iteration's callbacks and locks leave scope, even if an assertion
+    // fails.
     const auto cleanup = qScopeGuard([&]() {
       control->pauseRequested.store(false, std::memory_order_release);
       static_cast<void>(control->requestCancellation());
@@ -7360,10 +7342,9 @@ void CoreLogicTests::scanPauseAcknowledgesGatedCandidateValidationAndResumesWith
 
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
   QVERIFY(QDir().mkpath(scope));
-  // Exactly two candidates fill the validation window.  After the second
-  // admission there is no third candidate to trigger the ordinary admission
-  // wait; the final in-flight drain must acknowledge pause while both
-  // validations remain buffered behind the native gates.
+  // Two candidates fill the validation window. No third one triggers the ordinary admission wait,
+  // so the final in-flight drain has to acknowledge the pause while both validations sit behind the
+  // native gates.
   constexpr int kCandidateCount = 2;
   QStringList expectedPaths;
   expectedPaths.reserve(kCandidateCount);
@@ -7426,10 +7407,9 @@ void CoreLogicTests::scanPauseAcknowledgesGatedCandidateValidationAndResumesWith
       ++validationAdmissions;
       if (validationAdmissions == 2)
       {
-        // Arm pause from the coordinator after the second scheduler admission,
-        // but only once both worker callbacks have reached their native gates.
-        // The bounded wait keeps a broken fixture from holding the scan thread
-        // forever while preserving the final-drain ordering under test.
+        // Arm the pause after the second scheduler admission, once both worker callbacks have
+        // reached their native gates. The wait is limited so a broken fixture can't hold the scan
+        // thread forever.
         QElapsedTimer armTimer;
         armTimer.start();
         while (
@@ -7463,9 +7443,8 @@ void CoreLogicTests::scanPauseAcknowledgesGatedCandidateValidationAndResumesWith
     request.beforeCandidateContentOpen = [&, control](const QString&) {
       QMutexLocker locker(&gateMutex);
       ++nativeOpens;
-      // This callback runs only after the candidate has crossed scheduler
-      // admission. Hold each native owner until the coordinator has armed
-      // pause after the second admission.
+      // Runs only after the candidate passed scheduler admission. Hold each native worker until the
+      // coordinator has armed the pause after the second admission.
       gateCondition.wakeAll();
       while (!releaseNativeGates && !control->cancellationRequested())
       {
@@ -7574,11 +7553,9 @@ void CoreLogicTests::scanPauseAcknowledgesGatedCandidateValidationAndResumesWith
       observation.committedDiscoveryFiles = committedDiscoveryFiles;
     }
 
-    // The worker emits a periodic paused acknowledgement while the two native
-    // owners remain held.  Requiring a second sample proves that pause was
-    // acknowledged without waiting for either buffered validation to publish,
-    // and that neither result publication nor a third native open escaped the
-    // pause boundary.
+    // The scan repeats its paused acknowledgement while both native workers are held. A second
+    // sample shows that the pause didn't wait for either result to publish and that no third native
+    // open slipped through.
     QElapsedTimer stableTimer;
     stableTimer.start();
     {
@@ -7735,9 +7712,9 @@ void CoreLogicTests::scanDurableDiscoveryCancellationDuringEnumerationIsPrompt()
   const QString child = QDir(scope).filePath(QStringLiteral("large-child"));
   QVERIFY(root.mkpath(child));
 
-  // Raise cancellation from the native enumeration observer while entries
-  // are still only in the walker-owned envelope.  The producer must discard
-  // that uncommitted prefix instead of queueing another SQLite transaction.
+  // Cancel from the native enumeration observer while entries are still only in the walker's
+  // envelope. The producer must drop that uncommitted prefix and not queue another SQLite
+  // transaction.
   constexpr int kFileCount = 2'048;
   for (int fileIndex = 0; fileIndex < kFileCount; ++fileIndex)
   {
@@ -7755,8 +7732,8 @@ void CoreLogicTests::scanDurableDiscoveryCancellationDuringEnumerationIsPrompt()
     request.writeCoordinator->ready(),
     qPrintable(request.writeCoordinator->initializationError()));
 
-  // With a caller-owned writer, cancellation persists the partial prefix and
-  // returns the directory lease asynchronously after run() has returned.
+  // With a caller-owned writer, cancellation saves the partial prefix and returns the directory
+  // lease after run() has returned.
   const auto partialPersistencePromise =
     std::make_shared<std::promise<PartialScanPersistenceResult>>();
   std::future<PartialScanPersistenceResult> partialPersistenceFuture =
@@ -7844,8 +7821,8 @@ void CoreLogicTests::scanDurableDiscoveryCancellationDuringEnumerationIsPrompt()
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
 
-  // The coordinator must still accept work after cancellation cleanup.  This
-  // catches a leaked writer transaction as well as a leaked durable lease.
+  // The coordinator must still accept work after cancellation cleanup. Catches a leaked writer
+  // transaction or directory lease.
   const int writerProbe = request.writeCoordinator
                             ->submit([](QSqlDatabase& database) {
                               QSqlQuery probe(database);
@@ -7937,10 +7914,8 @@ void CoreLogicTests::scanDurableNativeAdmissionRunsOutsideCoordinatorAndSettles(
   const auto scheduler = std::make_shared<dedup::WorkScheduler>(schedulerConfig);
   const std::thread::id coordinatorThread = std::this_thread::get_id();
 
-  // Compare producer callback identities against rolling slot threads while
-  // those slots are still active.  Retaining only active sequence/id pairs is
-  // important: Windows may reuse an OS thread id after a slot has returned,
-  // which must not turn a later actor callback into a false overlap.
+  // Compare producer thread ids only with slots that are still active. Windows can reuse a thread
+  // id after a slot returns, which would look like an overlap.
   const auto observeProducerThread = [observation]() {
     const std::thread::id producerThread = std::this_thread::get_id();
     QMutexLocker locker(&observation->mutex);
@@ -7958,9 +7933,8 @@ void CoreLogicTests::scanDurableNativeAdmissionRunsOutsideCoordinatorAndSettles(
   request.databasePath = root.filePath(QStringLiteral("scan.sqlite"));
   request.scopes = {scope};
   request.context.dataEpoch = 73;
-  // ScanControl is authoritative even when a retained operation-context
-  // token already says cancelled. All newly extracted actor inputs must
-  // preserve that same precedence as the coordinator and scheduler.
+  // ScanControl wins even when the operation-context token already says cancelled. The actor inputs
+  // must follow the same precedence as the coordinator and scheduler.
   request.context.cancellationToken = std::make_shared<std::atomic_bool>(true);
   request.workScheduler = scheduler;
   request.authorizationHandleBudgetOverrideForTesting = handleBudget;
@@ -8044,9 +8018,8 @@ void CoreLogicTests::scanDurableNativeAdmissionRunsOutsideCoordinatorAndSettles(
           else if (directoryId == observation->blockedDirectoryId
                    && observation->pressureLease.has_value())
           {
-            // The same immutable child request must survive WouldBlock.
-            // Releasing at the retry makes loss of its relative path or
-            // identity deterministic rather than dependent on disk timing.
+            // The same child request must survive WouldBlock. Releasing at the retry exposes a lost
+            // relative path or identity without depending on disk timing.
             observation->pressureRetried = true;
             observation->pressureLease.reset();
           }
@@ -8077,9 +8050,8 @@ void CoreLogicTests::scanDurableNativeAdmissionRunsOutsideCoordinatorAndSettles(
       }
     };
 
-  // Native opens alone do not prove that the producer owns its complete
-  // state machine. Durable lease consumption and committed append handling
-  // must also leave the rolling coordinator free to feed validation.
+  // Native opens alone don't prove that the producer owns its whole state machine. Consuming leases
+  // and handling committed appends must also leave the rolling coordinator free to feed validation.
   request.observeDurableDiscoveryPumpForTesting =
     [observation, observeProducerThread, coordinatorThread](const bool prepared) {
       observeProducerThread();
@@ -8295,9 +8267,8 @@ void CoreLogicTests::scanDurableNativeAdmissionPauseDuringHandlePressureResumes(
       }
       if (issuePause)
       {
-        // The admission actor is now waiting for the same bounded handle
-        // budget that validation would release.  Pause must gate that wait,
-        // not turn it into a terminal rejection or drop the directory ticket.
+        // The admission actor is now waiting for handles that validation would release. Pause has
+        // to hold that wait without rejecting the request or dropping the directory ticket.
         control->pauseRequested.store(true, std::memory_order_release);        control->pauseCondition.wakeAll();
       }
     };
@@ -8494,8 +8465,8 @@ void CoreLogicTests::scanDurableNativeAdmissionCancellationDuringInspectionResum
   request.observeDurableNativeAdmissionForTesting =
     [admissionCallbacks, renameAttempted, renamed, child, movedChild](
       const qsizetype, const qint64, const quint64) {
-      // The root is admitted first.  The next admission is the only child in
-      // this fixture, and the rename is performed before the actor opens it.
+      // The root is admitted first. The next admission is the only child, which is renamed before
+      // the actor opens it.
       const int ordinal = admissionCallbacks->fetch_add(1, std::memory_order_acq_rel) + 1;
       if (ordinal == 2 && !renameAttempted->exchange(true, std::memory_order_acq_rel))
       {
@@ -8711,10 +8682,8 @@ void CoreLogicTests::scanCompactSpoolDoesNotBlockInitialLease()
   QVERIFY(root.mkpath(pendingChild));
   const QString databasePath = root.filePath(QStringLiteral("compact-spool.sqlite"));
 
-  // First create a real compatible session so the resumed operation can use
-  // the same physical root proof as production.  The large frontier below is
-  // then inserted directly into the temporary fixture; no source files or
-  // user databases are involved.
+  // Create a real compatible session first so the resumed run has the same physical root proof as
+  // production. The large frontier below goes straight into the temporary fixture.
   ScanRequest seedRequest;
   seedRequest.databasePath = databasePath;
   seedRequest.scopes = {scope};
@@ -8767,9 +8736,8 @@ void CoreLogicTests::scanCompactSpoolDoesNotBlockInitialLease()
     rootDirectoryId = rootRow.value(0).toLongLong();
     QVERIFY(rootDirectoryId > 0);
 
-    // Mark the root as already enumerated so the old estimate query has to
-    // inspect its compact spool rows, and add one pending child solely to
-    // prove that a directory lease is reached after the estimate boundary.
+    // Mark the root as enumerated so the old estimate query has to read its compact spool rows. The
+    // pending child shows that a directory lease is reached after the estimate.
     QSqlQuery markRoot(database);
     markRoot.prepare(QStringLiteral(
       "UPDATE scan_discovery_dirs SET state=2, pending_file_jobs=0 WHERE id=?"));
@@ -8781,10 +8749,8 @@ void CoreLogicTests::scanCompactSpoolDoesNotBlockInitialLease()
     const QByteArray rootFileId = dedup::fileIdBytes(rootIdentity->identity.fileId);
     const int generation = session->generation + 1;
 
-    // Completed compact rows are intentionally excluded from the active
-    // counter, but remain visible to the former correlated spool probe.  With
-    // NULL path_key values this reproduces the pathological query shape while
-    // keeping the fixture free of real files.
+    // Completed compact rows don't count as active, but the old correlated spool probe still saw
+    // them. With NULL path_key values this gives the slow query shape without real files.
     constexpr int kCompletedRows = 16'384;
     const QString insertCompleted = QStringLiteral(
       "WITH RECURSIVE numbers(value) AS ("
@@ -8882,9 +8848,8 @@ void CoreLogicTests::scanCompactSpoolDoesNotBlockInitialLease()
   QVERIFY2(resumed.cancelled, "The fixture should stop at the first pending directory lease.");
   QVERIFY2(resumed.errorMessage.isEmpty(), qPrintable(resumed.errorMessage));
 
-  // The removed correlated spool estimate took roughly seconds on a compact
-  // 8K/8K frontier.  The admission path now reads only the O(1) active
-  // counters, so the lease must remain prompt even with a much larger spool.
+  // Admission reads only the O(1) active counters, so the lease must stay prompt even with a large
+  // spool. The old correlated estimate took seconds on a compact 8K/8K frontier.
   const qint64 leaseElapsed = elapsedToLease.load(std::memory_order_acquire);
   QVERIFY2(
     leaseElapsed >= 0 && leaseElapsed < 2'500,
@@ -8951,11 +8916,10 @@ void CoreLogicTests::scanChildOnlyDiscoveryAppendRefreshesFrontierOnce()
       validationBeforeChildAppend,
       childOnlyAppendCount](
       const qint64, const qsizetype childCount, const qsizetype fileCount) {
-      // The root append contains the one file and child row.  The next
-      // append contains only the grandchild row and is the exact pending
-      // acknowledgement boundary that must not trigger a duplicate refresh.
-      // Discovery completes before any validation is admitted, so this
-      // append always precedes the root file's validation.
+      // The root append holds one file row and one child row. The next one holds only the
+      // grandchild and is the pending acknowledgement that must not cause a second refresh.
+      // Discovery finishes before any validation is admitted, so this append always comes before
+      // the root file's validation.
       if (fileCount != 0 || childCount <= 0
           || childOnlyAppendCount->fetch_add(1, std::memory_order_acq_rel) != 0)
       {
@@ -9042,9 +9006,9 @@ void CoreLogicTests::scanChildOnlyDiscoveryAppendRefreshesFrontierOnce()
     !validationBeforeChildAppend->load(std::memory_order_acquire),
     "Validation was admitted before discovery finished appending child directories.");
 
-  // A foreground seed is allowed to wait for this publication; it need not
-  // enter a second producer pump while the writer is held. It must not
-  // refresh the aggregate ahead of acknowledgement and duplicate its delta.
+  // A foreground seed may wait for this publication and need not enter a second producer pump while
+  // the writer is held. It must not refresh the aggregate before the acknowledgement, or its delta
+  // counts twice.
   QTest::qWait(100);
   QCOMPARE(progressQueriesWhileAppendHeld->load(std::memory_order_acquire), 0);
 
@@ -9085,11 +9049,9 @@ void CoreLogicTests::scanChildOnlyDiscoveryAppendRefreshesFrontierOnce()
   QVERIFY(lastBreakdownRevision.load(std::memory_order_acquire) > 0);
 
   QString databaseError;
-  // Successful-frontier maintenance may prune completed state=3 rows as
-  // soon as their files/spool rows are gone.  The durable result counters
-  // above are therefore the cumulative completion proof; the database check
-  // only requires that no pending, leased, or merely-enumerated directory
-  // remains after the terminal boundary.
+  // Frontier maintenance may prune finished state=3 rows as soon as their files/spool rows are
+  // gone, so the result counters above prove completion. Here only check that no directory is still
+  // pending, leased or merely enumerated.
   QCOMPARE(
     integerScalarFromDatabase(
       request.databasePath,
@@ -9188,8 +9150,8 @@ void CoreLogicTests::scanRejectedDurableProgressReadDoesNotPoisonLocalCache()
     }
   }
 
-  // Keep the fingerprints deliberately bounded.  The cache decision callback
-  // is allowed to retain no DiscoveryProgress pointers after it returns.
+  // Keep the fingerprints small. The cache decision callback may not hold DiscoveryProgress
+  // pointers after it returns.
   const auto progressFingerprint = [](const dedup::DiscoveryProgress* progress) {
     if (progress == nullptr)
     {
@@ -9315,9 +9277,8 @@ void CoreLogicTests::scanRejectedDurableProgressReadDoesNotPoisonLocalCache()
     }
     if (headCommitted.load(std::memory_order_acquire))
     {
-      // The Prepared response was obtained before Head sequence 1 committed.
-      // Returning now forces seed() to reject that stale response while
-      // retaining the copied local cache.
+      // The Prepared response predates Head's commit of sequence 1. Returning now makes seed()
+      // reject it and keep the copied local cache.
       queryOvertakenByCommit.store(true, std::memory_order_release);
     }
     else
@@ -9399,9 +9360,8 @@ void CoreLogicTests::scanFirstDurableProgressReadAdoptsMatchingSharedSnapshot()
   const QString scope = root.filePath(QStringLiteral("scope"));
   QVERIFY(QDir().mkpath(scope));
 
-  // Keep enough durable work for several Prepared slots.  The first Prepared
-  // aggregate read starts before validation admission, so its post-SQL
-  // delivery can be held while Head publishes the first durable boundary.
+  // Enough work for several Prepared slots. The first Prepared aggregate read starts before
+  // validation admission, so its result can be held back while Head publishes the first boundary.
   constexpr int kChildDirectoryCount = 2;
   constexpr int kFilesPerChild = 256;
   constexpr int kExpectedFileCount = kChildDirectoryCount * kFilesPerChild;
@@ -9435,9 +9395,8 @@ void CoreLogicTests::scanFirstDurableProgressReadAdoptsMatchingSharedSnapshot()
   request.durableDiscoveryPumpMaximumMsOverrideForTesting = 5;
   request.forceAuthoritativeProgressBeforeEnumerationAckForTesting = true;
   request.refreshPreparedDurableProgressForTesting = true;
-  // Hold the first Prepared aggregate read after its SQL response.  The
-  // short readiness grace should retire only that local Prepared helper and
-  // still let Head publish its first durable boundary.
+  // Hold the first Prepared aggregate read after its SQL response. The short readiness grace should
+  // drop only that Prepared helper and still let Head publish its first boundary.
   request.rollingPreparedReadinessTimeoutMsOverrideForTesting = 1'000;
   request.workScheduler = std::make_shared<dedup::WorkScheduler>(
     dedup::WorkScheduler::Config{.workerCount = 4, .descriptorLimit = 256});
@@ -9473,9 +9432,9 @@ void CoreLogicTests::scanFirstDurableProgressReadAdoptsMatchingSharedSnapshot()
     };
   request.afterDurableProgressQueryForTesting =
     [&](const bool preparedCaller, const bool hasLocalCache) {
-    // The first Prepared slot starts with no local aggregate cache. Hold its
-    // post-SQL delivery while the Head readiness watchdog expires; the Head
-    // must still commit sequence 1 and publish the shared snapshot.
+    // The first Prepared slot starts without a local aggregate cache. Hold its result while Head's
+    // readiness watchdog expires. Head must still commit sequence 1 and publish the shared
+    // snapshot.
     if (!preparedCaller || hasLocalCache
         || preparedQueryEntered.exchange(true, std::memory_order_acq_rel)
         || queryDeliveryHeld.exchange(true, std::memory_order_acq_rel))
@@ -9497,8 +9456,8 @@ void CoreLogicTests::scanFirstDurableProgressReadAdoptsMatchingSharedSnapshot()
     }
     if (headCommitted.load(std::memory_order_acquire))
     {
-      // The Prepared response was obtained before Head sequence 1 committed.
-      // Returning now forces seed() to reject it and adopt currentSnapshot().
+      // The Prepared response predates Head's commit of sequence 1. Returning now makes seed()
+      // reject it and adopt currentSnapshot().
       queryOvertakenByCommit.store(true, std::memory_order_release);
     }
     else
@@ -9753,8 +9712,8 @@ void CoreLogicTests::scanCancellationDuringEligibilitySpoolOpenIsClean()
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
   QVERIFY(cancelledPaths.isEmpty());
 
-  // Cancellation must also return any durable discovery leases, otherwise a
-  // subsequent scan would silently omit this file despite the clean result.
+  // Cancellation must also return any discovery leases, or the next scan would silently skip this
+  // file despite the clean result.
   request.beforeEligibilitySpoolOpenForTesting = {};
   const ScanResult resumed = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
   QVERIFY(!resumed.cancelled);
@@ -10997,9 +10956,8 @@ void CoreLogicTests::interruptedPartialRecoveryKeepsRowUnderNonAsciiCapitalExclu
   };
   QVERIFY(insertCopy(QStringLiteral("files"), keptA, '\x61', completedRunId));
   QVERIFY(insertCopy(QStringLiteral("files"), keptB, '\x62', completedRunId));
-  // Seed both a previously cached row (which the real reconcile prunes) and an
-  // interrupted staged row (which the held staged-run pump merges back after
-  // reconcile commits).
+  // Seed a cached row that the reconcile prunes and an interrupted staged row that the held pump
+  // merges back after the reconcile commits.
   QVERIFY(insertCopy(QStringLiteral("files"), excludedCopy, '\x64', completedRunId));
   QVERIFY(insertCopy(QStringLiteral("scan_stage_files"), excludedCopy, '\x63', partialRunId));
 
@@ -11008,8 +10966,8 @@ void CoreLogicTests::interruptedPartialRecoveryKeepsRowUnderNonAsciiCapitalExclu
   database = QSqlDatabase();
   QSqlDatabase::removeDatabase(connectionName);
 
-  // Schedule the real staged-run pump first and hold its submission until the
-  // real exclusion-only reconcile commits on the same DbWriteCoordinator.
+  // Schedule the real staged-run pump first and hold it until the exclusion-only reconcile commits
+  // on the same DbWriteCoordinator.
   struct PumpGate final
   {
     std::mutex mutex;
@@ -11150,9 +11108,8 @@ void CoreLogicTests::interruptedPartialRecoveryKeepsRowUnderNonAsciiCapitalExclu
   QVERIFY(coordinator->stopAndJoin());
   coordinator.reset();
 
-  // Control: the merge put the row back.  It keeps the session id it was staged
-  // with, so the other-session completion sweep cannot delete it, and its run
-  // is finished, so the group query is allowed to count it.
+  // Control: the merge put the row back. It keeps its staged session id, so the other-session
+  // completion sweep can't delete it, and its run is finished, so the group query may count it.
   QString queryError;
   QCOMPARE(
     integerScalarFromDatabase(
@@ -11180,8 +11137,8 @@ void CoreLogicTests::interruptedPartialRecoveryKeepsRowUnderNonAsciiCapitalExclu
     const QStringList scopes{scope};
     QString errorMessage;
 
-    // Control: without an exclusion the merged row is a normal third copy, so
-    // a later "hidden" is the exclusion's doing and nothing else's.
+    // Control: without an exclusion the merged row is a normal third copy, so only the exclusion
+    // can hide it below.
     const QVector<dedup::DuplicateGroup> allGroups =
       DatabaseManager::loadDuplicateGroupsFromDatabase(
         verify, dedup::MediaMode::Both, scopes, {}, -1, &errorMessage);
@@ -11189,9 +11146,9 @@ void CoreLogicTests::interruptedPartialRecoveryKeepsRowUnderNonAsciiCapitalExclu
     QCOMPARE(allGroups.size(), 1);
     QCOMPARE(allGroups.at(0).occurrences, 3);
 
-    // The UI's group query with the live exclusion list.
-    // Red before the fix (actual 3): the bound pattern is lower-cased by Qt,
-    // SQLite's LOWER() leaves U+0141 alone, so the merged row stays counted.
+    // The UI's group query with the live exclusion list. Qt lower-cases the bound pattern but
+    // SQLite's LOWER() leaves U+0141 alone, so a plain comparison would keep counting the merged
+    // row.
     const QVector<dedup::DuplicateGroup> visibleGroups =
       DatabaseManager::loadDuplicateGroupsFromDatabase(
         verify, dedup::MediaMode::Both, scopes, {excluded}, -1, &errorMessage);
@@ -11879,9 +11836,8 @@ void CoreLogicTests::partialPersistenceFailureRollsBackRowsAndFrontierTogether()
       &databaseError),
     qint64{256});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-  // The configured include set now contains only currentScope, so the
-  // removed prior scope is retired. The failed cancellation transaction must
-  // expose neither the pre-staged prefix nor completed frontier state.
+  // The include set now holds only currentScope, so the old scope is dropped. The failed
+  // cancellation transaction must expose neither the staged prefix nor completed frontier state.
   QCOMPARE(cachedPathsFromDatabase(databasePath, &databaseError), QStringList{});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   QCOMPARE(
@@ -12253,10 +12209,9 @@ void CoreLogicTests::stagedRunPartialPersistenceIsBoundedAndSurvivesNextScan()
   const ScanResult result = ScanWorker::run(request, {}, control);
   QVERIFY2(result.errorMessage.isEmpty(), qPrintable(result.errorMessage));
   QVERIFY(result.cancelled);
-  // This direct-call fixture owns its writer, so it waits for the queued
-  // persistence pump before returning. The Result still records that the
-  // cancellation path used the scheduled pump; callers must reload the
-  // database instead of treating an in-memory snapshot as committed.
+  // This fixture owns its writer and waits for the queued persistence pump before returning. The
+  // Result still says that the scheduled pump was used, so callers must reload the database and not
+  // treat the in-memory snapshot as committed.
   QVERIFY(!result.committedResultsAvailable);
   QVERIFY(result.partialPersistenceScheduled);
   QVERIFY(cancellationTimer.isValid());
@@ -12520,9 +12475,8 @@ void CoreLogicTests::interruptedPartialRecoveryStopsBetweenMergePagesAndResumes(
     std::launch::async, [coordinator, token = stopSource.get_token()]() {
       return ScanWorker::recoverInterruptedPartialResults(coordinator, token);
     });
-  // Request the stop from the writer itself as soon as the first page has
-  // committed: the single FIFO writer then places it between two bounded
-  // recovery steps, never inside one.
+  // Request the stop from the writer itself once the first page has committed. The single FIFO
+  // writer then puts it between two recovery steps, never inside one.
   QElapsedTimer pollTimer;
   pollTimer.start();
   qint64 stagedAtStop = kRowCount;
@@ -12606,8 +12560,8 @@ void CoreLogicTests::interruptedPartialRecoveryAfterCrashBetweenPagesMatchesOneS
 
   auto crashed = std::make_shared<DbWriteCoordinator>(crashedPath);
   QVERIFY2(crashed->ready(), qPrintable(crashed->initializationError()));
-  // Simulate a crash right after the first page committed: its row is already
-  // in files and gone from the stage while the other two rows remain staged.
+  // Simulate a crash right after the first page committed: its row is in files and gone from the
+  // stage, the other two are still staged.
   const QString crashError = crashed->execute([crashedRunId](QSqlDatabase& database) {
     QSqlQuery query(database);
     if (!query.prepare(QStringLiteral(
@@ -12711,10 +12665,8 @@ void CoreLogicTests::scanProcessesSixtyFourDeepHashesWithinHandleBudget()
     expectedPaths.push_back(path);
   }
 
-  // The first production scan initializes QtConcurrent/SQLite/plugin state
-  // that intentionally remains process-wide. Measure the bounded queue run
-  // against that warmed baseline so persistent framework handles are not
-  // misreported as per-scan file-handle leaks.
+  // The first production scan initializes QtConcurrent, SQLite and plugin state that stays
+  // process-wide. Warm it up first so those handles don't look like per-scan leaks.
   QTemporaryDir warmupDirectory;
   QVERIFY(warmupDirectory.isValid());
   const QString warmupScope = QDir(warmupDirectory.path()).filePath(QStringLiteral("scope"));
@@ -12760,15 +12712,13 @@ void CoreLogicTests::scanProcessesSixtyFourDeepHashesWithinHandleBudget()
   QVERIFY(tempNamespaceHandles > 0);
   const qsizetype coherentCandidateHandles =
     exactPathHandles + qMax(exactPathHandles, scopeHandles);
-  // Permanent scan infrastructure at replay consists of the retained scope,
-  // eligibility and Deduplicate files, plus the protected TEMP component
-  // chain, guarded identity-spool leaf, and QSQLITE's open file handle.
+  // Handles the scan holds during replay: the scope, the eligibility and Deduplicate files, the
+  // protected TEMP component chain, the guarded identity-spool leaf and QSQLITE's file handle.
   const qsizetype infrastructureHandles = scopeHandles + 1 + 1 + tempNamespaceHandles + 1 + 1;
   const qsizetype handleLimit = infrastructureHandles + coherentCandidateHandles;
   QVERIFY(handleLimit <= dedup::OperationHandleBudget::MaximumHandles);
-  // Exactly one deep candidate can own its coherent path/revalidation lease.
-  // The next candidate must observe real admission backpressure until hashing
-  // releases the first lease.
+  // Only one deep candidate fits its path/revalidation lease. The next one has to wait for
+  // admission until hashing releases the first lease.
   const auto handleBudget = std::make_shared<dedup::OperationHandleBudget>(0, handleLimit);
   request.authorizationHandleBudgetOverrideForTesting = handleBudget;
   request.beforeCandidateContentOpen = [&](const QString&) {
@@ -12807,11 +12757,9 @@ void CoreLogicTests::scanProcessesSixtyFourDeepHashesWithinHandleBudget()
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   const qsizetype finalHandles = currentProcessHandleCount();
   QVERIFY(finalHandles >= 0);
-  // The operation-owned durable service adds exactly one joinable Windows
-  // thread handle to the existing framework/native-actor allowance. A handle-
-  // type snapshot verified this extra Thread (not a file reservation); it is
-  // joined at operation retirement. Keep the native budget and final-baseline
-  // checks unchanged rather than increasing the file-handle limit.
+  // The durable service adds one joinable Windows thread handle on top of the framework and
+  // native-actor allowance. It is joined when the operation ends and is no reason to raise the
+  // file-handle limit.
   constexpr qsizetype kDurableServiceThreadHandles = 1;
   QVERIFY2(
     observedPeakHandles.load(std::memory_order_acquire)
@@ -12882,11 +12830,10 @@ void CoreLogicTests::scanDurableDiscoveryHeadroomPreventsQueuedCandidateSaturati
   QVERIFY(tempNamespaceHandles > 0);
   QVERIFY(candidateHandles > 0);
   QVERIFY(directoryHandles > 0);
-  // Retained scope, eligibility/Deduplicate files, protected TEMP chain,
-  // guarded identity-spool leaf, and the QSQLITE handle. The two directory
-  // reservations cover the current walk and the prefetched successor; one
-  // candidate unit is deliberately left so the old queue can demonstrate the
-  // saturation boundary while the new gate keeps the successor admissible.
+  // Scope, eligibility/Deduplicate files, protected TEMP chain, guarded identity-spool leaf and the
+  // QSQLITE handle. The two directory reservations cover the current walk and the prefetched next
+  // one. One candidate unit is left so the old queue would saturate while the new gate still admits
+  // the successor.
   const qsizetype infrastructureHandles = scopeHandles + 1 + 1 + tempNamespaceHandles + 1 + 1;
   const qsizetype handleLimit =
     infrastructureHandles + (2 * directoryHandles) + coherentCandidateHandles;
@@ -12974,8 +12921,8 @@ void CoreLogicTests::scanDurableDiscoveryHeadroomPreventsQueuedCandidateSaturati
     }
   }
 
-  // Discovery leases every directory before any validation is admitted, so
-  // queued candidates can never consume the producer's directory headroom.
+  // Discovery leases every directory before any validation is admitted, so queued candidates can't
+  // use up the producer's directory handles.
   bool observedValidationAfterDiscovery = false;
   {
     QMutexLocker locker(&gateMutex);
@@ -13002,9 +12949,8 @@ void CoreLogicTests::scanDurableDiscoveryHeadroomPreventsQueuedCandidateSaturati
   QVERIFY(completedTelemetry.peakLiveHandles <= completedTelemetry.limit);
   QCOMPARE(completedTelemetry.liveHandles, qsizetype{0});
 
-  // Exercise the same bounded admission while cancellation owns the blocked
-  // worker. The gate and every candidate token must unwind before a clean
-  // successor scan can reuse the same fixture/database namespace.
+  // Same admission limit, but cancelled while the worker is blocked. The gate and every candidate
+  // token must unwind before a new scan can reuse this fixture and database.
   QMutex cancellationMutex;
   QWaitCondition cancellationCondition;
   bool cancellationEntered = false;
@@ -13392,12 +13338,11 @@ void CoreLogicTests::scanRetainedDeepRowImpossibleFinalHeadroomFailsClosedWithou
   const qsizetype shallowCoherent = shallowExact + qMax(shallowExact, scopeHandles);
   const qsizetype deepCoherent = deepExact + qMax(deepExact, scopeHandles);
   QVERIFY(deepCoherent > shallowCoherent);
-  // Retained scope, eligibility and Deduplicate schedule files, protected TEMP
-  // chain, guarded identity-spool leaf, and QSQLITE file handle.
+  // Scope, eligibility and Deduplicate schedule files, protected TEMP chain, guarded identity-spool
+  // leaf and the QSQLITE handle.
   const qsizetype infrastructureHandles = scopeHandles + 1 + 1 + tempNamespaceHandles + 1 + 1;
-  // The canonical fit check intentionally sees only retained scope handles.
-  // Give the deep row exactly its theoretical headroom while the persistent
-  // scan infrastructure makes that reservation impossible in the live budget.
+  // The canonical fit check sees only the scope handles. Give the deep row its theoretical headroom
+  // while the scan's own handles make that reservation impossible in the live budget.
   const qsizetype handleLimit = scopeHandles + deepCoherent;
   QVERIFY(infrastructureHandles + shallowCoherent <= handleLimit);
   QVERIFY(handleLimit < infrastructureHandles + deepCoherent);
@@ -13604,12 +13549,9 @@ void CoreLogicTests::scanSchedulerCancellationCompletesQueuedFuturesAndAllowsImm
     cancellationMs >= 0 && cancellationMs < 500,
     qPrintable(cancellationDiagnostic));
 
-  // Cancellation is allowed to persist a completed Head prefix before the
-  // worker returns.  The exact prefix is scheduler-timing dependent, so use
-  // the durable rows—not the transient result counter—as the accounting
-  // boundary for the immediate-rescan assertion below.  This keeps the
-  // regression strict about doing all remaining work while accepting either
-  // a zero-row or a non-empty atomic cancellation prefix.
+  // Cancellation may save a completed Head prefix before the worker returns. Its size depends on
+  // scheduling, so the rescan check below counts saved rows and not the result counter. No rows and
+  // a whole atomic prefix are both fine.
   QString databaseError;
   QStringList persistedAfterCancellation =
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &databaseError));
@@ -13648,13 +13590,10 @@ void CoreLogicTests::scanSchedulerCancellationCompletesQueuedFuturesAndAllowsImm
   QVERIFY2(rescanned.errorMessage.isEmpty(), qPrintable(rescanned.errorMessage));
   if (rescanned.cancelled)
   {
-    // When the host cannot provide an NTFS journal, completing a baseline
-    // across takes deliberately schedules one uninterrupted consistency pass.
-    // The saved prefix remains reusable, but cannot claim Complete coverage.
-    // This intermediate pass may itself durably publish another prefix before
-    // the final pass is started.  Refresh the durable boundary here so the
-    // final processed count is measured against every committed prefix, not
-    // just the prefix from the first cancelled run.
+    // Without an NTFS journal, finishing a baseline across takes schedules one uninterrupted
+    // consistency pass. The saved prefix is reusable but can't claim Complete coverage. This pass
+    // may save another prefix itself, so re-read the count here to include every committed prefix
+    // and not just the first run's.
     databaseError.clear();
     persistedAfterCancellation =
       normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &databaseError));
@@ -13681,14 +13620,11 @@ void CoreLogicTests::scanSchedulerCancellationCompletesQueuedFuturesAndAllowsImm
     observedResumeBaseline.load(std::memory_order_acquire), settledCandidatesAfterCancellation);
   QVERIFY(observedResumeBaselineGeneration.load(std::memory_order_acquire) >= 0);
   QVERIFY(rescanned.processedBaselineKnown);
-  // The terminal result is bound to its final candidate-plan generation.  A
-  // host without a usable NTFS journal finishes the resumed baseline with a
-  // fallback-consistency restart, which installs a replacement generation
-  // whose membership has no checked prefix from before this operation.  The
-  // resumed generation's prefix was asserted above through progress; the
-  // replacement generation must not inherit it.  Discovery-first scans close
-  // the plan before validation, so a cancelled first pass commonly settles a
-  // non-empty prefix and this distinction is observable.
+  // The final result belongs to its last candidate-plan generation. Without a usable NTFS journal
+  // the resumed baseline ends with a fallback-consistency restart, which installs a new generation
+  // with no checked prefix. It must not inherit the resumed generation's prefix, which was checked
+  // above through progress. Discovery-first scans close the plan before validation, so a cancelled
+  // first pass usually leaves a non-empty prefix.
   if (rescanned.candidatePlanGeneration
       > observedResumeBaselineGeneration.load(std::memory_order_acquire))
   {
@@ -13698,15 +13634,12 @@ void CoreLogicTests::scanSchedulerCancellationCompletesQueuedFuturesAndAllowsImm
   {
     QCOMPARE(rescanned.processedBaseline, settledCandidatesAfterCancellation);
   }
-  // A volume without a usable NTFS journal deliberately completes the
-  // resumable baseline with one uninterrupted fallback-consistency traversal.
-  // `processed` is work performed, not unique persisted paths.  A cancelled
-  // atomic Head may durably settle a candidate that is intentionally rejected
-  // from `files` (for example, cancellation can invalidate its staged proof).
-  // Subtract the durable candidate boundary rather than only cached paths;
-  // the fallback consistency traversal will still inspect every filesystem
-  // row once, while the resumed candidate-plan pass correctly skips settled
-  // work.
+  // Without a usable NTFS journal the resumed baseline ends with one uninterrupted
+  // fallback-consistency traversal. `processed` counts work, not unique saved paths. A cancelled
+  // atomic Head can settle a candidate that is not written to `files` (cancellation can invalidate
+  // its staged proof, for example), so subtract the settled candidates and not just the cached
+  // paths. The fallback traversal still looks at every file once, while the resumed plan pass skips
+  // settled work.
   const int expectedWorkForEmptyCache =
     rescanned.kind == dedup::ScanKind::FallbackTraversal ? 2 * kCandidateCount : kCandidateCount;
   const int expectedProcessed =
@@ -13936,8 +13869,8 @@ void CoreLogicTests::scanEligibilitySpoolPrefixCompressionPreservesCandidates()
     };
   request.observeEligibilitySpoolUsageForTesting =
     [&](const qint64 records, const qint64 bytes, const qint64 segments) {
-      // Each bounded pass owns a distinct spool and reports once. Account
-      // for every pass; an empty finalization pass must not erase its prefix.
+      // Each pass has its own spool and reports once. Count every pass, so that an empty
+      // finalization pass doesn't erase its prefix.
       QMutexLocker locker(&spoolObservationMutex);
       observedRecords += records;
       observedBytes += bytes;
@@ -13953,9 +13886,8 @@ void CoreLogicTests::scanEligibilitySpoolPrefixCompressionPreservesCandidates()
   QVERIFY(!result.cancelled);
   QCOMPARE(result.processed, kCandidateCount);
   QCOMPARE(observedRecords, static_cast<qint64>(kCandidateCount));
-  // Discovery publishes one immutable envelope while the native walker fills
-  // the next one.  The production ceiling is 4,096 entries; this keeps the
-  // writer queue bounded while avoiding a synchronous transaction after every
+  // Discovery publishes one envelope while the native walker fills the next. The production limit
+  // of 4,096 entries keeps the writer queue short without a synchronous transaction after every
   // 512-entry native quantum.
   QVERIFY2(
     maximumDurableEnumerationBuffer > 0 && maximumDurableEnumerationBuffer <= 4'096,
@@ -14236,8 +14168,8 @@ void CoreLogicTests::scanMetadataReplayQuotaAllocatorUsesSpareCredits()
     device.hasRemainingEntries = true;
   }
 
-  // Seven healthy devices share the bounded 64-row validation window. The
-  // remainder rotates instead of being stranded by floor(64 / 7) == 9.
+  // Seven healthy devices share the 64-row validation window: floor(64 / 7) == 9 each, and the
+  // remainder rotates so it isn't stranded.
   const QVector<qsizetype> first = ScanWorker::allocateMetadataReplayQuotas(
     healthy, 64, 512, 0);
   QCOMPARE(sum(first), qsizetype{64});
@@ -14254,8 +14186,8 @@ void CoreLogicTests::scanMetadataReplayQuotaAllocatorUsesSpareCredits()
     QCOMPARE(rotated.at(rotation), qsizetype{10});
   }
 
-  // The allocator must rotate through a configured device set larger than
-  // the global validation window; vector order must not strand the tail.
+  // More devices than rows in the global validation window. The allocator must rotate through them
+  // or the end of the vector is stranded.
   QVector<ScanWorker::MetadataReplayQuotaInput> manyDevices(65);
   for (ScanWorker::MetadataReplayQuotaInput& device : manyDevices)
   {
@@ -14270,8 +14202,8 @@ void CoreLogicTests::scanMetadataReplayQuotaAllocatorUsesSpareCredits()
     QVERIFY(rotated.at(rotation) > 0);
   }
 
-  // A blocked device must not strand its fair share. Six healthy devices
-  // borrow all four rows that would otherwise belong to device 3.
+  // A blocked device must not strand its share. Six healthy devices borrow all four rows that would
+  // go to device 3.
   QVector<ScanWorker::MetadataReplayQuotaInput> blocked = healthy;
   blocked[3].schedulerCredits = 0;
   const QVector<qsizetype> redistributed = ScanWorker::allocateMetadataReplayQuotas(
@@ -14287,8 +14219,8 @@ void CoreLogicTests::scanMetadataReplayQuotaAllocatorUsesSpareCredits()
     }
   }
 
-  // A small scheduler-credit allowance is a hard per-device cap, but its
-  // unused fair share is still available to the other devices.
+  // A small scheduler-credit allowance is a hard cap for its device, but the unused share still
+  // goes to the others.
   QVector<ScanWorker::MetadataReplayQuotaInput> capped = healthy;
   capped[0].schedulerCredits = 2;
   const QVector<qsizetype> cappedQuotas = ScanWorker::allocateMetadataReplayQuotas(
@@ -14300,8 +14232,8 @@ void CoreLogicTests::scanMetadataReplayQuotaAllocatorUsesSpareCredits()
     QVERIFY(cappedQuotas.at(index) <= static_cast<qsizetype>(capped.at(index).schedulerCredits));
   }
 
-  // A device that already owns half the window must not keep receiving new
-  // work while an empty healthy device can use the entire remaining window.
+  // A device that already holds half the window gets no new work while an empty healthy device can
+  // use the rest.
   QVector<ScanWorker::MetadataReplayQuotaInput> uneven(2);
   uneven[0] = ScanWorker::MetadataReplayQuotaInput{
     .inFlight = 32,
@@ -14317,8 +14249,8 @@ void CoreLogicTests::scanMetadataReplayQuotaAllocatorUsesSpareCredits()
     uneven, 64, 512, 0);
   QCOMPARE(waterFilled.at(0), qsizetype{0});
   QCOMPARE(waterFilled.at(1), qsizetype{32});
-  // The same local state is what a fast-device retirement/refill observes;
-  // it must not accumulate quota on the already-deep device across refills.
+  // A fast-device retirement/refill sees the same local state. Quota must not build up on the
+  // already deep device across refills.
   const QVector<qsizetype> repeatedWaterFill = ScanWorker::allocateMetadataReplayQuotas(
     uneven, 64, 512, 1);
   QCOMPARE(repeatedWaterFill, waterFilled);
@@ -14381,9 +14313,8 @@ void CoreLogicTests::scanDeduplicateReplayContinuesFastDeviceAcrossMaterializedP
     expectedPaths.push_back(path);
   }
 
-  // Keep the two scheduler slots deterministic even when the fixture lives on
-  // one physical test volume.  The feeder's cross-page contract is about
-  // scheduler-device credits, not the host's mount topology.
+  // Use two fixed scheduler devices even when the fixture sits on one test volume. The feeder's
+  // cross-page behavior depends on scheduler-device credits, not on the host's mounts.
   const auto plan = std::make_shared<dedup::ScanVolumePlan>(
     dedup::ScanVolumePlan::fromResolvedScopes({
       dedup::ScanVolumePlan::ResolvedScope{
@@ -14400,11 +14331,9 @@ void CoreLogicTests::scanDeduplicateReplayContinuesFastDeviceAcrossMaterializedP
         .network = false},
     }));
 
-  // This fixture exercises replay across materialized pages, not the fresh
-  // discovery primer's bounded 250 ms opportunity. Under a busy full suite
-  // that primer can legitimately publish only the slow root before starting
-  // validation. Establish both roots' durable membership without validating
-  // any content, then resume that same plan through Deduplicate replay.
+  // This tests replay across materialized pages. On a busy machine the discovery primer's 250 ms
+  // can publish only the slow root before validation starts. So first save both roots' membership
+  // without validating content, then resume that plan through Deduplicate replay.
   const QString databasePath =
     QDir(tempDir.path()).filePath(QStringLiteral("deduplicate-hol.sqlite"));
   const auto seedControl = std::make_shared<ScanControl>();
@@ -14473,9 +14402,8 @@ void CoreLogicTests::scanDeduplicateReplayContinuesFastDeviceAcrossMaterializedP
   request.schedulingMode = dedup::ScanSchedulingMode::Deduplicate;
   request.scanVolumePlanOverrideForTesting = plan;
   request.rollingPipelineSuccessorEnabledOverrideForTesting = true;
-  // These overrides are candidate-count bounds, not the logical two-slot
-  // count.  Keep the bounded take large enough to lease both device prefixes;
-  // the replay page below is still limited by scheduler scratch capacity.
+  // These overrides count candidates, not the two slots. The take has to be large enough to lease
+  // both device prefixes. The replay page below is still limited by scheduler scratch capacity.
   request.rollingPipelineSlotLimitOverrideForTesting = 2'048;
   request.rollingPipelinePhysicalLeaseLimitOverrideForTesting = 2'048;
   request.workScheduler =
@@ -14492,8 +14420,8 @@ void CoreLogicTests::scanDeduplicateReplayContinuesFastDeviceAcrossMaterializedP
       replayBatchSizes.push_back(batchSize);
       if (firstReplayBatchSize < 0)
       {
-        // This is the actual bounded replay page for this host.  Descriptor
-        // pressure may make it much smaller than the nominal 512-row target.
+        // The replay page size on this host. Descriptor pressure can make it much smaller than the
+        // nominal 512-row target.
         firstReplayBatchSize = batchSize;
       }
       eventCondition.wakeAll();
@@ -14625,10 +14553,9 @@ void CoreLogicTests::scanDeduplicateReplayContinuesFastDeviceAcrossMaterializedP
 
   QVERIFY2(result.errorMessage.isEmpty(), qPrintable(result.errorMessage));
   QVERIFY(!result.cancelled);
-  // Resuming an interrupted baseline without a usable journal requires one
-  // uninterrupted consistency traversal as well as replaying the pending
-  // plan. These counters measure work, not unique cached paths (asserted
-  // separately below); the slow-gate assertions apply to the first replay.
+  // Resuming an interrupted baseline without a usable journal needs one uninterrupted consistency
+  // traversal as well as the pending plan. These counters measure work, not unique cached paths
+  // (checked separately below). The slow-gate checks apply to the first replay.
   const qint64 expectedWork = result.kind == dedup::ScanKind::FallbackTraversal
                                ? qint64{2} * kTotalCandidates
                                : qint64{kTotalCandidates};
@@ -15350,8 +15277,8 @@ void CoreLogicTests::scanUsnNativeTimeoutFallsBackToFullTraversal()
   }
   QVERIFY(sawQuarantinedNativeScratch);
 
-  // Release the self-contained quarantined provider and force the next query
-  // to reap it. The completed scan above must not depend on this release.
+  // Release the quarantined provider and force the next query to reap it. The completed scan above
+  // must not depend on this.
   QVERIFY(SetEvent(gate->event));
   QElapsedTimer nativeRelease;
   nativeRelease.start();
@@ -15582,10 +15509,9 @@ void CoreLogicTests::scanUsnTransientSlowReadRetriesInsteadOfFallingBack()
       const dedup::UsnReadOptions& options) -> dedup::UsnJournalResult<dedup::UsnReadPage> {
     if (readCalls.fetch_add(1, std::memory_order_acq_rel) == 0)
     {
-      // One transient stall: past the 300 ms bounded-USN deadline but inside
-      // its 375 ms hard-return bound, so the worker completes, nothing is
-      // quarantined, and the caller still sees DeadlineExceeded for a healthy
-      // provider. That is a retry, not evidence that the journal is unusable.
+      // One short stall: past the 300 ms USN deadline but inside its 375 ms hard-return bound. The
+      // worker finishes, nothing is quarantined, and the caller still gets DeadlineExceeded from a
+      // healthy provider. That calls for a retry and doesn't mean the journal is unusable.
       QThread::msleep(350);
     }
     dedup::UsnChangeRecord change;
@@ -15705,10 +15631,9 @@ void CoreLogicTests::scanUsnFastPathDirectTokenCancellationRollsBackCheckpoint()
   QVERIFY2(baseline.errorMessage.isEmpty(), qPrintable(baseline.errorMessage));
   QVERIFY(!baseline.cancelled);
 
-  // The final journal fence must never point at an empty rolling run which
-  // was removed before the fence transaction.  Keep this relationship
-  // explicit: the legacy checkpoint is useful only when its run still exists
-  // and has crossed a durable completion boundary.
+  // The final journal fence must not point at an empty rolling run that was removed before the
+  // fence transaction. The legacy checkpoint is usable only while its run exists and has been saved
+  // as finished.
   const auto checkpointRunIsFinished = [&]() -> bool {
     const QString connectionName =
       QStringLiteral("usn_checkpoint_run_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
@@ -15797,9 +15722,8 @@ void CoreLogicTests::scanUsnFastPathDirectTokenCancellationRollsBackCheckpoint()
     QCOMPARE(device.externalDescriptorCount, std::uint64_t{0});
   }
 
-  // A fresh no-change operation must not inherit the completed inventory
-  // from the preceding operation.  There is no current-generation journal
-  // work to validate, so its exact target is the empty set.
+  // A new no-change run must not inherit the previous run's inventory. There is no journal work to
+  // validate, so its target is the empty set.
   request.context.cancellationToken = std::make_shared<std::atomic_bool>(false);
   request.forceJournalCheckpointAdvanceForTesting = false;
   request.beforeJournalFastPathCommitForTesting = {};
@@ -15818,10 +15742,9 @@ void CoreLogicTests::scanUsnFastPathDirectTokenCancellationRollsBackCheckpoint()
 
 void CoreLogicTests::scanBaselineReconcilesChangesBeforeFinalFence_data()
 {
-  // Both rows mutate an already-hashed file between the baseline traversal and
-  // its final fence. A tombstone stays on the journal-delta page path, while a
-  // rewritten media leaf is re-walked by traversal; each must leave the cache
-  // consistent with the file system at the fence.
+  // Both rows change an already hashed file between the baseline traversal and its final fence. A
+  // tombstone stays on the journal-delta page path and a rewritten media leaf is walked again.
+  // Either way the cache must match the file system at the fence.
   QTest::addColumn<bool>("rewriteDuringBaseline");
   QTest::newRow("delete-page") << false;
   QTest::newRow("data-change") << true;
@@ -15868,8 +15791,8 @@ void CoreLogicTests::scanBaselineReconcilesChangesBeforeFinalFence()
     const int call = queryCalls.fetch_add(1, std::memory_order_acq_rel) + 1;
     if (call == 2)
     {
-      // Mutate the already-hashed file between the baseline traversal and its
-      // final fence; the baseline hash is stale from this point on.
+      // Change the hashed file between the baseline traversal and its final fence. The baseline
+      // hash is stale from here on.
       mutationSucceeded.store(
         rewriteDuringBaseline ? writeTestFile(filePath, changedBytes) : QFile::remove(filePath),
         std::memory_order_release);
@@ -15951,8 +15874,8 @@ void CoreLogicTests::scanBaselineReconcilesChangesBeforeFinalFence()
   QVERIFY(!baseline.cancelled);
   QVERIFY(mutationSucceeded.load(std::memory_order_acquire));
   QVERIFY(baseline.baselineCoverageComplete);
-  // Both mutations are observed on the same bounded page read that ends at
-  // the final fence; the reader must not chase past it.
+  // Both mutations arrive in the same page read that ends at the final fence. The reader must not
+  // go past it.
   QCOMPARE(readCalls.load(std::memory_order_acquire), 2);
   QVERIFY(queryCalls.load(std::memory_order_acquire) >= 5);
   QCOMPARE(observedReadCheckpoint.load(std::memory_order_acquire), qint64{150});
@@ -15964,9 +15887,8 @@ void CoreLogicTests::scanBaselineReconcilesChangesBeforeFinalFence()
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
   if (!rewriteDuringBaseline)
   {
-    // The tombstone is applied on the journal-delta page path; it retires the
-    // row hashed by the baseline traversal so publication cannot keep the
-    // vanished file.
+    // The tombstone goes through the journal-delta page path and removes the row the baseline
+    // hashed, so the vanished file isn't published.
     QCOMPARE(baseline.changedFilesProcessed, qint64{1});
     QVERIFY2(!cachedPaths.contains(filePath), qPrintable(cachedPaths.join(QLatin1Char('|'))));
     QVERIFY(cachedHashForPath(request.databasePath, filePath, &cacheError).isEmpty());
@@ -15974,13 +15896,12 @@ void CoreLogicTests::scanBaselineReconcilesChangesBeforeFinalFence()
     return;
   }
 
-  // A rewritten media leaf is not trusted from the journal record; it is
-  // re-walked by a successor traversal generation within the same run.
+  // A rewritten media leaf is not trusted from the journal record. A successor traversal generation
+  // walks it again in the same run.
   QCOMPARE(baseline.kind, dedup::ScanKind::FallbackTraversal);
   QVERIFY(baseline.candidatePlanGeneration > 1);
-  // The baseline hash is stale once the file is rewritten before the fence.
-  // Keeping it would let an unrelated file with the old content match as a
-  // false duplicate, so the published row must carry the new content hash.
+  // The file was rewritten before the fence, so the published row must carry the new hash. The old
+  // one could match an unrelated file as a false duplicate.
   QVERIFY2(cachedPaths.contains(filePath), qPrintable(cachedPaths.join(QLatin1Char('|'))));
   const QString cachedHash = cachedHashForPath(request.databasePath, filePath, &cacheError);
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
@@ -16053,8 +15974,8 @@ void CoreLogicTests::scanJournalCancellationAfterCommittedPageResumesToStableFen
     change.key = firstPage ? firstKey : secondKey;
     change.parentKey = parentKey;
     change.usn = firstPage ? 150 : 250;
-    // Tombstones keep each bounded page on the journal-delta commit path; a
-    // changed media leaf would instead be re-walked by fallback traversal.
+    // Tombstones keep each page on the journal-delta commit path. A changed media leaf would go to
+    // fallback traversal.
     change.kinds = dedup::UsnChangeKind::Delete;
     change.fileName = firstPage ? u"first.jpg" : u"second.jpg";
     dedup::UsnReadPage page;
@@ -16157,8 +16078,8 @@ void CoreLogicTests::scanJournalCancellationAfterCommittedPageResumesToStableFen
   QVERIFY2(cancelled.errorMessage.isEmpty(), qPrintable(cancelled.errorMessage));
   QCOMPARE(cancelled.kind, dedup::ScanKind::JournalDelta);
   QCOMPARE(pageCommitAttempts.load(std::memory_order_acquire), 2);
-  // The first page reaches the safe admission and post-commit observations;
-  // the second page is cancelled before it can begin a write transaction.
+  // The first page reaches the safe admission and post-commit observations. The second is cancelled
+  // before it can begin a write transaction.
   QCOMPARE(journalWalAdmissionBoundaries.load(std::memory_order_acquire), 1);
   QCOMPARE(journalWalCommittedBoundaries.load(std::memory_order_acquire), 1);
   QVERIFY(
@@ -16233,8 +16154,8 @@ void CoreLogicTests::scanJournalCancellationAfterCommittedPageResumesToStableFen
   }
   QSqlDatabase::removeDatabase(stateConnection);
 
-  // The committed first page durably retired its tombstone; the cancelled
-  // second page must not have applied any part of its delta.
+  // The first page committed its tombstone. The cancelled second page must not have applied any of
+  // its delta.
   QString cacheError;
   const QStringList cancelledPaths = cachedPathsFromDatabase(request.databasePath, &cacheError);
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
@@ -16305,7 +16226,7 @@ void CoreLogicTests::scanJournalCancellationAfterCommittedPageResumesToStableFen
     database.close();
     QSqlDatabase::removeDatabase(connectionName);
   }
-  // Resume applies exactly the remaining page up to the stable fence.
+  // Resume applies only the remaining page up to the stable fence.
   QCOMPARE(cachedPathsFromDatabase(request.databasePath, &cacheError), QStringList{});
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
 #else
@@ -16379,8 +16300,8 @@ void CoreLogicTests::scanRejectsOverlappingJournalScanBeforeRecovery()
     change.key = firstPage ? firstKey : secondKey;
     change.parentKey = parentKey;
     change.usn = firstPage ? 150 : 250;
-    // Tombstones keep both pages on the journal-delta commit path whose held
-    // commit owns the cache; changed media would be re-walked by traversal.
+    // Tombstones keep both pages on the journal-delta commit path, where the held commit owns the
+    // cache. Changed media would be walked again.
     change.kinds = dedup::UsnChangeKind::Delete;
     change.fileName = firstPage ? u"first.jpg" : u"second.jpg";
     dedup::UsnReadPage page;
@@ -16635,8 +16556,8 @@ void CoreLogicTests::scanJournalFastPathPreservesCursorAcrossIrrelevantPage()
     page.complete = secondPage;
     if (firstPage)
     {
-      // Resolve this record to a sibling outside the authorized scope.  It is
-      // intentionally irrelevant, but the page still advances only to 200.
+      // Resolve this record to a sibling outside the authorized scope. It is irrelevant, but the
+      // page still advances only to 200.
       dedup::UsnChangeRecord change;
       change.key = outsideKey;
       change.parentKey = outsideParentKey;
@@ -16649,9 +16570,8 @@ void CoreLogicTests::scanJournalFastPathPreservesCursorAcrossIrrelevantPage()
     }
     else if (secondPage)
     {
-      // The USN at the first page's exclusive end belongs to this successor
-      // page.  The durable row is seeded below and must remain pending while
-      // the irrelevant [100, 200) page advances its checkpoint.
+      // The USN at the first page's exclusive end belongs to the next page. Its row is seeded below
+      // and must stay pending while the irrelevant [100, 200) page advances the checkpoint.
       dedup::UsnChangeRecord futureChange;
       futureChange.key = outsideKey;
       futureChange.parentKey = outsideParentKey;
@@ -16723,11 +16643,9 @@ void CoreLogicTests::scanJournalFastPathPreservesCursorAcrossIrrelevantPage()
   QVERIFY(baseline.baselineCoverageComplete);
   QCOMPARE(readCalls.load(std::memory_order_acquire), 0);
 
-  // Install a durable, but not yet handled, event at the first page's
-  // exclusive end.  Keep this direct insert deliberately session-local: the
-  // production enqueue path also changes the session phase, which would
-  // exercise a different journal-reconciliation route before the half-open
-  // fast-path assertion is reached.
+  // Install a saved but unhandled event at the first page's exclusive end. Insert it directly: the
+  // production enqueue also changes the session phase, which would take a different
+  // journal-reconciliation route before the half-open check is reached.
   qint64 baselineSessionId = 0;
   {
     const QString connectionName =
@@ -16828,8 +16746,8 @@ void CoreLogicTests::scanJournalFastPathPreservesCursorAcrossIrrelevantPage()
     future.bindValue(2, kFirstPageCursor);
     future.bindValue(3, dedup::fileIdBytes(outsideKey.fileId));
     QVERIFY2(future.exec() && future.next(), qPrintable(future.lastError().text()));
-    // The event at USN 200 belongs to the successor page and must not be
-    // settled by the committed [100, 200) fast-path page.
+    // The event at USN 200 belongs to the next page, so the committed [100, 200) fast-path page
+    // must not settle it.
     QCOMPARE(future.value(0).toInt(), 0);
     future.finish();
     database.close();
@@ -16856,9 +16774,9 @@ void CoreLogicTests::scanJournalFastPathPreservesCursorAcrossIrrelevantPage()
       && !identityLookupSql.isEmpty(),
     "The journal identity lookup did not expose its production SQL.");
 
-  // The identity lookup must use the partial physical-identity index.  Keep
-  // this EXPLAIN on the isolated fixture database: the production query is
-  // captured before execution and has the same two bound identity values.
+  // The identity lookup must use the partial physical-identity index. This EXPLAIN runs on the
+  // fixture database with the production query captured before execution and the same two bound
+  // identity values.
   {
     const QString connectionName =
       QStringLiteral("journal_identity_plan_%1")
@@ -16890,10 +16808,9 @@ void CoreLogicTests::scanJournalFastPathPreservesCursorAcrossIrrelevantPage()
     database.close();
   }
 
-  // A fast-path closure must not report an exact terminal plan merely because
-  // closeCandidatePlanIfDiscoverySettled returned an open snapshot.  Force
-  // that isolated state immediately before the closure: the volume error is
-  // the same durable fence signal used by a real unresolved journal page.
+  // A fast-path closure must not report an exact final plan when
+  // closeCandidatePlanIfDiscoverySettled returned an open snapshot. Force that state right before
+  // the closure: the volume error is the same fence signal a real unresolved journal page leaves.
   std::atomic_bool closureErrorInjected = false;
   std::atomic_bool closureErrorInjectionSucceeded = false;
   request.beforeCandidatePlanClosureForTesting =
@@ -16960,9 +16877,8 @@ void CoreLogicTests::scanJournalFastPathPreservesCursorAcrossIrrelevantPage()
   QVERIFY2(
     unconfirmed.errorMessage.contains(QStringLiteral("unconfirmed"), Qt::CaseInsensitive),
     qPrintable(unconfirmed.errorMessage));
-  // This is a fresh operation after the completed baseline.  The injected
-  // open/fenced plan proves that terminal closure is non-exact, but the
-  // predecessor's completed membership is not new work for this operation.
+  // This is a new operation after the completed baseline, so the old membership is not new work for
+  // it. The injected open plan only makes the closure non-exact.
   QCOMPARE(unconfirmed.discoveredCandidates, qint64{0});
   QCOMPARE(unconfirmed.plannedTotal, qint64{0});
 
@@ -16992,9 +16908,8 @@ void CoreLogicTests::scanJournalDeletedOutOfScopeSubtreeDoesNotForceFallback()
   QVERIFY(scopeInspected.has_value());
   const dedup::VolumeSerial volumeSerial = scopeInspected->identity.volumeSerial;
   const dedup::VolumeFileId parentKey{volumeSerial, scopeInspected->identity.fileId};
-  // A file and its directory that lived outside every scope on this volume and
-  // were removed before the rescan: neither identity resolves any more and no
-  // cache row ever knew them.
+  // A file and its directory outside every scope on this volume, removed before the rescan. Neither
+  // identity resolves any more and no cache row ever had them.
   dedup::VolumeFileId goneKey;
   goneKey.volumeSerial = volumeSerial;
   goneKey.fileId[0] = std::byte{0x71};
@@ -17082,9 +16997,8 @@ void CoreLogicTests::scanJournalDeletedOutOfScopeSubtreeDoesNotForceFallback()
   QVERIFY2(rescanned.errorMessage.isEmpty(), qPrintable(rescanned.errorMessage));
   QVERIFY(!rescanned.cancelled);
   QVERIFY(readCalls.load(std::memory_order_acquire) >= 1);
-  // A create+delete of something that never existed inside any scope and has
-  // no cache row cannot have changed scan results. It is skipped, not treated
-  // as an ambiguity that restarts the scope through a full traversal.
+  // A create+delete of something that never existed in any scope and has no cache row can't have
+  // changed the results. It is skipped and must not restart the scope with a full traversal.
   QCOMPARE(rescanned.kind, dedup::ScanKind::JournalDelta);
   QCOMPARE(durableLeaseObservations.load(std::memory_order_acquire), baselineLeaseObservations);
   QVERIFY(!rescanned.journalReconciliationMorePending);
@@ -17594,9 +17508,9 @@ void CoreLogicTests::scanMaterializedJournalReplayBoundaries()
     QCOMPARE(lastNativeTarget.load(std::memory_order_acquire), kLaterUsn);
     QVERIFY(lastNativePageComplete.load(std::memory_order_acquire));
     const auto state = readCursorAndCandidateStates();
-    // The native reader stops before the later owned event even though its
-    // capped page says complete. The outer run then continues using durable
-    // replay, without another native read or skipping that later candidate.
+    // The native reader stops before the later owned event even though its capped page says
+    // complete. The outer run continues from saved replay without another native read and without
+    // skipping that candidate.
     QCOMPARE(state.first, kMaterializedCursor);
     QVERIFY(!state.second.contains(static_cast<int>(dedup::JournalCandidateState::Pending)));
     QVERIFY(!state.second.contains(static_cast<int>(dedup::JournalCandidateState::Leased)));
@@ -17612,9 +17526,9 @@ void CoreLogicTests::scanMaterializedJournalReplayBoundaries()
     return;
   }
 
-  // The leased member makes the whole USN group non-replayable.  It must not
-  // be re-read natively or advance the applied cursor.  Releasing that lease
-  // lets the exact same durable descriptors replay without omission.
+  // The leased member blocks replay of the whole USN group, which must not be read natively again
+  // or advance the applied cursor. Once the lease is released, the same saved descriptors replay
+  // without gaps.
   QCOMPARE(nativeReadCalls.load(std::memory_order_acquire), 0);
   QVERIFY(startupLeaseInjectionAttempted.load(std::memory_order_acquire));
   QVERIFY(startupLeaseInjectionSucceeded.load(std::memory_order_acquire));
@@ -17902,8 +17816,8 @@ void CoreLogicTests::scanJournalCapturedFenceIgnoresLateHeadAndDefersNextGenerat
       change.key = firstKey;
       change.parentKey = parentKey;
       change.usn = 150;
-      // Tombstones keep both J1 pages on the journal-delta commit path; a
-      // changed media leaf would be re-walked by traversal instead.
+      // Tombstones keep both J1 pages on the journal-delta commit path. A changed media leaf would
+      // be walked again.
       change.kinds = dedup::UsnChangeKind::Delete;
       change.fileAttributes = 0;
       change.recordMajorVersion = 3;
@@ -17978,9 +17892,8 @@ void CoreLogicTests::scanJournalCapturedFenceIgnoresLateHeadAndDefersNextGenerat
   QVERIFY(baseline.plannedTotalFinal);
   QCOMPARE(readCalls.load(std::memory_order_acquire), 0);
 
-  // Keep the completed J0 plan as an immutable reference.  The captured J1
-  // pass below must create a successor rather than reopening or rewriting
-  // this membership ledger when the native journal head advances to J2.
+  // Keep the completed J0 plan as a reference. When the journal head advances to J2, the J1 pass
+  // below must create a successor and leave this membership alone.
   qint64 baselineSessionId = 0;
   int baselineGeneration = 0;
   qint64 baselineDiscoveredCandidates = 0;
@@ -18131,8 +18044,8 @@ void CoreLogicTests::scanJournalCapturedFenceIgnoresLateHeadAndDefersNextGenerat
     request, {}, std::make_shared<ScanControl>(request.context.dataEpoch));
   QVERIFY2(nextGeneration.errorMessage.isEmpty(), qPrintable(nextGeneration.errorMessage));
   QVERIFY(!nextGeneration.cancelled);
-  // The deferred J2 page carries a created media leaf, which is re-walked by
-  // traversal of its proven parent rather than trusted from the journal.
+  // The deferred J2 page carries a created media leaf. The journal record alone isn't trusted, so
+  // its proven parent is traversed again.
   QCOMPARE(nextGeneration.kind, dedup::ScanKind::FallbackTraversal);
   QVERIFY(nextGeneration.baselineCoverageComplete);
   QVERIFY(nextGeneration.plannedTotalFinal);
@@ -18579,9 +18492,9 @@ void CoreLogicTests::scanJournalCreateAppliesBoundedDelta()
       durableLeaseObservations.fetch_add(1, std::memory_order_acq_rel);
     };
 
-  // Changed media is replayed through durable discovery because the journal
-  // does not prove ancestor locality. Previously completed membership remains
-  // immutable while the affected root receives a new verified generation.
+  // Changed media is replayed through discovery because the journal doesn't prove ancestor
+  // locality. Completed membership stays as it was and the affected root gets a new verified
+  // generation.
   struct JournalPlanSnapshot
   {
     qint64 id = 0;
@@ -18752,8 +18665,8 @@ void CoreLogicTests::scanJournalCreateAppliesBoundedDelta()
   QVERIFY(inspected.has_value());
   fileKey->fileId = inspected->identity.fileId;
   nextUsn.store(200);
-  // Even a one-row progressive threshold must not publish a journal prefix
-  // independently of its durable candidate owner and queue/cursor boundary.
+  // Even a one-row progressive threshold must not publish a journal prefix apart from its candidate
+  // owner and queue/cursor boundary.
   request.progressiveCommitRowThresholdOverrideForTesting = 1;
   const ScanResult created = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
   QVERIFY2(created.errorMessage.isEmpty(), qPrintable(created.errorMessage));
@@ -18795,8 +18708,8 @@ void CoreLogicTests::scanJournalCreateAppliesBoundedDelta()
   QVERIFY(writeTestFile(filePath, modifiedBytes));
   nextUsn.store(300);
 
-  // Modification replays the affected root through the same bounded durable
-  // path, while the completed create generation remains immutable.
+  // A modification replays the affected root the same way and leaves the completed create
+  // generation unchanged.
   const ScanResult modified = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
   QVERIFY2(modified.errorMessage.isEmpty(), qPrintable(modified.errorMessage));
   QVERIFY(!modified.cancelled);
@@ -19136,9 +19049,8 @@ void CoreLogicTests::scanJournalTombstoneAndRenamePreserveSameGenerationMembersh
   QVERIFY(sentinelKey.has_value());
   nativeHead.store(kModifyUsn, std::memory_order_release);
 
-  // Advance the captured journal endpoint only after the corresponding
-  // filesystem mutation. Changed media now gets a durable replay generation,
-  // while every earlier completed ledger remains immutable.
+  // Advance the journal endpoint only after the matching file change. Changed media gets its own
+  // replay generation and earlier completed ledgers stay unchanged.
   const ScanResult created = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
   QVERIFY2(created.errorMessage.isEmpty(), qPrintable(created.errorMessage));
   QVERIFY(!created.cancelled);
@@ -19411,11 +19323,9 @@ void CoreLogicTests::scanJournalCoalescesSameCanonicalPathFromDifferentPhysicalI
   const ScanResult delta = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
   QVERIFY2(delta.errorMessage.isEmpty(), qPrintable(delta.errorMessage));
   QVERIFY(!delta.cancelled);
-  // A changed media leaf is not trusted from its journal identity alone: both
-  // physical identities that resolve to this canonical path are routed through
-  // durable traversal of their proven parent. Coalescing is still required:
-  // that traversal must own exactly one validation, one count and one cache
-  // row for the path, bound to the current physical identity.
+  // A changed media leaf is not trusted from its journal identity alone. Both physical identities
+  // for this path go through traversal of their proven parent, and they must still collapse into
+  // one validation, one count and one cache row bound to the current identity.
   QCOMPARE(delta.kind, dedup::ScanKind::FallbackTraversal);
   QVERIFY(delta.plannedTotalFinal);
   QCOMPARE(delta.discoveredCandidates, qint64{1});
@@ -19477,8 +19387,8 @@ void CoreLogicTests::scanJournalCoalescesSameCanonicalPathFromDifferentPhysicalI
   journal.bindValue(0, sessionId);
   QVERIFY(journal.exec());
   QVERIFY(journal.next());
-  // Traversal, not the journal validation lane, owns the changed path now. No
-  // journal-lane row may remain admitted, pending or leased for it.
+  // Traversal owns the changed path now, so no journal-lane row may still be admitted, pending or
+  // leased for it.
   QCOMPARE(journal.value(0).toLongLong(), qint64{0});
   QCOMPARE(journal.value(2).toLongLong(), qint64{0});
   QCOMPARE(journal.value(3).toLongLong(), qint64{0});
@@ -19823,7 +19733,7 @@ void CoreLogicTests::scanJournalHardLinkAndReparsePointChangesTriggerFallback()
     QVERIFY(cached.contains(keepFile));
   }
 
-  // Case 3: directory REPARSE_POINT_CHANGE falls back conservatively and drops old subtree.
+  // Case 3: a directory REPARSE_POINT_CHANGE takes the fallback and drops the old subtree.
   {
     QTemporaryDir tempDir;
     QVERIFY(tempDir.isValid());
@@ -20069,9 +19979,8 @@ void CoreLogicTests::scanJournalDirectoryRenamePreservesMixedFileTombstones()
 void CoreLogicTests::scanRequeuesDirectoryReplacedBeforeLease()
 {
 #ifdef Q_OS_WIN
-  // A folder replaced by a different one under the same name after its parent
-  // was listed is dropped and traversed again under its new identity.  No
-  // issue is recorded and the old folder's files do not survive in the index.
+  // A folder replaced under the same name after its parent was listed is dropped and walked again
+  // under its new identity. No issue is recorded and the old folder's files leave the index.
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -20138,9 +20047,8 @@ void CoreLogicTests::scanRequeuesDirectoryReplacedBeforeLease()
 void CoreLogicTests::scanRetiresDirectoryDeletedBeforeLease()
 {
 #ifdef Q_OS_WIN
-  // A directory deleted (or moved away) after its parent was listed is an
-  // ordinary filesystem change.  The scan must retire it without recording a
-  // directory issue or degrading coverage, and must drop its stale files.
+  // A directory deleted or moved away after its parent was listed is an ordinary change. The scan
+  // must drop it and its stale files without recording a directory issue or lowering coverage.
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -20515,8 +20423,8 @@ void CoreLogicTests::scanJournalDirectoryRenameAcrossExcludedBoundaryIsFiltered(
       .minSupportedMajorVersion = 2,
       .maxSupportedMajorVersion = 4};
     page.checkpoint = {kJournalId, options.targetNextUsn};
-    // The initial baseline captures the journal head at 100.  Keep that
-    // probe empty; the synthetic rename page belongs only to the later delta.
+    // The first baseline captures the journal head at 100, and that probe stays empty. The
+    // synthetic rename page belongs to the later delta.
     if (options.targetNextUsn > 100)
     {
       page.changes = {outFrom, outTo, inFrom, inTo};
@@ -20764,10 +20672,8 @@ void CoreLogicTests::scanJournalUnresolvedDirectoryKeepsQueueKind()
   const QString connectionName =
     QStringLiteral("unresolved_directory_queue_%1")
       .arg(QUuid::createUuid().toString(QUuid::Id128));
-  // Localized fallback legitimately consumes the queued change while it
-  // restarts the frontier. A fixture-only audit trigger observes its actual
-  // committed representation without depending on cancellation timing or
-  // adding a production test hook.
+  // The local fallback consumes the queued change while it restarts the frontier. An audit trigger
+  // in the fixture records what was committed, without depending on cancellation timing.
   {
     QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
     database.setDatabaseName(request.databasePath);
@@ -20968,9 +20874,9 @@ void CoreLogicTests::scanSelectiveMediaTransitionPreservesSessionAndCompatibleHa
     QSet<QString>({firstPhoto, secondPhoto, firstVideo, secondVideo}));
   QCOMPARE(cachedHashForPath(request.databasePath, firstPhoto, &error), firstPhotoHash);
 
-  // An ordinary exclusion uses a locator-only durable identity. Narrowing
-  // and widening must start a valid new baseline instead of relabelling the
-  // old session and then failing physical frontier reconciliation.
+  // An ordinary exclusion has only a locator as its saved identity. Narrowing and widening must
+  // start a new baseline, because relabelling the old session fails physical frontier
+  // reconciliation.
   const QString excluded = QDir(first).filePath(QStringLiteral("excluded"));
   const QString excludedPhoto = QDir(excluded).filePath(QStringLiteral("hidden.jpg"));
   const QString excludedVideo = QDir(excluded).filePath(QStringLiteral("hidden.mp4"));
@@ -21035,8 +20941,8 @@ void CoreLogicTests::scanSelectiveMediaTransitionPreservesSessionAndCompatibleHa
     qint64{1});
   QVERIFY2(error.isEmpty(), qPrintable(error));
 
-  // Removing the final exclusion during another media change must also avoid
-  // attempting physical reconciliation against the prior sentinel identity.
+  // Removing the last exclusion during another media change must also skip physical reconciliation
+  // against the old sentinel identity.
   request.excludedScopes.clear();
   request.mediaMode = dedup::MediaMode::Photos;
   const ScanResult exclusionRemoved = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
@@ -21242,9 +21148,8 @@ void CoreLogicTests::scanJournalSuccessorMixedFallbackKeepsHealthyCapturedFence(
   const QString healthyScope = QDir(healthyTemp.path()).filePath(QStringLiteral("healthy"));
   const QString affectedFile = QDir(affectedScope).filePath(QStringLiteral("affected.jpg"));
   const QString healthyFile = QDir(healthyScope).filePath(QStringLiteral("healthy.jpg"));
-  // Keep the fallback side large enough to cross several bounded frontier
-  // takes.  A one-file fixture only exercises the first fallback admission
-  // and cannot prove that the healthy volume's captured fence survives later
+  // Enough files on the fallback side for several frontier takes. One file only exercises the first
+  // fallback admission and can't show that the healthy volume's captured fence survives later
   // fallback transactions.
   for (int index = 0; index < 64; ++index)
   {
@@ -21393,8 +21298,8 @@ void CoreLogicTests::scanJournalSuccessorMixedFallbackKeepsHealthyCapturedFence(
     }
     else if (currentPhase == 1 && !affected)
     {
-      // The healthy volume establishes the same captured J1 interval but has
-      // no change to apply. Its empty page must still advance only to J1.
+      // The healthy volume captures the same J1 interval but has nothing to apply. Its empty page
+      // must still advance only to J1.
       page.checkpoint = dedup::UsnCheckpoint{kHealthyJournal, kCapturedFence};
       page.journal.nextUsn = kCapturedFence;
     }
@@ -21439,9 +21344,8 @@ void CoreLogicTests::scanJournalSuccessorMixedFallbackKeepsHealthyCapturedFence(
     [&phase, &journalPageCommitCallbacks]() {
     if (journalPageCommitCallbacks.fetch_add(1, std::memory_order_acq_rel) == 0)
     {
-      // Leave the newly-created successor in JournalReconciliation after its
-      // J1 page commits. The next pass then exercises one-volume fallback
-      // while the other volume's captured J1 remains durable and immutable.
+      // Leave the new successor in JournalReconciliation after its J1 page commits. The next pass
+      // then runs a one-volume fallback while the other volume keeps its captured J1.
       phase.store(2, std::memory_order_release);
     }
   };
@@ -22132,11 +22036,10 @@ void CoreLogicTests::scanCleanupActiveCohortBarrierPreventsCrossDeviceBypassAndP
   QVERIFY(!cleanupResult.cancelled);
   QCOMPARE(cleanupResult.processed, kPriorityDispatches + 2);
   QCOMPARE(gate->priorityOpenOrder.size(), kPriorityDispatches + 2);
-  // Admission is ordered, but independent-device workers perform native
-  // opens asynchronously. A fast lookahead device may reach this callback
-  // before an earlier admitted priority task finishes its authorization walk.
-  // Check coverage here and the coordinator's ordering below; the held gates
-  // above separately prove priority-device concurrency and useful lookahead.
+  // Admission is ordered, but workers on separate devices open files asynchronously. A fast
+  // lookahead device can get here before an earlier priority task finishes its authorization walk.
+  // So check coverage here and the coordinator's ordering below. The held gates above cover
+  // priority-device concurrency and lookahead.
   QCOMPARE(
     std::count(gate->priorityOpenOrder.cbegin(), gate->priorityOpenOrder.cend(), true),
     kPriorityDispatches);
@@ -22211,10 +22114,9 @@ void CoreLogicTests::scanCleanupActiveCohortBarrierSurvivesReplayBatchBoundaries
     QDir(tempDir.path()).filePath(QStringLiteral("active-cohort-batch-boundary.sqlite"));
   request.scopes = {firstPriorityScope, secondPriorityScope, lowerScope};
   request.schedulingMode = dedup::ScanSchedulingMode::Cleanup;
-  // With 37 descriptors, the requested 18 in-flight slots clamp to 17 and the
-  // replay-capacity formula yields one candidate per processCandidateBatch
-  // call. Two blocked high-cohort hashes still leave the exact two descriptors
-  // required to expose a lower-cohort candidate if the cohort key is reset.
+  // With 37 descriptors the requested 18 in-flight slots clamp to 17, and the replay-capacity
+  // formula gives one candidate per processCandidateBatch call. Two blocked high-cohort hashes
+  // leave the two descriptors needed to expose a lower-cohort candidate if the cohort key is reset.
   request.hashWorkerCountOverrideForTesting = 4;
   request.maxInFlightHashTasksOverrideForTesting = 18;
   request.scanVolumePlanOverrideForTesting =
@@ -22875,9 +22777,8 @@ void CoreLogicTests::scanCleanupPreservesGlobalOrderAcrossFortyDevices()
   runScenario(true);
   runScenario(false);
 
-  // Device fairness is a WorkScheduler concern. Queue all device work behind a
-  // one-worker sentinel so the weighted-deficit policy, rather than producer
-  // timing or Cleanup index order, determines dispatch.
+  // WorkScheduler owns device fairness. Queue all device work behind one busy worker so only the
+  // weighted-deficit policy decides the order.
   QVector<dedup::ScanVolumePlan::ResolvedScope> schedulerScopes;
   schedulerScopes.reserve(kDeviceCount);
   for (int device = 0; device < kDeviceCount; ++device)
@@ -23259,8 +23160,7 @@ void CoreLogicTests::scanSchedulePreparationPauseStopsWorkAndResumesWithIdentica
     request.schedulingMode = mode;
     if (mode == dedup::ScanSchedulingMode::Cleanup)
     {
-      // The callback runs immediately before a bounded private-SQLite
-      // materialization checkpoint.
+      // Runs right before a private-SQLite materialization checkpoint.
       request.beforeCleanupScheduleMaterializationBatchForTesting = [&](const qint64) {
         requestPause();
       };
@@ -23460,11 +23360,9 @@ void CoreLogicTests::
       .arg(partialRunId),
     &databaseError);
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-  // Cancellation is requested before the final scope-proof publication.  An
-  // unchanged baseline row may therefore remain attributed to the completed
-  // preceding run, while the newly discovered row must be part of the
-  // current durable partial boundary.  The cache-path assertion below still
-  // requires the complete safe index.
+  // Cancellation comes before the final scope-proof publication. An unchanged baseline row may
+  // still belong to the previous completed run, but the new row must be in the current partial one.
+  // The cache-path check below still needs the complete index.
   QVERIFY2(
     partialRunPaths.contains(incomingPath),
     qPrintable(QStringLiteral("The current partial run did not persist the incoming row: %1")
@@ -23631,9 +23529,8 @@ void CoreLogicTests::scanDeduplicatePhysicalAliasFallsBackAfterCanonicalBecomesU
   QVERIFY(QDir().mkpath(scopeA));
   QVERIFY(QDir().mkpath(scopeB));
 
-  // The two one-row sections are assigned to one device so the sealed
-  // Deduplicate replay visits scope A before scope B.  The first hard-link
-  // path is then removed only after replay has selected it as canonical.
+  // Both one-row sections are on one device, so the Deduplicate replay visits scope A before scope
+  // B. The first hard-link path is removed only after replay picked it as canonical.
   const QByteArray contents(8'192, 'x');
   const QString canonical = QDir(scopeA).filePath(QStringLiteral("00-canonical.jpg"));
   const QString alias = QDir(scopeB).filePath(QStringLiteral("01-alias.jpg"));
@@ -23799,9 +23696,8 @@ void CoreLogicTests::scanCleanupPhysicalAliasCanonicalizationMatchesDeduplicate(
       {
         return;
       }
-      // Give a concurrently admitted hard-link every opportunity to retire
-      // first. Canonical selection must still follow replay admission order,
-      // not native I/O completion timing.
+      // Give a concurrently admitted hard link every chance to finish first. Canonical selection
+      // must still follow replay admission order, not I/O timing.
       QThread::msleep(100);
     };
     ScanResult result = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
@@ -23891,10 +23787,9 @@ void CoreLogicTests::scanPublishesFirstCleanupGroupBeforeTerminalCompletion()
   const ScanResult result = ScanWorker::run(
     request,
     [&](const ScanProgress& progress) {
-      // Rolling scans publish rows through the single writer, then
-      // AppController coalesces the duplicate-group reload on its query path.
-      // ScanWorker intentionally does not synchronously materialize groups in
-      // its progress callback, so observe the durable, actionable pair here.
+      // Rolling scans publish rows through the single writer and AppController reloads groups on
+      // its query path. ScanWorker doesn't build groups in its progress callback, so look for the
+      // saved pair here.
       if (!liveGroupPublished && progress.committedResultsAvailable
           && progress.processed < progress.total)
       {
@@ -24008,10 +23903,9 @@ void CoreLogicTests::scanPublishesLateDuplicateBeforePeriodicSnapshotInBothModes
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
   QVERIFY(QDir().mkpath(scope));
 
-  // Keep the pair late within one native 512-entry quantum. Balanced
-  // discovery may yield after its first envelope, so a 2,048-row take limit
-  // is not a promise that the first prefix contains that many candidates.
-  // A substantial tail still proves publication before terminal completion.
+  // Keep the pair late within one native 512-entry quantum. Balanced discovery may yield after its
+  // first envelope, so a 2,048-row take limit doesn't mean the first prefix holds that many
+  // candidates. The tail is long enough to show publication before the scan ends.
   constexpr int kHighCohortCount = 450;
   constexpr int kAgingDecoyCount = 65;
   constexpr int kTailCount = 1'788;
@@ -24028,10 +23922,8 @@ void CoreLogicTests::scanPublishesLateDuplicateBeforePeriodicSnapshotInBothModes
       QDir(scope).filePath(QStringLiteral("000-high-%1.mp4").arg(index, 4, 10, QLatin1Char('0'))),
       contents));
   }
-  // Keep the late pair in the same size cohort as the preceding unique rows.
-  // That makes its position deterministic in both Deduplicate and Cleanup
-  // scheduling while still placing it near the end of the first 512-row
-  // durable prefix.
+  // The late pair has the same size as the unique rows before it. That fixes its position in both
+  // Deduplicate and Cleanup order, near the end of the first 512-row prefix.
   const QByteArray duplicateContents(512, 'd');
   const QString lateDuplicateA = QDir(scope).filePath(QStringLiteral("099-late-duplicate-a.mp4"));
   const QString lateDuplicateB = QDir(scope).filePath(QStringLiteral("099-late-duplicate-b.mp4"));
@@ -24059,12 +23951,9 @@ void CoreLogicTests::scanPublishesLateDuplicateBeforePeriodicSnapshotInBothModes
 
   ScanRequest request;
   request.scopes = {scope};
-  // This regression anchors the first durable prefix at 512 candidates, but
-  // the progress callback observes the database asynchronously and may see a
-  // bounded Prepared successor already committed.  Keep completion order
-  // deterministic while preserving the production scheduler's concurrency;
-  // the fixture only needs the late pair to be committed before terminal
-  // completion.
+  // The first saved prefix is 512 candidates, but the progress callback reads the database
+  // asynchronously and may already see a committed Prepared successor. Keep completion order
+  // deterministic here. The late pair only has to be committed before the scan ends.
   request.hashWorkerCountOverrideForTesting = 1;
   request.maxInFlightHashTasksOverrideForTesting = 1;
   const auto scopeIdentity =
@@ -24092,12 +23981,9 @@ void CoreLogicTests::scanPublishesLateDuplicateBeforePeriodicSnapshotInBothModes
     int liveTotal = -1;
     bool livePlanFinal = false;
     qint64 liveElapsedMs = -1;
-    // Keep a successor publication from overtaking the first Head progress
-    // callback.  The callback observes the durable rows through an independent
-    // reader connection; without this test-only boundary a fast Prepared
-    // successor can commit its tail between the Head commit and that read,
-    // making the first observation look terminal even though the first
-    // progressive boundary was delivered correctly.
+    // Keep a successor publication from overtaking the first Head progress callback. The callback
+    // reads the saved rows through its own connection, so a fast Prepared successor could commit
+    // its tail in between and make the first observation look final.
     QMutex publicationGateMutex;
     QWaitCondition publicationGateCondition;
     bool firstPublicationProgressDelivered = false;
@@ -24110,18 +23996,17 @@ void CoreLogicTests::scanPublishesLateDuplicateBeforePeriodicSnapshotInBothModes
       QDir(tempDir.path())
         .filePath(QStringLiteral("scan-%1.sqlite").arg(static_cast<int>(request.schedulingMode)));
     request.progressiveCommitRowThresholdOverrideForTesting = kExpectedLiveProbe;
-    // Bound the initial durable frontier take to the live-publication probe.
-    // The remaining candidates stay in the durable session for continuation.
+    // Limit the first frontier take to the live-publication probe. The remaining candidates stay in
+    // the saved session for continuation.
     request.durableFrontierTakeFileLimitOverrideForTesting = kExpectedLiveProbe;
     request.beforeRollingSlotCommitForTesting = [&](const qint64 sequence) {
       if (sequence <= 1)
       {
         return;
       }
-      // Leave Prepared validation/readiness live. Only its publication waits
-      // until the first Head notification has observed the committed pair.
-      // Gating before Prepared readiness would exercise timeout/return instead
-      // of the normal overlapped pipeline that caused the observation race.
+      // Prepared validation and readiness run normally. Only its publication waits until the first
+      // Head notification has seen the committed pair. Gating before readiness would test
+      // timeout/return instead of the overlapped pipeline.
       QMutexLocker locker(&publicationGateMutex);
       QElapsedTimer gateTimer;
       gateTimer.start();
@@ -24144,20 +24029,17 @@ void CoreLogicTests::scanPublishesLateDuplicateBeforePeriodicSnapshotInBothModes
           !progress.plannedTotalFinal || progress.processed < progress.plannedTotal;
         if (!liveGroupPublished && progress.committedResultsAvailable && moreWorkCanFollow)
         {
-          // Group reloads are asynchronous and coalesced by AppController.
-          // The worker callback proves the earlier durable boundary by
-          // observing its committed rows rather than synthesizing a group
-          // snapshot on the hashing thread.
+          // AppController reloads groups asynchronously, so the worker callback checks the
+          // committed rows itself.
           QString error;
           const QStringList cached = cachedPathsFromDatabase(request.databasePath, &error);
           if (error.isEmpty() && cached.contains(lateDuplicateA) && cached.contains(lateDuplicateB))
           {
             liveGroupPublished = true;
             liveProcessed = progress.processed;
-            // The rolling reservation is a capacity/admission value, not a
-            // publication boundary.  Prove the boundary from the durable
-            // rows observed by this callback; the next slot may already have
-            // a larger reservation while the first commit is being reported.
+            // The rolling reservation is a capacity, not a publication boundary. Use the rows this
+            // callback sees, because the next slot may already hold a larger reservation while the
+            // first commit is being reported.
             livePublishedRows = cached.size();
             liveTotal = static_cast<int>(progress.plannedTotal);
             livePlanFinal = progress.plannedTotalFinal;
@@ -24182,9 +24064,8 @@ void CoreLogicTests::scanPublishesLateDuplicateBeforePeriodicSnapshotInBothModes
       liveGroupPublished,
       qPrintable(QStringLiteral("Mode %1 did not publish its late duplicate before completion.")
                    .arg(static_cast<int>(mode))));
-    // The independent reader must see a nonterminal durable prefix. The gate
-    // controls only observation ordering, not this visibility assertion or
-    // the production pipeline's validation/admission behavior.
+    // The independent reader must see a saved prefix from before the scan ends. The gate only
+    // controls the order of observation.
     QVERIFY2(
       livePublishedRows >= kExpectedLiveProbe && livePublishedRows < kExpectedTotal,
       qPrintable(QStringLiteral(
@@ -24195,10 +24076,8 @@ void CoreLogicTests::scanPublishesLateDuplicateBeforePeriodicSnapshotInBothModes
                    .arg(kExpectedLiveProbe)
                    .arg(kExpectedTotal)));
     QVERIFY(liveProcessed >= livePublishedRows);
-    // A progressive publication is allowed to precede discovery closure.  In
-    // that case the durable count is an honest lower bound rather than the
-    // final plan total; the live-publication contract only requires that it
-    // never fall behind completed work.  Once closed, the total is exact.
+    // Publication may happen before discovery closes. Until then the saved count is a lower bound
+    // that only has to keep up with completed work. Once closed, the total is exact.
     QVERIFY(liveTotal >= liveProcessed);
     QVERIFY(liveTotal <= kExpectedTotal);
     if (livePlanFinal)
@@ -24339,7 +24218,7 @@ void CoreLogicTests::scanCleanupScheduleCapacityOverflowSetsFlagAndRaisesPageCap
     QCOMPARE(defaultIndex.effectiveMaxPageCount(), qint64{1'048'576});
     QVERIFY(!defaultIndex.capacityLimitExceeded());
 
-    // Non-capacity validation error must never trigger Deduplicate fallback.
+    // A non-capacity validation error must not trigger Deduplicate fallback.
     QVERIFY(!defaultIndex.appendCompleted(
       999, 0, 0, dedup::MediaType::Photo, 1024, true, &error));
     QVERIFY(!defaultIndex.capacityLimitExceeded());
@@ -24590,9 +24469,8 @@ void CoreLogicTests::scanPrivateSpoolsUseProtectedNamesAndKeepLocatorsOutOfNumer
     };
     request.observePhysicalIdentitySpoolPathForTesting = [&](const QString& path) {
       observe(QStringLiteral("identity"), QStringLiteral("fsdc-scan-identities"), path);
-      // The physical-identity relation is a fixed-width binary index.  The
-      // live path hook is the stable observation point (the SQLite file can
-      // still be in an unextended transaction when the usage hook fires).
+      // The physical-identity relation is a fixed-width binary index. Observe it from the live path
+      // hook: when the usage hook fires, the SQLite file can still be in an unextended transaction.
       identityExcludedLocator = !path.contains(sentinelLeaf);
     };
     request.observeEligibilityAppendForTesting = [&](const QString& path) {
@@ -24622,10 +24500,9 @@ void CoreLogicTests::scanPrivateSpoolsUseProtectedNamesAndKeepLocatorsOutOfNumer
 
   runMode(dedup::ScanSchedulingMode::Deduplicate, QStringLiteral("deduplicate.sqlite"));
   runMode(dedup::ScanSchedulingMode::Cleanup, QStringLiteral("cleanup.sqlite"));
-  // Rolling validation may create more than one bounded private spool per
-  // mode as successors are admitted.  The important invariants are that
-  // every observed live spool has a unique protected name and that both
-  // scheduling modes exercised all three private namespaces.
+  // Rolling validation may create more than one private spool per mode as successors are admitted.
+  // What matters is that every live spool has a unique protected name and that both scheduling
+  // modes used all three private namespaces.
   QVERIFY(observedNames.size() >= 6);
   QCOMPARE(observedNames.size(), allObservedPaths.size());
 #else
@@ -24942,12 +24819,10 @@ void CoreLogicTests::scanPrivateSpoolHandleBudgetFailsClosedWithoutBlocking()
     dedup::absolutePathHandleReservation(QStringView(QDir::cleanPath(QDir::tempPath())));
   QVERIFY(scopeHandles > 0);
   QVERIFY(tempHandles > 0);
-  // The authorized root remains pinned for the operation.  The ordinary row
-  // leaves exactly the TEMP namespace reservation available, but not the
-  // additional leaf handle that a private spool requires.  The second row
-  // leaves one handle less than the six-handle authorized directory walk, so
-  // the durable-directory guard must reject before entering its retry loop,
-  // independently of temporary-path depth.
+  // The authorized root stays pinned for the operation. The ordinary row leaves enough handles for
+  // the TEMP namespace but none for the private spool's leaf. The second row is one handle short of
+  // the six-handle authorized directory walk, so the durable-directory guard must reject before its
+  // retry loop at any temporary-path depth.
   const qsizetype traversalHandles = static_cast<qsizetype>(
     dedup::NativeDirectoryWalker::AuthorizedTraversalHandleLeaseCount);
   const qsizetype limit = forceDurableDirectoryAdmissionGuard
@@ -24977,16 +24852,13 @@ void CoreLogicTests::scanPrivateSpoolHandleBudgetFailsClosedWithoutBlocking()
   QVERIFY2(
     result.errorMessage.contains(QStringLiteral("handle admission"), Qt::CaseInsensitive),
     qPrintable(result.errorMessage));
-  // Admission fails before the namespace is opened when the caller's
-  // operation budget cannot cover the root reservation plus the spool.  The
-  // observer therefore remains empty: no private spool directory handle was
-  // acquired, which is the fail-closed behavior this regression protects.
+  // Admission fails before the namespace is opened when the budget can't cover the root reservation
+  // plus the spool, so no private spool directory handle was acquired.
   QVERIFY(observedNamespaceHandles.isEmpty());
   const dedup::OperationHandleBudget::Telemetry telemetry = budget->telemetry();
-  // Depending on the temporary-path depth, the durable directory admission
-  // guard may reject the request before the private spool is attempted.  In
-  // the shallower case the spool admission reaches a bounded wait first;
-  // both outcomes are fail-closed and must release every lease.
+  // Depending on the temporary-path depth, the durable directory guard may reject first. With a
+  // shallower path the spool admission hits a limited wait instead. Both must refuse and release
+  // every lease.
   QVERIFY(
     telemetry.wouldBlockAcquisitions > 0
     || result.errorMessage.contains(
@@ -25015,10 +24887,9 @@ void CoreLogicTests::scanPrivateSpoolHandleBudgetFailsClosedWithoutBlocking()
       qint64{1});
     QVERIFY2(pendingError.isEmpty(), qPrintable(pendingError));
 
-    // The failed take must leave a real restart boundary, not merely a clean
-    // diagnostic query.  Retry the same durable session with a normal handle
-    // budget and verify that the pending directory can be leased and its file
-    // published without a second stale lease left behind.
+    // The failed take must leave a session that can restart. Retry it with a normal handle budget
+    // and check that the pending directory can be leased and its file published, with no second
+    // stale lease left.
     ScanRequest retryRequest = request;
     retryRequest.authorizationHandleBudgetOverrideForTesting =
       std::make_shared<dedup::OperationHandleBudget>(
@@ -25080,11 +24951,9 @@ void CoreLogicTests::scanDurableCandidateBindingFailureReturnsLeases()
   QVERIFY(QFile::remove(seedPath));
   QVERIFY(writeTestFile(candidatePath, QByteArrayLiteral("durable candidate binding")));
 
-  // A cancellation before directory enumeration completes legitimately
-  // removes its provisional file rows.  Build this regression through the
-  // durable frontier APIs instead: restart the completed session, lease its
-  // root, and publish one validated pending candidate under the enumerated
-  // directory so the binding failure is reached after a real file lease.
+  // Cancelling before directory enumeration finishes removes its provisional file rows. So build
+  // this case through the frontier APIs: restart the completed session, lease its root and publish
+  // one validated pending candidate, so that the binding failure comes after a real file lease.
   const auto rootIdentity =
     dedup::inspectPhysicalDirectoryForTraversal(dedup::nativePath(scope));
   const auto candidateIdentity =
@@ -25112,11 +24981,9 @@ void CoreLogicTests::scanDurableCandidateBindingFailureReturnsLeases()
         &frontierError),
       qPrintable(frontierError));
 
-    // restartScope seeds a root in state 0 and marks a non-journal volume as
-    // an interrupted fallback. Build the already-enumerated frontier in one
-    // transaction, matching the production-sized restart fixture: the root
-    // is state 2, its candidate is active/pending, and the volume fence is
-    // settled before startup recovery runs.
+    // restartScope seeds a root in state 0 and marks a non-journal volume as an interrupted
+    // fallback. Build the enumerated frontier in one transaction: root in state 2, its candidate
+    // active/pending, and the volume fence settled before startup recovery runs.
     QSqlQuery removeSeed(database);
     QVERIFY2(
       removeSeed.exec(QStringLiteral("DELETE FROM files")),
@@ -25155,9 +25022,8 @@ void CoreLogicTests::scanDurableCandidateBindingFailureReturnsLeases()
     candidate.modifiedMs = timestampToMs(candidateInfo.lastModified());
     candidate.accessedMs = timestampToMs(candidateInfo.lastRead());
     candidate.attributes = static_cast<quint32>(candidateIdentity->identity.attributes);
-    // The active row is inserted directly after the durable root boundary so
-    // the production lease query exercises the exact post-lease identity
-    // guard, while preserving the real directory state and membership.
+    // Insert the active row directly after the root boundary so the production lease query hits the
+    // post-lease identity guard with real directory state and membership.
     const qint64 insertedAt = QDateTime::currentMSecsSinceEpoch();
     QSqlQuery insert(database);
     QVERIFY2(
@@ -25245,9 +25111,8 @@ void CoreLogicTests::scanDurableCandidateBindingFailureReturnsLeases()
     qint64{1});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
 
-  // The candidate is now a real durable pending row. Corrupt only its stored
-  // physical file identity, then resume. This reaches the post-lease
-  // candidate guard without weakening the physical identity checks.
+  // The candidate is now a real pending row. Corrupt only its stored physical file identity, then
+  // resume to reach the post-lease candidate guard.
   const QString corruptConnectionName =
     QStringLiteral("corrupt_candidate_binding_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
   QByteArray originalFileId;
@@ -25309,8 +25174,8 @@ void CoreLogicTests::scanDurableCandidateBindingFailureReturnsLeases()
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
 
-  // Repair the synthetic corruption and prove that the same durable session
-  // can restart and publish the candidate, with no lease left behind.
+  // Repair the corruption and check that the same session restarts and publishes the candidate with
+  // no lease left behind.
   const QString repairConnectionName =
     QStringLiteral("repair_candidate_binding_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
   {
@@ -25663,9 +25528,9 @@ void CoreLogicTests::scanCrashSpoolsAreLockScavengedWithoutAccumulation()
   QVERIFY2(!QFileInfo::exists(previousIdentityPath), qPrintable(previousIdentityPath));
   QVERIFY2(!QFileInfo::exists(previousSchedulePath), qPrintable(previousSchedulePath));
 
-  // A live no-share handle must block cleanup. Once released, the exact same
-  // live-PID name must be removed, proving the lock - not PID liveness - is the
-  // authoritative stale test and covering PID-reuse semantics.
+  // A live no-share handle must block cleanup. Once it is released, the same live-PID name must be
+  // removed: the lock decides what is stale, not whether the PID is alive. This also covers PID
+  // reuse.
   const QString reusedPidPath =
     QDir(spoolTemp).filePath(QStringLiteral("fsdc-scan-identities-p%1-%2.sqlite")
                                .arg(QCoreApplication::applicationPid())
@@ -25935,10 +25800,9 @@ void CoreLogicTests::scanKeepsMetadataAdmissionMovingWhileHashWindowIsFull()
     QFAIL("The hash fixture did not hold a hash worker at the admission boundary.");
   }
 
-  // With two hash slots, metadata validation must be able to retire completed
-  // results into the bounded pending-hash FIFO.  Waiting for six admissions
-  // proves that the producer did not block on the full hash window (the two
-  // extra admissions are completed validations retained by that FIFO).
+  // With two hash slots, metadata validation must be able to move finished results into the
+  // pending-hash FIFO. Six admissions prove that the producer didn't block on the full hash window
+  // (the two extra ones are finished validations held in that FIFO).
   while (validationAdmissions.load(std::memory_order_acquire) < 6
          && waitTimer.elapsed() < 5'000)
   {
@@ -26053,10 +25917,9 @@ void CoreLogicTests::scanReplayByteAdmissionFlushesPartialBatchesInBothModes()
     request.hashWorkerCountOverrideForTesting = 1;
     request.maxInFlightHashTasksOverrideForTesting = 1;
 
-    // The rolling deduplicate scratch size is derived from the public bounded
-    // capacity helper.  One control descriptor plus the candidate's retained
-    // hash-headroom descriptor remain external while the candidate task runs.
-    // Keep the cleanup schedule's established 32-row scratch quantum intact.
+    // The rolling Deduplicate scratch size comes from the public capacity helper. One control
+    // descriptor and the candidate's hash-headroom descriptor stay outside it while the candidate
+    // runs. The cleanup schedule keeps its 32-row scratch quantum.
     const std::uint64_t replayScratchDescriptorCount =
       mode == dedup::ScanSchedulingMode::Cleanup
         ? 33
@@ -26438,8 +26301,7 @@ void CoreLogicTests::scanBlockedHandleAdmissionCancelsPromptly()
   };
   QFuture<ScanResult> future = QtConcurrent::run([&]() {
     ScanResult result = ScanWorker::run(request, observeProgress, control);
-    // Capture worker return before Qt future publication and QtTest's polling
-    // resume. The existing end-to-end 250 ms assertion remains unchanged.
+    // Timestamp the worker's return before Qt publishes the future and QtTest resumes polling.
     workerReturnedAtNs.store(monotonicNowNs(), std::memory_order_release);
     return result;
   });
@@ -27010,8 +26872,8 @@ void CoreLogicTests::scanPublicationOwnershipRejectsLateCancelAndEpochMutation()
   request.afterPublicationCommitOwnershipForTesting = [&, coordinator]() {
     ownershipEnteredPromise.set_value();
     releaseCommit.wait();
-    // Stopping the writer after CommitOwned must not turn an already durable
-    // publication into a false Cancelled result when best-effort cleanup is skipped.
+    // Stopping the writer after CommitOwned must not turn a finished publication into a false
+    // Cancelled result when best-effort cleanup is skipped.
     coordinator->requestStop();
   };
 
@@ -27551,9 +27413,8 @@ void CoreLogicTests::scanParentProofCacheReusesSiblingDirectory()
   ScanRequest request;
   request.databasePath = root.filePath(QStringLiteral("scan.sqlite"));
   request.scopes = {scope};
-  // Keep the validation path serial so the first sibling inserts one proof
-  // before every later sibling asks for the same parent.  The cache remains
-  // the production implementation; only the worker topology is deterministic.
+  // Serial validation, so the first sibling inserts one proof before the later ones ask for the
+  // same parent. The cache is the production one.
   request.rollingPipelineSuccessorEnabledOverrideForTesting = false;
   request.hashWorkerCountOverrideForTesting = 1;
   request.maxInFlightHashTasksOverrideForTesting = 1;
@@ -27562,9 +27423,8 @@ void CoreLogicTests::scanParentProofCacheReusesSiblingDirectory()
   const auto handleBudget = std::make_shared<dedup::OperationHandleBudget>(0, 128);
   request.authorizationHandleBudgetOverrideForTesting = handleBudget;
 
-  // scan_stage is the existing production diagnostic boundary.  A hit and a
-  // retained proof in the same snapshot prove sibling reuse without exposing
-  // ParentDirectoryProofCache as a test-only API.
+  // scan_stage is the production diagnostic. A hit and a kept proof in the same snapshot show
+  // sibling reuse without exposing ParentDirectoryProofCache for tests.
   QTest::ignoreMessage(
     QtInfoMsg,
     QRegularExpression(QStringLiteral(
@@ -27623,10 +27483,9 @@ void CoreLogicTests::scanParentProofCacheEvictsStaleSiblingProof()
       return;
     }
 
-    // The first sibling has already populated the cache because the scheduler
-    // has one worker. Remove the second sibling before replacing its parent;
-    // the cached proof therefore cannot open the path, forcing the production
-    // expected-proof eviction and anchored fallback path.
+    // With one worker, the first sibling has already filled the cache. Remove the second sibling
+    // before replacing its parent: the cached proof then can't open the path, which forces the
+    // expected-proof eviction and the anchored fallback.
     const bool removed = QFile::remove(path);
     const bool renamed = removed && QDir().rename(parent, movedParent);
     const bool recreated = renamed && QDir().mkpath(parent);
@@ -27679,9 +27538,8 @@ void CoreLogicTests::scanPublishesBoundedProgressiveBatchesReadOnly()
   ScanRequest request;
   request.databasePath = QDir(tempDir.path()).filePath(QStringLiteral("scan.sqlite"));
   request.scopes = {scope};
-  // This verifies publication order, not parallel throughput. Keep the first
-  // duplicate pair deterministic so the first bounded committed prefix can
-  // be inspected before the remaining fixture rows finish.
+  // This checks publication order, not throughput. Keep the first duplicate pair deterministic so
+  // the first committed prefix can be inspected before the other rows finish.
   request.hashWorkerCountOverrideForTesting = 1;
   request.maxInFlightHashTasksOverrideForTesting = 1;
   request.progressiveCommitRowThresholdOverrideForTesting = 2;
@@ -27696,9 +27554,8 @@ void CoreLogicTests::scanPublishesBoundedProgressiveBatchesReadOnly()
       {
         return;
       }
-      // Committed generations reach the UI through its asynchronous duplicate
-      // query model; ScanWorker no longer blocks the pipeline to attach a
-      // synchronous duplicateGroups snapshot to this progress notification.
+      // Committed generations reach the UI through its asynchronous duplicate query model, so this
+      // progress notification carries no duplicateGroups snapshot.
       QString error;
       const QStringList cached = cachedPathsFromDatabase(request.databasePath, &error);
       if (error.isEmpty() && cached.contains(duplicatePaths.at(0))
@@ -27810,10 +27667,9 @@ void CoreLogicTests::scanProgressiveBatchPublishesRowsAndFrontierAtomically()
   QVERIFY(publishedRows > 0);
   QVERIFY(publishedRows <= kFileCount);
   QCOMPARE(advancedJobs, publishedRows);
-  // Depending on how many validators retire before the injected transaction
-  // failure, startup recovery may publish the whole six-row slot or only its
-  // staged prefix before the retry publishes a successor. Both schedules must
-  // stay atomic and leave one or two finished partial runs.
+  // Depending on how many validators finish before the injected transaction failure, startup
+  // recovery may publish the whole six-row slot or only its staged prefix before the retry
+  // publishes a successor. Both must stay atomic and leave one or two finished partial runs.
   const qint64 finishedPartialRuns = integerScalarFromDatabase(
     request.databasePath,
     QStringLiteral(
@@ -27916,9 +27772,8 @@ void CoreLogicTests::scanTableSwapPublicationPreservesIdsAndAllocatesNewIds()
 
   QVERIFY(writeTestFile(thirdPath, QByteArrayLiteral("new canonical id third")));
 
-  // This callback selects the legacy table-swap publication seam.  A no-op is
-  // intentional: it keeps the test on the same finalization path without
-  // injecting cancellation or changing the scan's authorization state.
+  // Setting this callback selects the legacy table-swap publication. It only records the call, so
+  // nothing is cancelled and the scan's authorization doesn't change.
   bool publicationHookCalled = false;
   request.beforePublicationCommitForTesting = [&publicationHookCalled]() {
     publicationHookCalled = true;
@@ -27968,10 +27823,9 @@ void CoreLogicTests::scanTableSwapPublicationPreservesIdsAndAllocatesNewIds()
   }
   QCOMPARE(uniqueFinalIds.size(), finalIds.size());
 
-  // A full legacy publication swaps table names.  SQLite keeps index objects
-  // attached to their original table, so verify the post-swap canonical
-  // index contract on a newly opened connection rather than only checking
-  // the rows visible through the publishing writer.
+  // A full legacy publication swaps table names, and SQLite keeps indexes attached to their
+  // original table. Check the indexes on a newly opened connection, not just the rows the
+  // publishing writer sees.
   const QString reopenedConnectionName =
     QStringLiteral("publication_index_reopen_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
   QSqlDatabase reopened =
@@ -27984,10 +27838,9 @@ void CoreLogicTests::scanTableSwapPublicationPreservesIdsAndAllocatesNewIds()
       !walInfo.exists() || walInfo.size() < dedup::kMaximumWalBytesBeforePassiveCheckpoint,
       qPrintable(QStringLiteral("Full table-swap WAL grew to %1 bytes.").arg(walInfo.size())));
 
-    // Exercise every files-table caller that historically forced the
-    // canonical index names.  After the swap these names belong to the
-    // retired image, so each production path must resolve its paired staging
-    // index before preparing SQL.
+    // Run every files-table caller that once forced the canonical index names. After the swap those
+    // names belong to the old table, so each path must look up its paired staging index before
+    // preparing SQL.
     DatabaseManager::CacheValidationCountRequest countRequest;
     countRequest.lane = DatabaseManager::CacheValidationOrderingLane::Untracked;
     const auto countResult = DatabaseManager::countCacheValidationEligibleRowsFromDatabase(
@@ -28067,9 +27920,8 @@ void CoreLogicTests::scanTableSwapPublicationPreservesIdsAndAllocatesNewIds()
           QStringLiteral("Publication plan did not use %1: %2").arg(activeIndexName, planText)));
     }
 
-    // The two paired families remain attached to their table objects.  The
-    // newly published files table therefore owns the staging-named family;
-    // the next table swap naturally alternates the families again.
+    // The two index families stay attached to their tables, so the newly published files table owns
+    // the staging-named one. The next swap alternates them again.
     QSqlQuery stagingOwner(reopened);
     QVERIFY(stagingOwner.prepare(
       QStringLiteral("SELECT tbl_name FROM sqlite_schema WHERE type='index' AND name=?")));
@@ -28358,10 +28210,8 @@ void CoreLogicTests::cancelledLargeFinalizationPersistsCurrentRowsWithoutDeletin
   QVERIFY(result.cancelled);
   QVERIFY(finalScopeRevalidationReached);
   QVERIFY(cancelRequested);
-  // Cancellation is injected after the current file has crossed the atomic
-  // row/frontier publication boundary.  The finished partial run is already
-  // durable, so this path need not queue a second asynchronous persistence
-  // pump; the durable assertions below are the contract under test.
+  // Cancellation comes after the current file passed the atomic row/frontier publication. The
+  // finished partial run is already saved, so no second persistence pump is needed.
 
   errorMessage.clear();
   const qint64 partialRunId = integerScalarFromDatabase(
@@ -28634,8 +28484,8 @@ void CoreLogicTests::scanDeferredCloudPreservesCacheAndContinuesLocalIndexing()
     }
     return dedup::localFileStateForCacheProbe(path);
   };
-  // The provider is deterministic; a watchdog only bounds a regression that
-  // fails to expose the pending state or honor cancellation.
+  // The provider is deterministic. The watchdog only limits a regression that never shows the
+  // pending state or ignores cancellation.
   std::jthread watchdog([control](const std::stop_token stop) {
     for (int tick = 0; tick < 150 && !stop.stop_requested(); ++tick)
       std::this_thread::sleep_for(std::chrono::milliseconds{100});
@@ -28677,8 +28527,8 @@ void CoreLogicTests::scanDeferredCloudPreservesCacheAndContinuesLocalIndexing()
     QSqlQuery ready(db);
     QVERIFY2(ready.exec(QStringLiteral("UPDATE scan_discovery_cloud_work SET next_retry_ms=1")),
       qPrintable(ready.lastError().text()));
-    // Older durable queues retained the reparse attribute without its tag.
-    // Resume must replace that incomplete metadata through rediscovery.
+    // Older saved queues kept the reparse attribute without its tag. Resume must replace that
+    // incomplete metadata through rediscovery.
     QVERIFY2(ready.exec(QStringLiteral(
       "UPDATE scan_discovery_files SET attributes=(attributes | 1024),reparse_tag=0 "
       "WHERE state=0 AND id IN (SELECT file_id FROM scan_discovery_cloud_work WHERE work_kind=0)")),
@@ -28760,8 +28610,8 @@ void CoreLogicTests::scanHydratesCloudMediaWithoutParentPublicationRead()
   QVERIFY(seedCachedRow(probeFailedPath));
   QVERIFY(seedCachedRow(regularPath));
   QVERIFY(overwriteCachedFileIdForTesting(databasePath, cloudPath, std::nullopt));
-  // v9 encodes an unavailable or malformed physical identity as an empty BLOB;
-  // non-16-byte values are rejected by the production shape constraint.
+  // v9 stores an unavailable or malformed physical identity as an empty BLOB. The shape constraint
+  // rejects values that aren't 16 bytes.
   QVERIFY(overwriteCachedFileIdForTesting(databasePath, probeFailedPath, std::nullopt));
 
   ScanRequest request;
@@ -28871,8 +28721,8 @@ void CoreLogicTests::scanHydratesCloudMediaWithoutParentPublicationRead()
   QCOMPARE(groups.size(), 1);
   QCOMPARE(groups.at(0).occurrences, 2);
 
-  // A provider-confirmed replacement must be rediscovered in this operation,
-  // rather than retrying the obsolete identity forever or reporting completion.
+  // A replacement confirmed by the provider must be rediscovered in this run, without retrying the
+  // old identity forever or reporting completion.
   const QString replacementScope = root.filePath(QStringLiteral("replacement-scope"));
   QVERIFY(root.mkpath(QStringLiteral("replacement-scope")));
   const QString replacementPath = QDir(replacementScope).filePath(QStringLiteral("replace.jpg"));
@@ -28994,8 +28844,8 @@ void CoreLogicTests::scanReportsLiveProgressInsideCurrentDirectory()
   ScanRequest request;
   request.databasePath = QDir(tempDir.path()).filePath(QStringLiteral("scan.sqlite"));
   request.scopes = {scope};
-  // Hold a bounded uncommitted prefix long enough for normal live telemetry;
-  // the UI must see unique completions before the final writer boundary.
+  // Hold an uncommitted prefix long enough for live telemetry. The UI must see unique completions
+  // before the final writer boundary.
   request.observeFinishedCandidateForTesting = [](bool, qint64) { QThread::msleep(100); };
 
   QString observedDirectory;
@@ -29115,11 +28965,11 @@ void CoreLogicTests::scanClosedPlanEtaWarmsAndSuspendsDuringPause()
   ScanRequest request;
   request.databasePath = QDir(tempDir.path()).filePath(QStringLiteral("scan.sqlite"));
   request.scopes = {scope};
-  // Exercise the real rolling path: Head can report a routine commit/queue
-  // wait while Prepared is still completing candidates for the exact plan.
+  // Real rolling path: Head can report a routine commit/queue wait while Prepared is still
+  // completing candidates for the exact plan.
   request.rollingPipelineSuccessorEnabledOverrideForTesting = true;
-  // Retain unadmitted work beyond a paused replay page, so Resume must
-  // publish a positive estimate rather than immediately complete the plan.
+  // Keep unadmitted work beyond a paused replay page, so Resume has to publish a positive estimate
+  // instead of completing the plan at once.
   request.rollingPipelinePhysicalLeaseLimitOverrideForTesting = 20;
   request.hashWorkerCountOverrideForTesting = 1;
   request.maxInFlightHashTasksOverrideForTesting = 1;
@@ -29140,9 +28990,9 @@ void CoreLogicTests::scanClosedPlanEtaWarmsAndSuspendsDuringPause()
   std::atomic_bool planCountersChangedAfterClosure{false};
   std::atomic<qint64> lastClosedPlanCount{-1};
 
-  // Run the operation clock twenty times faster than wall time, so the
-  // production ten-second/three-sample ETA warm-up and its fifteen-second
-  // stall guard are exercised unchanged in a fraction of the real time.
+  // Run the operation clock twenty times faster than wall time. The production ETA warm-up (ten
+  // seconds, three samples) and fifteen-second stall guard then run unchanged in a fraction of the
+  // time.
   constexpr qint64 kClockDilation = 20;
   QElapsedTimer wallClock;
   wallClock.start();
@@ -29531,9 +29381,8 @@ void CoreLogicTests::scanTerminalPlanNewGenerationReplacesStaleTelemetry()
   ScanRequest request;
   request.databasePath = QDir(tempDir.path()).filePath(QStringLiteral("scan.sqlite"));
   request.scopes = {scope};
-  // Keep the test on the foreground path. The seam targets the terminal page
-  // after the operation-level progress callback has established the older
-  // telemetry snapshot, without relying on Prepared timing.
+  // Stay on the foreground path. The hook then hits the terminal page after the progress callback
+  // has recorded the older snapshot, without depending on Prepared timing.
   request.rollingPipelineSuccessorEnabledOverrideForTesting = false;
 
   bool sawSessionWideProgress = false;
@@ -29547,20 +29396,15 @@ void CoreLogicTests::scanTerminalPlanNewGenerationReplacesStaleTelemetry()
       return;
     }
 
-    // Inject only at the terminal boundary. Replacing a bounded continuation
-    // would deliberately disagree with its unchanged fixture database, whose
-    // following page still belongs to the original generation.
-    // Make the replacement snapshot deliberately smaller than the previous
-    // session-wide high-water. A correct generation boundary must preserve
-    // this new page (while still normalizing it against its processed floor),
-    // rather than importing the older plan through the terminal fold.
+    // Inject only at the terminal page. A replaced continuation would disagree with the unchanged
+    // fixture database, whose next page still belongs to the original generation. The replacement
+    // count is smaller than the previous session-wide high-water on purpose: the terminal fold must
+    // keep this page (normalized against its processed floor) and not import the older plan.
     replacementCount = 1;
     const int replacementGeneration = observedGeneration + 1;
-    // The unique-membership receipt is part of the same generation-scoped
-    // snapshot as the replacement plan.  Keep its durable identity fields
-    // from the packet, but replace the generation/count together; leaving the
-    // prior generation's count here would make the normalizer resurrect the
-    // retired 64-member prefix while accepting this one-member plan.
+    // The unique-membership receipt belongs to the same generation as the replacement plan. Keep
+    // its identity fields but replace the generation and count together. With the old count the
+    // normalizer would bring back the 64-member prefix while accepting this one-member plan.
     ScanUniqueCheckedSnapshot replacementUnique = page.uniqueChecked;
     QVERIFY(replacementUnique.sessionId > 0);
     replacementUnique.generation = replacementGeneration;
@@ -29637,10 +29481,8 @@ void CoreLogicTests::scanLatePageDoesNotInheritBaselineFromAnotherGeneration()
       return;
     }
 
-    // This models a terminal page returned after a localized replacement
-    // generation was installed.  Its baseline is intentionally distinct from
-    // the operation's older latch.  The old unconditional guard overwrote it;
-    // a generation-aware guard must preserve it for the replacement page.
+    // Models a terminal page returned after a local replacement generation was installed. Its
+    // baseline differs from the operation's older latch, and the guard must keep it for this page.
     injectedGeneration = page.candidatePlanGeneration + 1;
     page.candidatePlanGeneration = injectedGeneration;
     page.processedBaseline = kInjectedBaseline;
@@ -29928,8 +29770,8 @@ void CoreLogicTests::scanInvalidatedPlanDoesNotFabricateExactTotalAfterLowerBoun
   ScanRequest request;
   request.databasePath = QDir(tempDir.path()).filePath(QStringLiteral("scan.sqlite"));
   request.scopes = {scope};
-  // Keep the test on the foreground path. The invariant must hold before the
-  // rolling Prepared callback can combine another slot's local counters.
+  // Stay on the foreground path. The invariant has to hold before the Prepared callback can combine
+  // another slot's counters.
   request.rollingPipelineSuccessorEnabledOverrideForTesting = false;
 
   bool collapseApplied = false;
@@ -30040,15 +29882,14 @@ void CoreLogicTests::scanInvalidatedPlanDoesNotFabricateExactTotalAfterLowerBoun
 
           if (collapseError.isEmpty())
           {
-            // Apply the production invalidation transition first. It retains
-            // the current-generation membership/ownership rows, but clears
-            // every exactness bit. The second bounded update is deliberate
-            // fault injection: it restores a stale lower bound of one so the
-            // closure path is tested against a collapsed, non-exact count.
+            // Apply the production invalidation first. It keeps the current generation's membership
+            // and ownership rows but clears every exactness bit. The second update is fault
+            // injection: it sets a stale lower bound of one so the closure sees a collapsed,
+            // non-exact count.
             if (!dedup::DurableScanState::invalidateDiscoveryCandidatePlan(
                   database, sessionId, &collapseError))
             {
-              // The helper already supplied the durable error text.
+              // The helper already set the error text.
             }
             else
             {
@@ -30134,10 +29975,9 @@ void CoreLogicTests::scanInvalidatedPlanDoesNotFabricateExactTotalAfterLowerBoun
   QVERIFY2(result.errorMessage.isEmpty(), qPrintable(result.errorMessage));
   QVERIFY(!result.cancelled);
   QVERIFY(result.processed > 1);
-  // Invalidation is a real resumable boundary.  The invalidated generation
-  // may retain its membership rows, but it no longer has an exact-count
-  // proof.  A later exact packet is allowed only for a strictly newer
-  // generation that rebuilt its own membership ledger.
+  // Invalidation is a real resume point. The invalidated generation may keep its membership rows
+  // but no longer has an exact-count proof. A later exact packet needs a strictly newer generation
+  // that rebuilt its own membership ledger.
   if (result.plannedTotalFinal)
   {
     QVERIFY(result.candidatePlanGeneration > invalidatedGeneration);
@@ -30226,11 +30066,9 @@ void CoreLogicTests::scanInvalidatedPlanDoesNotFabricateExactTotalAfterLowerBoun
         .arg(invalidatedSessionId),
     &planError);
   QVERIFY2(planError.isEmpty(), qPrintable(planError));
-  // A later consistency traversal may advance the durable plan generation
-  // after this seam deliberately collapses the earlier generation.  The
-  // product invariant is that the currently closed generation never exposes
-  // a denominator below its completed work, not that a superseded test
-  // mutation survives into the successor generation.
+  // A later consistency traversal may advance the plan generation after this hook collapses the
+  // earlier one. So only check that the closed generation never shows a total below its completed
+  // work.
   QVERIFY(durablePlanCount >= 1);
   QVERIFY(durablePlanCount <= membershipAfterCollapse);
 #else
@@ -30313,9 +30151,9 @@ void CoreLogicTests::scanCandidatePlanInvalidationResetsStaleLowerBound()
   QSqlDatabase::removeDatabase(connectionName);
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
 
-  // The next scan must treat the invalidated membership as an open lower
-  // bound, not resurrect the superseded exact count. Its first plan packet is
-  // therefore non-final and remains internally consistent with checked work.
+  // The next scan must treat the invalidated membership as an open lower bound and not bring back
+  // the old exact count. Its first plan packet is therefore non-final and consistent with checked
+  // work.
   QVector<ScanProgress> observed;
   const ScanResult resumed = ScanWorker::run(
     request,
@@ -30341,10 +30179,10 @@ void CoreLogicTests::scanCandidatePlanInvalidationResetsStaleLowerBound()
 
 namespace {
 
-// One "candidate_plan_completed_lower_bound" line is logged per execution of
-// the completed-file COUNT in closeCandidatePlanIfDiscoverySettled.  The
-// handler runs on the writer thread, so it only touches atomics.  The
-// "scan_stage" lines prove that the handler really sees the fsdedup.scan log.
+// One "candidate_plan_completed_lower_bound" line is logged each time
+// closeCandidatePlanIfDiscoverySettled runs the completed-file COUNT. The handler runs on the
+// writer thread, so it only touches atomics. The "scan_stage" lines prove that the handler sees the
+// fsdedup.scan log.
 std::atomic_int candidatePlanLowerBoundCounts{0};
 std::atomic_int capturedScanStageMessages{0};
 
@@ -30401,18 +30239,16 @@ void CoreLogicTests::scanInvalidCandidatePlanClosureDoesNotRecountFinishedFiles(
     return std::unexpected(
       dedup::UsnJournalError{dedup::UsnJournalErrorCode::AccessDenied, 5});
   };
-  // One validation at a time, and each one is still running when the
-  // foreground asks for the next slot.  Every file therefore costs one wait
-  // wake, and every wait wake asks to close the candidate plan.
+  // One validation at a time, still running when the foreground asks for the next slot. So every
+  // file costs one wait wake, and every wake asks to close the candidate plan.
   request.hashWorkerCountOverrideForTesting = 1;
   request.maxInFlightHashTasksOverrideForTesting = 1;
   request.beforeCandidateContentOpen = [](const QString&) { QThread::msleep(2); };
 
-  // Invalidate the plan directly, with the production call, at the first
-  // closure attempt that finds the directory frontier settled.  The hook runs
-  // on the single writer immediately before the closure transaction, so the
-  // invalidation cannot race a discovery write.  Every later call is one
-  // closure attempt on an invalid plan.
+  // Invalidate the plan with the production call at the first closure attempt that finds the
+  // directory frontier settled. The hook runs on the single writer right before the closure
+  // transaction, so it can't race a discovery write. Every later call is one closure attempt on an
+  // invalid plan.
   bool invalidationApplied = false;
   qint64 invalidatedSessionId = 0;
   int invalidatedGeneration = 0;
@@ -30539,12 +30375,8 @@ void CoreLogicTests::scanInvalidCandidatePlanClosureDoesNotRecountFinishedFiles(
     capturedScanStageMessages.load(std::memory_order_relaxed) > 0,
     "The message handler did not capture the fsdedup.scan info log.");
 
-  // The measurement: how often the completed-file COUNT ran on the invalid
-  // plan.  It is asserted before the controls below so that a red run reports
-  // the measurement.  Before the fix this is already red from the two fixed
-  // attempts (after the traversal barrier and at the drained frontier); the
-  // per-file figure is the pair of numbers in this message and in the printed
-  // line above.
+  // How often the completed-file COUNT ran on the invalid plan. Asserted before the controls below
+  // so that a red run still reports the number.
   QVERIFY2(
     lowerBoundCounts <= kMaximumLowerBoundCounts,
     qPrintable(QStringLiteral(
@@ -30787,8 +30619,8 @@ void CoreLogicTests::scanQuarantinedIncludedScopePreservesRowsAndPublishesHealth
     QVERIFY(QDir().rename(offlineHealthyScope, healthyScope));
   }
 
-  // A later run must retry a restored scope. A partial scan must not advance
-  // durable discovery state in a way that hides the previously skipped root.
+  // A later run must retry a restored scope. A partial scan must not save discovery state that
+  // hides the skipped root.
   QVERIFY(QDir().mkpath(unavailableScope));
   QVERIFY(writeTestFile(unavailablePrior, QByteArray("restored unavailable scope bytes")));
   request.restartFromBeginning = false;
@@ -31038,9 +30870,8 @@ void CoreLogicTests::scanInvalidDurableEntryPreservesValidSiblingsWithoutRetrySt
 void CoreLogicTests::scanRetriesTransientDirectoryWalkFailureWithoutIssue()
 {
 #ifdef Q_OS_WIN
-  // A directory whose native walk fails once is walked again in the same scan.
-  // Nothing is archived, nothing is counted as skipped, and the file it holds
-  // is found, so coverage is complete.
+  // A directory whose native walk fails once is walked again in the same scan. Nothing is archived
+  // or counted as skipped, its file is found and coverage is complete.
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -31106,9 +30937,8 @@ void CoreLogicTests::scanRetriesTransientDirectoryWalkFailureWithoutIssue()
 void CoreLogicTests::scanArchivesDirectoryWalkFailureOnlyAfterRetryBudget()
 {
 #ifdef Q_OS_WIN
-  // A directory that exists but keeps failing is walked once plus the full
-  // retry budget, then archived exactly once as a repeated failure; its
-  // siblings are still scanned and coverage is reported as partial.
+  // A directory that keeps failing is walked once plus the full retry budget, then archived once as
+  // a repeated failure. Its siblings are still scanned and coverage is partial.
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -31292,9 +31122,8 @@ void CoreLogicTests::scanDirectoryCompletionStorageBlockPreservesCommittedMember
   QCOMPARE(finishWrites.load(std::memory_order_relaxed), 0);
 
   QString error;
-  // The unfinished directory is returned to Pending on a storage stop. Its
-  // active file queue is intentionally discarded for safe re-enumeration;
-  // the independently committed plan membership must survive that recovery.
+  // A storage stop returns the unfinished directory to Pending. Its active file queue is dropped so
+  // it can be enumerated again, but the separately committed plan membership must survive.
   QCOMPARE(integerScalarFromDatabase(request.databasePath,
     QStringLiteral("SELECT COUNT(*) FROM scan_discovery_candidate_membership"), &error), qint64{2});
   QVERIFY2(error.isEmpty(), qPrintable(error));
@@ -31349,10 +31178,8 @@ void CoreLogicTests::scanDurableBackpressureContinuesWithinOneUserOperation()
 
   ScanRequest request;
   request.databasePath = root.filePath(QStringLiteral("scan.sqlite"));
-  // Use sibling roots so the first bounded take necessarily leaves at least
-  // one authorized root untouched. Untouched durable-frontier roots must
-  // retain their authorization handles for the continuation; they are not
-  // failed traversal scopes.
+  // Sibling roots, so the first take leaves at least one authorized root untouched. Untouched roots
+  // must keep their authorization handles for the continuation. They are not failed scopes.
   request.scopes = {firstDirectory, secondDirectory, thirdDirectory};
   request.durableFrontierTakeFileLimitOverrideForTesting = 2;
   std::atomic_int durableStartupRecoveryCount = 0;
@@ -31399,8 +31226,8 @@ void CoreLogicTests::scanDurableBackpressureContinuesWithinOneUserOperation()
       else if (exactPlanAccepted
                && progress.candidatePlanGeneration == exactPlanGeneration)
       {
-        // Once a generation has closed, a later local/Prepared page must not
-        // reopen it with a bounded-take denominator before terminal folding.
+        // Once a generation has closed, a later local or Prepared page must not reopen it with a
+        // take-sized total before the terminal fold.
         exactPlanReopened = true;
       }
       if (progress.stage == QStringLiteral(
@@ -31414,16 +31241,14 @@ void CoreLogicTests::scanDurableBackpressureContinuesWithinOneUserOperation()
   QVERIFY2(result.errorMessage.isEmpty(), qPrintable(result.errorMessage));
   if (result.cancelled)
   {
-    // A host where the test process cannot read the NTFS journal may still
-    // require the existing uninterrupted non-journal consistency take after
-    // the complete durable frontier has been committed.
+    // If the test process can't read the NTFS journal, the scan may still need the uninterrupted
+    // non-journal consistency take after the whole frontier is committed.
     QVERIFY(result.committedResultsAvailable);
   }
   QCOMPARE(result.processed, 3);
   QCOMPARE(result.total, 3);
-  // This metric counts atomic inserts and replacements, not net cache rows.
-  // A required fallback-consistency pass may publish the same three paths a
-  // second time while the visible generation-bound progress remains three.
+  // This counts atomic inserts and replacements, not net cache rows. A fallback-consistency pass
+  // may publish the same three paths again while the visible progress stays at three.
   QVERIFY(result.committedFileResults >= qint64{3});
   QCOMPARE(result.validatedCandidates, qint64{3});
   QCOMPARE(result.reusedHashes, qint64{0});
@@ -31442,10 +31267,9 @@ void CoreLogicTests::scanDurableBackpressureContinuesWithinOneUserOperation()
   QVERIFY2(
     committedContinuationCount >= 1,
     "The bounded durable take did not continue inside the same scan operation.");
-  // A successful uninterrupted operation settles the exact leases it owns at
-  // each bounded commit. Session-wide recovery is reserved for cancellation,
-  // failure, or authorization invalidation; running it on this healthy path
-  // would reset another rolling slot's live directory lease.
+  // A successful run settles the leases it owns at each commit. Session-wide recovery is only for
+  // cancellation, failure or invalidated authorization. Here it would reset another rolling slot's
+  // live directory lease.
   QCOMPARE(
     durableLeaseRecoveryCalls.load(std::memory_order_relaxed),
     0);
@@ -31663,9 +31487,9 @@ void CoreLogicTests::scanHashDuringDiscoveryIsIgnoredInCleanupMode()
 void CoreLogicTests::scanHashDuringDiscoveryCancelledMidDiscoveryResumesToCompleteResults_data()
 {
   QTest::addColumn<bool>("hashDuringDiscovery");
-  // The discovery-first row also guards resumed rolling slots whose Prepared
-  // run ids are offset from Head slot numbers; their continuation tokens must
-  // not collide and trip the no-progress check.
+  // The discovery-first row also covers resumed rolling slots whose Prepared run ids are offset
+  // from Head slot numbers. Their continuation tokens must not collide and trip the no-progress
+  // check.
   QTest::newRow("discovery-first") << false;
   QTest::newRow("hash-during-discovery") << true;
 }
@@ -31756,10 +31580,9 @@ void CoreLogicTests::scanDurableDiscoveryWriterContextPersistsAcrossRollingSlots
   firstRequest.scopes = {firstScope};
   firstRequest.context.operationId = QStringLiteral("writer-context-operation-a");
   firstRequest.context.dataEpoch = 11;
-  // A small frontier forces multiple foreground slots. The third lease is
-  // held mid-discovery, so the context is exercised with a real pending
-  // writer future; the slot observer below separately proves that the same
-  // operation advances through multiple foreground slots.
+  // A small frontier forces several foreground slots. The third lease is held mid-discovery so a
+  // real writer future is pending. The slot observer below checks that the same operation goes
+  // through more than one slot.
   firstRequest.durableFrontierTakeFileLimitOverrideForTesting = 4;
   firstRequest.rollingPipelineSuccessorEnabledOverrideForTesting = false;
   firstRequest.observeDurableDiscoveryWriterContextForTesting =
@@ -31886,9 +31709,8 @@ void CoreLogicTests::scanDurableDiscoveryWriterContextPersistsAcrossRollingSlots
     qint64{0});
   QVERIFY2(firstDatabaseError.isEmpty(), qPrintable(firstDatabaseError));
 
-  // A separate database and operation/epoch must create a separate immutable
-  // writer context, while the first operation above proves that bounded
-  // foreground slots reuse exactly one context.
+  // A separate database and operation/epoch must create its own writer context. The first operation
+  // above shows that foreground slots reuse one context.
   const QString secondScope = root.filePath(QStringLiteral("context-scope-b"));
   const QString secondDatabase = root.filePath(QStringLiteral("context-b.sqlite"));
   QStringList secondExpectedPaths;
@@ -31983,11 +31805,9 @@ void CoreLogicTests::scanDurableContinuationValidatesPendingFilesBeforeDiscovery
   const QString scope = root.filePath(QStringLiteral("scope"));
   QVERIFY(QDir().mkpath(scope));
 
-  // One durable directory is deliberately larger than the bounded take.  Its
-  // first commit leaves a replayable pending prefix in the durable frontier;
-  // the next in-process take must lease that prefix before asking discovery
-  // for another directory/continuation.  Keeping the fixture to one directory
-  // also makes any post-commit discovery event an unambiguous regression.
+  // One directory is larger than the take, so its first commit leaves a pending prefix in the
+  // frontier. The next in-process take must lease that prefix before asking discovery for more.
+  // With a single directory, any discovery event after the commit is a regression.
   constexpr int kFileCount = 32;
   for (int index = 0; index < kFileCount; ++index)
   {
@@ -32003,10 +31823,9 @@ void CoreLogicTests::scanDurableContinuationValidatesPendingFilesBeforeDiscovery
   request.durableFrontierTakeFileLimitOverrideForTesting = 8;
   request.rollingPipelineSuccessorEnabledOverrideForTesting = false;
 
-  // The callbacks run on the scan thread in this sequential configuration.
-  // An action is recorded only after the first durable validation commit.  A
-  // lease or directory-completion action first would mean the continuation
-  // entered discovery/bootstrap before replaying the already durable files.
+  // The callbacks run on the scan thread in this sequential setup. An action is recorded only after
+  // the first validation commit. A lease or directory completion first would mean that the
+  // continuation entered discovery/bootstrap before replaying the saved files.
   std::atomic_bool firstCommitSeen = false;
   std::atomic_int firstPostCommitAction = 0;
   std::atomic_int postCommitValidationAdmissions = 0;
@@ -32026,9 +31845,8 @@ void CoreLogicTests::scanDurableContinuationValidatesPendingFilesBeforeDiscovery
       notePostCommitAction(1);
     };
   request.beforeDirectoryEnumerationCommitForTesting = [&]() {
-    // 3 = discovery/bootstrap completion work after the first commit.  This
-    // is separate from a lease because a retained native continuation can
-    // reach its completion boundary without leasing a new row.
+    // 3 = discovery/bootstrap completion after the first commit. Separate from a lease because a
+    // kept native continuation can complete without leasing a new row.
     notePostCommitAction(3);
   };
   request.afterCandidateValidationAdmissionForTesting = [&]() {
@@ -32036,8 +31854,8 @@ void CoreLogicTests::scanDurableContinuationValidatesPendingFilesBeforeDiscovery
     {
       postCommitValidationAdmissions.fetch_add(1, std::memory_order_acq_rel);
     }
-    // 2 = the expected first continuation action: lease and validate the
-    // durable pending prefix without another discovery pump.
+    // 2 = the expected first action: lease and validate the pending prefix without another
+    // discovery pump.
     notePostCommitAction(2);
   };
 
@@ -32082,9 +31900,9 @@ void CoreLogicTests::scanDiscoveryEnvelopeNearCapacityNeverExceedsLimit()
   const QString largeDirectory = QDir(scope).filePath(QStringLiteral("large"));
   QVERIFY(QDir().mkpath(largeDirectory));
 
-  // Keep the candidate ratio non-integral per native quantum. With the age
-  // age-triggered flush deferred, the producer must stop just before a
-  // 512-entry quantum could overflow the 4,096-row writer contract.
+  // Keep the candidate ratio non-integral per native quantum. With the age-triggered flush
+  // deferred, the producer must stop just before a 512-entry quantum could overflow the 4,096-row
+  // writer limit.
   constexpr int kEntryCount = 5'000;
   constexpr int kFileCount = 4'500;
   for (int index = 0; index < kEntryCount; ++index)
@@ -32166,8 +31984,8 @@ void CoreLogicTests::scanDiscoveryEnvelopeAgePersistsAcrossPumps()
   request.databasePath = root.filePath(QStringLiteral("scan.sqlite"));
   request.scopes = {scope};
   request.rollingPipelineSuccessorEnabledOverrideForTesting = false;
-  // Force bounded pump handoffs so the first partial envelope remains in the
-  // operation continuation instead of reaching the 4,096-row size boundary.
+  // Force pump handoffs so the first partial envelope stays in the operation's continuation and
+  // doesn't reach the 4,096-row limit.
   request.durableDiscoveryPumpMaximumMsOverrideForTesting = 1;
 
   std::atomic_bool positiveBufferedEntryObserved = false;
@@ -32209,10 +32027,9 @@ void CoreLogicTests::scanDiscoveryEnvelopeAgePersistsAcrossPumps()
     {
       return;
     }
-    // Delay after a bounded actor quantum has returned, not inside the same
-    // service call. A per-pump timer would restart during this hand-off; the
-    // continuation timestamp must make the next actor-owned decision flush
-    // the retained prefix by age before taking another native batch.
+    // Delay after an actor quantum has returned, not inside the same service call. A per-pump timer
+    // would restart at this hand-off. The continuation timestamp must make the next actor decision
+    // flush the kept prefix by age before another native batch.
     std::this_thread::sleep_for(std::chrono::milliseconds{150});
     delayedPumpReleased.store(true, std::memory_order_release);
   };
@@ -32246,8 +32063,6 @@ void CoreLogicTests::scanDiscoveryEnvelopeAgePersistsAcrossPumps()
           std::memory_order_acq_rel,
           std::memory_order_acquire));
       }
-      // Keep the callback notification-only; the buffered-entry observer
-      // supplies the actual ordering assertion below.
     };
 
   const ScanResult result = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
@@ -32334,8 +32149,8 @@ void CoreLogicTests::scanDurablePendingDirectoryLeaseCancellationReturnsLeases()
       }
       catch (const std::future_error&)
       {
-        // The production path publishes one completion. Keep the test hook
-        // non-throwing if a cancellation fallback attempts a duplicate.
+        // Production publishes one completion. Don't throw if a cancellation fallback tries a
+        // second.
       }
     };
 
@@ -32472,10 +32287,9 @@ void CoreLogicTests::scanDurablePendingDirectoryLeaseCancellationReturnsLeases()
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
 
-  // A cancelled successor lease is allowed to retain durable membership in
-  // the spool.  Prove that the next operation can recover both the root file
-  // and the child file instead of treating that retained membership as a
-  // leaked lease or silently dropping it.
+  // A cancelled successor lease may leave saved membership in the spool. The next run must recover
+  // both the root file and the child file, without treating that membership as a leaked lease or
+  // silently dropping it.
   request.beforeDurableDirectoryLeaseForTesting = {};
   request.beforeCandidateContentOpen = {};
   request.partialPersistenceFinished = {};
@@ -32483,9 +32297,9 @@ void CoreLogicTests::scanDurablePendingDirectoryLeaseCancellationReturnsLeases()
     ScanWorker::run(request, {}, std::make_shared<ScanControl>());
   QVERIFY2(resumed.errorMessage.isEmpty(), qPrintable(resumed.errorMessage));
   QVERIFY(!resumed.cancelled);
-  // Processed can include a same-session durable prefix; committed results
-  // count this retry's publications, including fallback replacements of the
-  // same paths. Exact recovery is the final cache membership, not either sum.
+  // Processed can include a prefix saved in the same session. Committed results count this retry's
+  // publications, including fallback replacements of the same paths. Only the final cache
+  // membership shows full recovery.
   QVERIFY(resumed.processed > 0);
   QVERIFY(resumed.validatedCandidates > 0);
   QVERIFY(resumed.validatedCandidates <= resumed.processed);
@@ -32640,18 +32454,16 @@ void CoreLogicTests::scanDurableDirectoryLeaseWriterFailureReturnsLeases()
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
 
-  // The successor row may leave durable membership in the spool even
-  // though the writer failure returned every state=1 lease.  A clean retry is
-  // the recovery proof: both files remain discoverable and become cached.
+  // The successor row may leave membership in the spool even though the writer failure returned
+  // every state=1 lease. A clean retry must still find and cache both files.
   request.beforeDurableDirectoryLeaseForTesting = {};
   request.beforeReturnOutstandingDurableLeasesForTesting = {};
   const ScanResult resumed =
     ScanWorker::run(request, {}, std::make_shared<ScanControl>());
   QVERIFY2(resumed.errorMessage.isEmpty(), qPrintable(resumed.errorMessage));
   QVERIFY(!resumed.cancelled);
-  // Processed can include a same-session durable prefix; committed results
-  // count this retry's publications, including fallback replacements. Exact
-  // two-file recovery is proved by the cache membership check.
+  // Processed can include a prefix saved in the same session, and committed results include
+  // fallback replacements. The cache membership check proves that both files were recovered.
   QVERIFY(resumed.processed > 0);
   QVERIFY(resumed.validatedCandidates > 0);
   QVERIFY(resumed.validatedCandidates <= resumed.processed);
@@ -32819,8 +32631,8 @@ void CoreLogicTests::scanDefersValidationUntilDiscoveryFrontierDrains()
     const QString pairFile = QDir(directory).filePath(QStringLiteral("pair_%1.jpg").arg(index));
     const QString uniqueFile = QDir(directory).filePath(QStringLiteral("unique_%1.jpg").arg(index));
     const QString deepFile = QDir(nested).filePath(QStringLiteral("deep_%1.jpg").arg(index));
-    // Adjacent directories share one duplicate pair; the other files have
-    // distinct sizes so exactly kDirectoryCount / 2 groups are expected.
+    // Adjacent directories share one duplicate pair. The other files have distinct sizes, so there
+    // are kDirectoryCount / 2 groups.
     QVERIFY(writeTestFile(
       pairFile, QStringLiteral("discovery-first pair %1").arg(index / 2).toUtf8()));
     QVERIFY(writeTestFile(
@@ -32907,8 +32719,8 @@ void CoreLogicTests::scanDefersValidationUntilDiscoveryFrontierDrains()
     QVERIFY2(
       sawPaused.load(std::memory_order_acquire),
       "The discovery-first scan never acknowledged the requested pause.");
-    // Hold the pause long enough that a regression which leaves the seed loop
-    // on pause would have replayed (and admitted) the partial prefix.
+    // Hold the pause long enough that a seed loop which wrongly exits on pause would have replayed
+    // (and admitted) the partial prefix.
     QThread::msleep(200);
     QCOMPARE(validationAdmissions.load(std::memory_order_acquire), 0);
     {
@@ -33219,9 +33031,8 @@ void CoreLogicTests::scanDiscoveryAppendCancellationReturnsLeasesAfterWriterGate
       }
       catch (const std::future_error&)
       {
-        // The production pump publishes exactly one completion; keep a
-        // defensive catch here so a duplicate test callback cannot unwind a
-        // writer continuation.
+        // Production publishes one completion. Catch a duplicate here so it can't unwind a writer
+        // continuation.
       }
     };
 
@@ -33268,9 +33079,8 @@ void CoreLogicTests::scanDiscoveryAppendCancellationReturnsLeasesAfterWriterGate
   QFuture<ScanResult> future = QtConcurrent::run([&]() {
     return ScanWorker::run(request, {}, control);
   });
-  // Always release the writer gate before joining the scan future.  This
-  // guard also runs when a bounded wait or assertion below returns early, so
-  // the worker cannot retain references to this test's stack objects.
+  // Open the writer gate before joining the scan future. This also runs when a wait or assertion
+  // below returns early, so the worker can't keep references to this test's stack.
   const auto joinFutureGuard = qScopeGuard([&]() {
     {
       QMutexLocker locker(&appendGateMutex);
@@ -33429,11 +33239,10 @@ void CoreLogicTests::scanAlreadyFinishedPreparedHandsOffToNextHead()
   std::atomic_bool nextHeadStarted = false;
   std::atomic_bool preparedDiscoveryObserved = false;
   const auto control = std::make_shared<ScanControl>();
-  // Discovery completes before validation, so the first Prepared successor
-  // is reserved against a fully published frontier. The empty-replay seam
-  // completes that Prepared through its normal no-work path without
-  // fabricating leases; the foreground must then hand the remaining
-  // frontier to the next Head rather than stalling on the finished slot.
+  // Discovery finishes before validation, so the first Prepared successor is reserved against a
+  // fully published frontier. The empty replay ends that Prepared through its normal no-work path
+  // without fake leases. The foreground must then hand the rest of the frontier to the next Head
+  // and not stall on the finished slot.
   request.forceEmptyRollingPreparedReplayForTesting = [&]() {
     return forceFirstPreparedEmpty.exchange(false, std::memory_order_acq_rel);
   };
@@ -33581,10 +33390,9 @@ void CoreLogicTests::scanDeferredDirectoryCompletionPrefetchesNextDirectory()
     }
   };
   request.observeDurableEnumerationBufferedEntriesForTesting = [&](const qsizetype) {
-    // The root and first child have already produced all of their callbacks
-    // before the successor lease (ordinal 3) is reserved.  A callback after
-    // that lease therefore proves the second directory's native walk, not
-    // merely its writer-side lease, overlapped the first completion boundary.
+    // The root and first child have made all their callbacks before the successor lease (ordinal 3)
+    // is reserved. A callback after that lease therefore shows that the second directory's native
+    // walk overlapped the first completion boundary, not just its writer-side lease.
     if (leaseOrdinal.load(std::memory_order_acquire) < 3)
     {
       return;
@@ -33722,8 +33530,8 @@ void CoreLogicTests::scanDeferredDirectoryCompletionCancellationReturnsLeases()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-  // Discovery-first leaves enumerated membership spooled for unleased
-  // directories; that is resumable state, not an outstanding lease.
+  // Discovery-first leaves enumerated membership spooled for unleased directories. That is
+  // resumable state, not an outstanding lease.
   QCOMPARE(
     integerScalarFromDatabase(
       request.databasePath,
@@ -34041,9 +33849,8 @@ void CoreLogicTests::scanDurableDiscoveryObserverExceptionIsContained()
 
 void CoreLogicTests::scanRollingAdaptivePolicyGrowsShrinksAndHonorsCooldown()
 {
-  // This is the timing sequence from the live scan that exposed the sticky
-  // 2,048 fallback.  A slow commit is a throughput signal, not a safety
-  // failure: while the current target is 4,096 it must not force the next
+  // Timing sequence from a live scan that got stuck at the 2,048 fallback. A slow commit is a
+  // throughput signal, not a safety failure. While the target is 4,096 it must not push the next
   // slot below the normal floor.
   RollingAdaptivePolicyState state;
   QCOMPARE(state.nextSlotCandidates, qint64{4'096});
@@ -34075,14 +33882,13 @@ void CoreLogicTests::scanRollingAdaptivePolicyGrowsShrinksAndHonorsCooldown()
       state.nextSlotCandidates >= 4'096,
       "A normal 4,096 slot must not enter the 2,048 fallback because of commit duration alone.");
   }
-  // The third stable cache-heavy 4,096 commit admits one 8,192 trial even
-  // though the database-save latency itself was above the old threshold.
+  // The third stable cache-heavy 4,096 commit allows one 8,192 trial even though saving took longer
+  // than the old threshold.
   QCOMPARE(state.nextSlotCandidates, qint64{8'192});
 
-  // A numeric zero (or a stale caller-provided count) is not proof that the
-  // durable active queue has 8,192 candidates ready.  Runtime callers must
-  // mark the estimate authoritative; otherwise the policy stays at 4,096
-  // and reports the named wait reason instead of arming a speculative trial.
+  // A zero or stale count from the caller doesn't prove that 8,192 candidates are ready. Callers
+  // must mark the estimate authoritative. Otherwise the policy stays at 4,096 and reports the named
+  // wait reason.
   RollingAdaptivePolicyState unknownQueueState;
   RollingAdaptiveCommitTelemetry unknownQueue = cached4096;
   unknownQueue.queueReadyEstimateKnown = false;
@@ -34099,8 +33905,8 @@ void CoreLogicTests::scanRollingAdaptivePolicyGrowsShrinksAndHonorsCooldown()
     unknownQueueDecision.reason,
     RollingAdaptiveDecisionReason::WaitingForQueueReady);
 
-  // The Prepared slot may have been reserved at 4,096 before Head armed the
-  // trial.  Finishing that older slot must not consume the 8,192 decision.
+  // The Prepared slot may have been reserved at 4,096 before Head armed the trial. Finishing it
+  // must not use up the 8,192 decision.
   RollingAdaptiveCommitTelemetry oldPrepared4096 = cached4096;
   oldPrepared4096.reservedSlotCandidates = 4'096;
   decision = ScanWorker::evaluateRollingAdaptiveCommit(state, oldPrepared4096);
@@ -34118,9 +33924,8 @@ void CoreLogicTests::scanRollingAdaptivePolicyGrowsShrinksAndHonorsCooldown()
   QVERIFY(decision.healthy);
   QCOMPARE(decision.state.nextSlotCandidates, qint64{8'192});
 
-  // A 10-second-plus 8,192 commit returns to the normal floor, never to the
-  // emergency target. The six-commit retry delay applies to another 8,192
-  // trial, not to the 4,096 work that remains safe to run.
+  // An 8,192 commit over 10 seconds goes back to the normal floor, never to the emergency target.
+  // The six-commit retry delay applies to the next 8,192 trial and doesn't hold back 4,096 work.
   trial8192.commitDurationMs = 10'001;
   trial8192.slotDurationMs = 20'000;
   decision = ScanWorker::evaluateRollingAdaptiveCommit(decision.state, trial8192);
@@ -34137,9 +33942,8 @@ void CoreLogicTests::scanRollingAdaptivePolicyGrowsShrinksAndHonorsCooldown()
     QCOMPARE(state.nextSlotCandidates, qint64{4'096});
   }
 
-  // A genuine safety pressure condition is the only normal path to 2,048.
-  // Once that pressure clears, the next boundary immediately retries 4,096;
-  // healthy work is not trapped in a three-commit 2,048 cooldown.
+  // Normally only real safety pressure leads to 2,048. Once it clears, the next boundary retries
+  // 4,096 at once, with no three-commit 2,048 cooldown.
   RollingAdaptiveCommitTelemetry walPressure = cached4096;
   walPressure.walPressure = true;
   decision = ScanWorker::evaluateRollingAdaptiveCommit(state, walPressure);
@@ -34156,9 +33960,7 @@ void CoreLogicTests::scanRollingAdaptivePolicyGrowsShrinksAndHonorsCooldown()
   QCOMPARE(decision.state.nextSlotCandidates, qint64{4'096});
   state = decision.state;
 
-  // Once the retry delay is exhausted, three fresh healthy 4,096 commits can
-  // admit another 8,192 trial. This guards against the old sticky cooldown
-  // state surviving a recovered resource boundary.
+  // After the retry delay runs out, three new healthy 4,096 commits can allow another 8,192 trial.
   state.emergencyCooldownCommitsRemaining = 0;
   for (int commit = 0; commit < 3; ++commit)
   {
@@ -34209,10 +34011,8 @@ void CoreLogicTests::scanRollingAdaptivePolicyGrowsShrinksAndHonorsCooldown()
     slowVolumeDecision.state.nextSlotCandidates >= 4'096,
     "A per-volume deferral must not force healthy volumes into global 2,048 slots.");
 
-  // Two partial 4,096-reserved completions form one equivalent baseline
-  // sample. Three such samples are sufficient to arm a trial once enough
-  // queue-ready work exists, without requiring every commit to fill exactly
-  // 4,096 rows.
+  // Two partial completions reserved at 4,096 count as one baseline sample. Three such samples can
+  // arm a trial once enough work is queued, so commits don't each have to fill 4,096 rows.
   RollingAdaptivePolicyState partialState;
   RollingAdaptiveCommitTelemetry partial4096 = cached4096;
   partial4096.committedSlotCandidates = 2'048;
@@ -34372,8 +34172,7 @@ void CoreLogicTests::scanRollingPreparedDiskReserveFallbackPreservesHeadBoundary
     ScanRequest request;
     request.databasePath = scenario.databasePath;
     request.scopes = {scope};
-    // Keep the logical production target at 4,096 while limiting the fixture
-    // to two leased rows per Head. This guarantees that the optional
+    // Keep the production target at 4,096 but lease only two rows per Head, so the optional
     // Prepared successor reaches storage admission without a large fixture.
     request.rollingPipelineSlotLimitOverrideForTesting = 4'096;
     request.rollingPipelinePhysicalLeaseLimitOverrideForTesting = 2;
@@ -34386,9 +34185,8 @@ void CoreLogicTests::scanRollingPreparedDiskReserveFallbackPreservesHeadBoundary
                  ? QStringLiteral("candidate-memory admission")
                  : QString{};
       };
-    // The production storage-reserve function is compiled with the test
-    // reserve macro in this target. Injecting only the optional Prepared
-    // provider keeps the actual fallback/control-flow decision under test.
+    // The storage-reserve function is compiled with the test reserve macro here. Inject only the
+    // optional Prepared provider so the real fallback decision is tested.
     request.rollingPreparedStorageReserveFailureForTesting =
       [&](const qint64 target) {
         QMutexLocker locker(&targetsMutex);
@@ -34407,9 +34205,8 @@ void CoreLogicTests::scanRollingPreparedDiskReserveFallbackPreservesHeadBoundary
     return scenario;
   };
 
-  // The Head is deliberately reduced to 2,048 by the normal admission hook;
-  // the optional Prepared target still starts at 4,096 and must retry at
-  // 2,048 when only the larger two-slot storage projection is rejected.
+  // The admission hook lowers the Head to 2,048. The optional Prepared target still starts at 4,096
+  // and must retry at 2,048 when only the larger two-slot storage projection is rejected.
   const ScenarioResult fallback = runScenario(successScope, true, false);
   QVERIFY2(fallback.result.errorMessage.isEmpty(), qPrintable(fallback.result.errorMessage));
   QVERIFY(!fallback.result.cancelled);
@@ -34489,9 +34286,9 @@ void CoreLogicTests::scanRollingPreparedDiskReserveFallbackPreservesHeadBoundary
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
 
-  // With a 4,096-row Head, a logical 2,048 Prepared fallback must retain the
-  // larger two-slot storage projection. Both effective attempts therefore
-  // remain 4,096 and the scan must fail closed rather than under-reserving.
+  // With a 4,096-row Head, a 2,048 Prepared fallback must keep the larger two-slot storage
+  // projection. Both attempts stay at 4,096 and the scan must refuse, because anything less would
+  // under-reserve.
   const ScenarioResult mismatch = runScenario(mismatchScope, false, true);
   QVERIFY(!mismatch.result.cancelled);
   QVERIFY2(
@@ -34626,9 +34423,8 @@ void CoreLogicTests::scanRollingPinnedReliefUsesReaderBarrierBeforePartialPause(
   QVERIFY(pinned.exec(QStringLiteral("SELECT file_id FROM files ORDER BY file_id")));
   QVERIFY(pinned.next());
 
-  // Create a WAL frame after the reader snapshot is established.  Relief's
-  // unconditional checkpoint must then use the same bounded barrier callback
-  // as ordinary rolling admission rather than failing immediately.
+  // Create a WAL frame after the reader snapshot exists. Relief's unconditional checkpoint must
+  // then use the same barrier callback as ordinary rolling admission and not fail at once.
   QVERIFY(execQuery(
     writer,
     QStringLiteral("INSERT INTO scan_runs(started_ms,media_mode,is_partial) VALUES(1,0,1)")));
@@ -34770,9 +34566,8 @@ void CoreLogicTests::scanRollingReliefDoesNotMisclassifyVacuumSelfPinAsExternalR
   request.scopes = {scope};
   request.rollingPipelinePhysicalLeaseLimitOverrideForTesting = 1;
   request.rollingSlotAdmissionFailureForTesting = [&](const qint64) {
-    // Keep the 2,048-row retry denied after relief.  The result must retain
-    // the real disk-reserve reason, not turn the vacuum's old self-lock into
-    // an external-reader partial-coverage state.
+    // Keep the 2,048-row retry denied after relief. The result must keep the disk-reserve reason
+    // and not blame the vacuum's old self-lock on an external reader (partial coverage).
     return QStringLiteral("disk-reserve admission");
   };
   request.rollingReaderBarrier = [&](const RollingReaderBarrierRequest&) {
@@ -34898,8 +34693,8 @@ void CoreLogicTests::scanRollingCommitRecheckDrainsLateReader()
       return;
     }
     injected = true;
-    // Establish the pin AFTER the successor/reservation checks, immediately
-    // before Head rechecks WAL admission. This is the real startup-reader race.
+    // Pin after the successor/reservation checks, right before Head rechecks WAL admission. This is
+    // the startup-reader race.
     writer = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), writerName);
     writer.setDatabaseName(request.databasePath);
     if (!writer.open())
@@ -34925,8 +34720,8 @@ void CoreLogicTests::scanRollingCommitRecheckDrainsLateReader()
       fixtureError = QStringLiteral("Could not establish a real WAL reader snapshot.");
       return;
     }
-    // Real frames, not a mocked admission error. 440 MiB plus the minimum
-    // 32 MiB publication forecast crosses the unchanged 448 MiB warning.
+    // Real WAL frames: 440 MiB plus the minimum 32 MiB publication forecast crosses the 448 MiB
+    // warning.
     static_cast<void>(execute(
       writer, QStringLiteral("INSERT INTO late_pin_padding VALUES(zeroblob(461373440))")));
   };
@@ -35083,9 +34878,8 @@ void CoreLogicTests::scanRollingWalSampleQualityDoesNotPoisonAdmission()
     }
   };
 
-  // Startup/metadata-only commits must not turn a one-row WAL spike into the
-  // operation's rolling p95.  Until representative boundaries arrive, the
-  // admission calculation must retain its conservative fixed fallback.
+  // Startup and metadata-only commits must not turn a one-row WAL spike into the rolling p95. Until
+  // representative samples arrive, admission keeps its conservative fixed fallback.
   appendSample(1, 4'096, false, 512 * 1024);
   appendSample(10, 4'096, false, 512 * 1024);
   appendSample(197, 4'096, false, 512 * 1024);
@@ -35101,17 +34895,15 @@ void CoreLogicTests::scanRollingWalSampleQualityDoesNotPoisonAdmission()
   std::ranges::sort(representativeSamples);
   QCOMPARE(representativeSamples.constLast(), qint64{150 * 1024});
 
-  // A genuinely expensive measured sample remains a hard admission stop; it
-  // must not be hidden by the earlier short commits.
+  // An expensive measured sample still stops admission. The earlier short commits must not hide it.
   const auto expensiveAdmission =
     dedup::DurableScanState::evaluateRollingSlotAdmission(
       0, 2'048, representativeSamples.constLast(), 0);
   QVERIFY(!expensiveAdmission.fitsWalAfterCheckpoint);
   QVERIFY(!expensiveAdmission.usedFallbackWalEstimate);
 
-  // Production-sized fixtures may cap their physical lease, but only an
-  // explicit seam may model that as a full logical slot. Zero committed rows
-  // never qualifies, even when a reservation exists.
+  // Fixtures may cap their physical lease, but only an explicit hook may count that as a full
+  // logical slot. Zero committed rows never qualify, even with a reservation.
   QVERIFY(ScanWorker::isRepresentativeRollingWalSample(1, 4'096, true));
   QVERIFY(!ScanWorker::isRepresentativeRollingWalSample(0, 4'096, true));
 }
@@ -35150,11 +34942,9 @@ void CoreLogicTests::scanRollingReplayScratchCapacityPreservesPreparedHeadroom()
       + kRollingSlots * (1 + kCandidateAdmissionDescriptors)
     > kDescriptorLimit);
 
-  // Exercise the same scheduler admission contract as the rolling slots: two
-  // scratch leases, two materialized pages, and both slots' in-flight task
-  // headroom are resident, then the first Prepared candidate must still
-  // acquire its candidate+hash pair. No lease is released and no scheduler
-  // limit is bypassed for this assertion.
+  // Same scheduler admission as the rolling slots. With two scratch leases, two materialized pages
+  // and both slots' in-flight headroom held, the first Prepared candidate must still get its
+  // candidate+hash pair. No lease is released and no scheduler limit is bypassed.
   dedup::ScanVolumePlan::ResolvedScope resolved;
   resolved.scopeIndex = 0;
   resolved.deviceKey = QStringLiteral("replay-headroom-test-device");
@@ -35193,11 +34983,10 @@ void CoreLogicTests::scanRollingReplayScratchCapacityPreservesPreparedHeadroom()
     firstPreparedCandidate,
     "A saturated Head must leave the first Prepared candidate admission available.");
 
-  // A committing Head retains its scratch lease but no validation window.
-  // Prepared must materialize a new page while its preceding window retains
-  // hash-read headroom. Isolate the byte limit with a generous descriptor
-  // ceiling: the old 256-row page fails the real per-volume memory admission,
-  // whereas the bounded page fits without releasing the preceding work.
+  // A committing Head keeps its scratch lease but no validation window. Prepared must materialize a
+  // new page while its previous window still holds hash-read headroom. A generous descriptor
+  // ceiling isolates the byte limit: the old 256-row page fails the per-volume memory admission,
+  // the smaller page fits without releasing earlier work.
   constexpr std::uint64_t kCandidateBytes = 1024ULL * 1024ULL + 4ULL * 1024ULL;
   for (const std::size_t pageRows : {scratchCapacity, std::size_t{256}})
   {
@@ -35217,9 +35006,8 @@ void CoreLogicTests::scanRollingReplayScratchCapacityPreservesPreparedHeadroom()
           .queuedDescriptorBytes = kMaxInFlightTasks * kCandidateBytes});
       QVERIFY(scratch);
       QVERIFY(precedingWindow);
-      // Production materializes one candidate at a time. An aggregate old
-      // page request would itself exceed the per-volume cap and exercise
-      // RequestTooLarge instead of the refill-pressure WouldBlock path.
+      // Production materializes one candidate at a time. Asking for the old page in one request
+      // would exceed the per-volume cap and return RequestTooLarge instead of WouldBlock.
       std::vector<dedup::WorkScheduler::DescriptorLease> pageLeases;
       pageLeases.reserve(pageRows);
       auto pageOutcome = dedup::WorkScheduler::DescriptorAcquireOutcome::Acquired;
@@ -35267,17 +35055,15 @@ void CoreLogicTests::scanRollingOperationRateRemainsContinuousAcrossSlotBoundari
   QVERIFY(qAbs(rate.validationFilesPerSecond - (16'384.0 / 7.0)) < 0.01);
   QVERIFY(qAbs(rate.hashMiBPerSecond - (4.0 / 7.0)) < 0.001);
 
-  // The advertised window is sixty seconds.  Advancing to twelve seconds
-  // therefore still uses the operation's first sample instead of making the
-  // newly promoted slot look like a fresh zero-work scan.
+  // The window is sixty seconds, so at twelve seconds it still uses the operation's first sample.
+  // The newly promoted slot must not look like a fresh zero-work scan.
   samples.push_back(
     {.elapsedMs = 12'000, .validatedCandidates = 20'480, .contentHashedBytes = 5 * kOneMiB});
   rate = ScanWorker::calculateRollingRateWindow(samples);
   QVERIFY(qAbs(rate.validationFilesPerSecond - (20'480.0 / 12.0)) < 0.01);
   QVERIFY(qAbs(rate.hashMiBPerSecond - (5.0 / 12.0)) < 0.001);
 
-  // A real pause must decay the headline rate instead of retaining the last
-  // non-zero sample indefinitely.
+  // A real pause must bring the headline rate down instead of keeping the last non-zero sample.
   samples.push_back(
     {.elapsedMs = 72'000, .validatedCandidates = 20'480, .contentHashedBytes = 5 * kOneMiB});
   const RollingRateWindowSnapshot pausedRate =
@@ -35314,9 +35100,8 @@ void CoreLogicTests::scanRollingCommittedRateIgnoresStartupOneMillisecondSample(
   request.rollingPipelineSlotLimitOverrideForTesting = 16;
   request.rollingPipelinePhysicalLeaseLimitOverrideForTesting = 16;
   request.rollingPipelineSuccessorEnabledOverrideForTesting = false;
-  // Keep every rolling telemetry sample inside the startup warm-up interval.
-  // Before the regression fix, the first commit still divided by a one-ms
-  // floor and exposed a large, deterministic spike.
+  // Keep every sample inside the startup warm-up interval. The first commit must not divide by a
+  // one-ms floor and show a large spike.
   request.rollingMonotonicMillisecondsForTesting = []() { return qint64{100}; };
 
   double firstCommittedRate = -1.0;
@@ -35349,10 +35134,9 @@ void CoreLogicTests::scanRollingAdaptivePreparedOverlapsBlockedHeadCommit_data()
 
 void CoreLogicTests::scanRollingAdaptivePreparedOverlapsBlockedHeadCommit()
 {
-  // With Head blocked inside its commit, an adaptive Prepared slot validates
-  // concurrently but never publishes ahead of Head.  Released, both commit in
-  // FIFO order; cancelled instead, only Head's rows publish and Prepared's
-  // work is returned.
+  // With Head blocked inside its commit, an adaptive Prepared slot validates alongside it but never
+  // publishes first. Once released, both commit in FIFO order. If cancelled, only Head's rows
+  // publish and Prepared's work is returned.
   QFETCH(qint64, logicalTarget);
   QFETCH(bool, cancelWhileHeadBlocked);
 #ifdef Q_OS_WIN
@@ -35556,9 +35340,8 @@ void CoreLogicTests::scanRollingAdaptiveRuntimeGrowsAndKeepsContinuousRate()
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
   QVERIFY(QDir().mkpath(scope));
-  // A successor can already be reserved at the preceding immutable target
-  // when the commit policy grows. Keep enough work for the first subsequently
-  // reserved 8,192-candidate slot to become observable.
+  // A successor may already be reserved at the old target when the commit policy grows. Keep enough
+  // work for the first 8,192-candidate slot reserved after that to show up.
   for (int index = 0; index < 14; ++index)
   {
     QVERIFY(writeTestFile(
@@ -35585,16 +35368,15 @@ void CoreLogicTests::scanRollingAdaptiveRuntimeGrowsAndKeepsContinuousRate()
   request.rollingPipelinePhysicalLeaseLimitOverrideForTesting = 2;
   request.rollingAdaptiveTreatPhysicalLeaseAsFullSlotForTesting = true;
   request.rollingAdaptiveAssumeCacheReuseForTesting = true;
-  // Keep the tiny logical fixture independent from the real 14/10/6 active
-  // queue occupancy. This seam represents a durable 8K-ready queue while
-  // still exercising immutable reservation and old-Prepared ordering.
+  // Make the small fixture independent of its real 14/10/6 queue occupancy. This reports a queue
+  // with 8K candidates ready and still tests immutable reservation and old-Prepared ordering.
   request.rollingQueueReadyCandidatesOverrideForTesting = []() {
     return qint64{8'192};
   };
   request.hashWorkerCountOverrideForTesting = 1;
   request.maxInFlightHashTasksOverrideForTesting = 1;
-  // The readiness watchdog uses the real clock; the default 2 s budget can
-  // retire a Prepared slot under load and shift every sequence checked below.
+  // The readiness watchdog uses the real clock. The default 2 s budget can drop a Prepared slot
+  // under load and shift every sequence checked below.
   request.rollingPreparedReadinessTimeoutMsOverrideForTesting = 10'000;
   request.rollingMonotonicMillisecondsForTesting = [&]() {
     return fakeClockMs.fetch_add(100, std::memory_order_relaxed) + 100;
@@ -35667,11 +35449,9 @@ void CoreLogicTests::scanRollingAdaptiveRuntimeGrowsAndKeepsContinuousRate()
     QCOMPARE(targetsBySequence.value(1), qint64{4'096});
     QCOMPARE(targetsBySequence.value(2), qint64{4'096});
     QCOMPARE(targetsBySequence.value(3), qint64{4'096});
-    // The two-slot gate reserves sequence 4 before the third committed
-    // sample can arm the 8K trial.  Its immutable reservation therefore stays
-    // at 4K; sequence 5 is the first successor allowed to observe the new
-    // policy, and later successors inherit it without retargeting an active
-    // slot.
+    // The two-slot gate reserves sequence 4 before the third committed sample can arm the 8K trial,
+    // so it stays at 4K. Sequence 5 is the first to see the new policy, and later ones inherit it
+    // without retargeting an active slot.
     QCOMPARE(targetsBySequence.value(4), qint64{4'096});
     QCOMPARE(targetsBySequence.value(5), qint64{8'192});
     QCOMPARE(targetsBySequence.value(6), qint64{8'192});
@@ -35719,10 +35499,8 @@ void CoreLogicTests::scanRollingAdaptiveRuntimeGrowsAndKeepsContinuousRate()
       const QSet<qint64> reported = reportedTargetsBySequence.value(iterator.key());
       if (reported.isEmpty())
       {
-        // Reservation telemetry can expose one immutable terminal successor
-        // after the final progress packet.  There is no live slot left to
-        // publish its target, so an empty report is expected and must not be
-        // mistaken for a target mismatch.
+        // One last successor can be reserved after the final progress packet. No live slot is left
+        // to publish its target, so an empty report is expected.
         continue;
       }
       QStringList reportedTargets;
@@ -35967,15 +35745,11 @@ void CoreLogicTests::scanRollingPreparedReplayPromotesSpoolBeyondHeadReservation
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
   QVERIFY(QDir().mkpath(scope));
 
-  // Keep enough durable work behind the first bounded Head prefix to force
-  // the Prepared replay to promote its private spool prefix.  Discovery
-  // completes before validation, so the first Head receives its full
-  // adaptive target and the rest of the frontier remains spooled; this
-  // fixture proves the production promotion-target calculation and spool
-  // movement, while the lower-level DurableScanState fixture covers the
-  // full 4,096 Head + spool accounting.
-  // No rolling lease/slot/frontier overrides bypass the caller's target
-  // calculation here.
+  // Enough work behind the first Head prefix to make the Prepared replay promote its private spool
+  // prefix. Discovery finishes before validation, so the first Head gets its full adaptive target
+  // and the rest stays spooled. This tests the production promotion target and spool movement, so
+  // no rolling lease/slot/frontier overrides here. The DurableScanState fixture covers the full
+  // 4,096 Head + spool accounting.
   constexpr int kFileCount = 12'288;
   constexpr int kFilesPerDirectory = 512;
   for (int index = 0; index < kFileCount; ++index)
@@ -36030,10 +35804,9 @@ void CoreLogicTests::scanRollingPreparedReplayPromotesSpoolBeyondHeadReservation
       {
         return;
       }
-      // The callback runs after the lease transaction commits.  A decrease
-      // here proves that the positive lease came from the deferred spool,
-      // rather than from active pending rows that would also satisfy the
-      // pre-fix Head-only target.
+      // Runs after the lease transaction commits. A decrease proves that the lease came from the
+      // deferred spool and not from active pending rows, which would also satisfy a Head-only
+      // target.
       QString probeError;
       const qint64 spoolRows = integerScalarFromDatabase(
         request.databasePath,
@@ -36066,10 +35839,8 @@ void CoreLogicTests::scanRollingPreparedReplayPromotesSpoolBeyondHeadReservation
   QFuture<ScanResult> future =
     QtConcurrent::run([&] { return ScanWorker::run(request, {}, control); });
   const auto releaseGuard = qScopeGuard([&] {
-    // Keep the worker from outliving the test on any assertion/QFAIL path.
-    // In particular, a failed promotion assertion must not destroy the
-    // callback captures while the Prepared thread is still able to invoke
-    // them.
+    // Stop the worker on any failure path, or the callback captures would be destroyed while the
+    // Prepared thread can still call them.
     static_cast<void>(control->requestCancellation());
     QMutexLocker locker(&mutex);
     releaseHeadCommit = true;
@@ -36202,10 +35973,9 @@ void CoreLogicTests::scanRollingPreparedCancellationDrainsMultiBatchStageCleanup
     }
   };
   request.beforeReturnOutstandingDurableLeasesForTesting = [&]() {
-    // A Head recovery transaction is allowed only after the operation-level
-    // Prepared retirement fence has observed its exact cleanup. If this hook
-    // runs while the Prepared slot has started but has not emitted its return
-    // boundary, the shared discovery session was reset too early.
+    // Head recovery may run only after the Prepared retirement fence has seen its cleanup. If this
+    // hook runs after the Prepared slot started but before it returned, the shared discovery
+    // session was reset too early.
     if (preparedStarted.load(std::memory_order_acquire)
         && preparedReturnedEvents.load(std::memory_order_acquire) == 0)
     {
@@ -36703,9 +36473,8 @@ void CoreLogicTests::scanRollingPreparedLeaseRecoveryRetriesSettledPrefix()
   request.hashWorkerCountOverrideForTesting = 4;
   request.maxInFlightHashTasksOverrideForTesting = 8;
   request.beforeRollingPreparedValidationStartedForTesting = [&]() {
-    // This notification is deliberately non-blocking.  The native worker is
-    // held only after Prepared readiness has already crossed its production
-    // admission seam, so the test never holds the readiness gate or writer.
+    // Doesn't block. The native worker is held only after Prepared readiness has passed admission,
+    // so the test never holds the readiness gate or the writer.
     preparedReadinessProved.store(true, std::memory_order_release);
   };
   request.observeRollingSlotForTesting = [&](const qint64 sequence, const QString& state) {
@@ -36773,10 +36542,9 @@ void CoreLogicTests::scanRollingPreparedLeaseRecoveryRetriesSettledPrefix()
         head1CommitWaitTimedOut.store(true, std::memory_order_release);
       }
     }
-    // Publish the cancellation before waking the held native worker.  The
-    // worker may wake on its own short wait quantum, so keeping the Head
-    // marker unpublished until requestCancellation has returned prevents it
-    // from completing normally in the small flag/wake race.
+    // Cancel before waking the held native worker. It can also wake on its own wait quantum, so the
+    // Head marker stays unpublished until requestCancellation has returned. Otherwise the worker
+    // could complete normally in between.
     issueCancellation();
     {
       QMutexLocker locker(&boundaryMutex);
@@ -36784,9 +36552,8 @@ void CoreLogicTests::scanRollingPreparedLeaseRecoveryRetriesSettledPrefix()
       boundaryCondition.wakeAll();
     }
   };
-  // Fail the first exact-return attempt, then settle only the immutable IDs
-  // handed to the current/queued retry seam. This exercises the idempotent
-  // bounded helper without selecting or mutating unrelated state=1 rows.
+  // Fail the first exact-return attempt, then settle only the IDs passed to the retry hook.
+  // Unrelated state=1 rows must not be selected or changed.
   request.beforePreparedLeaseRecoveryRetryForTesting =
     [&](const qint64 sessionId, const qint64 runId, const QVector<qint64>& exactIds) {
       if (sessionId <= 0 || runId <= 0 || exactIds.isEmpty()
@@ -36846,9 +36613,8 @@ void CoreLogicTests::scanRollingPreparedLeaseRecoveryRetriesSettledPrefix()
                 }
                 else if (state >= 0 && state <= 3)
                 {
-                  // The exact prefix may already have been settled by the
-                  // failed return attempt. Its final state is verified below
-                  // after any remaining exact state=1 rows are requeued.
+                  // The failed return attempt may already have settled this one. Its final state is
+                  // checked below after the remaining state=1 rows are requeued.
                 }
                 else
                 {
@@ -36863,9 +36629,8 @@ void CoreLogicTests::scanRollingPreparedLeaseRecoveryRetriesSettledPrefix()
               }
               probe.finish();
 
-              // The prefix may already have been returned by the failed
-              // exact-return attempt. Requeue only exact IDs that are still
-              // leased, and never use a session-wide state=1 update.
+              // The failed attempt may already have returned the prefix. Requeue only the exact IDs
+              // that are still leased, never with a session-wide state=1 update.
               if (exactProof && !stillLeasedIds.isEmpty())
               {
                 placeholders.clear();
@@ -36972,9 +36737,8 @@ void CoreLogicTests::scanRollingPreparedLeaseRecoveryRetriesSettledPrefix()
       if (exactProof)
       {
         exactPrefixRowsVerified.store(settledAfterRepair, std::memory_order_release);
-        // Verify after the hook's bounded exact repair, so a zero-row UPDATE
-        // remains valid evidence when the prefix was already settled while
-        // the retry seam was entered.
+        // Check after the hook's repair. A zero-row UPDATE is still valid if the prefix was already
+        // settled when the retry hook was entered.
         settledPrefixRows.store(settledAfterRepair, std::memory_order_release);
         exactPrefixProofVerified.store(true, std::memory_order_release);
       }
@@ -37061,11 +36825,8 @@ void CoreLogicTests::scanRollingPreparedAdmissionPrecedesHeadCommit()
       QByteArrayLiteral("prepared-order-") + QByteArray::number(index)));
   }
 
-  // The timestamps are captured at the actual durable lease, first Prepared
-  // processing-worker execution, and Head commit seams. No callback blocks
-  // the workers: this
-  // regression is intended to prove the ordering contract directly, without
-  // relying on the old Head/Prepared handshake.
+  // Timestamps come from the durable lease, the first Prepared worker run and the Head commit. No
+  // callback blocks the workers, so this checks the ordering directly.
   std::atomic<qint64> preparedLeaseAtMs{-1};
   std::atomic<qint64> preparedAdmissionAtMs{-1};
   std::atomic_int preparedAdmissionCount{0};
@@ -37146,10 +36907,9 @@ void CoreLogicTests::scanRollingPublicationOrderWithoutTestHooks()
     expectedPaths.push_back(path);
   }
 
-  // A hook-free request must take the two-slot rolling pipeline; only the
-  // publication-seam test hooks may switch a scan to table-swap publication.
-  // A Prepared slot exists only when the rolling successor is reserved, so
-  // its validation-start seam firing proves the rolling path was used.
+  // A request without hooks must take the two-slot rolling pipeline. Only the publication hooks may
+  // switch a scan to table-swap publication. A Prepared slot exists only when the rolling successor
+  // is reserved, so its validation-start hook firing proves that path was used.
   std::atomic_int preparedAdmissionCount{0};
   ScanRequest request;
   request.databasePath = QDir(tempDir.path()).filePath(QStringLiteral("scan.sqlite"));
@@ -37250,9 +37010,8 @@ void CoreLogicTests::scanRollingPreparedBufferAdmissionDenialStaysBounded()
     const std::uint64_t requestedUnsigned = requested > 0
                                               ? static_cast<std::uint64_t>(requested)
                                               : 0;
-    // Occupy exactly the remaining memory minus the optional request, plus
-    // one byte.  This denies only the optional backlog and leaves at least
-    // requested-1 bytes available for ordinary validation work.
+    // Occupy the remaining memory minus the optional request, plus one byte. That denies only the
+    // optional backlog and leaves at least requested-1 bytes for ordinary validation.
     const std::uint64_t holdBytes = available > requestedUnsigned
                                       ? available - requestedUnsigned + 1
                                       : 0;
@@ -37455,9 +37214,9 @@ void CoreLogicTests::scanRollingPreparedBufferCancellationReleasesBudget()
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
 
-  // Restart from the same cache after the cancelled Prepared boundary. Rows
-  // already committed may be reused, but the discarded native prefix must
-  // remain discoverable and every source path must eventually be published.
+  // Restart from the same cache after the cancelled Prepared boundary. Committed rows may be
+  // reused, but the dropped native prefix must stay discoverable and every source path must be
+  // published in the end.
   ScanRequest resumedRequest = request;
   resumedRequest.observePreparedStageBufferAdmissionForTesting = {};
   resumedRequest.observePreparedStageBufferUsageForTesting = {};
@@ -37660,10 +37419,10 @@ void CoreLogicTests::scanPreparedCleanupRejectsIneligibleRun()
   std::atomic_bool cleanupHookObserved{false};
   std::atomic_bool runMutatedToIneligible{false};
   std::atomic_bool preparedReturned{false};
-  // A failed exact return must retain its Prepared prefix even while Head's
-  // partial-save pump finishes. Capture the bounded marker IDs before making
-  // the run ineligible, then prove neither the pump nor failed cleanup resets
-  // that owner to Pending or reports its uncommitted work as completed.
+  // A failed exact return must keep its Prepared prefix even while Head's partial-save pump
+  // finishes. Capture the marker IDs before making the run ineligible, then check that neither the
+  // pump nor the failed cleanup resets that owner to Pending or reports its uncommitted work as
+  // completed.
   QVector<qint64> exactIdsAtMutation;
   std::atomic_bool exactStateProbeObserved{false};
   std::atomic<qint64> exactStateRowsAtMutation{-1};
@@ -37949,9 +37708,8 @@ void CoreLogicTests::scanRollingPreparedCacheSnapshotDeadlineFallsBackWithoutLos
       preparedCanonicalRows.fetch_add(pageSize, std::memory_order_relaxed);
       if (!delayedFirstPreparedPage.exchange(true, std::memory_order_acq_rel))
       {
-        // The Prepared loader's contract is a cooperative 250 ms optimization
-        // deadline. Delay the first bounded page long enough to force the
-        // second-page check to fall back to ordinary replay reads.
+        // The Prepared loader has a cooperative 250 ms deadline. Delay the first page past it so
+        // the second-page check falls back to ordinary replay reads.
         QThread::msleep(350);
       }
     };
@@ -37970,8 +37728,8 @@ void CoreLogicTests::scanRollingPreparedCacheSnapshotDeadlineFallsBackWithoutLos
   QVERIFY(delayedFirstPreparedPage.load(std::memory_order_acquire));
   QVERIFY(preparedNativeValidationObserved.load(std::memory_order_acquire));
   QVERIFY(preparedCanonicalPages.load(std::memory_order_acquire) > 1);
-  // The first 256-row preload times out after its first page; ordinary replay
-  // then reloads the complete 512-row Prepared prefix in bounded pages.
+  // The first 256-row preload times out after its first page. Ordinary replay then reloads the
+  // whole 512-row Prepared prefix in pages.
   QCOMPARE(preparedCanonicalRows.load(std::memory_order_acquire), qsizetype{768});
   QVERIFY(preparedCachePagesAfterNative.load(std::memory_order_acquire) > 0);
   QCOMPARE(result.processed, qint64{1'024});
@@ -38035,9 +37793,8 @@ void CoreLogicTests::scanRollingPreparedReadinessTimeoutDoesNotCancelHead()
   request.scopes = {scope};
   request.rollingPipelineSlotLimitOverrideForTesting = 2;
   request.rollingPipelinePhysicalLeaseLimitOverrideForTesting = 2;
-  // Leave enough time for the helper to reach the readiness seam on a loaded
-  // CI machine; once it is entered, the callback remains blocked past the
-  // deliberately short local deadline below.
+  // Enough time for the helper to reach the readiness hook on a loaded CI machine. Once there, the
+  // callback blocks past this deadline.
   request.rollingPreparedReadinessTimeoutMsOverrideForTesting = 1'000;
   request.beforeRollingPreparedValidationStartedForTesting = [&]() {
     if (readinessCallbacks.fetch_add(1, std::memory_order_acq_rel) == 0)
@@ -38057,9 +37814,8 @@ void CoreLogicTests::scanRollingPreparedReadinessTimeoutDoesNotCancelHead()
     QMutexLocker locker(&observationMutex);
     if (sequence == 2 && state == QStringLiteral("prepared-readiness-timeout"))
     {
-      // This marker is emitted only after the typed readiness deadline has
-      // expired and before the Prepared future is moved to the retired-slot
-      // path. It distinguishes a real timeout from an ordinary early return.
+      // Emitted only after the readiness deadline has expired and before the Prepared future moves
+      // to the retired-slot path. Tells a real timeout from an early return.
       preparedReadinessTimeoutObserved = true;
     }
     if (sequence == 2 && state == QStringLiteral("committed")
@@ -38088,10 +37844,9 @@ void CoreLogicTests::scanRollingPreparedReadinessTimeoutDoesNotCancelHead()
         && (state == QStringLiteral("reserved") || state == QStringLiteral("committed")))
     {
       laterSlotContinued = true;
-      // Sequence three proves that the outer run has crossed the first Head
-      // take boundary while the timed-out Prepared slot is still returning.
-      // Any progress delivered after this point must remain a valid
-      // operation-level plan even if it comes from that late slot callback.
+      // Sequence three means that the outer run has passed the first Head take while the timed-out
+      // Prepared slot is still returning. Progress from here on must be a valid operation-level
+      // plan even if it comes from that late slot.
       foregroundBoundaryObserved.store(true, std::memory_order_release);
     }
     observationCondition.wakeAll();
@@ -38120,8 +37875,8 @@ void CoreLogicTests::scanRollingPreparedReadinessTimeoutDoesNotCancelHead()
     {
       progressAfterForegroundBoundary.store(true, std::memory_order_release);
     }
-    // Candidate-plan progress is unique membership, not validation events:
-    // a locally returned Prepared prefix may be validated again by Head.
+    // Candidate-plan progress counts unique membership, not validation events: Head may validate a
+    // returned Prepared prefix again.
     const bool uniqueKnown = progress.uniqueChecked.authoritative
       && progress.uniqueChecked.known;
     const qint64 safeProcessed = uniqueKnown
@@ -38169,11 +37924,9 @@ void CoreLogicTests::scanRollingPreparedReadinessTimeoutDoesNotCancelHead()
     }
     QVERIFY(readinessCallbackEntered);
   }
-  // The foreground readiness gate has already exceeded its local deadline
-  // while the Prepared helper remains in the test seam. A local timeout must
-  // not turn the shared operation into an unsolicited cancellation. Head may
-  // wait for this bounded deadline, then retires Prepared without waiting for
-  // its future; no second Prepared slot is admitted beside the retired one.
+  // The foreground readiness gate is past its deadline while the Prepared helper is still held. A
+  // local timeout must not cancel the shared operation. Head may wait for this deadline, then drops
+  // Prepared without waiting for its future, and no second Prepared slot is admitted beside it.
   {
     QMutexLocker locker(&observationMutex);
     QElapsedTimer waitTimer;
@@ -38451,8 +38204,8 @@ void CoreLogicTests::scanRollingPreparedCompletedPrefixIsNotCountedAfterLocalRet
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
 
-  // A second pass proves the returned local timeout did not leave a hidden
-  // uncommitted prefix that is counted twice or skipped by the durable cursor.
+  // A second pass shows that the timeout left no hidden uncommitted prefix to be counted twice or
+  // skipped by the saved cursor.
   auto resumeScheduler = std::make_shared<dedup::WorkScheduler>(
     dedup::WorkScheduler::Config{.workerCount = 2, .descriptorLimit = 64});
   const auto resumeControl = std::make_shared<ScanControl>();
@@ -38524,9 +38277,8 @@ void CoreLogicTests::scanRollingPreparedReadinessTimeoutCancelsPreAdmissionWait(
       }
       scratchHookEntered.store(true, std::memory_order_release);
     }
-    // Occupy every descriptor which is still available after Head has
-    // reserved its bounded replay scratch. The Prepared scratch reservation
-    // must then wait, exactly like a saturated production scheduler.
+    // Take every descriptor still available after Head reserved its replay scratch. The Prepared
+    // scratch reservation must then wait, as with a saturated production scheduler.
     const auto telemetry = scheduler->telemetrySnapshot();
     if (telemetry.descriptorLimit <= telemetry.admittedDescriptorCount)
     {
@@ -38546,9 +38298,8 @@ void CoreLogicTests::scanRollingPreparedReadinessTimeoutCancelsPreAdmissionWait(
     }
   };
   request.observeRollingSlotScheduleReadyForTesting = [&](const qint64 sequence) {
-    // Sequence 2 is the Prepared successor under test. Later sequences are
-    // foreground continuations after the watchdog has already retired it and
-    // must not make the pre-admission assertion look like a false positive.
+    // Sequence 2 is the Prepared successor under test. Later ones are foreground continuations
+    // after the watchdog dropped it and would falsify the pre-admission check.
     if (sequence != 2)
     {
       return;
@@ -38558,8 +38309,8 @@ void CoreLogicTests::scanRollingPreparedReadinessTimeoutCancelsPreAdmissionWait(
   };
   request.beforeRollingPreparedValidationStartedForTesting = [&]() {
     QMutexLocker locker(&observationMutex);
-    // Later healthy successors may start after sequence 2 returns its
-    // deliberately blocked reservation. They are not the watchdog subject.
+    // Later healthy successors may start after sequence 2 returns its blocked reservation. The
+    // watchdog check isn't about them.
     if (!preparedReturned)
     {
       preparedReadinessPublished = true;
@@ -38658,12 +38409,11 @@ void CoreLogicTests::scanRollingPreparedReadinessClockStartsAfterReplayLease()
   request.scopes = {scope};
   request.rollingPipelineSlotLimitOverrideForTesting = 2;
   request.rollingPipelinePhysicalLeaseLimitOverrideForTesting = 2;
-  // The replay lease below outlives this grace on purpose: the grace is
-  // measured from the lease's return, so a slow writer must not retire a
-  // healthy Prepared slot.
+  // The replay lease below outlives this grace on purpose. The grace counts from the lease's
+  // return, so a slow writer must not drop a healthy Prepared slot.
   request.rollingPreparedReadinessTimeoutMsOverrideForTesting = 1'000;
-  // Runs on the sole writer inside the Prepared replay lease transaction,
-  // modelling the multi-second lease seen on a large real cache.
+  // Runs on the only writer inside the Prepared replay lease transaction, like the multi-second
+  // lease seen on a large real cache.
   request.beforeDurableCandidateCountAfterLeaseForTesting = [&](const bool preparedSlot) {
     if (preparedSlot && !leaseDelayed.exchange(true, std::memory_order_acq_rel))
     {
@@ -38734,9 +38484,8 @@ void CoreLogicTests::scanRollingPreparedPauseDoesNotCancelForegroundOperation()
   request.rollingPipelinePhysicalLeaseLimitOverrideForTesting = 2;
   request.hashWorkerCountOverrideForTesting = 1;
   request.maxInFlightHashTasksOverrideForTesting = 1;
-  // Make a missing pause wake-up observable.  The readiness path should
-  // retire the local Prepared successor as soon as pause is requested rather
-  // than waiting for this full deadline.
+  // A long deadline makes a missing pause wake-up visible. The readiness path should drop the
+  // Prepared successor as soon as pause is requested.
   request.rollingPreparedReadinessTimeoutMsOverrideForTesting = 5'000;
   request.beforeRollingPreparedValidationStartedForTesting = [&]() {
     bool expected = false;
@@ -38914,9 +38663,8 @@ void CoreLogicTests::scanRollingPreparedPauseWithQueuedSuccessorResumesWithoutLe
     {
       return;
     }
-    // Discovery completes before any candidate is validated, so no rolling
-    // slot can commit while this hold is active.  Keep the hold short: it
-    // must expire well inside the pause wait below instead of consuming it.
+    // Discovery finishes before any candidate is validated, so no rolling slot can commit while
+    // this hold is active. Keep it short enough to expire well inside the pause wait below.
     QElapsedTimer holdTimer;
     holdTimer.start();
     while (!releaseSecondDirectory.load(std::memory_order_acquire)
@@ -38953,10 +38701,9 @@ void CoreLogicTests::scanRollingPreparedPauseWithQueuedSuccessorResumesWithoutLe
     if (repeatPause && !control->cancellationRequested()
         && pauseAcknowledgementCount.load(std::memory_order_acquire) >= 1)
     {
-      // Exercise a second Pause request while this same committed Prepared
-      // future is still held.  The short open interval gives the foreground
-      // coordinator a chance to leave its first pause wait before the second
-      // request is issued; no slot is released between the two requests.
+      // Request Pause a second time while the same committed Prepared future is still held. The
+      // short gap lets the foreground coordinator leave its first pause wait. No slot is released
+      // between the two requests.
       control->pauseRequested.store(false, std::memory_order_release);
       control->pauseCondition.wakeAll();
       QThread::msleep(50);
@@ -39129,8 +38876,8 @@ void CoreLogicTests::scanCompatibleSessionRebindsAuthorizationForNewOperation()
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
-  // Five directories of one 128-row slot each keep the rolling successor
-  // chain in play for both the baseline and the compatible rescan.
+  // Five directories of one 128-row slot each, so the rolling successor chain runs in both the
+  // baseline and the compatible rescan.
   constexpr int kFileCount = 640;
   for (int index = 0; index < kFileCount; ++index)
   {
@@ -39167,8 +38914,8 @@ void CoreLogicTests::scanCompatibleSessionRebindsAuthorizationForNewOperation()
     "SELECT authorization_epoch FROM scan_discovery_sessions WHERE id=%1").arg(sessionId),
     &databaseError), qint64{96});
 
-  // Observe the actual rescan without holding discovery or Prepared validators:
-  // a compatible completed plan need not follow the cold-start overlap order.
+  // Don't hold discovery or Prepared validators during the rescan: a compatible completed plan need
+  // not follow the cold-start overlap order.
   std::atomic_int asyncFenceAttempts{0};
   std::atomic_bool staleFenceObserved{false};
   request.context.operationId = QStringLiteral("compatible-session-epoch-rescan");
@@ -39191,8 +38938,8 @@ void CoreLogicTests::scanCompatibleSessionRebindsAuthorizationForNewOperation()
   QVERIFY(result.plannedTotalFinal);
   QCOMPARE(integerScalarFromDatabase(request.databasePath, QStringLiteral(
     "SELECT COUNT(*) FROM scan_discovery_sessions"), &databaseError), qint64{1});
-  // This is the regression assertion even when closure completes on the
-  // foreground path: successful compatible reuse must transfer durable ownership.
+  // Reusing a compatible session must transfer its saved ownership, even when closure completes on
+  // the foreground path.
   QCOMPARE(integerScalarFromDatabase(request.databasePath, QStringLiteral(
     "SELECT authorization_epoch FROM scan_discovery_sessions WHERE id=%1").arg(sessionId),
     &databaseError), qint64{97});
@@ -39213,10 +38960,8 @@ void CoreLogicTests::scanDiscoveryFirstClosesCandidatePlanBeforeValidation()
   QVERIFY(QDir().mkpath(firstDirectory));
   QVERIFY(QDir().mkpath(secondDirectory));
 
-  // Six 128-row slots in the first root plus a later second root used to let
-  // validation start while the second root was still being discovered. The
-  // scan now finds every file first, so the very first content validation
-  // must observe an exact, closed candidate plan covering both roots.
+  // Six 128-row slots in the first root plus a later second root. The scan finds every file first,
+  // so even the first content validation must see a closed, exact plan that covers both roots.
   constexpr int kFirstDirectoryFiles = 768;
   constexpr int kSecondDirectoryFiles = 64;
   constexpr int kExpectedFileCount = kFirstDirectoryFiles + kSecondDirectoryFiles;
@@ -39307,13 +39052,13 @@ void CoreLogicTests::scanDiscoveryFirstClosesCandidatePlanBeforeValidation()
   QVERIFY2(firstValidationObserved.load(), "No content validation was observed.");
   QVERIFY2(firstValidationError.isEmpty(), qPrintable(firstValidationError));
   QCOMPARE(firstValidationSequence.load(), qint64{1});
-  // candidate_plan_state=1 is the exact closed plan; validation must never
-  // begin while discovery can still add members.
+  // candidate_plan_state=1 is the exact closed plan. Validation must not begin while discovery can
+  // still add members.
   QCOMPARE(planStateAtFirstValidation.load(), qint64{1});
   QCOMPARE(discoveredAtFirstValidation.load(), qint64{kExpectedFileCount});
   QCOMPARE(pendingDirectoriesAtFirstValidation.load(), qint64{0});
-  // The plan closes in the foreground once discovery drains, so the
-  // operation-owned asynchronous closure fence is never needed.
+  // The plan closes in the foreground once discovery drains, so the async closure fence is never
+  // needed.
   QCOMPARE(asyncFenceAttempts.load(), 0);
   // Discovery-first must not disable the rolling Prepared validation chain.
   QVERIFY2(preparedReservationCount.load() >= 1,
@@ -39380,9 +39125,8 @@ void CoreLogicTests::scanRollingPreparedProgressStopsAfterPauseAcknowledgement()
       return;
     }
     headCommitted.store(true, std::memory_order_release);
-    // Release the already-admitted Prepared validation only after Head has
-    // durably committed. Its next progress merge is then held below, which
-    // makes the post-ack race deterministic instead of timing-dependent.
+    // Release the admitted Prepared validation only after Head has committed. Its next progress
+    // merge is held below, which makes the post-ack race deterministic.
     releasePreparedNative.store(true, std::memory_order_release);
   };
   request.beforeRollingPreparedProgressMergeForTesting = [&](ScanProgress&) {
@@ -39671,10 +39415,9 @@ void CoreLogicTests::scanRollingPreparedProgressPauseDrainsAdmittedPublication()
   QVERIFY(preparedPublicationHeld.load(std::memory_order_acquire));
 
   control->pauseRequested.store(true, std::memory_order_release);  control->pauseCondition.wakeAll();
-  // The admitted Prepared sink is deliberately held here. A broken fence can
-  // emit the Head's paused packet while that publication is still in flight;
-  // the bounded wait gives the coordinator a scheduling opportunity without
-  // making the test depend on a fixed worker ordering.
+  // The admitted Prepared sink is held here. A broken fence can emit Head's paused packet while
+  // that publication is still in flight, and this short wait gives the coordinator a chance to do
+  // so.
   QTest::qWait(250);
   QVERIFY2(
     !pauseObservedWhilePublicationHeld.load(std::memory_order_acquire),
@@ -39733,10 +39476,9 @@ void CoreLogicTests::scanRollingPreparedProgressPauseDrainsAdmittedPublication()
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
 
-  // The publication-fence cancellation deliberately retires an admitted
-  // Prepared successor.  A fresh operation on the same durable session must
-  // be able to replay any returned prefix and finish the exact scope without
-  // inheriting the cancelled control object or its test-only callbacks.
+  // The cancellation at the publication fence drops an admitted Prepared successor. A new run on
+  // the same session must replay any returned prefix and finish the scope without inheriting the
+  // cancelled control or its test callbacks.
   ScanRequest resumeRequest = request;
   resumeRequest.observeRollingSlotNativeValidationForTesting = {};
   resumeRequest.afterRollingSlotCommitForTesting = {};
@@ -39806,10 +39548,9 @@ void CoreLogicTests::scanRollingPipelineOverlapsPreparedValidationAndPublishesIn
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
   QVERIFY(QDir().mkpath(scope));
   QStringList expectedPaths;
-  // Six complete fixed two-file slots plus a partial seventh slot exercise
-  // promotion back to the operation owner. The partial tail is important: a
-  // stale Prepared result previously attempted finalization with one durable
-  // candidate still pending.
+  // Six full two-file slots and a partial seventh exercise promotion back to the operation owner.
+  // The partial tail matters: a stale Prepared result could try to finalize with one candidate
+  // still pending.
   for (int index = 0; index < 13; ++index)
   {
     const QString path = QDir(scope).filePath(QStringLiteral("rolling-%1.jpg").arg(index));
@@ -39833,9 +39574,8 @@ void CoreLogicTests::scanRollingPipelineOverlapsPreparedValidationAndPublishesIn
   QVector<QString> preparedPipelineEvents;
   QVector<QString> nativeEvents;
   QVector<QPair<qint64, bool>> resourceAdmissionEvents;
-  // The Head and Prepared callbacks may report the same session-wide plan at
-  // the same time. Keep the observations independent from the slot gate so a
-  // progress packet cannot participate in the test's commit handshake.
+  // Head and Prepared callbacks may report the same session-wide plan at once. Keep these
+  // observations off the slot gate so a progress packet can't affect the commit handshake.
   QMutex progressMutex;
   QVector<qint64> observedDiscoveredCandidates;
   QVector<qint64> observedPlannedTotals;
@@ -39879,9 +39619,8 @@ void CoreLogicTests::scanRollingPipelineOverlapsPreparedValidationAndPublishesIn
           .arg(count)
           .arg(headCommitEntered)
           .arg(releaseHeadCommit));
-      // Prepared must own its durable lease before Head enters the commit
-      // seam. This is the ordering guarantee; native execution may begin
-      // before or after Head and is observed separately below.
+      // Prepared must own its lease before Head enters the commit hook. Native execution may begin
+      // before or after Head and is checked separately below.
       preparedLeaseBeforeHead = count > 0 && !headCommitEntered && !releaseHeadCommit;
       preparedLeaseObserved = count > 0;
       gateCondition.wakeAll();
@@ -39926,15 +39665,14 @@ void CoreLogicTests::scanRollingPipelineOverlapsPreparedValidationAndPublishesIn
           .arg(QFileInfo(path).fileName())
           .arg(headCommitEntered)
           .arg(releaseHeadCommit));
-      // This is execution, not readiness admission. It may begin before or
-      // after Head enters; hold it briefly so the test can prove Head still
-      // reaches and completes its own commit while Prepared is active.
+      // This is execution, not readiness admission, and may begin before or after Head enters. Hold
+      // it so the test can show that Head still reaches and finishes its commit while Prepared is
+      // active.
       preparedNativeValidationObserved = true;
       gateCondition.wakeAll();
-      // Keep the Prepared worker active after it has reached native
-      // validation.  The Head commit callback below must still return while
-      // this gate is closed; otherwise the rolling pipeline regresses to a
-      // synchronous future.get() on the Head path.
+      // Keep the Prepared worker active in native validation. The Head commit callback below must
+      // still return while this gate is closed, or the pipeline has gone back to a synchronous
+      // future.get() on the Head path.
       while (!releasePreparedValidation)
       {
         gateCondition.wait(&gateMutex, 100);
@@ -39959,10 +39697,9 @@ void CoreLogicTests::scanRollingPipelineOverlapsPreparedValidationAndPublishesIn
       return;
     }
     QMutexLocker locker(&gateMutex);
-    // The Prepared native-validation callback remains held until this hook,
-    // so this observes the actual Head transaction completing while a
-    // validator is active. Producer-gate waiting is intentionally not part
-    // of the overlap proof; it is a separate backpressure signal.
+    // The Prepared validation callback is held until this hook, so this sees the Head transaction
+    // complete while a validator is active. Producer-gate waiting is a separate backpressure signal
+    // and doesn't count as overlap.
     headCommitFinishedWhilePreparedActive = preparedNativeValidationObserved;
     gateCondition.wakeAll();
   };
@@ -40015,9 +39752,8 @@ void CoreLogicTests::scanRollingPipelineOverlapsPreparedValidationAndPublishesIn
       releasePreparedValidation = true;
       gateCondition.wakeAll();
     }
-    // The worker captures request and the observation state by reference.
-    // Ensure every early QTest failure after launch retires it before those
-    // stack objects leave scope; QFuture destruction alone is not a join.
+    // The worker captures request and the observation state by reference. Join it on every early
+    // QTest failure, because destroying a QFuture doesn't.
     future.waitForFinished();
   });
 
@@ -40100,9 +39836,8 @@ void CoreLogicTests::scanRollingPipelineOverlapsPreparedValidationAndPublishesIn
           .arg(completedResult)));
   }
 
-  // Keep the Prepared native-validation callback active while Head crosses its
-  // measured writer transaction. The overlap metric must describe actual
-  // validator work, not the later producer wait at the FIFO commit gate.
+  // Keep the Prepared validation callback active while Head is in its measured writer transaction.
+  // The overlap metric must describe validator work, not the later wait at the FIFO commit gate.
   QString databaseError;
   {
     QMutexLocker locker(&gateMutex);
@@ -40182,9 +39917,8 @@ void CoreLogicTests::scanRollingPipelineOverlapsPreparedValidationAndPublishesIn
   }
   QCOMPARE(firstFeederPhaseIdleNs, firstCommitTiming.preparedFeederEmptyIdleNs);
   QVERIFY(firstCommitTiming.success);
-  // Progress packets expose independently truncated whole-millisecond values.
-  // Keep the 95% invariant, but evaluate it from the nanosecond timing record
-  // so an 11 ms transaction cannot turn an actual >=95% overlap into 10/11.
+  // Progress packets carry separately truncated whole milliseconds. Compute the 95% check from the
+  // nanosecond record, or an 11 ms transaction with >=95% overlap could read as 10/11.
   const double firstCommitOverlapPercent =
     100.0 * static_cast<double>(firstCommitTiming.preparedOverlapNs)
     / static_cast<double>(firstCommitTiming.transactionNs);
@@ -40407,8 +40141,8 @@ void CoreLogicTests::scanRollingConsecutivePreparedValidationStartsAfterHeadComm
     [&](const qint64 sequence, const QString& state) {
       if (sequence == 1 && state == QStringLiteral("committed"))
       {
-        // This observer runs synchronously after the atomic Head transaction
-        // has committed and before the successor gate is released.
+        // Runs synchronously after the Head transaction has committed and before the successor gate
+        // is released.
         headOneCommitted.store(true, std::memory_order_release);
       }
       QMutexLocker locker(&eventMutex);
@@ -40417,8 +40151,8 @@ void CoreLogicTests::scanRollingConsecutivePreparedValidationStartsAfterHeadComm
   request.beforeRollingSlotCommitForTesting = [&](const qint64 sequence) {
     if (sequence == 2)
     {
-      // This is deliberately an observation only.  The callback must not
-      // wait for Prepared work or perform QTest assertions on a worker.
+      // Only records. The callback must not wait for Prepared work or run QTest assertions on a
+      // worker.
       preparedThreeStartedBeforeHeadTwoCommit.store(
         preparedThreeStarted.load(std::memory_order_acquire),
         std::memory_order_release);
@@ -40511,9 +40245,8 @@ void CoreLogicTests::scanRollingConsecutivePreparedValidationStartsAfterHeadComm
     QCOMPARE(result.uniqueChecked.count, durablePrefixBeforeResume);
     QCOMPARE(result.uniqueChecked.provisionalCount, qint64{0});
 
-    // The cancellation callback is intentionally one-shot.  Remove all
-    // ordering observers before the explicit continuation so the second pass
-    // verifies recovery rather than retriggering the injected stop.
+    // The cancellation callback fires once. Remove the ordering observers before the continuation
+    // so the second pass checks recovery and doesn't trigger the stop again.
     request.observeRollingSlotForTesting = {};
     request.afterRollingSlotCommitForTesting = {};
     request.beforeRollingSlotCommitForTesting = {};
@@ -40528,8 +40261,8 @@ void CoreLogicTests::scanRollingConsecutivePreparedValidationStartsAfterHeadComm
   }
   QVERIFY2(result.errorMessage.isEmpty(), qPrintable(result.errorMessage));
   QVERIFY(!result.cancelled);
-  // The continuation must not revalidate the already committed Head prefix.
-  // Its local event delta excludes that prefix; the unique session total does not.
+  // The continuation must not revalidate the committed Head prefix. Its own count leaves that
+  // prefix out, but the unique session total includes it.
   QCOMPARE(result.processed, qint64{16} - durablePrefixBeforeResume);
   QVERIFY(result.uniqueChecked.authoritative);
   QVERIFY(result.uniqueChecked.known);
@@ -40722,8 +40455,8 @@ void CoreLogicTests::scanRollingConsecutivePreparedValidationStartsAfterHeadComm
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-  // Keep this assertion after the durable-state checks so a leaked observer
-  // slot cannot mask a more actionable publication/recovery failure.
+  // Comes after the saved-state checks so a leaked observer slot doesn't hide a more useful
+  // publication or recovery failure.
   QVERIFY2(outstandingSequences.isEmpty(), qPrintable(observedEvents.join(',')));
   QVERIFY2(
     tempDir.remove(),
@@ -40747,14 +40480,11 @@ void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
   QVERIFY(QDir().mkpath(scope));
 
-  // Four complete 4,096-candidate reservations provide three independent
-  // production-sized Head/Prepared timing cohorts (the final slot has no
-  // successor) without using the user's cache.
-  // Seed the durable membership
-  // first: a live discovery walk is intentionally allowed to publish partial
-  // boundaries, so a fresh directory cannot prove that the first Head really
-  // published 4,096 rows.  The measured pass restarts that membership and
-  // performs the normal secure native validation and hash-reuse path.
+  // Four full 4,096-candidate reservations give three production-sized Head/Prepared timing cohorts
+  // (the last slot has no successor). Seed the membership first: a live discovery walk may publish
+  // partial boundaries, so a fresh directory can't prove that the first Head published 4,096 rows.
+  // The measured pass restarts that membership and runs the normal native validation and hash-reuse
+  // path.
   constexpr int kFileCount = 16'384;
   constexpr int kSlotTarget = 4'096;
   const QByteArray filePayload(8 * 1024, 'p');
@@ -40804,13 +40534,10 @@ void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
         &error),
       qPrintable(error));
 
-    // Restarting a scope normally reseeds one directory and lets discovery
-    // repopulate the active frontier over several partial boundaries.  For
-    // this opt-in gate we need to isolate the rolling publication itself, so
-    // restore the completed membership as one bounded 16,384-row frontier.
-    // These are ordinary durable rows (not a fake validation callback); the
-    // measured pass still reopens and revalidates every file before reusing
-    // its durable digest.
+    // Restarting a scope normally reseeds one directory and lets discovery refill the frontier over
+    // several partial boundaries. To measure only the rolling publication, restore the completed
+    // membership as one 16,384-row frontier. These are ordinary rows: the measured pass still
+    // reopens and revalidates every file before reusing its hash.
     QVERIFY2(database.transaction(), qPrintable(database.lastError().text()));
     QSqlQuery directory(database);
     directory.prepare(QStringLiteral(
@@ -40867,9 +40594,8 @@ void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
       insert.bindValue(13, files.value(8).toLongLong());
       insert.bindValue(14, 0);
       insert.bindValue(15, 0);
-      // QSqlDatabase treats a default-constructed QString as a NULL
-      // QVariant on this driver.  The frontier schema requires an explicit
-      // empty error string for a pending candidate.
+      // This driver binds a default-constructed QString as NULL. The frontier schema needs an
+      // explicit empty error string for a pending candidate.
       insert.bindValue(16, QVariant(QStringLiteral("")));
       insert.bindValue(17, restoredAt);
       insert.bindValue(18, restoredAt);
@@ -40879,10 +40605,8 @@ void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
     }
     QVERIFY2(files.lastError().isValid() == false, qPrintable(files.lastError().text()));
     QCOMPARE(restoredRows, qint64{kFileCount});
-    // A completed seed plan is eligible for bounded membership retirement.
-    // Rebuild the exact current-generation ledger explicitly so this fixture
-    // tests the rolling frontier rather than depending on a retained seed
-    // ledger implementation detail.
+    // The membership of a completed seed plan can be dropped. Rebuild the current generation's
+    // ledger here so the fixture doesn't depend on it.
     QString membershipError;
     QVERIFY2(
       test_support::upsertCandidateMembershipKeys(
@@ -40894,8 +40618,8 @@ void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
         &membershipError,
         std::nullopt),
       qPrintable(membershipError));
-    // The restored membership is complete, not a directory awaiting another
-    // enumeration. Leave only its candidate validation frontier pending.
+    // The restored membership is complete, so the directory needs no new enumeration. Only its
+    // candidate validation is pending.
     QSqlQuery updateDirectory(database);
     updateDirectory.prepare(QStringLiteral(
       "UPDATE scan_discovery_dirs SET state=2,pending_file_jobs=? WHERE id=?"));
@@ -40915,12 +40639,10 @@ void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
     updateSession.bindValue(0, restoredRows);
     updateSession.bindValue(1, session->id);
     QVERIFY2(updateSession.exec(), qPrintable(updateSession.lastError().text()));
-    // restartScope marks a fallback volume as an interrupted enumeration (1)
-    // and resets its consistency fence. The restored membership below is a
-    // complete, already-fenced snapshot, so state 3 is the correct durable
-    // representation: state 0 would make the production continuation seed a
-    // second non-journal consistency traversal and publish the same 16,384
-    // files again before this overlap gate reaches its assertions.
+    // restartScope marks a fallback volume as an interrupted enumeration (1) and resets its
+    // consistency fence. The restored membership is a complete, fenced snapshot, so set state 3.
+    // State 0 would seed a second non-journal consistency traversal and publish the same 16,384
+    // files again before the overlap check.
     QSqlQuery readyVolume(database);
     readyVolume.prepare(QStringLiteral(
       "UPDATE scan_discovery_volumes SET state=3 WHERE session_id=?"));
@@ -40981,13 +40703,11 @@ void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
   request.scopes = {scope};
   request.rollingPipelineSlotLimitOverrideForTesting = kSlotTarget;
   request.rollingPipelineSuccessorEnabledOverrideForTesting = true;
-  // Keep enough real readers in flight for the first Head reservation to
-  // fill its 4,096-row boundary.  The Prepared successor remains genuine
-  // metadata validation work; no callback blocks or manufactures overlap.
+  // Enough real readers in flight for the first Head reservation to fill its 4,096 rows. The
+  // Prepared successor does real metadata validation, and no callback blocks or fakes overlap.
   request.hashWorkerCountOverrideForTesting = 16;
-  // Retain the original 16-future stress case by default. The opt-in
-  // comparison uses the normal production queue policy (up to 64 futures)
-  // without changing the worker count, workload, or overlap assertion.
+  // Default to the 16-future stress case. The opt-in comparison uses the production queue policy
+  // (up to 64 futures) with the same worker count, workload and overlap check.
   const bool useProductionQueue =
     qEnvironmentVariableIntValue("FSDC_ROLLING_OVERLAP_PRODUCTION_QUEUE") == 1;
   request.maxInFlightHashTasksOverrideForTesting =
@@ -41040,10 +40760,8 @@ void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
     }
     persistedRowsAfterHeadCommit = integerScalarFromDatabase(
       request.databasePath,
-      // The seed pass already contributes all 16,384 rows to files.  Prove
-      // this callback observed the measured Head publication itself by
-      // counting the rows carrying the newest durable run marker, rather than
-      // counting the seeded baseline.
+      // The seed pass already put all 16,384 rows in files. Count only the rows with the newest run
+      // marker, so this sees the measured Head publication and not the seeded baseline.
       QStringLiteral(
         "SELECT COUNT(*) FROM files "
       "WHERE last_seen_run = (SELECT MAX(last_seen_run) FROM files)"),
@@ -41139,9 +40857,8 @@ void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
   QCOMPARE(nativeSequenceSnapshot.size(), qsizetype{kFileCount});
   QCOMPARE(retiredSequenceSnapshot.size(), qsizetype{kFileCount});
 
-  // The production-sized gate must retain the actual transaction diagnostics,
-  // not only rounded progress milliseconds. Validate every bounded timing
-  // record, and apply the 95% policy to every independently eligible cohort.
+  // Check the real transaction timings, not only rounded progress milliseconds: validate every
+  // record and apply the 95% limit to every eligible cohort.
   QVERIFY(!timingSnapshot.isEmpty());
   qsizetype eligibleTimingCount = 0;
   qsizetype exhaustedTimingCount = 0;
@@ -41212,10 +40929,9 @@ void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
                    .arg(target)
                    .arg(kSlotTarget)));
 
-    // The production timing record carries a slot-local native-work witness;
-    // validate its counter invariants independently of the legacy callback
-    // timestamps below.  A full future/zero-active sample is not an exhaustion
-    // claim unless the source supplied the explicit sealed-cohort witness.
+    // The production timing record has its own native-work witness per slot. Check its counters
+    // separately from the callback timestamps below. A full future with zero active workers doesn't
+    // mean exhaustion unless the source gave the sealed-cohort witness.
     QVERIFY(timing.preparedLeaseCountKnown);
     QCOMPARE(timing.preparedLeaseCount, qint64{kSlotTarget});
     QVERIFY(timing.preparedWorkStartedBegin <= timing.preparedWorkStartedEnd);
@@ -41247,11 +40963,10 @@ void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
       QCOMPARE(timing.preparedActiveWorkersEnd, qint64{0});
     }
 
-    // Callback timestamps use the wall clock while transactionNs uses the
-    // steady clock.  Require a full native+retired cohort to have completed
-    // strictly before the sampled transaction end (with a one-millisecond
-    // conservative margin) before treating this sample as exhausted.  A
-    // callback/clock tail therefore cannot make a sample ineligible.
+    // Callback timestamps use the wall clock, transactionNs the steady clock. Count a sample as
+    // exhausted only if the full native and retired cohort finished at least one millisecond before
+    // the sampled transaction end. A late callback or clock offset then can't make a sample
+    // ineligible.
     const qint64 conservativeEndMs = timing.transactionEndUtcMs - 1;
     const bool exhaustedAtCommitEnd =
       nativeCount >= target && retiredCount >= target && nativeLastAtMs >= 0
@@ -41343,8 +41058,7 @@ void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
   QVERIFY2(
     preparedReplayBatchCountSnapshot > 0,
     "Prepared replay did not expose a non-empty candidate batch.");
-  // Prove the constrained-window refill is used at the replay callsite,
-  // rather than only testing its arithmetic helper in isolation.
+  // Check the constrained-window refill at the replay call site, not just its arithmetic helper.
   const qsizetype expectedReplayRefillBound = useProductionQueue ? 32 : 8;
   QVERIFY2(
     preparedReplayMaximumBatchSnapshot <= expectedReplayRefillBound,
@@ -41353,9 +41067,8 @@ void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
                  .arg(preparedReplayMaximumBatchSnapshot)
                  .arg(expectedReplayRefillBound)));
 
-  // Sequence 1 is the first measured Head publication.  The timing record
-  // names its actual successor, so use that recorded identity for the FIFO
-  // assertion rather than assuming a callback happened to report sequence 2.
+  // Sequence 1 is the first measured Head publication. Take its successor from the timing record
+  // instead of assuming sequence 2.
   const qint64 headCommitSequence = 1;
   qint64 preparedValidationSequence = -1;
   for (const RollingCommitTimingTelemetry& timing : std::as_const(timingSnapshot))
@@ -41453,8 +41166,8 @@ void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
     }
     else
     {
-      // Terminal finalization may reserve an empty slot, but it must never
-      // be mistaken for a fourth native/retired validation cohort.
+      // Finalization may reserve an empty slot. It must not count as a fourth native/retired
+      // validation cohort.
       QCOMPARE(nativeCount, qint64{0});
       QCOMPARE(retiredCount, qint64{0});
     }
@@ -41536,9 +41249,8 @@ void CoreLogicTests::scanRollingPrepared4096ProducerWaitFollowsRetiredCohort()
   QVERIFY2(seedPreparedCacheReplayFixture(
     databasePath, scope, kFileCount, &expectedPaths, &fixtureError), qPrintable(fixtureError));
 
-  // A normal rescan discovers membership incrementally and may legitimately
-  // admit an empty successor. Restore a closed fixture plan so this test
-  // exercises a real full4,096-candidate successor, not discovery timing.
+  // A normal rescan discovers membership bit by bit and may admit an empty successor. Restore a
+  // closed plan so this tests a full 4,096-candidate successor and not discovery timing.
   const auto rootIdentity = dedup::inspectPhysicalDirectoryForTraversal(dedup::nativePath(scope));
   QVERIFY(rootIdentity.has_value());
   const QString connectionName = QStringLiteral("prepared_capacity_%1")
@@ -41704,9 +41416,8 @@ void CoreLogicTests::scanRollingPrepared4096ProducerWaitFollowsRetiredCohort()
     {
       return;
     }
-    // Hold only the pre-submit Head boundary. The sole writer remains free
-    // and Prepared's real native workers run normally. This is a correctness
-    // witness for exhaustion, not an injected throughput/overlap benchmark.
+    // Hold Head only before it submits. The single writer stays free and Prepared's native workers
+    // run normally. This checks exhaustion and isn't a throughput benchmark.
     QMutexLocker locker(&observationMutex);
     QElapsedTimer deadline;
     deadline.start();
@@ -41742,8 +41453,8 @@ void CoreLogicTests::scanRollingPrepared4096ProducerWaitFollowsRetiredCohort()
       return timing.headSlot == 1 && timing.preparedSlot == 2 && timing.success;
     });
   QVERIFY(exhaustedTiming != exhaustedCohortTimings.cend());
-  // This is the positive witness missing from a whole-future observer: the
-  // native cohort is exhausted while Prepared still waits for Head's writer.
+  // The native cohort is exhausted while Prepared still waits for Head's writer. Watching only the
+  // whole future doesn't show this.
   QVERIFY(!exhaustedTiming->preparedFinishedBeforeCommitEnd);
   QVERIFY(exhaustedTiming->preparedLeaseCountKnown);
   QVERIFY(exhaustedTiming->preparedNativeCohortKnown);
@@ -41754,8 +41465,8 @@ void CoreLogicTests::scanRollingPrepared4096ProducerWaitFollowsRetiredCohort()
   QCOMPARE(exhaustedTiming->preparedWorkFinishedEnd, kSlotTarget);
   QCOMPARE(exhaustedTiming->preparedActiveWorkersEnd, qint64{0});
   QCOMPARE(exhaustedTiming->preparedCohortExhaustionWitness, QStringLiteral("sealed_native_cohort"));
-  // The permit covers only the immutable backlog. The final regular batch
-  // accounts for the remaining256 rows: no extra4352-row envelope is needed.
+  // The permit covers only the fixed backlog. The last regular batch covers the remaining 256 rows,
+  // so no extra 4352-row envelope is needed.
   QCOMPARE(maximumExtraRows, kSlotTarget - dedup::kDiscoveryFileCommitBatchSize);
   QVERIFY(committedSequences.size() >= 2);
   QCOMPARE(committedSequences.at(0), qint64{1});
@@ -41887,8 +41598,7 @@ void CoreLogicTests::scanRollingPreparedGateWaitDoesNotCountAsValidationOverlap(
       releasePreparedValidation = true;
       gateCondition.wakeAll();
     }
-    // If a guarded QVERIFY fails before the normal completion path, do not
-    // let QtConcurrent retain callbacks that reference this fixture.
+    // If a QVERIFY fails early, don't let QtConcurrent keep callbacks that reference this fixture.
     future.waitForFinished();
   });
 
@@ -41906,9 +41616,8 @@ void CoreLogicTests::scanRollingPreparedGateWaitDoesNotCountAsValidationOverlap(
     QVERIFY(preparedNativeValidationEntered);
   }
 
-  // Prepared must finish its actual validation while Head is still held at
-  // the pre-submit seam. The subsequent 250 ms writer delay then exercises a
-  // genuine FIFO gate wait with no active Prepared validator.
+  // Prepared must finish validation while Head is still held before submit. The 250 ms writer delay
+  // that follows then causes a real FIFO gate wait with no active Prepared validator.
   {
     QMutexLocker locker(&gateMutex);
     releasePreparedValidation = true;
@@ -41939,9 +41648,8 @@ void CoreLogicTests::scanRollingPreparedGateWaitDoesNotCountAsValidationOverlap(
   QVERIFY(firstHeadTiming.has_value());
   const qint64 writerWaitNs = firstHeadTiming->preparedFeederPhaseIdleNs.at(
     static_cast<std::size_t>(RollingPreparedFeederPhase::StageWriterWait));
-  // The phase was entered before timing began. Nested scopes must retain it
-  // across that boundary and attribute the real 250 ms writer hold to the
-  // wait rather than to hydration, result retirement or native overlap.
+  // The phase was entered before timing began. Nested scopes must keep it and charge the 250 ms
+  // writer hold to the wait, not to hydration, result retirement or native overlap.
   QVERIFY2(writerWaitNs >= 200'000'000,
     qPrintable(QStringLiteral("Pre-existing FIFO wait lost its feeder phase: %1 ns")
       .arg(writerWaitNs)));
@@ -41991,9 +41699,9 @@ void CoreLogicTests::scanUserCancelWhileRollingPreparedWaitsForHeadCommitReturns
     {
       return;
     }
-    // Head stays parked at its pre-submit seam while the cancellation is
-    // measured: the Prepared slot must leave its FIFO gate wait on the user's
-    // cancellation alone, not because Head commits or aborts it.
+    // Head stays parked before submit while the cancellation is measured. The Prepared slot must
+    // leave its FIFO gate wait because of the user's cancellation, not because Head commits or
+    // aborts.
     QMutexLocker locker(&gateMutex);
     headCommitEntered = true;
     gateCondition.wakeAll();
@@ -42011,9 +41719,9 @@ void CoreLogicTests::scanUserCancelWhileRollingPreparedWaitsForHeadCommitReturns
     preparedProducerWaitObserved = true;
     gateCondition.wakeAll();
   };
-  // Prepared's cancelled return submits its exact lease cleanup to the (idle)
-  // writer only after it has left the gate wait. Head is still held, so no
-  // other role can reach this hook before the measurement ends.
+  // The cancelled Prepared submits its lease cleanup to the (idle) writer only after it has left
+  // the gate wait. Head is still held, so nothing else can reach this hook before the measurement
+  // ends.
   request.beforeReturnCurrentTakeFileLeasesForTesting = [&](const bool) {
     QMutexLocker locker(&gateMutex);
     if (cancellationRequested)
@@ -42101,9 +41809,8 @@ void CoreLogicTests::scanRollingPreparedQueueObservationAggregatesDevices()
       QByteArrayLiteral("prepared-second-device-") + QByteArray::number(index)));
   }
 
-  // Keep the fixture on one temporary volume while giving the scheduler two
-  // independent devices. The gate's contract is about scheduler-device
-  // accounting, and this avoids probing or depending on a second host volume.
+  // One temporary volume, but two devices for the scheduler. The gate is about scheduler-device
+  // accounting, and this avoids depending on a second host volume.
   const auto plan = std::make_shared<dedup::ScanVolumePlan>(
     dedup::ScanVolumePlan::fromResolvedScopes({
       dedup::ScanVolumePlan::ResolvedScope{
@@ -42179,9 +41886,8 @@ void CoreLogicTests::scanRollingPreparedQueueObservationAggregatesDevices()
       {
         QThread::msleep(1);
       }
-      // A running blocker alone is not a queued item. Keep a second task
-      // pending on B so the fixture proves aggregate queue state regardless
-      // of which physical-volume prefix the small Prepared lease contains.
+      // A running blocker isn't a queued item. Keep a second task pending on B so the test sees
+      // queued work whichever physical-volume prefix the small Prepared lease contains.
       const auto queuedOutcome = scheduler->submit(
         dedup::WorkScheduler::TaskRequest{
           .scopeIndex = 1,
@@ -42233,9 +41939,8 @@ void CoreLogicTests::scanRollingPreparedQueueObservationAggregatesDevices()
       if (firstHeadCommitPrepared.load(std::memory_order_acquire)
           && !headCommitDelayUsed.exchange(true, std::memory_order_acq_rel))
       {
-        // Keep the measured Head transaction open after the first Prepared
-        // candidate has settled. Device B remains queued behind the external
-        // metadata blocker during this interval.
+        // Keep the measured Head transaction open after the first Prepared candidate has settled.
+        // Device B stays queued behind the external metadata blocker meanwhile.
         QThread::msleep(250);
       }
     };
@@ -42254,8 +41959,8 @@ void CoreLogicTests::scanRollingPreparedQueueObservationAggregatesDevices()
         }
         eventCondition.wakeAll();
       }
-      // Releasing the synthetic blocker after the measured transaction keeps
-      // the test bounded without letting its task alter the Head snapshot.
+      // Release the blocker after the measured transaction so its task can't change the Head
+      // snapshot.
       releaseBlocker.store(true, std::memory_order_release);
     };
 
@@ -42329,9 +42034,8 @@ void CoreLogicTests::scanRollingPipelineRetiresReadyValidationBehindSlowDeviceHe
   ScanRequest request;
   request.databasePath = QDir(tempDir.path()).filePath(QStringLiteral("scan.sqlite"));
   request.scopes = {scope};
-  // One scope deliberately places both Prepared candidates on the same
-  // scheduler device.  A blocked first native open must not prevent the
-  // second, already-completed validation from being retired.
+  // One scope puts both Prepared candidates on the same scheduler device. A blocked first open must
+  // not keep the second, already finished validation from being retired.
   request.rollingPipelineSlotLimitOverrideForTesting = 2;
   request.hashWorkerCountOverrideForTesting = 2;
   request.maxInFlightHashTasksOverrideForTesting = 2;
@@ -42341,8 +42045,8 @@ void CoreLogicTests::scanRollingPipelineRetiresReadyValidationBehindSlowDeviceHe
       return;
     }
     QMutexLocker locker(&gateMutex);
-    // Scheduler admission is ordered ahead of Head. Native validation may
-    // execute after Head enters, so that execution seam remains independent.
+    // Scheduler admission comes before Head. Native validation may run after Head enters, so it is
+    // observed separately.
     preparedScheduleBeforeHead = !headCommitEntered && !releaseHeadCommit;
     gateCondition.wakeAll();
   };
@@ -42516,12 +42220,9 @@ void CoreLogicTests::scanRollingPipelineControlledPerformanceGate()
       QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), restartConnectionName);
     database.setDatabaseName(seedDatabase);
     QVERIFY2(database.open(), qPrintable(database.lastError().text()));
-    // restartScope removes the frontier directory and relies on its declared
-    // ON DELETE CASCADE edges to retire the associated file rows.  SQLite
-    // keeps foreign-key enforcement per connection, so explicitly enable and
-    // verify it on this direct test connection just as the production writer
-    // connection does.  Without this, a frontier page could survive as an
-    // orphan and later be mistaken for durable replay work.
+    // restartScope deletes the frontier directory and relies on ON DELETE CASCADE to remove its
+    // file rows. SQLite enforces foreign keys per connection, so turn them on here as the
+    // production writer does. Otherwise an orphaned frontier page could later pass for replay work.
     QSqlQuery enableForeignKeys(database);
     QVERIFY2(
       enableForeignKeys.exec(QStringLiteral("PRAGMA foreign_keys = ON")),
@@ -42603,19 +42304,15 @@ void CoreLogicTests::scanRollingPipelineControlledPerformanceGate()
     ScanRequest request;
     request.databasePath = databasePath;
     request.scopes = {scope};
-    // Hold the reservation size constant so this controlled smoke measures
-    // only the successor pipeline.  Adaptive 4,096/8,192 targets and their
-    // resource fallback have dedicated tests above; comparing different slot
-    // sizes here made directory-production cadence dominate the overlap result.
+    // Fixed reservation size, so this measures only the successor pipeline. The adaptive
+    // 4,096/8,192 targets have their own tests above, and with different slot sizes directory
+    // production would dominate the result.
     request.rollingPipelineSlotLimitOverrideForTesting = 2'048;
     request.rollingPipelineSuccessorEnabledOverrideForTesting = rolling;
-    // The live multi-volume regression showed commit/redispatch gaps measured
-    // in tens of seconds. A bounded 1.5-second writer boundary is a
-    // deliberately conservative, deterministic stand-in. Charge the same
-    // three delayed publication boundaries to both modes: rolling deliberately
-    // publishes one early partial prefix so validation starts immediately,
-    // and charging that additional correctness boundary only to rolling would
-    // measure the test hook rather than pipeline overlap.
+    // The live multi-volume regression showed commit/redispatch gaps of tens of seconds. A
+    // 1.5-second writer delay is a conservative, deterministic stand-in. Charge the same three
+    // delayed publications to both modes: rolling publishes one early partial prefix, and charging
+    // that only to rolling would measure the test hook and not the overlap.
     std::atomic<qint64> publicationBoundaries{0};
     request.beforeRollingSlotCommitForTesting = [&](const qint64) {
       const qint64 ordinal = publicationBoundaries.fetch_add(1, std::memory_order_relaxed);
@@ -42782,9 +42479,9 @@ void CoreLogicTests::scanRollingPipelineControlledPerformanceGate()
 
   if (fullScanAb)
   {
-    // One real, un-delayed full ScanWorker replay per process. The external
-    // runner alternates sealed HEAD/current Release binaries; each uses the
-    // same deterministic file contents/layout and checkpointed seed copy.
+    // One real full ScanWorker replay per process, with no delay. The external runner alternates
+    // sealed HEAD/current Release binaries, each with the same file contents, layout and
+    // checkpointed seed copy.
     const auto measured = measure(true, 0);
     QVERIFY2(measured.has_value(), qPrintable(measurementError));
     const QString measuredDatabase = QDir(tempDir.path()).filePath(QStringLiteral("rolling-0.sqlite"));
@@ -42817,8 +42514,7 @@ void CoreLogicTests::scanRollingPipelineControlledPerformanceGate()
   QStringList expectedSignature;
   for (int ordinal = 0; ordinal < 3; ++ordinal)
   {
-    // Alternate order so filesystem-cache drift cannot consistently favor
-    // either implementation.
+    // Alternate the order so filesystem-cache drift doesn't favor one implementation.
     const auto firstResult = measure(ordinal % 2 != 0, ordinal * 2);
     QVERIFY2(firstResult.has_value(), qPrintable(measurementError));
     const auto secondResult = measure(ordinal % 2 == 0, ordinal * 2 + 1);
@@ -42875,13 +42571,10 @@ void CoreLogicTests::scanRollingPipelineControlledPerformanceGate()
                        QString::number(rollingPublicationBoundaries.at(2))}
              .join(','));
 #ifdef QT_NO_DEBUG
-  // This two-slot, small-index smoke includes the unavoidable final tail
-  // commit, so it is a regression guard rather than the production speedup
-  // gate. The Release median-of-three 9-GiB benchmark enforces the >=10%
-  // production threshold on a real-data-shaped index where steady-state
-  // overlap dominates that tail. Debug instrumentation changes the timing
-  // balance, while the identical-result assertions above still exercise the
-  // same rolling path.
+  // This small two-slot run includes the final tail commit, so it only guards against regressions.
+  // The Release median-of-three 9-GiB benchmark enforces the >=10% production threshold, on an
+  // index where steady-state overlap dominates that tail. Debug instrumentation shifts the timing,
+  // so Debug builds rely on the identical-result checks above.
   QVERIFY2(
     rollingMedian * 100 <= sequentialMedian * 105,
     qPrintable(
@@ -43557,9 +43250,8 @@ void CoreLogicTests::scanRollingPreparedNativeReadShutdownCancelsPromptly()
   request.maxInFlightHashTasksOverrideForTesting = 1;
   request.workScheduler =
     std::make_shared<dedup::WorkScheduler>(dedup::WorkScheduler::Config{.workerCount = 1});
-  // The readiness seam now runs before Head enters its commit boundary. Do
-  // not wait for Head here: doing so would hold the admission gate closed and
-  // recreate the deadlock this regression is intended to prevent.
+  // The readiness hook runs before Head enters its commit boundary. Waiting for Head here would
+  // keep the admission gate closed and deadlock.
   request.beforeRollingPreparedValidationStartedForTesting = []() {};
   request.beforeCandidateContentOpen = [&](const QString&) {
     {
@@ -43916,8 +43608,7 @@ void CoreLogicTests::scanRollingPipelineResumeRetainsEarlierCommittedSlotsAtCove
   const auto consistencyControl = std::make_shared<ScanControl>();
   request.observeRollingSlotForTesting =
     [consistencyControl](const qint64 sequence, const QString& state) {
-      // Rolling slot sequences belong to one user-visible ScanWorker::run
-      // operation.  A resumed operation therefore starts again at slot 1.
+      // Slot sequences belong to one ScanWorker::run call, so a resumed run starts again at slot 1.
       if (sequence == 1 && state == QStringLiteral("committed"))
       {
         static_cast<void>(consistencyControl->requestCancellation());
@@ -43949,10 +43640,9 @@ void CoreLogicTests::scanRollingPipelineResumeRetainsEarlierCommittedSlotsAtCove
   }, std::make_shared<ScanControl>());
   QVERIFY2(resumed.errorMessage.isEmpty(), qPrintable(resumed.errorMessage));
   QVERIFY(!resumed.cancelled);
-  // A committed source file was removed between takes. Consistency recovery
-  // may replace the membership generation, so the legacy event baseline can
-  // legitimately reset. Within the saved generation its unique committed
-  // receipt must never disappear, and the final receipt must match the DB.
+  // A committed source file was removed between takes. Consistency recovery may replace the
+  // membership generation, so the old event baseline can reset. Within the saved generation the
+  // unique committed receipt must not disappear, and the final receipt must match the DB.
   QVERIFY(resumed.processedBaselineKnown);
   QVERIFY(resumed.uniqueChecked.authoritative);
   QVERIFY(resumed.uniqueChecked.known);
@@ -44061,10 +43751,9 @@ void CoreLogicTests::scanRollingTerminalFinalizationDoesNotLeaseCacheValidationR
   QVERIFY(QDir().mkpath(scope));
 
   QStringList expectedPaths;
-  // Keep the fixture exactly two bounded prefixes: one Head prefix and one
-  // Prepared prefix.  The first Prepared replay is intentionally forced
-  // empty below, so the local readiness boundary is deterministic while the
-  // remaining foreground work still proves that this is not terminal.
+  // Two prefixes: one for Head and one for Prepared. The first Prepared replay is forced empty
+  // below, which makes the readiness boundary deterministic while the remaining foreground work
+  // shows that the scan isn't finished.
   for (int index = 0; index < 4; ++index)
   {
     const QString path = QDir(scope).filePath(QStringLiteral("terminal-%1.jpg").arg(index));
@@ -44099,9 +43788,8 @@ void CoreLogicTests::scanRollingTerminalFinalizationDoesNotLeaseCacheValidationR
   request.forceEmptyRollingPreparedReplayForTesting = [&]() {
     return forceEmptyPreparedReplay.exchange(false, std::memory_order_acq_rel);
   };
-  // Inject after the authoritative foreground terminal boundary. Ordinary
-  // continuations have already passed their requeue admission point, so the
-  // late row must remain pending for the next generation.
+  // Inject after the foreground terminal boundary. Ordinary continuations are past their requeue
+  // admission point, so the late row must stay pending for the next generation.
   const auto insertPendingRequeue = [&, coordinator, requeuePath, requeuePathKey]() {
     bool expected = false;
     if (!requeueInserted.compare_exchange_strong(
@@ -44421,9 +44109,8 @@ void CoreLogicTests::scanPathologicalVolumeDefersWhileFastSiblingCommitsAndRetri
     }));
   request.durableFrontierTakeFileLimitOverrideForTesting = 64;
 
-  // Populate the completed SHA-256 cache first, then restart the two durable
-  // roots in-place so the next take exercises metadata validation rather than
-  // content hashing without discarding any reusable rows.
+  // Fill the SHA-256 cache first, then restart the two roots in place. The next take then runs
+  // metadata validation instead of content hashing and keeps the reusable rows.
   request.workScheduler = std::make_shared<dedup::WorkScheduler>();
   const ScanResult seeded = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
   QVERIFY2(seeded.errorMessage.isEmpty(), qPrintable(seeded.errorMessage));
@@ -44537,11 +44224,9 @@ void CoreLogicTests::scanPathologicalVolumeDefersWhileFastSiblingCommitsAndRetri
 void CoreLogicTests::scanDeferredVolumeRetirementUsesCapturedKeyAfterSnapshotRecovers()
 {
 #ifdef Q_OS_WIN
-  // Keep this regression on one scheduler device so the bounded replay feeder
-  // can admit a complete native prefix behind the first pathological window.
-  // The second synthetic window is deliberately clean; every result already
-  // admitted for the deferred physical volume must nevertheless be returned
-  // to the durable frontier rather than accepted at retirement.
+  // One scheduler device, so the replay feeder can admit a whole native prefix behind the first
+  // pathological window. The second window is clean, but every result already admitted for the
+  // deferred volume must still go back to the frontier.
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -44632,15 +44317,12 @@ void CoreLogicTests::scanDeferredVolumeRetirementUsesCapturedKeyAfterSnapshotRec
   recoveredRequest.workScheduler =
     std::make_shared<dedup::WorkScheduler>(std::move(schedulerConfig));
 
-  // Keep the first pathological retirement deterministic.  NVMe's bounded
-  // metadata queue target is 32, so all candidates can be admitted before
-  // any native callback is released.  The first sixteen native callbacks
-  // wait for that admission watermark; callback 17 waits for the first
-  // (pathological) synthetic window, and callbacks 18+ wait for retirement
-  // to record the deferred physical volume.  The retirement observer then
-  // releases the late callbacks and waits for the clean second window
-  // outside scheduler locks, proving that a recovered snapshot cannot bypass
-  // the per-slot deferred-volume guard.
+  // Make the first pathological retirement deterministic. NVMe's metadata queue target is 32, so
+  // all candidates can be admitted before any native callback is released. Callbacks 1 to 16 wait
+  // for that, callback 17 waits for the first (pathological) window, and callbacks 18+ wait until
+  // retirement has recorded the deferred volume. The retirement observer then releases the late
+  // callbacks and waits for the clean second window outside scheduler locks, which shows that a
+  // recovered snapshot can't bypass the per-slot deferred-volume guard.
   QMutex nativeGateMutex;
   QWaitCondition nativeGateCondition;
   bool allCandidatesAdmitted = false;
@@ -44713,9 +44395,8 @@ void CoreLogicTests::scanDeferredVolumeRetirementUsesCapturedKeyAfterSnapshotRec
   };
   recoveredRequest.observeRollingSlotValidationRetiredForTesting =
     [&](qint64, const QString& path) {
-      // The first observer notifications are healthy completions from before
-      // the synthetic pathological window closes.  Do not release the late
-      // native callbacks until eval 1 has been published for ordinal 17.
+      // The first notifications are healthy completions from before the pathological window closes.
+      // Don't release the late native callbacks until eval 1 is published for ordinal 17.
       if (metadataEvaluations.load(std::memory_order_acquire) < 1)
         return;
       {
@@ -44734,8 +44415,8 @@ void CoreLogicTests::scanDeferredVolumeRetirementUsesCapturedKeyAfterSnapshotRec
         nativeGateCondition.wakeAll();
       }
 
-      // This callback runs after the scheduler snapshot has been released;
-      // waiting here does not hold scheduler admission or retirement locks.
+      // The scheduler snapshot has been released by now, so waiting here holds no scheduler
+      // admission or retirement locks.
       QElapsedTimer cleanWindowTimer;
       cleanWindowTimer.start();
       while (metadataEvaluations.load(std::memory_order_acquire) < 2
@@ -44776,10 +44457,9 @@ void CoreLogicTests::scanDeferredVolumeRetirementUsesCapturedKeyAfterSnapshotRec
   }
   QVERIFY2(!latePath.isEmpty(), "The first clean-window late candidate path was not recorded.");
 
-  // The captured physical-volume key must keep ordinal 18 at the durable
-  // frontier while the recovered run is still in progress.  Check the file's
-  // last_seen_run directly so the aggregate deferred count cannot mask a
-  // single accepted late retirement.
+  // The captured physical-volume key must keep ordinal 18 in the frontier while the recovered run
+  // is in progress. Check its last_seen_run directly, because the aggregate deferred count could
+  // hide one file that was accepted late.
   const QString recoveredVerificationConnectionName =
     QStringLiteral("deferred_snapshot_recovery_before_retry_%1")
       .arg(QUuid::createUuid().toString(QUuid::Id128));
@@ -45097,11 +44777,10 @@ void CoreLogicTests::scanDeferredVolumeRetirementSkipsBufferedPhysicalAlias()
 void CoreLogicTests::scanPreparedSlotPathologicalVolumeDefersAndPublishes()
 {
 #ifdef Q_OS_WIN
-  // A volume that turns pathological while a Prepared rolling slot owns
-  // leases on it must be deferred without failing the scan. The Prepared
-  // publication previously ran before the deferred leases were returned, so
-  // its stage-run marker proof rejected the still-leased files and every
-  // resume repeated the same failure because the deferral was never saved.
+  // A volume that turns pathological while a Prepared rolling slot holds leases on it must be
+  // deferred without failing the scan. The deferred leases have to be returned before Prepared
+  // publishes, or its stage-run marker proof rejects the still-leased files and every resume fails
+  // the same way.
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -45144,8 +44823,8 @@ void CoreLogicTests::scanPreparedSlotPathologicalVolumeDefersAndPublishes()
   request.rollingPipelineSuccessorEnabledOverrideForTesting = true;
   request.hashWorkerCountOverrideForTesting = 4;
   request.maxInFlightHashTasksOverrideForTesting = 8;
-  // Turn the only volume pathological once the Prepared successor starts its
-  // own cache lookup, so the deferral is observed while it owns leases.
+  // Turn the only volume pathological once the Prepared successor starts its cache lookup, so the
+  // deferral happens while it holds leases.
   request.observeRollingSlotCacheLookupPageForTesting =
     [&](const qint64, const bool prepared, const bool legacy, const qsizetype) {
       if (prepared && !legacy)
@@ -45208,8 +44887,7 @@ void CoreLogicTests::scanPreparedSlotPathologicalVolumeDefersAndPublishes()
     return;
   }
 
-  // Resuming with the deferred volume explicitly retried on a healthy
-  // scheduler completes the remaining frontier.
+  // Retrying the deferred volume on a healthy scheduler completes the rest of the frontier.
   request.retryDeferredVolumeKeys = {volumeKey};
   request.workScheduler = std::make_shared<dedup::WorkScheduler>();
   const ScanResult resumed = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
@@ -45346,13 +45024,12 @@ void CoreLogicTests::scanMixedIncludedAndExclusionOnlyScopesCloseCandidatePlan()
   QTemporaryDir includedVolume;
   QVERIFY(includedVolume.isValid());
 
-  // The default temporary root is usually on the database/test volume. Require
-  // an explicitly isolated secondary-volume root for the exclusion-only scope
-  // so this exercises durable-volume seeding, not same-volume filtering.
+  // The default temporary root is usually on the same volume as the database. The exclusion-only
+  // scope needs its own second-volume root, or this would test same-volume filtering instead of
+  // durable-volume seeding.
   const QString includedDriveRoot = QStorageInfo(includedVolume.path()).rootPath();
-  // Never probe arbitrary mounted roots: a test run must not create a
-  // temporary directory on a user's source/data volume without an explicit
-  // fixture root supplied through this environment variable.
+  // Never probe mounted roots: a test run must not create a temporary directory on a user's volume
+  // unless this environment variable names a fixture root.
   const QByteArray configuredSecondaryRoot = qgetenv("FSDC_TEST_SECOND_VOLUME_ROOT");
   if (configuredSecondaryRoot.trimmed().isEmpty())
   {
@@ -45411,10 +45088,8 @@ void CoreLogicTests::scanMixedIncludedAndExclusionOnlyScopesCloseCandidatePlan()
     QSKIP("The selected mounted roots do not have distinct volume identities.");
   }
 
-  // Keep the scheduler topology deterministic while leaving durable
-  // discovery responsible for deriving its own volume rows from enabled
-  // included scopes. In particular, this override must not make the
-  // exclusion-only scope appear as a scheduler device.
+  // Fixed scheduler topology, while discovery still derives its volume rows from the enabled
+  // included scopes. The exclusion-only scope must not show up as a scheduler device.
   const auto scanVolumePlan = std::make_shared<dedup::ScanVolumePlan>(
     dedup::ScanVolumePlan::fromResolvedScopes({
       dedup::ScanVolumePlan::ResolvedScope{
@@ -45429,8 +45104,8 @@ void CoreLogicTests::scanMixedIncludedAndExclusionOnlyScopesCloseCandidatePlan()
   request.databasePath =
     QDir(includedVolume.path()).filePath(QStringLiteral("mixed-scope.sqlite"));
   request.scopes = {includedScope};
-  // Windows exclusion boundaries must include the directory itself even
-  // when a persisted locator uses different casing and separator spelling.
+  // Exclusions on Windows must cover the directory itself even when a saved locator uses other
+  // casing and separators.
   request.excludedScopes = {
     QDir::toNativeSeparators(sameVolumeExcluded.toUpper()), exclusionOnlyScope};
   request.scanVolumePlanOverrideForTesting = scanVolumePlan;
@@ -45455,9 +45130,9 @@ void CoreLogicTests::scanMixedIncludedAndExclusionOnlyScopesCloseCandidatePlan()
       QMutexLocker locker(&observationMutex);
       leasedDirectories.push_back(relativePath);
     };
-  // Keep at least one validation in flight while the final discovery fence is
-  // published.  The plan must close independently of validation completion;
-  // this also makes the ordering assertion deterministic on fast local media.
+  // Keep at least one validation in flight while the final discovery fence is published. The plan
+  // must close without waiting for validation, and this keeps the order deterministic on fast local
+  // media.
   request.beforeCandidateContentOpen = [&](const QString& path) {
     {
       QMutexLocker locker(&observationMutex);
@@ -45676,8 +45351,8 @@ void CoreLogicTests::scanMixedIncludedAndExclusionOnlyScopesCloseExactPlanWithPr
     QSKIP("The selected mounted roots do not have distinct volume identities.");
   }
 
-  // Keep the scheduler topology deterministic while leaving durable discovery
-  // responsible for deriving its volume rows from enabled included scopes.
+  // Fixed scheduler topology, while discovery still derives its volume rows from the enabled
+  // included scopes.
   const auto scanVolumePlan = std::make_shared<dedup::ScanVolumePlan>(
     dedup::ScanVolumePlan::fromResolvedScopes({
       dedup::ScanVolumePlan::ResolvedScope{
@@ -45731,8 +45406,8 @@ void CoreLogicTests::scanMixedIncludedAndExclusionOnlyScopesCloseExactPlanWithPr
       QMutexLocker locker(&observedPathsMutex);
       openedCandidates.push_back(path);
     }
-    // Keep the foreground validation prefix bounded while the Prepared gate
-    // proves that the exact discovery fence can publish independently.
+    // Keep the foreground validation prefix short while the Prepared gate shows that the exact
+    // discovery fence can publish on its own.
     QThread::msleep(15);
   };
   request.observeRollingSlotCandidateLeaseForTesting =
@@ -45754,10 +45429,9 @@ void CoreLogicTests::scanMixedIncludedAndExclusionOnlyScopesCloseExactPlanWithPr
         preparedValidationActive.fetch_sub(1, std::memory_order_acq_rel);
       });
 
-      // The gate is deliberately local to the Prepared worker.  It always
-      // releases after five seconds, even if the production closure callback
-      // regresses or never arrives, so a failed assertion cannot strand a
-      // scheduler task or the test process.
+      // The gate is local to the Prepared worker and opens after five seconds even if the closure
+      // callback never comes, so a failed assertion can't strand a scheduler task or the test
+      // process.
       QElapsedTimer gateTimer;
       gateTimer.start();
       while (!exactPlanObserved.load(std::memory_order_acquire) && gateTimer.elapsed() < 5'000)
@@ -45766,10 +45440,8 @@ void CoreLogicTests::scanMixedIncludedAndExclusionOnlyScopesCloseExactPlanWithPr
       }
       if (exactPlanObserved.load(std::memory_order_acquire))
       {
-        // Exact closure may legitimately precede this successor's first
-        // native read.  The successor still observes the immutable closed
-        // plan through this bounded gate; do not require closure to wait for
-        // Prepared work to begin.
+        // The plan may close before this successor's first native read. The successor still sees
+        // the closed plan through this gate, so don't require closure to wait for Prepared work.
         preparedObservedClosedPlan.store(true, std::memory_order_release);
       }
       else
@@ -46008,8 +45680,8 @@ void CoreLogicTests::scanLocatorOnlyExclusionIsLexicalAndDurable()
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
   QVERIFY(sessionId > 0);
   request.afterTraversalCompleteForTesting = {};
-  // The compatibility subset does not change the policy or its digest. The
-  // replaced exclusion retains the same durable session on the next scan.
+  // The compatibility subset doesn't change the policy or its digest. The replaced exclusion keeps
+  // the same saved session on the next scan.
   request.locatorOnlyExcludedScopes = {excluded};
   const ScanResult samePolicy = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
   QVERIFY2(samePolicy.errorMessage.isEmpty(), qPrintable(samePolicy.errorMessage));
@@ -46595,8 +46267,8 @@ void CoreLogicTests::scanExclusionInOtherNonAsciiCaseNeverListsResumedFrontierFo
       &error),
     sessionId);
   QVERIFY(skipLeases->load() >= 1);
-  // Red before the fix (1): the add's text retire folds ASCII only, so the row
-  // survived, was leased, opened and listed.
+  // The add's text match folds ASCII only, so the old row can survive and be leased. It still must
+  // not be opened or listed.
   QCOMPARE(skipWalks->load(), 0);
   QCOMPARE(
     integerScalarFromDatabase(
@@ -46702,11 +46374,9 @@ void CoreLogicTests::scanCollapsesNestedIncludedScopes()
   QString errorMessage;
   const qint64 currentRunRows = integerScalarFromDatabase(
     request.databasePath,
-    // The rolling publication pipeline may reserve a successor scan_run
-    // after the current durable take.  The discovery session is the stable
-    // operation boundary for this assertion; using MAX(scan_runs.id) can
-    // accidentally inspect an empty successor instead of the files produced
-    // by the current traversal.
+    // The rolling pipeline may reserve a successor scan_run after the current take, so
+    // MAX(scan_runs.id) can point at an empty one. Use the discovery session to find the files of
+    // the current traversal.
     QStringLiteral(
       "SELECT COUNT(*) FROM files "
       "WHERE discovery_session_id = (SELECT MAX(id) FROM scan_discovery_sessions)"),
@@ -46973,8 +46643,8 @@ void CoreLogicTests::secondScanSweepsStaleRowsUnderScopeWithNonAsciiCapital()
   ScanRequest request;
   request.databasePath = root.filePath(QStringLiteral("scan.sqlite"));
   request.scopes = {scope};
-  // No change journal, also in an elevated run: the journal route could
-  // delete the row by other means and turn this test green too early.
+  // No change journal, even in an elevated run. The journal route could delete the row by other
+  // means and hide a failure.
   request.usnQueryOverrideForTesting = [](const std::filesystem::path&, const std::atomic_bool*)
     -> dedup::UsnJournalResult<dedup::UsnJournalState> {
     return std::unexpected(
@@ -46995,8 +46665,8 @@ void CoreLogicTests::secondScanSweepsStaleRowsUnderScopeWithNonAsciiCapital()
   result = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
   QVERIFY2(result.errorMessage.isEmpty(), qPrintable(result.errorMessage));
 
-  // Red before the fix: the stale sweep's scope filter never matched a stored
-  // non-ASCII capital, so the row of the deleted file stayed cached.
+  // The stale sweep's scope filter has to match a stored non-ASCII capital, or the row of the
+  // deleted file stays cached.
   QCOMPARE(
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &errorMessage)),
     normalizeAndSortPaths(QStringList{keptB, keptC}));
@@ -47221,9 +46891,8 @@ void CoreLogicTests::scanCacheLookupPagesCanonicalKeysAndLegacyMisses()
     QVERIFY(pageSize <= 256);
   }
 
-  // Repeat with every canonical key missing.  Keep the path column intact so
-  // this remains an ordinary cache miss for the current filesystem entries,
-  // rather than a missing-file case; no legacy path probe is valid here.
+  // Repeat with every canonical key missing. The path column stays, so these are ordinary cache
+  // misses for files that exist. No legacy path probe is valid here.
   ScanRequest allMissRequest = request;
   allMissRequest.databasePath = root.filePath(QStringLiteral("all-miss.sqlite"));
   allMissRequest.observeCacheLookupPageForTesting = {};
@@ -47430,9 +47099,9 @@ void CoreLogicTests::scanScopeProofRetriesWhileBoundedProverIsOccupied()
   QVERIFY2(baseline.errorMessage.isEmpty(), qPrintable(baseline.errorMessage));
   QVERIFY(writeTestFile(newPath, QByteArray("published past a busy prover")));
 
-  // Occupy the single process-wide bounded prover from another thread right
-  // before the first scan-thread scope proof. That transient WorkerOccupied
-  // used to retire the healthy scope instead of being retried.
+  // Occupy the single process-wide prover from another thread right before the first scope proof on
+  // the scan thread. A transient WorkerOccupied must be retried and must not drop the healthy
+  // scope.
   const std::thread::id scanThread = std::this_thread::get_id();
   std::atomic_bool holderInstalled = false;
   std::atomic_bool holderEntered = false;
@@ -48145,9 +47814,8 @@ void CoreLogicTests::trashRouteHandleAdmissionsMatchAsymmetricAndRecyclePeaks()
   verifyOneBelow(
     TrashService::exerciseMovementRouteHandleBudgetForTesting(512, 2, 4, 5, kOneBelow));
 
-  // The old peer formula summed mutually exclusive scope and peer rebound
-  // phases as 2*511 + 3 = 1,025. The exact route peak is 1,022 and must remain
-  // admissible under the 1,024-handle ceiling.
+  // The scope and peer rebound phases don't overlap. Summing them gives 2*511 + 3 = 1,025, but the
+  // real route peak is 1,022 and must fit under the 1,024-handle ceiling.
   const TrashService::RouteHandleBudgetMetrics formerlyRejected =
     TrashService::exerciseMovementRouteHandleBudgetForTesting(511, 2, 3, 5, kExactLimit);
   QCOMPARE(formerlyRejected.requiredHandles, qsizetype{1'022});
@@ -48442,8 +48110,8 @@ void CoreLogicTests::trashJournalAdoptsPopulatedUnversionedSchema()
        QString()})
       .has_value());
 
-  // This is the exact baseline layout: durable operation/item tables and indexes,
-  // but no independently versioned metadata table yet.
+  // The baseline layout: operation and item tables with indexes, but no separately versioned
+  // metadata table yet.
   QSqlQuery query(database);
   QVERIFY(query.exec(QStringLiteral("DROP TABLE trash_journal_metadata")));
   QVERIFY(query.prepare(QStringLiteral(
@@ -49204,9 +48872,8 @@ void CoreLogicTests::trashJournalCrashBoundariesRemainRecoverable()
     const auto begun = TrashJournal::beginOperation(database, {item});
     QVERIFY(begun.has_value());
 
-    // A new SQLite connection is the closest in-process simulation of a crash at
-    // each durable boundary: no prepared statement, transaction, or page cache
-    // from the writer connection can make the subsequent read appear durable.
+    // A new SQLite connection is the closest in-process stand-in for a crash: no statement,
+    // transaction or page cache from the writer can make the next read look saved.
     QVERIFY2(reopenDatabase(), qPrintable(reopenError));  // crash immediately after begin
     auto loaded = TrashJournal::loadIncompleteItems(database);
     QVERIFY(loaded.has_value());
@@ -49219,8 +48886,8 @@ void CoreLogicTests::trashJournalCrashBoundariesRemainRecoverable()
 
     for (const Step& step : sequence)
     {
-      // The pre-update row is already durable. The post-update row must independently
-      // validate and reload after a simulated restart.
+      // The old row is already saved. The updated one must validate and reload on its own after a
+      // simulated restart.
       const auto updated = TrashJournal::updateItem(
         database, {itemId, step.stagedPath, step.state, step.error, step.fileId});
       QVERIFY(updated.has_value());
@@ -49381,12 +49048,9 @@ void CoreLogicTests::trashServiceExecutesTenThousandCandidatePipelineWithoutHand
   QString fixtureError;
   QVERIFY2(createTrashCacheRows(databasePath, files, &fixtureError), qPrintable(fixtureError));
 
-  // The production authorization path lazily initializes the intrinsic
-  // Windows root policy.  Its first call consults the known-folder APIs,
-  // which may retain shell-managed registry handles in the process-global
-  // cache.  Warm that one-time process-global initialization before taking
-  // the operation-owned handle baseline; the assertion below must continue
-  // to reject handles opened by the trash operation itself.
+  // The first authorization call sets up the Windows root policy through the known-folder APIs,
+  // which may leave shell registry handles in a process-global cache. Do that before taking the
+  // handle baseline. The check below must still catch handles opened by the trash operation itself.
   static_cast<void>(dedup::isIntrinsicProtectedRootFilesystemPath(dedup::nativePath(scopePath)));
 
   auto cancellation = std::make_shared<std::atomic_bool>(false);
@@ -49439,11 +49103,10 @@ void CoreLogicTests::trashServiceExecutesTenThousandCandidatePipelineWithoutHand
   qsizetype processFinal = stableProcessHandleFloor();
   QElapsedTimer nativePoolSettleTimer;
   nativePoolSettleTimer.start();
-  // A Windows service used by the full ordered suite can retire one ntdll TppWorkerThread and its
-  // pool event asynchronously after the last callback.  Give that process-global OS worker the
-  // same two-second cooperative-shutdown budget as the product, while retaining the exact
-  // operation baseline below.  Operation-owned database, file, and synchronization handles must
-  // still be closed before this point and cannot hide behind a numeric tolerance.
+  // Windows can retire one ntdll TppWorkerThread and its pool event some time after the last
+  // callback. Give it the same two-second shutdown budget as the product and keep the exact
+  // baseline. The operation's own database, file and synchronization handles must already be closed
+  // and can't hide behind a tolerance.
   while (processFinal > processBaseline && nativePoolSettleTimer.elapsed() < 2'000)
   {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -49500,10 +49163,9 @@ void CoreLogicTests::trashServiceStreamsLargePeerGroupWithoutUnboundedMaterializ
   QVERIFY(writeTestFile(candidate, bytes));
   QVERIFY(writeTestFile(survivor, bytes));
 
-  // Put more than one bounded peer page ahead of the valid survivor.  The
-  // stale rows are retained in the cache but removed from the filesystem;
-  // a correct streaming verifier must advance past them and still find the
-  // independent survivor without retaining all peer metadata at once.
+  // Put more than one page of stale peers ahead of the valid survivor. They are in the cache but
+  // not on disk. The verifier must page past them and still find the survivor without holding all
+  // peer metadata at once.
   constexpr int kStalePeerCount = 300;
   QVector<QString> stalePeerPaths;
   stalePeerPaths.reserve(kStalePeerCount);
@@ -50448,9 +50110,8 @@ void CoreLogicTests::trashRecycleMismatchRollsHeldIdentityBack()
   request.context.operationId = QStringLiteral("shell-mismatch-rollback");
   request.context.dataEpoch = 1;
   request.recycleOverrideForTesting = [&](const QString& stagingPath, QString* errorMessage) {
-    // The shell-compatible mutation lease deliberately permits the namespace
-    // operations required by IFileOperation.  Simulate the same path race and
-    // prove that rollback follows the retained identity handle rather than a
+    // The shell-compatible mutation lease permits the namespace operations IFileOperation needs.
+    // Simulate the same path race and check that rollback follows the kept identity handle, not a
     // replacement created at the staged locator.
     const bool renamed = QFile::rename(stagingPath, displaced);
     const bool replacementCreated = writeTestFile(stagingPath, QByteArray("foreign replacement"));
@@ -50663,10 +50324,9 @@ void CoreLogicTests::trashServiceFailpointRestartsRecoverEveryDurableBoundary()
     request.context.operationId = QStringLiteral("trash-boundary-cancellation");
     request.context.dataEpoch = 8;
     request.context.cancellationToken = cancellation;
-    // Cancellation semantics are independent of Explorer/Recycle Bin
-    // latency. Keep the crash-recovery loop above on the real shell route,
-    // but make this per-boundary timing loop deterministic so a busy shell
-    // cannot consume the entire 30-second cancellation budget.
+    // The cancellation checks don't depend on Explorer or Recycle Bin latency. The crash-recovery
+    // loop above uses the real shell route. This per-boundary timing loop stubs it so a busy shell
+    // can't eat the whole 30-second cancellation budget.
     request.recycleOverrideForTesting = [](const QString& stagingPath, QString* errorMessage) {
       if (QFile::remove(stagingPath))
       {
@@ -50775,16 +50435,15 @@ void CoreLogicTests::trashServiceRecyclesOnLocalFixedLegacyIdVolume()
   request.includedScopes = {scopePath};
   request.context.operationId = QStringLiteral("legacy-id-live-recycle");
   request.context.dataEpoch = 1;
-  // Legacy indexes are not stable across the shell move, so the destination
-  // must still be tied to the verified bytes by its digest.
+  // Legacy indexes are not stable across the shell move, so the destination must still be matched
+  // to the verified bytes by its digest.
   int destinationHashes = 0;
   request.movementContentHashObserverForTesting =
     [&destinationHashes](const TrashService::MovementContentHash kind, const QString&) {
       if (kind == TrashService::MovementContentHash::RecycleDestination) ++destinationHashes;
     };
-  // Deliberately leave afterShellPreDeleteAcceptanceForTesting empty.  This
-  // fixture exercises the verified production shell route, not the
-  // test-only permission bypass used by callback-replacement tests.
+  // afterShellPreDeleteAcceptanceForTesting stays empty: this runs the verified production shell
+  // route, without the permission bypass that the callback-replacement tests use.
   const TrashService::Result result = TrashService::execute(request);
   QCOMPARE(destinationHashes, 1);
 
@@ -50953,8 +50612,8 @@ void CoreLogicTests::trashServicePreservesRecycleNameAndRestoreLocation()
   const auto result = TrashService::execute(request);
   const QStringList recycledPaths = textRowsFromDatabase(
     databasePath, QStringLiteral("SELECT staged_path FROM trash_items ORDER BY ordinal"), &error);
-  // Clean up only the exact payload/metadata pairs produced by this fixture,
-  // including when a later assertion fails before Windows Restore runs.
+  // Remove only the payload/metadata pairs this fixture made, also when an assertion fails before
+  // Windows Restore runs.
   const auto cleanup = qScopeGuard([&]() {
     for (const QString& path : recycledPaths)
     {
@@ -51274,10 +50933,9 @@ void CoreLogicTests::trashServiceReportsSubStagesInOrderAndLogsEachStage()
     lastFirstIndex = index;
   }
 
-  // Sub-stages are indeterminate; the group check counts 0..N; strict bytes
-  // count 0..planned and never pass it, even though only 6 whole MiB are read.
-  // Reaching 7 is met by the forced final report; per-chunk counting is proven
-  // by trashServiceReportsStrictBytesWhileAHashIsRunning.
+  // Sub-stages are indeterminate, the group check counts 0..N, and strict bytes count 0..planned
+  // and never pass it, even though only 6 whole MiB are read. The forced final report is what
+  // reaches 7. Per-chunk counting is covered by trashServiceReportsStrictBytesWhileAHashIsRunning.
   const qsizetype preparingIndex = firstIndexOf(preparing);
   qsizetype lastGroupsIndex = -1;
   int strictMiB = -1;
@@ -51388,9 +51046,9 @@ void CoreLogicTests::trashServiceMoveStageShortFileReadDoesNotFlashVerifyingStag
     QMutexLocker locker(&eventsMutex);
     stages.push_back(stage);
   };
-  // Outlast the 250 ms progress-forward interval right before opening the
-  // locked survivor in the move loop. The survivor itself is tiny (< 1 ms to
-  // read), so timing from this file's read start must not flash the MiB label.
+  // Wait past the 250 ms progress-forward interval right before the move loop opens the locked
+  // survivor. The survivor is tiny (< 1 ms to read), so timing from this file's read start must not
+  // flash the MiB label.
   request.filesystemOpenObserver = [&](const QString& path) {
     if (
       moveStageEntered.load(std::memory_order_acquire)
@@ -51459,8 +51117,8 @@ void CoreLogicTests::trashServiceReportsStrictBytesWhileAHashIsRunning()
     QMutexLocker locker(&eventsMutex);
     verifyingEvents.push_back({processed, total});
   };
-  // The survivor is hashed first. Outlasting the 250 ms gate after it means
-  // the candidate's first 8 MiB read must report before its hash finishes.
+  // The survivor is hashed first. Once the 250 ms gate has passed after it, the candidate's first 8
+  // MiB read must report before its hash finishes.
   request.afterFirstStrictHashForTesting = [&survivor](const QString& path) {
     if (path.compare(survivor, Qt::CaseInsensitive) == 0) QThread::msleep(400);
   };
@@ -51699,9 +51357,9 @@ void CoreLogicTests::trashRecoveryUntouchedOriginalWithChangedDigestRollsBack()
   QVERIFY(dedup::samePhysicalFile(changed->identity, identity));
   changed->handle.reset();
 
-  // No staging file was ever created, so the original was never moved: there
-  // is nothing to remove and nothing to rename back. The user may legitimately
-  // have edited the file since; recovery releases the item without hashing it.
+  // No staging file was ever created, so the original never moved and there is nothing to remove or
+  // rename back. The user may have edited the file since, so recovery releases the item without
+  // hashing it.
   std::atomic_int recoveryHashes{0};
   const TrashService::RecoveryResult recovery = TrashService::recoverIncompleteOperations(
     databasePath,
@@ -52761,8 +52419,8 @@ void CoreLogicTests::trashRecoveryReconcilesWhenOriginalParentDeletedOrRenamed()
     }
   };
 
-  // Subcase 1: Parent folder deleted before recovery while stagedPath is stale/missing
-  // (exercises volume-root fallback when locating the recycled object by extended file ID).
+  // Subcase 1: parent folder deleted before recovery, stagedPath stale or missing. Covers the
+  // volume-root fallback when finding the recycled object by extended file ID.
   {
     QTemporaryDir root;
     QVERIFY(root.isValid());
@@ -52819,8 +52477,8 @@ void CoreLogicTests::trashRecoveryReconcilesWhenOriginalParentDeletedOrRenamed()
     QCOMPARE(recovery.failedItems, qint64{0});
   }
 
-  // Subcase 2: Parent folder renamed before recovery while stagedPath already points to
-  // the real $Recycle.Bin payload (exercises extended-ID revalidation volume-root fallback).
+  // Subcase 2: parent folder renamed before recovery, stagedPath already points to the real
+  // $Recycle.Bin payload. Covers the volume-root fallback when revalidating the extended ID.
   {
     QTemporaryDir root;
     QVERIFY(root.isValid());
@@ -52874,8 +52532,8 @@ void CoreLogicTests::trashRecoveryReconcilesWhenOriginalParentDeletedOrRenamed()
     QCOMPARE(recovery.failedItems, qint64{0});
   }
 
-  // Subcase 3: Even when falling back to the drive root after parent deletion,
-  // a mismatched volumeSerial must still fail closed.
+  // Subcase 3: a mismatched volumeSerial must still be refused after falling back to the drive root
+  // because the parent was deleted.
   {
     QTemporaryDir root;
     QVERIFY(root.isValid());
@@ -52921,8 +52579,8 @@ void CoreLogicTests::trashRecoveryReconcilesWhenOriginalParentDeletedOrRenamed()
 
 void CoreLogicTests::trashServiceBatchesCandidateLookupsAcrossChunkBoundaryAndJournalUpdateItems()
 {
-  // Part 1: TrashJournal::updateItems reuses prepared statements cleanly across
-  // multi-item batches and preserves all-or-nothing rollback on invalid transitions.
+  // Part 1: TrashJournal::updateItems reuses prepared statements across multi-item batches and
+  // still rolls the whole batch back on an invalid transition.
   {
     QTemporaryDir journalDir;
     QVERIFY(journalDir.isValid());
@@ -52972,8 +52630,8 @@ void CoreLogicTests::trashServiceBatchesCandidateLookupsAcrossChunkBoundaryAndJo
         QCOMPARE(moved->at(index).stagedPath, moveUpdates.at(index).stagedPath.value());
       }
 
-      // A batch with one valid transition followed by an invalid transition must roll back
-      // the entire batch so item 0 stays in Moved.
+      // One valid transition followed by an invalid one must roll back the whole batch, so item 0
+      // stays in Moved.
       QVector<TrashJournal::ItemUpdate> badBatch;
       badBatch.push_back(
         TrashJournal::ItemUpdate{
@@ -53662,8 +53320,8 @@ void CoreLogicTests::summaryEligibleDirsMatchesDirectQueryOnBoundaryPaths()
         ins.bindValue(2, d9);
         QVERIFY2(ins.exec(), qPrintable(ins.lastError().text()));
       }
-      // Leaf containing '/' or '\' in a normal needs_leaf_check=0 dir must fall through to
-      // full intrinsicProtectedPathSqlClause (excluded by dot-alias check).
+      // A leaf containing '/' or '\' in a normal needs_leaf_check=0 dir must still go through the
+      // full intrinsicProtectedPathSqlClause (excluded by the dot-alias check).
       const QByteArray d11 = testSha256Digest(QStringView(QStringLiteral("%1").arg(11, 64, 16, QLatin1Char('0'))));
       for (const QString& leaf : {QStringLiteral("sub/../evil.jpg"), QStringLiteral("sub\\..\\evil2.jpg")})
       {
@@ -53672,8 +53330,9 @@ void CoreLogicTests::summaryEligibleDirsMatchesDirectQueryOnBoundaryPaths()
         ins.bindValue(2, d11);
         QVERIFY2(ins.exec(), qPrintable(ins.lastError().text()));
       }
-      // Non-canonical dir_path matching a protected root name without trailing '/' whose
-      // concatenated path C:/Windowsfoo.jpg is NOT protected must match direct query (included).
+      // A non-canonical dir_path that matches a protected root name without the trailing '/'. The
+      // concatenated path C:/Windowsfoo.jpg is NOT protected, so the result must match the direct
+      // query (included).
       const auto nonCanonWinKey = dedup::binaryPathKeyForDatabase(QStringView(QStringLiteral("C:/Windows")));
       QVERIFY(nonCanonWinKey.has_value());
       const qint64 nonCanonWinDirId = insertDirRaw(QStringLiteral("C:/Windows"), *nonCanonWinKey);
@@ -53729,7 +53388,7 @@ void CoreLogicTests::summaryEligibleDirsMatchesDirectQueryOnBoundaryPaths()
       }
     }
 
-    // Verify step2 plan uses temp.eligible_dirs rather than file_directories.
+    // The step2 plan must read temp.eligible_dirs instead of file_directories.
     QSqlQuery q(db);
     QVERIFY(q.exec(QStringLiteral("PRAGMA query_only = OFF")));
     QVERIFY(q.exec(QStringLiteral(
@@ -53819,7 +53478,7 @@ void CoreLogicTests::summaryBuildRespectsActiveFindingsWithoutChangingFingerprin
              qPrintable(error));
     QCOMPARE(readCount(), qint64{2});
 
-    // Insert an unresolved finding blocking C:/photos/a1.jpg -> only group 2 remains.
+    // An unresolved finding on C:/photos/a1.jpg leaves only group 2.
     // buildDuplicateGroupsSummaryFromDatabase leaves query_only=ON on the connection.
     const auto pathKey = dedup::binaryPathKeyForDatabase(QStringView(QStringLiteral("C:/photos/a1.jpg")));
     const auto scopeKey = dedup::binaryPathKeyForDatabase(QStringView(QStringLiteral("C:/")));

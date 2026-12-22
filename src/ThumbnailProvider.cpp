@@ -51,10 +51,8 @@ QSemaphore& thumbnailDecodeSemaphore()
 
 QSemaphore& videoThumbnailDecodeSemaphore()
 {
-  // The FFmpeg helper may use up to its 1 GiB per-process ceiling for MOV and
-  // high-resolution MP4 input. Serialize video workers so two visible sizes for
-  // the same file cannot turn that bounded allowance into a 2 GiB aggregate
-  // spike.
+  // The FFmpeg helper may use its full 1 GiB per process for MOV and high-resolution MP4. Run one
+  // video at a time so two visible sizes of the same file cannot add up to 2 GiB.
   static QSemaphore semaphore(1);
   return semaphore;
 }
@@ -747,8 +745,6 @@ void ThumbnailProvider::insertIntoCache(
   state->cacheOrderPositions.insert(key, --state->cacheOrder.end());
   state->cacheBytes += bytes;
 
-  // Evict oldest entries until constraints are met. Optimization: check size only once
-  // before evicting to avoid repeated condition checks in the loop.
   qsizetype entriesToEvict = 0;
   if (state->cache.size() > kMaxCacheEntries)
   {
@@ -1134,11 +1130,10 @@ QImage ThumbnailProvider::loadThumbnail(
   }
   else if (isVideo)
   {
-    // A running helper is bounded by a four-second deadline. Waiting slightly
-    // longer keeps a second group/file request asynchronous without returning a
-    // sticky placeholder merely because the first video is still decoding.
-    // The pool has two threads: lend this one out while it only waits for the
-    // single video slot, or a second video stalls every image decode behind it.
+    // A running helper has a four-second deadline. Waiting slightly longer keeps the second request
+    // asynchronous, so it doesn't get a sticky placeholder just because the first video is still
+    // decoding. The pool has two threads: lend this one out while it waits for the single video
+    // slot, or a second video stalls every image decode behind it.
     thumbnailThreadPool().releaseThread();
     SemaphoreReleaseGuard decodeSlot(videoThumbnailDecodeSemaphore(), 4500);
     thumbnailThreadPool().reserveThread();

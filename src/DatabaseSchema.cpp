@@ -155,19 +155,16 @@ QString normalizePublicationDefinition(
   const QString& stagingTriggerName = {})
 {
   sql = sql.toLower().simplified();
-  // SQLite omits IF NOT EXISTS from sqlite_schema.sql for index definitions
-  // even when it was present in the idempotent CREATE statement.  Treat that
-  // clause, and identifier quoting, as syntactic rather than contract
-  // differences so the check remains valid after VACUUM/table publication.
+  // SQLite drops IF NOT EXISTS from the stored index SQL. Ignore that clause and identifier
+  // quoting, so the check still passes after VACUUM and table publication.
   sql.replace(QStringLiteral("if not exists"), QString());
   sql.remove(QLatin1Char('"'));
   sql.remove(QLatin1Char('`'));
   sql.remove(QLatin1Char('['));
   sql.remove(QLatin1Char(']'));
-  // Protect object names before normalizing table names: the canonical index
-  // token contains `files`, and the staging token contains
-  // `scan_publish_files`. Replacing table names first would otherwise corrupt
-  // the index/trigger-name comparison.
+  // Protect object names before replacing table names. The canonical index name contains `files`
+  // and the staging name contains `scan_publish_files`, so replacing tables first would corrupt the
+  // comparison.
   const QString canonicalToken = QStringLiteral("__canonical_publication_name__");
   const QString stagingToken = QStringLiteral("__staging_publication_name__");
   if (stagingName.size() > canonicalName.size())
@@ -188,8 +185,8 @@ QString normalizePublicationDefinition(
   {
     sql.replace(stagingTriggerName.toLower(), QStringLiteral("__staging_publication_trigger__"));
   }
-  // Replace the longer table name first. Otherwise the `files` replacement
-  // would leave a different suffix in the staging definition.
+  // Longer name first, or replacing `files` would leave a different suffix in the staging
+  // definition.
   sql.replace(QStringLiteral("scan_publish_files"), QStringLiteral("publication_table"));
   sql.replace(QStringLiteral("files"), QStringLiteral("publication_table"));
   sql.replace(canonicalToken, QStringLiteral("publication_object"));
@@ -197,9 +194,8 @@ QString normalizePublicationDefinition(
   sql.replace(QStringLiteral("__canonical_publication_trigger__"), QStringLiteral("publication_trigger"));
   sql.replace(QStringLiteral("__staging_publication_trigger__"), QStringLiteral("publication_trigger"));
   sql.remove(QLatin1Char(' '));
-  // SQLite omits the optional IF NOT EXISTS clause when it stores CREATE
-  // INDEX/TRIGGER SQL in sqlite_schema. Treat the declaration and the stored
-  // definition as the same contract rather than rejecting every freshly created database.
+  // SQLite drops the optional IF NOT EXISTS when it stores CREATE INDEX/TRIGGER SQL. Ignore it, or
+  // every new database would be rejected.
   sql.remove(QStringLiteral("ifnotexists"));
   return sql;
 }
@@ -813,8 +809,8 @@ bool currentStorageLayoutIsValid(QSqlDatabase& db, bool* valid, QString* errorMe
     {QStringLiteral("session_id"), QStringLiteral("INTEGER"), true, 1},
     {QStringLiteral("directory_id"), QStringLiteral("INTEGER"), true, 2},
     {QStringLiteral("queued_ms"), QStringLiteral("INTEGER"), true, 0}};
-  // Discovery tables are written by every scan; a mismatch here would make
-  // each scan fail with an SQL error instead of offering the clean reset.
+  // Every scan writes the discovery tables. A mismatch not caught here would make each scan fail
+  // with an SQL error instead of offering the clean reset.
   const QVector<ExpectedColumnLayout> discoveryDirectoryColumns{
     {QStringLiteral("id"), QStringLiteral("INTEGER"), false, 1},
     {QStringLiteral("session_id"), QStringLiteral("INTEGER"), true, 0},
@@ -832,9 +828,8 @@ bool currentStorageLayoutIsValid(QSqlDatabase& db, bool* valid, QString* errorMe
     {QStringLiteral("error"), QStringLiteral("TEXT"), true, 0},
     {QStringLiteral("traversal_retry_count"), QStringLiteral("INTEGER"), true, 0},
     {QStringLiteral("cloud_backed"), QStringLiteral("INTEGER"), true, 0}};
-  // The admitted file queue retains an autoincrement id and per-file work
-  // state, whereas its overflow spool clusters directly on its composite
-  // primary key without a separate rowid B-tree.
+  // The file queue has an autoincrement id and work state per file. Its overflow spool is clustered
+  // on the composite primary key without a rowid B-tree.
   const QVector<ExpectedColumnLayout> discoverySpoolColumns{
     {QStringLiteral("session_id"), QStringLiteral("INTEGER"), true, 1},
     {QStringLiteral("directory_id"), QStringLiteral("INTEGER"), true, 2},
@@ -1064,11 +1059,9 @@ bool currentStorageLayoutIsValid(QSqlDatabase& db, bool* valid, QString* errorMe
     }
   }
 
-  // The completion queue guards are not swapped, but they are part of the
-  // frontier contract: GC must reject a directory id from another session.
-  // Compare their complete definitions rather than only looking for the
-  // diagnostic text: a trigger that raises the same message unconditionally
-  // (or on the wrong operation) would otherwise pass this gate.
+  // These guards are not swapped, but the frontier relies on them: GC has to reject a directory id
+  // from another session. Compare the full definitions. A trigger that raises the same message
+  // every time, or on the wrong operation, would pass a check of the text alone.
   {
     const QVector<QPair<QString, QString>> completionTriggerDefinitions{
       {QStringLiteral("trg_scan_completion_queue_session_insert"),
@@ -1166,9 +1159,9 @@ QString unfinishedNonPartialRunWhereClause()
 
 QString missingRunWhereClause()
 {
-  // files.last_seen_run is NOT NULL in the current schema. Keep this as a
-  // separate predicate so the normal unfinished-run path can use idx_files_seen
-  // and the exceptional missing-run path is only touched when preflight finds one.
+  // files.last_seen_run is NOT NULL in the current schema. This is its own predicate so the usual
+  // unfinished-run path can use idx_files_seen, and the missing-run path runs only when the
+  // preflight finds one.
   return QStringLiteral("files.last_seen_run NOT IN (SELECT id FROM scan_runs)");
 }
 
@@ -1468,8 +1461,8 @@ bool recoverFilesFromIncompleteRuns(
 
 QString resultsRevisionTableSql()
 {
-  // The revision is a random token, not a counter: a WAL tail lost on power
-  // failure must never let an already stamped value come back for new content.
+  // The revision is a random token. After a power failure loses the WAL tail, a counter could hand
+  // out an already stamped value again for new content.
   return QStringLiteral(
     "CREATE TABLE results_revision("
     "id INTEGER PRIMARY KEY CHECK(id=1),"
@@ -1477,9 +1470,8 @@ QString resultsRevisionTableSql()
     "revision INTEGER NOT NULL)");
 }
 
-// Optional and unverified: without it the Recycle Bin prune logs nothing and
-// every persisted summary simply rebuilds. end_revision NULL = never finished;
-// group_keys NULL = unknown or too many keys.
+// Optional and not verified. Without it the Recycle Bin prune logs nothing and every saved summary
+// rebuilds. end_revision NULL = never finished. group_keys NULL = unknown or too many keys.
 QString resultsRevisionLogTableSql()
 {
   return QStringLiteral(
@@ -1494,13 +1486,13 @@ struct ResultsRevisionTrigger final
 {
   QString name;
   QString table;
-  // The same trigger on the other publication table; empty for the others.
+  // The same trigger on the other publication table. Empty for all other triggers.
   QString twinName;
   QString sql;
 };
 
-// Every write the duplicate-group aggregate can observe replaces the token.
-// No name may contain "files": normalizePublicationDefinition() rewrites it.
+// Every write that the duplicate-group aggregate can see replaces the token. Names must not contain
+// "files", because normalizePublicationDefinition() rewrites it.
 const QVector<ResultsRevisionTrigger>& resultsRevisionTriggers()
 {
   static const QVector<ResultsRevisionTrigger> triggers = [] {
@@ -1519,8 +1511,8 @@ const QVector<ResultsRevisionTrigger>& resultsRevisionTriggers()
            "BEGIN UPDATE results_revision SET revision=random() WHERE id=1; END")
            .arg(name, event.arg(table))});
     };
-    // The publication swap renames files and scan_publish_files into each
-    // other, so both tables carry the trio and each keeps a complete set.
+    // Publishing swaps the names of files and scan_publish_files, so both tables carry the three
+    // triggers and each keeps a full set.
     const QVector<QPair<QString, QString>> publicationEvents{
       {QStringLiteral("insert"), QStringLiteral("INSERT ON %1")},
       {QStringLiteral("delete"), QStringLiteral("DELETE ON %1")},
@@ -1651,8 +1643,8 @@ void ensureResultsRevisionObjects(QSqlDatabase& db)
         return false;
       }
     }
-    // Triggers are dropped before the table and created after it, in one
-    // transaction, so no write can ever meet a trigger whose table is missing.
+    // Drop triggers before the table and create them after it, in one transaction, so no write
+    // meets a trigger whose table is missing.
     if (
       !execute(QStringLiteral("DROP TABLE IF EXISTS main.results_revision"))
       || !execute(resultsRevisionTableSql())
@@ -1704,11 +1696,9 @@ bool ensureScanPublishFileIndexes(QSqlDatabase& db, QString* errorMessage)
     return false;
   }
 
-  // A crash can leave the previous canonical image in scan_publish_files
-  // after the publication table swap but before its bounded post-commit
-  // drain.  Do not build a second full index family over that potentially
-  // multi-gigabyte image during startup; the post-commit drain (or the next
-  // maintenance pass) will call this helper again once it is empty.
+  // After a crash, scan_publish_files can still hold the previous image, possibly several
+  // gigabytes. Do not build a second set of indexes over it at startup. The post-commit drain or
+  // the next maintenance pass calls this helper again once the table is empty.
   QSqlQuery pendingRows(db);
   if (!pendingRows.exec(QStringLiteral(
         "SELECT 1 FROM scan_publish_files LIMIT 1")))
@@ -1957,14 +1947,13 @@ bool enableAndVerifyForeignKeys(QSqlDatabase& db, QString* errorMessage)
 
 QString missingRunPreflightSql()
 {
-  // Loose index scan over idx_files_seen that skips whole contiguous integer
-  // scan_runs ranges in one step: O(islands) seeks on files even if run ids
-  // become dense/per-file, with zero full-table scans or temp B-trees.
-  // No INDEXED BY: the seen index does not exist yet on a fresh database and carries
-  // the staging name after a publication swap.
-  // MIN skips NULL: the baseline column is NOT NULL. A version-0 foreign table can still
-  // reach this query with NULLs; they are not reported, and the layout gate then sends
-  // that file to the clean reset.
+  // Loose index scan over idx_files_seen. It skips whole runs of consecutive scan_runs ids in one
+  // step, so it needs O(islands) seeks on files and no full scan or temp B-tree, even if run ids
+  // become dense or per file.
+  // No INDEXED BY: the index does not exist yet on a fresh database and has the staging name after
+  // a publication swap.
+  // MIN skips NULL, but the baseline column is NOT NULL. A foreign version-0 table can have NULLs
+  // here. They are not reported, and the layout gate then sends that file to the clean reset.
   return QStringLiteral(
     "WITH RECURSIVE seen(run) AS ("
     "SELECT MIN(last_seen_run) FROM files "
@@ -2000,8 +1989,8 @@ bool validateDatabaseSchemaVersion(QSqlDatabase& db, QString* errorMessage)
     }
     return false;
   }
-  // Any readable version is accepted here: a non-baseline version is routed
-  // to the confirmed clean reset by ensureDatabaseSchema(), not rejected.
+  // Any readable version is fine here. ensureDatabaseSchema() sends a non-baseline version to the
+  // confirmed clean reset.
   return readDatabaseSchemaVersion(db, errorMessage) >= 0;
 }
 
@@ -2126,13 +2115,10 @@ bool ensureDatabaseSchema(
     maintenanceStatus->sourceSchemaVersion = schemaVersion;
   }
 
-  // Only empty (v0) and valid current-version databases are ever opened in
-  // place.  Any other version, and any current-version database whose physical
-  // layout does not satisfy the strict storage contract, is reported for the
-  // explicit clean-reset flow before this function issues a single mutating
-  // statement.  That is a promise about this
-  // function only: the writer negotiates WAL before calling it, and startup
-  // Trash recovery may still create its journal tables, both by design.
+  // Only empty (v0) and valid current-version databases are opened in place. Any other version or
+  // layout is reported for the clean reset before this function changes anything. That covers only
+  // this function: the writer switches to WAL before calling it, and startup Trash recovery may
+  // still create its journal tables.
   if (schemaVersion != 0 && schemaVersion != kCurrentDatabaseSchemaVersion)
   {
     if (maintenanceStatus != nullptr)
@@ -2158,9 +2144,7 @@ bool ensureDatabaseSchema(
     }
   }
 
-  // auto_vacuum must be selected before the first user table is created.  Do
-  // this only for an uninitialized database: SQLite intentionally ignores the
-  // assignment once tables exist.
+  // auto_vacuum has to be set before the first user table is created. SQLite ignores it afterwards.
   if (schemaVersion == 0 && !execSql(QStringLiteral("PRAGMA auto_vacuum = INCREMENTAL")))
   {
     return false;
@@ -2313,19 +2297,17 @@ bool ensureDatabaseSchema(
         "updated_ms INTEGER NOT NULL,"
         "completed_ms INTEGER,"
         "error TEXT NOT NULL DEFAULT '',"
-        // These fields are a compact, durable membership/count snapshot for
-        // the discovery plan.  They are intentionally separate from the
-        // session phase: validation may still be draining file rows after
-        // the directory/journal frontier has already closed.
+        // Saved membership and count snapshot of the discovery plan. Separate from the session
+        // phase, because validation may still be draining file rows after the directory/journal
+        // frontier closed.
         "discovered_candidates INTEGER NOT NULL DEFAULT 0 "
         "CHECK(discovered_candidates >= 0),"
         "candidate_plan_state INTEGER NOT NULL DEFAULT 0 "
         "CHECK(candidate_plan_state BETWEEN 0 AND 2),"
         "candidate_count_valid INTEGER NOT NULL DEFAULT 1 "
         "CHECK(candidate_count_valid IN (0, 1)),"
-        // This counter is exact only while the membership check marker is
-        // maintained; an invalidated session stays unknown rather than
-        // fabricating a value from prunable frontier rows.
+        // Exact only while the membership check marker is maintained. An invalidated session stays
+        // unknown, because its frontier rows can be pruned and would give a wrong count.
         "unique_checked_count INTEGER NOT NULL DEFAULT 0 "
         "CHECK(unique_checked_count >= 0),"
         "unique_checked_count_valid INTEGER NOT NULL DEFAULT 0 "
@@ -2337,10 +2319,9 @@ bool ensureDatabaseSchema(
     return false;
   }
 
-  // Superseded frontier reclamation is resumable independently of the
-  // session's human-readable error/provenance.  The phase identifies the
-  // current child table and the typed key stores the last committed deletion
-  // boundary, so a crash can only repeat an already-idempotent bounded page.
+  // Removing a superseded frontier can resume after a restart, independent of the session's error
+  // text. The phase names the current child table and the typed key the last committed deletion, so
+  // a crash only repeats one idempotent page.
   if (!execSql(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS scan_discovery_gc_cursor ("
         "session_id INTEGER PRIMARY KEY,"
@@ -2356,11 +2337,10 @@ bool ensureDatabaseSchema(
     return false;
   }
 
-  // A normalized-prefix + leaf-digest ledger is deliberately independent of
-  // active frontier rows: promotion and completed-frontier pruning may remove
-  // those rows, but the snapshot must not count a candidate twice or lose it
-  // before the plan is closed.  Configuration changes explicitly invalidate
-  // the ledger in DurableScanState before a new plan is admitted.
+  // Ledger of normalized prefix + leaf digest, separate from the active frontier rows. Promotion
+  // and pruning can remove those rows, but a candidate must not be counted twice or lost before the
+  // plan closes. DurableScanState invalidates the ledger on a configuration change before it admits
+  // a new plan.
   if (!execSql(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS scan_discovery_membership_prefixes ("
         "id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -2379,14 +2359,12 @@ bool ensureDatabaseSchema(
         "session_id INTEGER NOT NULL,"
         "prefix_id INTEGER NOT NULL,"
         "leaf_hash BLOB NOT NULL CHECK(typeof(leaf_hash) = 'blob' AND length(leaf_hash) = 16),"
-        // Membership rows are retained after a plan is superseded so starting
-        // a new multi-million-file traversal never needs an unbounded DELETE.
-        // Generation zero means the row was admitted without a known plan
-        // generation; such rows are never counted toward a current plan.
+        // Rows stay after a plan is superseded, so starting a new traversal of millions of files
+        // needs no huge DELETE. Generation zero means no known plan, and such rows are never
+        // counted.
         "plan_generation INTEGER NOT NULL DEFAULT 0 CHECK(plan_generation >= 0),"
-        // Zero means this path has not reached a durable validation boundary
-        // for its current plan generation. Keeping the marker with the
-        // membership row avoids a second million-row ledger.
+        // Zero: this path has not finished validation for its current plan generation. Stored with
+        // the membership row to avoid a second ledger with millions of rows.
         "checked_generation INTEGER NOT NULL DEFAULT 0 CHECK(checked_generation >= 0),"
         "PRIMARY KEY(session_id, prefix_id, leaf_hash),"
         "FOREIGN KEY(session_id) REFERENCES scan_discovery_sessions(id) ON DELETE CASCADE,"
@@ -2443,8 +2421,7 @@ bool ensureDatabaseSchema(
     return false;
   }
 
-  // Slow-volume admission barriers retain the deferred frontier across
-  // cancellation, crashes, and restarts.
+  // Slow-volume barriers keep the deferred frontier across cancellation, crashes and restarts.
   if (!execSql(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS scan_discovery_volume_deferrals ("
         "session_id INTEGER NOT NULL,"
@@ -2502,8 +2479,8 @@ bool ensureDatabaseSchema(
         "pending_file_jobs INTEGER NOT NULL DEFAULT 0 CHECK(pending_file_jobs >= 0),"
         "retry_count INTEGER NOT NULL DEFAULT 0 CHECK(retry_count >= 0),"
         "error TEXT NOT NULL DEFAULT '',"
-        // Automatic re-walks of a failed native directory walk are counted
-        // apart from retry_count, which every returned lease also advances.
+        // Automatic re-walks after a failed native walk, counted apart from retry_count, which
+        // every returned lease also raises.
         "traversal_retry_count INTEGER NOT NULL DEFAULT 0 CHECK(traversal_retry_count >= 0),"
         "cloud_backed INTEGER NOT NULL DEFAULT 0 CHECK(cloud_backed IN (0,1)),"
         "UNIQUE(session_id, scope_ordinal, generation, relative_path_key),"
@@ -2515,7 +2492,6 @@ bool ensureDatabaseSchema(
   {
     return false;
   }
-  // Directory completion is propagated through a durable, bounded frontier.
   if (!execSql(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS scan_directory_completion_queue ("
         "session_id INTEGER NOT NULL,"
@@ -2547,10 +2523,8 @@ bool ensureDatabaseSchema(
     return false;
   }
 
-  // Directory failures are archived separately.  The archive intentionally
-  // does not reference the frontier with foreign keys: completed frontier rows
-  // are pruned, while issue history is retained until an explicit history clear
-  // or scan-index reset.
+  // Directory failures are archived here without foreign keys to the frontier. Finished frontier
+  // rows are pruned, but issue history stays until the user clears it or resets the scan index.
   if (!execSql(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS scan_directory_issues ("
         "id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -2567,7 +2541,6 @@ bool ensureDatabaseSchema(
         "first_seen_ms INTEGER NOT NULL CHECK(first_seen_ms >= 0),"
         "last_seen_ms INTEGER NOT NULL CHECK(last_seen_ms >= first_seen_ms),"
         "occurrence_count INTEGER NOT NULL DEFAULT 1 CHECK(occurrence_count > 0),"
-        // Structured retry and native-failure provenance.
         "failure_code INTEGER NOT NULL DEFAULT -1 CHECK(failure_code >= -1),"
         "failure_operation INTEGER NOT NULL DEFAULT -1 CHECK(failure_operation >= -1),"
         "native_error_domain INTEGER NOT NULL DEFAULT 0 CHECK(native_error_domain >= 0),"
@@ -2583,10 +2556,9 @@ bool ensureDatabaseSchema(
     return false;
   }
 
-  // Active discovery file rows keep the directory path and canonical path key
-  // in the parent directory/scope rows, so normally only the leaf is repeated
-  // per file.  relative_path/path_key stay nullable for the full-path lane,
-  // used when a directory lease has no scope locator to compose a leaf against.
+  // The directory path and key live in the parent directory/scope rows, so normally only the leaf
+  // is stored per file. relative_path/path_key are for the full-path lane, when a directory lease
+  // has no scope locator to build the path from.
   if (!execSql(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS scan_discovery_files ("
         "id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -2622,11 +2594,10 @@ bool ensureDatabaseSchema(
     return false;
   }
 
-  // Directory enumeration may discover more files than the active validation
-  // queue can safely hold. Keep that excess as durable, restartable spool
-  // rows clustered directly on (session_id, directory_id, entry_kind, entry_key)
-  // WITHOUT ROWID so promotion, cleanup, and directory cascades seek the
-  // primary key without maintaining extra rowid/unique/pending/directory trees.
+  // A directory can hold more files than the validation queue can safely take. The rest goes into
+  // these spool rows, which survive a restart. They are clustered on (session_id, directory_id,
+  // entry_kind, entry_key) WITHOUT ROWID, so promotion, cleanup and directory cascades seek the
+  // primary key and no extra indexes are needed.
   if (!execSql(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS scan_discovery_file_spool ("
         "session_id INTEGER NOT NULL,"
@@ -2660,8 +2631,8 @@ bool ensureDatabaseSchema(
     return false;
   }
 
-  // Sparse retry state leaves the original discovery rows pending and is
-  // removed with those rows when a scope is excluded or retired.
+  // Retry state, only for rows that need it. The discovery rows stay pending, and this is removed
+  // with them when a scope is excluded or retired.
   if (!execSql(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS scan_discovery_cloud_work ("
         "session_id INTEGER NOT NULL,"
@@ -2756,11 +2727,10 @@ bool ensureDatabaseSchema(
     return false;
   }
 
-  // Early candidate-plan closure needs a durable distinction between
-  // journal ownership and cache publication.  The witness freezes the
-  // immutable J1/identity and advances only a materialization cursor; the
-  // disposition table records bounded obligations without changing
-  // scan_change_queue.state or the applied volume cursor.
+  // Closing the candidate plan early means recording journal ownership and cache publication
+  // separately. The witness freezes the J1/identity and only moves a materialization cursor. The
+  // disposition table records the obligations without changing scan_change_queue.state or the
+  // applied volume cursor.
   if (!execSql(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS scan_discovery_journal_materialization_witness ("
         "session_id INTEGER NOT NULL,"
@@ -2809,11 +2779,10 @@ bool ensureDatabaseSchema(
     return false;
   }
 
-  // A journal-only candidate is a bounded validation obligation without a
-  // synthetic directory row.  Its immutable admission identity is separate
-  // from the mutable current lease owner so a restarted operation can adopt
-  // pending rows safely.  Terminal rows are retained for replay/audit; only
-  // pending/leased rows participate in the active path-owner constraint.
+  // A candidate known only from the journal, with no directory row. Its admission identity never
+  // changes and is separate from the current lease owner, so a restarted operation can adopt
+  // pending rows. Finished rows are kept for replay and audit. Only pending/leased rows count for
+  // the active path-owner constraint.
   if (!execSql(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS scan_discovery_journal_candidates ("
         "id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -2857,11 +2826,9 @@ bool ensureDatabaseSchema(
     return false;
   }
 
-  // A journal lane run owns staged rows until its page publication succeeds.
-  // This marker is intentionally independent of scan_runs so recovery can
-  // identify and discard an unfinished journal stage even when the enclosing
-  // scan_runs row is already gone.  It is retained across
-  // lease return/adoption and removed only by the publication transaction.
+  // A journal lane run owns its staged rows until the page is published. This marker is independent
+  // of scan_runs, so recovery can find and discard an unfinished stage even when the scan_runs row
+  // is gone. It survives lease return/adoption, and only the publication transaction removes it.
   if (!execSql(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS scan_journal_stage_run_markers ("
         "scan_run_id INTEGER PRIMARY KEY CHECK(scan_run_id>0),"
@@ -2877,12 +2844,10 @@ bool ensureDatabaseSchema(
     return false;
   }
 
-  // A Prepared slot leases ordinary discovery-file rows, whose compact state
-  // column intentionally has no worker token.  Keep one bounded exact-ID
-  // ownership record per staged run so startup recovery can discard staged
-  // rows and return only that slot's leases.  This table deliberately has no
-  // scan_runs foreign key: an empty/reserved run may be deleted before the
-  // marker is cleared after exact lease settlement.
+  // A Prepared slot leases discovery-file rows, but their state column has no worker token. One
+  // record per staged run lists the owned ids, so startup recovery can discard staged rows and
+  // return only that slot's leases. No foreign key to scan_runs: an empty/reserved run may be
+  // deleted before the marker is cleared.
   if (!execSql(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS scan_prepared_stage_run_markers ("
         "scan_run_id INTEGER PRIMARY KEY CHECK(scan_run_id>0),"
@@ -2903,10 +2868,8 @@ bool ensureDatabaseSchema(
     return false;
   }
 
-  // The idle cache-verification sweep table stores only a durable keyset cursor and aggregate counters;
-  // per-file state is kept only for rows that could not be proven current.
-  // This keeps the 21M-row cache bounded without turning the verifier into a
-  // second copy of files.
+  // Sweeps store only a cursor and counters. Per-file state is kept only for rows that could not be
+  // proven current, so a cache of 21M rows does not get a second copy of files.
   if (!execSql(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS cache_validation_sweeps ("
         "scope_path_key BLOB PRIMARY KEY "
@@ -3052,25 +3015,21 @@ bool ensureDatabaseSchema(
     QStringLiteral(
       "CREATE INDEX IF NOT EXISTS idx_scan_discovery_dirs_ready_completion "
       "ON scan_discovery_dirs(session_id, pending_file_jobs, id) WHERE state = 2"),
-    // Directory deletion is protected by the completion queue's
-    // directory_id foreign key.  The primary key is session-first, so keep a
-    // directory-first child index for SQLite's per-parent cascade lookup.
+    // The completion queue's directory_id foreign key is checked on every directory delete. The
+    // primary key starts with the session, so SQLite needs this directory-first index for the
+    // lookup.
     QStringLiteral(
       "CREATE INDEX IF NOT EXISTS idx_scan_directory_completion_queue_directory "
       "ON scan_directory_completion_queue(directory_id)"),
-    // A large directory remains leased while its bounded discovery chunks are
-    // published. Its already-published file prefix is safe to validate before
-    // the native walker reaches the end, so keep that lane indexed as well.
+    // A large directory stays leased while its chunks are published. The files already published
+    // can be validated before the walker finishes, so index that lane too.
     QStringLiteral(
       "CREATE INDEX IF NOT EXISTS idx_scan_discovery_dirs_volume_pending_files_active "
       "ON scan_discovery_dirs(session_id, volume_key, id) "
       "WHERE state IN (0, 1, 2) AND pending_file_jobs > 0"),
-    // Deferred-file promotion must retain an in-flight directory whose
-    // pending counter is still zero (chunked enumeration publishes its spool
-    // rows before the terminal directory boundary recalculates that count),
-    // while excluding completed/empty directories.  Keep the exact safe
-    // predicate in a partial index so a large completed frontier cannot be
-    // walked for every bounded promotion page.
+    // Promotion has to keep directories still being listed, whose pending counter is zero until the
+    // final recount, and skip completed or empty ones. The partial index uses the same predicate,
+    // so a large completed frontier is not walked for every page.
     QStringLiteral(
       "CREATE INDEX IF NOT EXISTS idx_scan_discovery_dirs_volume_spool_promotable "
       "ON scan_discovery_dirs(session_id, volume_key, state, id) "
@@ -3099,10 +3058,9 @@ bool ensureDatabaseSchema(
     QStringLiteral(
       "CREATE INDEX IF NOT EXISTS idx_scan_directory_issues_retry "
       "ON scan_directory_issues(session_id, reason_category, resolution, last_seen_ms, id)"),
-    // Directory-issue recovery rotates through active rows by their last
-    // probe, then looks up each row's terminal frontier row by path key.  Only
-    // rows carrying an error can be such a terminal row, so the partial index
-    // stays tiny even for multi-million-row frontiers.
+    // Issue recovery goes through active rows by last probe, then finds each row's terminal
+    // frontier row by path key. Only rows with an error can match, so the partial index stays tiny
+    // even with millions of frontier rows.
     QStringLiteral(
       "CREATE INDEX IF NOT EXISTS idx_scan_directory_issues_recovery "
       "ON scan_directory_issues(session_id, resolution, last_retry_ms, last_seen_ms, id)"),
@@ -3168,10 +3126,8 @@ bool ensureDatabaseSchema(
     }
   }
 
-  // A manual verifier is resumable, but a process cannot prove that a helper
-  // was still alive across restart.  Convert abandoned active states to
-  // Interrupted while retaining each durable cursor and counter.  The
-  // controller can offer Resume from this boundary on the next launch.
+  // After a restart we cannot tell whether a helper was still running. Mark abandoned active runs
+  // Interrupted and keep their cursors and counters, so the controller can offer Resume.
   if (!execSql(QStringLiteral(
         "UPDATE cache_validation_runs SET state=6,"
         "updated_ms=MAX(updated_ms,CAST(strftime('%s','now') AS INTEGER)*1000),"
@@ -3216,11 +3172,9 @@ bool ensureDatabaseSchema(
     return false;
   }
 
-  // A verifier is an idle, resumable operation.  A process that ended while
-  // it was checking a scope must not leave that scope looking permanently
-  // active on the next launch.  Keep its canonical cursor and counters, but
-  // return the durable row to the queued/idle state so the maintenance
-  // scheduler can resume it.  No scan rows or cached hashes are touched.
+  // A scope that was being checked when the process ended must not look active forever. Put it back
+  // to queued/idle with its cursor and counters, so maintenance can resume it. Scan rows and cached
+  // hashes are not touched.
   if (!execSql(QStringLiteral(
         "UPDATE cache_validation_sweeps SET state=0,next_due_ms=0,last_error="
         "CASE WHEN last_error='' THEN "
@@ -3230,13 +3184,13 @@ bool ensureDatabaseSchema(
     return false;
   }
 
-  // After the strict reset gate, so it can never request a reset, and before
-  // recovery, so recovery writes change the results revision.
+  // After the strict reset gate, so this can never ask for a reset. Before recovery, so recovery
+  // writes change the results revision.
   ensureResultsRevisionObjects(db);
 
-  // Keep the base schema non-cancellable so a pre-cancelled scan still leaves an
-  // initialized empty database. Cancellation is honored before heavier repair or
-  // recovery work that can extend shutdown latency.
+  // The base schema ignores cancellation, so a scan cancelled early still leaves an initialized
+  // empty database. Check it before the heavier repair and recovery work, which could delay
+  // shutdown.
   if (cancellationRequested())
   {
     return cancelSchema();
@@ -3247,12 +3201,9 @@ bool ensureDatabaseSchema(
     return false;
   }
 
-  // The scoped group-load, cleanup-cursor, generic-group, duplicate-load,
-  // and superseded pending-files discovery indexes were retired in favor of
-  // idx_files_path_key_unique, idx_files_group_active, and
-  // idx_scan_discovery_dirs_volume_pending_files_active. Dropping by name covers
-  // either publication-swap orientation and keeps an existing baseline cache
-  // valid without a clean reset.
+  // Old indexes, replaced by idx_files_path_key_unique, idx_files_group_active and
+  // idx_scan_discovery_dirs_volume_pending_files_active. Dropping by name works for either side of
+  // a publication swap and saves existing caches from a clean reset.
   if (
     !execSql(QStringLiteral("DROP INDEX IF EXISTS idx_files_scope_duplicate_group_load"))
     || !execSql(QStringLiteral("DROP INDEX IF EXISTS idx_scan_publish_scope_duplicate_group_load"))
@@ -3275,10 +3226,9 @@ bool ensureDatabaseSchema(
     return false;
   }
 
-  // The version is written last, so a baseline initialization interrupted
-  // part-way is completed by the next startup instead of being accepted. A
-  // pre-existing file that is not our baseline never gets stamped: the strict
-  // layout gate routes it to the confirmed clean reset instead.
+  // The version is written last, so an interrupted first initialization is completed at the next
+  // startup. A file that is not our baseline is never stamped. The strict layout gate sends it to
+  // the confirmed clean reset.
   if (schemaVersion == 0)
   {
     bool layoutValid = false;

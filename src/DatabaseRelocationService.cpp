@@ -333,8 +333,8 @@ bool enforceDatabaseByteBudget(const QString& path, QString* errorMessage)
   QFile input(file.absoluteFilePath());
   if (!input.open(QIODevice::ReadOnly))
   {
-    // The full validator will report the authoritative open failure.  Keep
-    // the cheap inspection fail-closed only for an oversized file.
+    // The full validator reports the open error. This quick check only rejects files that are too
+    // large.
     return true;
   }
   const QByteArray header = input.read(kSqliteHeaderBytes);
@@ -1072,9 +1072,8 @@ bool defaultPublishFile(
         .arg(renamed.error().nativeError));
     return false;
   }
-  // Keep the handle returned by the rename alive through the final proof. A
-  // path reopen could authorize whichever object currently occupies the
-  // destination locator rather than the object that was actually renamed.
+  // Keep the handle from the rename for the final check. Reopening by path could authorize whatever
+  // file is at the destination by then.
   const auto finalIdentity = refreshPhysicalFileHandle(*renamed);
   if (
     !finalIdentity
@@ -2334,10 +2333,9 @@ Service::PreparedRelocation Service::prepare(const PrepareRequest& request)
     cleanupTemporary();
     return result;
   }
-  // SQLite's path-based driver must be able to open the file for validation.
-  // Release the write/delete-exclusive lease only for that bounded operation;
-  // the physical identity and SHA-256 are rebound and compared immediately
-  // afterwards, so a replacement or mutation cannot be published.
+  // SQLite has to open the file by path to validate it, so release the write/delete-exclusive lease
+  // for that step only. Identity and SHA-256 are compared right after, so a replaced or changed
+  // file is not published.
   temporaryLease.reset();
   auto validationLeaseResult = bindTemporaryLease(
     result.temporaryDatabasePath,
@@ -2694,10 +2692,9 @@ bool Service::validateCompatibilityGuard(
     for (int i = 0; i < 4; ++i) value = (value << 8) | static_cast<unsigned char>(page.at(offset + i));
     return value;
   };
-  // createFutureSchemaGuard writes one empty SQLite b-tree page. Checking
-  // its complete empty payload through the held handle avoids a second path
-  // open and excludes populated, deleted-content, and arbitrary invalid DBs.
-  // The guard keeps the schema version of the build that wrote it.
+  // createFutureSchemaGuard writes one empty SQLite b-tree page. Checking that whole page through
+  // the held handle avoids opening the path again and rules out populated, deleted-content and
+  // invalid databases. The guard keeps the schema version of the build that wrote it.
   if (page.first(16) != QByteArray("SQLite format 3\0", 16)
       || static_cast<unsigned char>(page[16]) != 16 || page[17] != 0
       || page[18] != 1 || page[19] != 1 || page[20] != 0
@@ -2917,8 +2914,8 @@ qint64 Service::estimateFreshDatabaseBytes(const QString& databasePath)
   QSqlDatabase::removeDatabase(connection);
   if (preservedPageBytes < 0)
   {
-    // dbstat may be omitted by a SQLite build. The complete source remains a safe conservative
-    // upper bound and still preserves correct low-disk behavior.
+    // A SQLite build may lack dbstat. The size of the whole source is a safe upper bound for the
+    // low-disk check.
     return qMax<qint64>(kSchemaAndIndexAllowance, sourceInfo.size());
   }
   if (preservedPageBytes > (std::numeric_limits<qint64>::max() - kSchemaAndIndexAllowance) / 2)
@@ -3030,8 +3027,8 @@ Service::PublishResult Service::publish(PreparedRelocation* prepared, const Hook
         || preRenameSnapshot->changeTime100ns != prepared->verifiedPreparedSnapshot->changeTime100ns
         || preRenameSnapshot->sqliteHeader != prepared->verifiedPreparedSnapshot->sqliteHeader))
   {
-    // A custom flush hook or external writer modified the staged file after
-    // pre-rename checks; fall back to full validation before publishing.
+    // A custom flush hook or another writer changed the staged file after the pre-rename checks.
+    // Run the full validation before publishing.
     validation = validateDatabaseFile(prepared->temporaryDatabasePath, validationPolicy);
     ++result.fullValidationCount;
     if (!validation.valid)
@@ -3176,8 +3173,8 @@ bool Service::restoreCompatibilityGuard(const PendingDatabaseRelocation& pending
     return false;
   if (QFileInfo::exists(pending.destinationDatabasePath))
   {
-    // Keep the failed, owned destination as the already-recorded temporary;
-    // cleanup follows only after the original guard has been restored.
+    // Move the failed destination to the recorded temporary path. Clean it up only after the
+    // original guard is back.
     if (!pending.publishedDatabaseIdentity
         || !defaultPublishFile(pending.destinationDatabasePath, pending.temporaryDatabasePath,
              pending.publishedDatabaseIdentity, errorMessage)) return false;

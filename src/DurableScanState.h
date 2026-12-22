@@ -26,58 +26,50 @@ inline constexpr qint64 kDiscoveryVolumeSoftLaneFiles = 8'192;
 inline constexpr qint64 kDiscoveryVolumeSoftSpooledFiles = 128'000;
 inline constexpr int kDiscoveryFileCommitBatchSize = 256;
 inline constexpr int kDirectoryCompletionBatchSize = 256;
-// The private spool is durable overflow, not a second active work queue.  Do
-// not scan it after every 256-row operation: refill the active queue only
-// once validators have drained it to this watermark.
+// The private spool only holds saved overflow, so don't scan it after every 256-row operation.
+// Refill the active queue only once validators have drained it to this many files.
 inline constexpr qint64 kDiscoverySpoolPromotionLowWatermarkFiles = 2'048;
 inline constexpr qint64 kDiscoverySpoolPromotionBatchSize = 4'096;
 inline constexpr int kDiscoverySpoolDuplicateCleanupBatchSize = 4'096;
 inline constexpr int kMaximumJournalPageRecords = 4'096;
 inline constexpr int kMaximumCandidateMembershipCheckKeys =
   kMaximumJournalPageRecords * 2;
-// Superseded discovery sessions are retired in the same bounded unit as the
-// other durable queues.  Callers that issue IN (...) lists chunk below
-// SQLITE_MAX_VARIABLE_NUMBER; WAL admission budgets still bound each commit.
+// Superseded discovery sessions are cleaned up in the same page size as the other saved queues.
+// Callers that build IN (...) lists split them below SQLITE_MAX_VARIABLE_NUMBER. The WAL budgets
+// still limit each commit.
 inline constexpr int kMaximumSupersededSessionGcRows = 32'768;
-// A superseded-frontier transaction is deliberately smaller than the global
-// passive-checkpoint threshold.  The effective default cap is the observed
+// Smaller than the global passive-checkpoint threshold on purpose. The default cap is the current
 // WAL size plus this budget, clamped to kMaximumWalBytesBeforePassiveCheckpoint.
 inline constexpr qint64 kSupersededSessionGcWalBudgetBytes = 16LL * 1024LL * 1024LL;
 inline constexpr qint64 kWalCheckpointWarningBytes = 448LL * 1024LL * 1024LL;
 inline constexpr qint64 kMaximumWalBytesBeforePassiveCheckpoint = 512LL * 1024LL * 1024LL;
-// Adaptive rolling slots must be admitted against the next atomic Head
-// publication, rather than checking the WAL only after it has grown. Until a
-// representative p95 is available, assume substantial index write
-// amplification for every published row.
+// Admit a rolling slot against the WAL growth of the next Head publication, before the WAL has
+// grown. Until there is a representative p95, assume heavy index write amplification for every
+// published row.
 inline constexpr qint64 kRollingWalMinimumGrowthBytes = 32LL * 1024LL * 1024LL;
 inline constexpr qint64 kRollingWalFallbackBytesPerRow = 16LL * 1024LL;
 inline constexpr qint64 kRollingCandidateFallbackBytes = 8LL * 1024LL;
-// Candidate samples describe live Qt/C++ objects, not SQLite cells or b-tree
-// pages. Charge four times the sampled descriptor size for persisted row,
-// UTF-8/UTF-16 conversion, and index/page overhead before disk admission.
+// Samples measure live Qt/C++ objects, so disk admission charges four times that size for the
+// stored row, UTF-8/UTF-16 conversion and index/page overhead.
 inline constexpr qint64 kRollingPersistedCandidateSafetyMultiplier = 4;
 inline constexpr qint64 kRollingTwoSlotMemoryBudgetBytes = 128LL * 1024LL * 1024LL;
-// A percentage reserve scales badly on multi-terabyte volumes and can make a
-// healthy database unusable while tens of GiB remain free. Keep a fixed
-// recovery margin and add the bounded growth estimate for the next batch.
+// Fixed size, because a percentage of a multi-terabyte volume can lock out a healthy database with
+// tens of GiB free. The growth estimate for the next batch is added on top.
 inline constexpr qint64 kDatabaseFreeSpaceReserveBytes = 5LL * 1024LL * 1024LL * 1024LL;
-// Old-scan-data cleanup only deletes rows and returns pages, so it must keep
-// running below the scan reserve (otherwise the one task that frees space is
-// blocked by the lack of it). It still stops above this smaller floor plus
-// the bounded WAL growth of its next transaction.
+// Cleaning up old scan data only deletes rows and returns pages, so it has to work below the scan
+// reserve. Otherwise the one task that frees space would be blocked by the lack of it. It still
+// stops at this lower floor plus the WAL growth of its next transaction.
 inline constexpr qint64 kCleanupFreeSpaceFloorBytes = 512LL * 1024LL * 1024LL;
-// User-configurable bounds for the database free-space reserve. The floor matches
-// kCleanupFreeSpaceFloorBytes (0.5 GiB) so SQLite WAL/staging commits retain a safe
-// minimum margin; the suggested slider spans 1–50 GiB while manual entry allows up
-// to 1000 GiB.
+// Limits for the user's free-space reserve. The minimum equals kCleanupFreeSpaceFloorBytes (0.5
+// GiB) so SQLite WAL/staging commits keep a safe margin. The slider covers 1 to 50 GiB, and manual
+// entry goes up to 1000 GiB.
 inline constexpr qint64 kMinDatabaseFreeSpaceReserveBytes = kCleanupFreeSpaceFloorBytes;
 inline constexpr qint64 kMaxDatabaseFreeSpaceReserveBytes =
   1000LL * 1024LL * 1024LL * 1024LL;
 inline constexpr double kDatabaseFreeSpaceSliderMinGiB = 1.0;
 inline constexpr double kDatabaseFreeSpaceSliderMaxGiB = 50.0;
-// Idle cleanup may use a larger projected WAL allowance per transaction while
-// the volume clears the cleanup floor plus this allowance. Charges are
-// conservative upper bounds (observed WAL growth is far below them), and
+// Idle cleanup may use a larger WAL allowance per transaction while the volume has room for the
+// cleanup floor plus this amount. Charges are upper bounds (real WAL growth is far below them), and
 // transactions still yield at the writer quantum.
 inline constexpr qint64 kIdleCleanupWalBudgetBytes = 256LL * 1024LL * 1024LL;
 
@@ -98,10 +90,9 @@ enum class DiscoveryCoverageState : std::uint8_t
   Complete = 1
 };
 
-// Candidate-plan state is independent from the discovery session phase. A
-// plan can be exact while already-enumerated file rows are still being
-// validated; only the directory/journal frontier has to be closed before the
-// target count is latched.
+// Separate from the discovery session phase. A plan can be exact while files that were already
+// enumerated are still being validated. Only the directory/journal frontier has to be closed before
+// the target count is fixed.
 enum class DiscoveryCandidatePlanState : std::uint8_t
 {
   Open = 0,
@@ -153,10 +144,9 @@ enum class DirectoryIssueReasonCategory : std::uint8_t
   Other = 3
 };
 
-// Structured provenance for a rejected directory.  The compact human-readable
-// reason remains the primary UI text, while these fields let the issue dialog
-// distinguish a missing path, access failure, identity replacement, and a
-// native handle/metadata proof failure without parsing localized text.
+// Details of a rejected directory. The UI mainly shows the short reason text. These fields let the
+// issue dialog tell a missing path, an access failure, a replaced identity and a failed
+// handle/metadata check apart without parsing localized text.
 struct DirectoryIssueFailureDetails
 {
   int failureCode = -1;
@@ -169,13 +159,13 @@ struct DirectoryIssueFailureDetails
 enum class DirectoryIssueResolution : std::uint8_t
 {
   Active = 0,
-  // Directories that no longer exist are dropped from the archive instead of
-  // being recorded with a separate resolution.
+  // Directories that no longer exist are dropped from the archive and have no resolution of their
+  // own.
   Resolved = 1,
 };
 
-// True when stored failure provenance proves the directory is absent beneath a
-// live scope anchor.  See isAuthoritativeMissingComponent() in FileIdentity.h.
+// True when the stored failure details prove that the directory is missing under a live scope
+// anchor. See isAuthoritativeMissingComponent() in FileIdentity.h.
 [[nodiscard]] bool isAuthoritativeMissingDirectoryFailure(
   const DirectoryIssueFailureDetails& details) noexcept;
 
@@ -185,14 +175,13 @@ struct DirectoryIssueRetryResult
   qint64 retried = 0;
   // Candidates that were not requeued (every outcome below except `retried`).
   qint64 skipped = 0;
-  // Issues dropped (with the cached files beneath them) because the directory
-  // no longer exists beneath a live, identity-matched scope root.
+  // Issues dropped, along with the cached files below them, because the directory is gone from a
+  // live scope root whose identity matches.
   qint64 missing = 0;
   // Requeued directories whose path now names a different folder; their
   // issues and cached files were dropped (also counted in `retried`).
   qint64 replaced = 0;
-  // Issues closed because the frontier they referred to no longer exists
-  // (the scope walk has already settled without them).
+  // Issues closed because their frontier is gone and the scope walk finished without them.
   qint64 superseded = 0;
   // Probes that still failed; the issue stays active and rotates to the back.
   qint64 failed = 0;
@@ -205,8 +194,8 @@ struct DirectoryIssueRetryResult
   QString detail;
 };
 
-// True when a single-issue retry changed the issue (requeued or closed).
-// Otherwise returns false and explains why the issue remains active.
+// True when a single-issue retry requeued or closed the issue. Otherwise false, with the reason why
+// the issue is still active.
 [[nodiscard]] bool directoryIssueRetryHandled(
   const DirectoryIssueRetryResult& result, QString* errorMessage);
 
@@ -255,11 +244,10 @@ struct DirectoryIssueRecoveryFilter
   QString scopeLocator;
 };
 
-// State for one recovery pass.  A pass visits every candidate at most once:
-// each applied outcome stamps last_retry_ms with passStartMs and the loader
-// only selects rows stamped before the pass began.  Scope roots are opened
-// once per pass; an unreachable or replaced root excludes the whole scope so
-// an offline volume is never read as deleted directories.
+// State of one recovery pass. A pass visits each candidate at most once: every applied outcome sets
+// last_retry_ms to passStartMs, and the loader only picks rows stamped before the pass began. Scope
+// roots are opened once per pass. If a root is unreachable or replaced, the whole scope is skipped,
+// so an offline volume isn't mistaken for deleted directories.
 struct DirectoryIssueRecoveryPass
 {
   struct ScopeState
@@ -278,9 +266,8 @@ struct DirectoryIssueRecoveryPass
   [[nodiscard]] QSet<QByteArray> excludedScopeKeys() const;
 };
 
-// Runs a closure on the serialized writer connection and blocks until it
-// returns.  Production callers wrap DbWriteCoordinator::submit(...).get();
-// tests call the closure directly on their connection.
+// Runs a closure on the serialized writer connection and blocks until it returns. The app wraps
+// DbWriteCoordinator::submit(...).get(), and tests call the closure directly on their connection.
 using DirectoryIssueWriterRunner =
   std::function<void(const std::function<void(QSqlDatabase&)>&)>;
 
@@ -298,11 +285,10 @@ struct RollingSlotResourceAdmission
   qint64 effectiveP95WalBytesPerRow = 0;
   qint64 predictedWalGrowthBytes = 0;
   qint64 predictedWalBytes = 0;
-  // Disk admission is intentionally wider than the WAL-only guard.  Staging
-  // covers both Head and Prepared slots, publication covers the next Head
-  // merge, and main-database growth is their saturating sum.  The projected
-  // storage high-water additionally includes the WAL allocation for both
-  // slots; callers add any already-allocated WAL checkpoint allowance.
+  // Disk admission covers more than the WAL check. Staging is for both Head and Prepared slots,
+  // publication is for the next Head merge, and main-database growth is their saturating sum. The
+  // projected storage total adds the WAL of both slots. Callers add any checkpoint allowance for
+  // WAL that is already allocated.
   qint64 predictedStagingGrowthBytes = 0;
   qint64 predictedPublicationGrowthBytes = 0;
   qint64 predictedMainDatabaseGrowthBytes = 0;
@@ -354,9 +340,8 @@ struct DiscoveryScopeSeed
   QByteArray rootFileId;
   QByteArray volumeKey;
   bool enabled = true;
-  // Persisted as reserved zero identity blobs because the schema deliberately
-  // has no separate locator-only column. Such exclusions are lexical policy,
-  // never evidence of a target's physical identity.
+  // Stored as reserved zero identity blobs because the schema has no locator-only column. Such an
+  // exclusion matches by path only and says nothing about the target's physical identity.
   bool locatorOnly = false;
 };
 
@@ -393,18 +378,15 @@ struct DiscoverySession
   qint64 discoveredCandidates = 0;
   DiscoveryCandidatePlanState candidatePlanState = DiscoveryCandidatePlanState::Open;
   bool candidateCountValid = true;
-  // Counts current-generation membership paths that have reached a durable
-  // validation boundary.  An invalidated count stays unknown because terminal
-  // frontier rows may already have been pruned and cannot be reconstructed
-  // without fabricating journal history.
+  // Counts current-generation membership paths that reached a saved validation boundary. Once
+  // invalidated, the count stays unknown: finished frontier rows may already be pruned, so it can't
+  // be rebuilt.
   qint64 uniqueCheckedCount = 0;
   bool uniqueCheckedCountValid = false;
 };
 
-// The identity of the discovery plan that a caller is prepared to close.
-// Callers pass this as an optional optimistic-concurrency fence so a delayed
-// closure result cannot be applied to a newer authorization/configuration
-// generation that happens to reuse the same session row.
+// Identity of the discovery plan a caller wants to close. Callers may pass it so that a late result
+// isn't applied to a newer authorization/configuration generation that reuses the same session row.
 struct DiscoveryCandidatePlanIdentity
 {
   int generation = 0;
@@ -438,25 +420,22 @@ struct DiscoveryDirectory
   QByteArray volumeKey;
   QByteArray directoryFileId;
   QByteArray leaseToken;
-  // Times this row was rejected or requeued; bounds identity-replacement
-  // retries so a directory that keeps being swapped cannot loop forever.
+  // How often this row was rejected or requeued. Limits identity-replacement retries, so a
+  // directory that keeps being swapped can't loop forever.
   int retryCount = 0;
-  // Automatic re-walks already scheduled after this directory's native walk
-  // failed.  Kept apart from retryCount, which every returned lease (pause,
-  // cancel, crash recovery) also advances.
+  // Automatic re-walks already scheduled after a failed native walk. Separate from retryCount,
+  // which also goes up whenever a lease is returned (pause, cancel, crash recovery).
   int traversalRetryCount = 0;
   bool cloudBacked = false;
 };
 
-// A leased directory whose path now names a different physical directory is
-// requeued under the new identity at most this many times before the change
-// is archived as an IdentityChanged issue.
+// How often a leased directory may be requeued because its path now names a different physical
+// directory. After that the change is archived as an IdentityChanged issue.
 inline constexpr int kMaximumDirectoryReplacementRequeues = 4;
 
-// A directory whose native walk fails is re-walked automatically at most this
-// many times; its next lease re-proves it, so a directory that has since been
-// deleted is dropped silently.  Only a directory that still exists and still
-// fails after the last retry is archived as an IncompleteTraversal issue.
+// How often a directory is walked again automatically after a failed native walk. The next lease
+// checks the path again, so a deleted directory is dropped silently. Only one that still exists and
+// still fails after the last retry is archived as an IncompleteTraversal issue.
 inline constexpr int kMaximumDirectoryTraversalRetries = 3;
 
 // Inline so schema maintenance can use these texts without linking the
@@ -468,9 +447,8 @@ inline constexpr int kMaximumDirectoryTraversalRetries = 3;
   static const QString prefix = QStringLiteral("Terminal partial enumeration: ");
   return prefix;
 }
-// Internal frontier marker for a failed walk awaiting its automatic retry.  It
-// is non-empty so the row keeps the candidate plan open and blocks session
-// completion, and it is never archived as a directory issue.
+// Marks a failed walk that waits for its automatic retry. It is non-empty so the row keeps the
+// candidate plan open and blocks session completion. Never archived as a directory issue.
 [[nodiscard]] inline const QString& directoryTraversalRetryPendingMarker()
 {
   static const QString marker = QStringLiteral("Traversal retry pending");
@@ -481,8 +459,8 @@ inline constexpr int kMaximumDirectoryTraversalRetries = 3;
 enum class DirectoryEnumerationOutcome : std::uint8_t
 {
   Complete,
-  // The walk finished but at least one child entry lacked a canonical path key
-  // or durable physical identity.  Deterministic, so it is archived directly.
+  // The walk finished but at least one child had no canonical path key or stable physical identity.
+  // Deterministic, so it is archived without a retry.
   InvalidEntries,
   // The native walk of the directory itself failed.  Retried automatically up
   // to kMaximumDirectoryTraversalRetries times before it is archived.
@@ -517,9 +495,8 @@ struct DiscoveryFileCandidate
   qint64 id = 0;
   qint64 sessionId = 0;
   qint64 directoryId = 0;
-  // These bindings are selected with the fair lease.  Consumers must not
-  // re-query the directory table once per candidate merely to reconstruct
-  // authorization and scheduler context.
+  // Selected together with the lease. Consumers must not query the directory table again for each
+  // candidate to get authorization and scheduler data.
   int scopeOrdinal = -1;
   QByteArray volumeKey;
   QString relativePath;
@@ -536,11 +513,9 @@ struct DiscoveryFileCandidate
   quint32 attributes = 0;
   quint32 reparseTag = 0;
   bool cloudBacked = false;
-  // Advisory validation hints captured inside the same transaction as the
-  // lease.  A zero checked generation is a valid "not yet checked" marker,
-  // so callers must use the validity flags rather than treating zero as a
-  // missing membership row.  Writers remain authoritative and must still
-  // verify the current membership row before publishing a result.
+  // Validation hints read in the lease transaction. Zero is a valid "not yet checked" value, so use
+  // the validity flags to detect a missing membership row. Writers still have to check the current
+  // membership row before publishing a result.
   int checkedGenerationAtLease = 0;
   bool checkedGenerationAtLeaseKnown = false;
   bool membershipPresentAtLease = false;
@@ -558,31 +533,26 @@ struct DiscoveryProgress
   qint64 changedFilesProcessed = 0;
   qint64 changedFilesPending = 0;
   qint64 changedFilesDeferred = 0;
-  // This is deliberately separate from filesProcessed/changedFilesProcessed:
-  // those fields describe frontier rows and journal events, respectively,
-  // while this value is one durable membership path per generation.
+  // Unlike filesProcessed (frontier rows) and changedFilesProcessed (journal events), this counts
+  // each membership path once per generation.
   qint64 uniqueCheckedCount = 0;
   bool uniqueCheckedCountValid = false;
-  // Aggregate active issue count for the authoritative session.  The nested
-  // scope/volume values remain available for the detailed breakdown, while
-  // this value lets live status surfaces update without loading a sorted page.
-  // -1 means the aggregate could not be obtained.  A failed progress query
-  // must not be mistaken for a successful zero and erase the last known live
-  // Scan Issues badge count.
+  // Active issues in the current session. Lets live views update without loading a sorted page. The
+  // scope/volume values hold the breakdown. -1 means the count is unavailable, so a failed query
+  // doesn't reset the Scan Issues badge to zero.
   qint64 activeIssues = -1;
-  // Session-wide candidate-plan telemetry. The membership ledger makes this
-  // count stable across active/spool promotion and completed-frontier pruning.
+  // Session-wide candidate count from the membership ledger. Promoting spool rows or pruning the
+  // completed frontier doesn't change it.
   qint64 discoveredCandidates = 0;
   DiscoveryCandidatePlanState candidatePlanState = DiscoveryCandidatePlanState::Open;
   bool discoveredCandidatesExact = false;
   bool candidateCountValid = false;
-  // Set only by the closure fence when the plan is still open solely because
-  // already-enumerated directories await their automatic traversal retry.
-  // The count is then a near-complete estimate suitable for an approximate
-  // remaining-work display, but never for exact completion semantics.
+  // Set only by the closure fence when nothing but the automatic traversal retry of already
+  // enumerated directories keeps the plan open. The count is then good enough for an approximate
+  // remaining-work display. Don't use it as an exact total.
   bool candidatePlanProvisional = false;
-  // A closure response for an obsolete generation/authorization contract is
-  // not an empty current plan and must never replace accepted telemetry.
+  // The response belongs to an old generation/authorization. It is not an empty current plan, so
+  // don't replace accepted values with it.
   bool candidatePlanIdentityStale = false;
   DiscoveryCoverageState coverage = DiscoveryCoverageState::Partial;
   struct Scope
@@ -634,11 +604,10 @@ struct DiscoveryProgress
   QVector<Volume> volumes;
 };
 
-// The bounded in-memory admission queue is represented by durable file rows
-// in Pending or Leased state.  Private spool rows are deliberately excluded:
-// they are overflow storage and must not prevent another healthy volume from
-// continuing directory discovery.  Deferred volumes are likewise excluded
-// because their retained work is not admissible until the user retries them.
+// Size of the limited in-memory admission queue, stored as file rows in Pending or Leased state.
+// Private spool rows don't count, so overflow can't stop another healthy volume from continuing
+// directory discovery. Deferred volumes don't count either, because their work can't be admitted
+// until the user retries them.
 struct DiscoveryActiveCandidateCounts
 {
   qint64 pending = 0;
@@ -652,10 +621,9 @@ struct DiscoveryActiveCandidateCounts
   }
 };
 
-// Current, bounded proof used when deciding whether a rolling Head has work
-// beyond its sealed lease prefix. Active counters include the rows owned by
-// that Head; private spool rows are tracked separately because they are not
-// part of the active queue counters.
+// Tells whether a rolling Head has work beyond its sealed lease prefix. The active counters include
+// the rows owned by that Head. Private spool rows are tracked separately because those counters
+// don't cover them.
 struct DiscoverySuccessorWork
 {
   qint64 activePending = 0;
@@ -672,16 +640,14 @@ struct DiscoverySuccessorWork
   [[nodiscard]] bool hasWorkBeyondSealedHead(const qint64 sealedHeadLeasedRows) const noexcept
   {
     const qint64 excluded = sealedHeadLeasedRows > 0 ? sealedHeadLeasedRows : 0;
-    // Pending rows are never owned by the sealed Head. Only leased rows need
-    // the prefix subtraction; this also avoids treating unrelated pending
-    // rows as part of an invalid synthetic Head lease in tests.
+    // Pending rows never belong to the sealed Head, so only leased rows need the subtraction. This
+    // also keeps unrelated pending rows out of an invalid synthetic Head lease in tests.
     return privateSpool || activePending > 0 || activeLeased > excluded;
   }
 };
 
-// A constant-cost terminal-boundary probe. Each member is populated through
-// an indexed EXISTS query so deciding whether a rolling slot must continue
-// never scans or recounts the complete discovery frontier.
+// Tells whether a rolling slot has to continue. Every member comes from an indexed EXISTS query, so
+// the cost is constant and nothing scans or counts the whole frontier.
 struct DiscoveryOutstandingWork
 {
   bool directories = false;
@@ -714,12 +680,10 @@ struct ExcludedWorkRepairResult
   bool moreRemaining = false;
 };
 
-// Repair must be selected from the durable session that matches the current
-// scan contract.  The directory-issue page has its own session cursor and is
-// not an authority for excluded-work repair.  A result with NotApplicable is
-// a normal, safe outcome when the current configuration has no durable
-// session; Ambiguous is deliberately fail-closed and requires the caller to
-// surface an explicit recovery decision.
+// Repair has to use the saved session that matches the current scan contract. Don't take it from
+// the directory-issue page, which has its own session cursor. NotApplicable is normal and means the
+// current configuration has no saved session. On Ambiguous nothing is repaired, and the caller has
+// to ask for an explicit recovery decision.
 enum class ExcludedWorkRepairSessionStatus : std::uint8_t
 {
   NotApplicable = 0,
@@ -741,14 +705,11 @@ struct ExcludedWorkRepairSessionResolution
   }
 };
 
-// A superseded session keeps its compact identity/coverage row as provenance,
-// while its restartable frontier is retired in bounded, resumable pages.  The
-// cursor is persisted independently in scan_discovery_gc_cursor. Partial
-// sessions transition to state 6; completed sessions retain state 5/coverage
-// so published provenance remains readable. Neither state is treated as a
-// current resumable session. Canonical files and issue history are deliberately
-// not part of this result or operation. Historical issues retain their own
-// evidence and do not keep a superseded frontier alive; active leases do.
+// A superseded session keeps its identity/coverage row, while its frontier is deleted in small
+// resumable pages with a cursor in scan_discovery_gc_cursor. Partial sessions move to state 6.
+// Completed ones stay in state 5 with their coverage, so published results can still be traced.
+// Neither can be resumed. Canonical files and issue history are not touched. Only active leases
+// keep a superseded frontier alive, old issues don't matter.
 struct SupersededSessionGcResult
 {
   qint64 currentSessionId = 0;
@@ -771,15 +732,14 @@ struct SupersededSessionGcResult
   bool blockedByUnresolvedIssues = false;
   bool blockedByWal = false;
   bool blockedByDependencies = false;
-  // A bounded metadata/eligibility sweep has not reached its end. Call again
-  // before interpreting a blocker as applying to every remaining session.
+  // The metadata/eligibility sweep hasn't reached its end. Call again before assuming that a
+  // blocker applies to every remaining session.
   bool auditMoreRemaining = false;
 };
 
-// Operation-local position in bounded session metadata sweeps. Deletion
-// cursors remain durable in SQLite; resetting this object only repeats safe
-// eligibility/audit probes. Retain it across maintenance slices and reset it
-// when switching database identity or data epoch.
+// Position in the session metadata sweeps of one operation. Deletion cursors are saved in SQLite,
+// so resetting this object only repeats harmless eligibility/audit checks. Keep it across
+// maintenance slices and reset it when the database identity or data epoch changes.
 struct SupersededSessionGcContinuation
 {
   qint64 currentSessionId = 0;
@@ -832,9 +792,8 @@ struct StorageRetentionPage
   QString errorMessage;
 };
 
-// One last bounded maintenance attempt before a scan pauses for disk pressure.
-// It is intentionally safe-boundary only: the caller must not hold a database
-// transaction or any discovery leases while this runs.
+// One last limited maintenance attempt before a scan pauses for lack of disk space. The caller must
+// not hold a database transaction or any discovery lease while it runs.
 struct RollingStoragePressureReliefResult
 {
   RollingWalPreparationStatus status = RollingWalPreparationStatus::Failed;
@@ -852,8 +811,8 @@ struct RollingStoragePressureReliefResult
   }
 };
 
-// Operation-local pruning position. Resetting it repeats only idempotent
-// eligibility checks; directories and membership remain durable.
+// Pruning position of one operation. Resetting it only repeats harmless eligibility checks.
+// Directories and membership stay saved.
 struct SuccessfulFilePruneCursor
 {
   qint64 afterDirectoryId = 0;
@@ -879,17 +838,13 @@ struct DirectoryCompletionDrainResult
   qint64 queueRowsProcessed = 0;
   qint64 directoriesCompleted = 0;
   qint64 directoriesRepaired = 0;
-  // Failed walks whose dependent work settled in this drain and that were
-  // returned to Pending for their automatic retry.  They are neither
-  // completed nor rejected.
+  // Failed walks whose dependent work finished in this drain, so they went back to Pending for
+  // their automatic retry. Counted as neither completed nor rejected.
   qint64 directoriesRequeuedForTraversalRetry = 0;
   bool moreRemaining = false;
-  // Terminal directory transitions are grouped while the bounded completion
-  // page is still materialized.  The maps are deltas for this drain, not
-  // cumulative progress queries; a missing scope has a zero delta.  A row
-  // carrying a partial-attention error is terminal but is reported as
-  // rejected so callers can update the per-scope breakdown without scanning
-  // the whole frontier.
+  // Directories finished in this drain, per scope. These are deltas, and a missing scope means
+  // zero. A row with a partial-attention error is finished but counted as rejected. Callers can
+  // update the per-scope breakdown without scanning the whole frontier.
   QHash<int, qint64> directoriesCompletedByScope;
   QHash<int, qint64> directoriesRejectedByScope;
 };
@@ -926,10 +881,8 @@ struct DiscoveryChange
   int changeKind = 0;
 };
 
-// A durable queue descriptor keeps the queue row identity alongside the
-// immutable journal payload.  It is intentionally distinct from
-// DiscoveryChange, whose value type is also used for insertion and therefore
-// must not acquire a synthetic database ID or mutable queue state.
+// Queue row id plus the immutable journal payload. Separate from DiscoveryChange, which is also
+// used for inserts and so must not carry a database ID or queue state.
 struct JournalChangeDescriptor
 {
   qint64 id = 0;
@@ -937,10 +890,9 @@ struct JournalChangeDescriptor
   DiscoveryChangeState state = DiscoveryChangeState::Pending;
 };
 
-// Journal materialization is deliberately separate from scan_change_queue's
-// applied/rejected state.  A row can own a plan obligation before its cache
-// publication and applied cursor are committed; conflating those states would
-// let an early candidate-plan closure skip cache work after a crash.
+// Separate from the applied/rejected state in scan_change_queue. A row can own a plan obligation
+// before its cache publication and applied cursor are committed. Merging the two would let a plan
+// that closes early skip cache work after a crash.
 enum class JournalMaterializationOperation : std::uint8_t
 {
   Irrelevant = 0,
@@ -958,23 +910,20 @@ enum class JournalMaterializationDisposition : std::uint8_t
   Ignored = 3,
 };
 
-// Candidate IDs are allocated by independent durable tables.  In particular,
-// scan_discovery_files and scan_discovery_journal_candidates can both contain
-// the same numeric ID, so an OwnedValidation reference must carry its table
-// kind instead of relying on an ambiguous integer namespace.  Zero is the
-// default representation for normal discovery-file rows.
+// scan_discovery_files and scan_discovery_journal_candidates allocate their IDs independently and
+// can hold the same number, so an OwnedValidation reference has to name its table. Zero means a
+// normal discovery-file row.
 enum class JournalMaterializationCandidateKind : std::uint8_t
 {
   NormalDiscoveryFile = 0,
   JournalCandidateLane = 1,
 };
 
-// A directoryless journal candidate is a durable validation obligation for a
-// journal successor.  It deliberately does not stand in for a normal
-// scan_discovery_files row: there is no synthetic directory and no cache
-// publication here.  The immutable admission run identifies the operation
-// that created the row; leaseRunId/leaseToken identify its current worker and
-// are replaced when a pending row is adopted after recovery.
+// A saved validation job for a journal successor that has no directory. It doesn't stand in for a
+// scan_discovery_files row: no directory is made up for it and nothing is published to the cache
+// here. The admission run never changes and names the operation that created the row.
+// leaseRunId/leaseToken name the current worker and change when a pending row is adopted after
+// recovery.
 enum class JournalCandidateState : std::uint8_t
 {
   Pending = 0,
@@ -1011,9 +960,8 @@ struct JournalCandidateRecord
   qint64 leaseRunId = 0;
   QByteArray leaseToken;
   QString error;
-  // Advisory validation hints captured inside the same transaction as the
-  // lease.  A zero checked generation is a valid "not yet checked" marker;
-  // membershipPresentAtLease distinguishes that marker from a missing row.
+  // Validation hints read in the lease transaction. Zero is a valid "not yet checked" value, and
+  // membershipPresentAtLease tells it apart from a missing row.
   int checkedGenerationAtLease = 0;
   bool checkedGenerationAtLeaseKnown = false;
   bool membershipPresentAtLease = false;
@@ -1063,11 +1011,9 @@ struct JournalStageRunMarker
   QByteArray leaseToken;
 };
 
-// A Prepared stage run owns ordinary discovery-file leases until its staged
-// rows have either crossed the canonical publication boundary or have been
-// discarded and returned.  The marker is deliberately independent of
-// scan_runs: deleteStagedRunBatch() must not make a crash-time ownership
-// record disappear before the exact file leases are settled.
+// A Prepared stage run owns its discovery-file leases until the staged rows are published, or
+// discarded and returned. Kept apart from scan_runs so deleteStagedRunBatch() can't remove the
+// ownership record needed after a crash before those leases are finished.
 struct PreparedStageRunMarker
 {
   qint64 scanRunId = 0;
@@ -1078,11 +1024,10 @@ struct PreparedStageRunMarker
   QVector<qint64> leasedFileIds;
 };
 
-// Optional typed owner supplied by the Prepared lease path.  The owner is
-// stable for the slot/run and is intentionally separate from scan_discovery_
-// files, whose state=1 rows have no lease-token columns.  The exact
-// selected file IDs are recorded by leaseFileCandidates() in the same SQL
-// transaction as its state=0 -> state=1 transition.
+// Optional owner passed in by the Prepared lease path. It stays the same for the slot/run and is
+// kept outside scan_discovery_files, whose state=1 rows have no lease-token columns.
+// leaseFileCandidates() records the selected file IDs in the same transaction that moves them from
+// state=0 to state=1.
 struct PreparedStageRunMarkerOwner
 {
   qint64 scanRunId = 0;
@@ -1092,9 +1037,8 @@ struct PreparedStageRunMarkerOwner
   QByteArray leaseToken;
 };
 
-// Immutable identity and J1 fence for one discovery session/volume.  The
-// applied journal cursor in scan_discovery_volumes is intentionally not
-// changed by the materialization APIs below.
+// Immutable identity and J1 fence for one discovery session/volume. The materialization functions
+// below don't move the applied journal cursor in scan_discovery_volumes.
 struct JournalMaterializationWitness
 {
   qint64 sessionId = 0;
@@ -1105,22 +1049,18 @@ struct JournalMaterializationWitness
   QByteArray volumeSerial;
   QByteArray journalId;
   qint64 fixedFenceUsn = 0;
-  // The applied cursor captured when this immutable witness was reserved.
-  // -1 (the column default) means no applied cursor was captured, so the
-  // witness carries no proof prefix and is never eligible to close an exact
-  // plan.
+  // Applied cursor when this witness was reserved. -1 (the column default) means none was captured.
+  // Such a witness proves nothing and can't close an exact plan.
   qint64 initialCursorUsn = -1;
   qint64 materializedCursorUsn = 0;
-  // This is a monotonic proof bit.  A fresh witness starts true because it
-  // owns an empty obligation prefix; any deferred/conflicting obligation or
-  // newly queued change in the materialized prefix clears it permanently.
+  // Starts true because a fresh witness has no obligations yet. A deferred/conflicting obligation,
+  // or a new change queued inside the materialized prefix, clears it for good.
   bool allObligationsOwned = false;
 };
 
-// Optional compare-and-reserve guard for the asynchronous J1 capture.  The
-// volume snapshot is checked inside the same writer transaction as witness
-// creation so a scope restart cannot race a native endpoint query and leave a
-// witness attached to an ABA-equivalent volume state.
+// Optional guard for the asynchronous J1 capture. The volume snapshot is checked in the writer
+// transaction that creates the witness. Otherwise a scope restart could race the native endpoint
+// query and leave a witness attached to a volume state that only looks the same (ABA).
 struct JournalMaterializationReservationFence
 {
   int state = 0;
@@ -1134,18 +1074,15 @@ struct JournalMaterializationDispositionRecord
   qint64 queueId = 0;
   qint64 usn = 0;
   QByteArray pathKey;
-  // Exact immutable queue payload copied by the resolver.  Empty means that
-  // side of the journal event had no path key (NULL and X'' are equivalent
-  // at the path-key semantic layer).
+  // Unchanged queue payload copied by the resolver. Empty means that side of the journal event had
+  // no path key (NULL and X'' mean the same here).
   QByteArray oldPathKey;
   QByteArray newPathKey;
   JournalMaterializationOperation operation = JournalMaterializationOperation::Irrelevant;
   JournalMaterializationDisposition disposition = JournalMaterializationDisposition::Ignored;
-  // OwnedValidation requires a durable candidate row in the table selected by
-  // candidateKind.  Existing rows and callers default to the normal
-  // scan_discovery_files table.  DeferredNextGeneration and Conflict use this
-  // as an optional diagnostic/obligation identity and may leave it zero; the
-  // kind is not meaningful for those dispositions.
+  // OwnedValidation needs a saved candidate row in the table that candidateKind selects. The
+  // default is scan_discovery_files. For DeferredNextGeneration and Conflict the candidate id is
+  // optional diagnostics and may be zero, and the kind has no meaning.
   JournalMaterializationCandidateKind candidateKind =
     JournalMaterializationCandidateKind::NormalDiscoveryFile;
   qint64 candidateId = 0;
@@ -1161,20 +1098,18 @@ struct JournalMaterializationPageResult
   bool idempotentReplay = false;
 };
 
-// A journal page changes queue rows to an applied/rejected terminal state
-// before advancing the durable cursor.  Retention is intentionally separate
-// from commitJournalPage so callers can prune in a short follow-up write after
-// the canonical checkpoint transaction has committed.
+// A journal page marks its queue rows applied or rejected before it advances the saved cursor.
+// Pruning is separate from commitJournalPage, so callers can do it in a short write after the
+// checkpoint transaction commits.
 struct JournalQueuePruneResult
 {
   qint64 rowsPruned = 0;
   bool moreRemaining = false;
 };
 
-// Changed cache rows discovered by idle verification are intentionally kept
-// outside the directory frontier until a foreground scan can reauthorize the
-// exact locator. State 0 is pending, state 1 is a bounded scan-owned lease,
-// and state 2 is a completed rejection retained for Cache health diagnostics.
+// Changed cache rows found by idle verification. They stay out of the directory frontier until a
+// foreground scan can authorize the locator again. State 0 is pending, 1 is leased by a scan, and 2
+// is a finished rejection kept for Cache health diagnostics.
 struct CacheValidationRequeueItem
 {
   QByteArray pathKey;
@@ -1186,8 +1121,8 @@ struct CacheValidationRequeueItem
 class DurableScanState final
 {
 public:
-  // Recovery is idempotent. It is run before actions are enabled and returns
-  // abandoned directory/file leases to pending without advancing coverage.
+  // Runs before actions are enabled and is safe to repeat. Returns abandoned directory/file leases
+  // to pending without advancing coverage.
   [[nodiscard]] static bool
     recoverInterruptedWork(QSqlDatabase& database, QString* errorMessage = nullptr);
 
@@ -1196,20 +1131,18 @@ public:
     const QByteArray& configurationDigest,
     QString* errorMessage = nullptr);
 
-  // The new operation must already own the writer after startup recovery and
-  // scope authorization. Transfer only the newest compatible identity and its
-  // matching journal witnesses; old asynchronous owners remain fenced out.
+  // The new operation must already own the writer, after startup recovery and scope authorization.
+  // Moves only the newest compatible identity and its matching journal witnesses. Old asynchronous
+  // owners stay locked out.
   [[nodiscard]] static bool rebindCompatibleSessionAuthorization(
     QSqlDatabase& database,
     const DiscoverySession& expectedSession,
     quint64 authorizationEpoch,
     QString* errorMessage = nullptr);
 
-  // Resolve the one authoritative durable session for excluded-work repair.
-  // Unlike findCompatibleSession(), this detects ties at the newest
-  // generation instead of choosing one by id.  No matching session is a
-  // successful NotApplicable result; SQL/validation failures return nullopt
-  // and populate errorMessage.
+  // Finds the one saved session to use for excluded-work repair. Unlike findCompatibleSession(), it
+  // detects a tie at the newest generation and doesn't pick one by id. No matching session is a
+  // successful NotApplicable result. SQL/validation failures return nullopt and set errorMessage.
   [[nodiscard]] static std::optional<ExcludedWorkRepairSessionResolution>
     resolveExcludedWorkRepairSession(
       const QSqlDatabase& database,
@@ -1219,22 +1152,21 @@ public:
   [[nodiscard]] static std::optional<DiscoverySession>
     latestSession(const QSqlDatabase& database, QString* errorMessage = nullptr);
 
-  // Read-only, bounded metadata inspection. Cleared session summaries are
-  // skipped; a partial issue check is never reported as cleanup eligibility.
+  // Read-only look at a limited page of session metadata. Cleared session summaries are skipped. A
+  // partial issue check is never reported as ready for cleanup.
   [[nodiscard]] static std::optional<StorageRetentionPage> inspectStorageRetention(
     QSqlDatabase& database, qint64 beforeSessionId = 0,
     int maximumSessions = kMaximumStorageRetentionSessions,
     QString* errorMessage = nullptr);
 
-  // Retire every older partial/fallback session around currentSessionId and
-  // remove only its durable discovery frontier in bounded pages.  A session
-  // with a live directory/file/volume lease is left resumable until the lease
-  // is cleared.  Progress is committed with the retired row's cursor marker,
-  // so closing/reopening the database resumes from the last committed page.
-  // Passing zero selects the newest non-failed session.  The current session,
-  // canonical files, unresolved directory issues, and Trash journal state are
-  // never deleted or rewritten.  maximumWalBytes=0 uses the default cap when
-  // a file-backed WAL size is observable; in-memory databases skip that cap.
+  // Retires every older partial/fallback session around currentSessionId and deletes only its saved
+  // discovery frontier, page by page. Passing zero selects the newest non-failed session. A session
+  // with a live directory/file/volume lease stays resumable until the lease is cleared.
+  // The cursor marker is committed with the deleted rows, so work resumes from the last committed
+  // page after the database is reopened. The current session, canonical files, unresolved directory
+  // issues and Trash journal state are never deleted or rewritten.
+  // maximumWalBytes=0 uses the default cap when the size of a file-backed WAL is known. In-memory
+  // databases skip that cap.
   [[nodiscard]] static std::optional<SupersededSessionGcResult>
     retireSupersededSessions(
       QSqlDatabase& database,
@@ -1245,39 +1177,34 @@ public:
       SupersededSessionGcContinuation* continuation = nullptr,
       qint64 walGrowthBudgetBytes = kSupersededSessionGcWalBudgetBytes);
 
-  // Reads the authoritative mutable state for an already-established session.
-  // In-process scan continuations deliberately retain expensive startup work,
-  // but must not retain a stale phase or journal-coverage decision across a
-  // durable commit.
+  // Reads the current state of an existing session. Scan continuations in the same process keep
+  // their expensive startup work, but they have to reload the phase and journal coverage after a
+  // commit.
   [[nodiscard]] static std::optional<DiscoverySession> sessionById(
     const QSqlDatabase& database, qint64 sessionId, QString* errorMessage = nullptr);
 
-  // The digest format is shared by startup/controller compatibility checks and
-  // ScanWorker session creation. Scope order must match authorization order:
-  // included roots first, then exclusions.
+  // Startup/controller compatibility checks and ScanWorker session creation share this digest
+  // format. Scope order has to match authorization order: included roots first, then exclusions.
   [[nodiscard]] static QByteArray configurationDigest(
     MediaMode mediaMode, const QVector<DiscoveryScopeSeed>& scopes);
 
-  // Read-only classification of the currently authorized configuration
-  // against durable discovery state. Included-root additions/removals are
-  // resumable; changed root identities and unsupported configuration
-  // transitions require affected-work restart.
+  // Compares the authorized configuration with the saved discovery state. Read-only. Added or
+  // removed included roots can be resumed. Changed root identities and unsupported configuration
+  // changes need a restart of the affected work.
   [[nodiscard]] static std::optional<DiscoveryConfigurationStatus> classifyConfiguration(
     const QSqlDatabase& database,
     const DiscoverySessionSeed& desired,
     QString* errorMessage = nullptr);
 
-  // Reuses the latest session when the media mode is unchanged, remapping
-  // scope ordinals and invalidating only added, removed, or identity-replaced
-  // roots and exclusions.  With a locator-only exclusion on either side only
-  // an exclusion add strictly inside an included root on an unfinished drive
-  // (including one that swallows narrower child exclusions), on an unfinished
-  // non-journal session, is reconciled.  `handled` is false when a new
-  // baseline is still required for a transition this primitive cannot
-  // reconcile.  Large exclusion retirements commit in bounded pages of at most
-  // `retirePageRows` rows and stop cleanly between pages when `cancelled`
-  // returns true (returning `std::nullopt` with `*handled = true` and an empty
-  // `errorMessage`).
+  // Reuses the latest session when the media mode is unchanged. Remaps scope ordinals and
+  // invalidates only roots and exclusions that were added, removed or changed identity.
+  // With a locator-only exclusion on either side, the only change handled is adding an exclusion
+  // strictly inside an included root on an unfinished drive, in an unfinished non-journal session.
+  // The new exclusion may swallow narrower child exclusions.
+  // `handled` is false when the change still needs a new baseline.
+  // Large exclusions are removed in committed pages of at most `retirePageRows` rows. When
+  // `cancelled` returns true, the work stops between pages and returns `std::nullopt` with
+  // `*handled = true` and an empty `errorMessage`.
   [[nodiscard]] static std::optional<DiscoverySession> reconcileIncludedScopes(
     QSqlDatabase& database,
     const DiscoverySessionSeed& seed,
@@ -1287,19 +1214,17 @@ public:
     const std::function<bool()>& cancelled = {},
     int retirePageRows = 4'096);
 
-  // Retires stale work that is exactly at or below any enabled exclusion in
-  // the latest compatible discovery session. Each call changes at most
-  // maximumRows frontier/candidate/spool/cache rows, is safe to repeat after a
-  // crash, and deliberately preserves scan_directory_issues as history.
+  // Removes stale work at or below any enabled exclusion in the latest compatible discovery
+  // session. Each call changes at most maximumRows frontier/candidate/spool/cache rows and is safe
+  // to repeat after a crash. scan_directory_issues is kept as history.
   [[nodiscard]] static std::optional<ExcludedWorkRepairResult> repairExcludedWork(
     QSqlDatabase& database,
     qint64 sessionId,
     int maximumRows,
     QString* errorMessage = nullptr);
 
-  // Contract-bound overload used by scan-start coordination.  The session
-  // must still be the authoritative session for expectedConfigurationDigest
-  // at the time of the atomic repair transaction.
+  // Overload for scan start. The session still has to be the current one for
+  // expectedConfigurationDigest when the repair transaction runs.
   [[nodiscard]] static std::optional<ExcludedWorkRepairResult> repairExcludedWork(
     QSqlDatabase& database,
     qint64 sessionId,
@@ -1312,16 +1237,12 @@ public:
     const DiscoverySessionSeed& seed,
     QString* errorMessage = nullptr);
 
-  // Starts a journal-only successor for a completed snapshot, including a
-  // snapshot whose count was invalidated. The old
-  // session and its membership ledger remain immutable;
-  // only its bounded scope/volume contract and journal checkpoints are copied
-  // into a new generation.  The caller owns admission of the subsequent
-  // journal page and must update its operation descriptor to the returned id.
-  // When supplied, capturedVolumeFences contains the caller's immutable J1
-  // boundary by durable volume key. Those fences are validated and installed
-  // atomically with the copied successor contract; omitted entries retain the
-  // copied checkpoint for compatibility with older callers.
+  // Starts a journal-only successor for a completed snapshot, even one whose count was invalidated.
+  // The old session and its membership ledger don't change. Only its scopes, volumes and journal
+  // checkpoints are copied into a new generation. The caller admits the next journal page and must
+  // update its operation descriptor to the returned id.
+  // capturedVolumeFences holds the caller's J1 fences by volume key. They are validated and
+  // installed atomically with the copied rows. Volumes without an entry keep the copied checkpoint.
   [[nodiscard]] static std::optional<DiscoverySession> createJournalSuccessorSession(
     QSqlDatabase& database,
     qint64 completedSessionId,
@@ -1329,8 +1250,8 @@ public:
     QString* errorMessage = nullptr,
     const QHash<QByteArray, qint64>& capturedVolumeFences = {});
 
-  // Cloud attempts are sparse per-item records. A postponed job remains
-  // Pending and retains its committed children; only its scheduling changes.
+  // Only items with a cloud attempt have a record. A postponed job stays Pending and keeps its
+  // committed children. Only its schedule changes.
   [[nodiscard]] static bool beginCloudAttempt(
     QSqlDatabase& database, CloudWorkKind kind, qint64 sessionId, qint64 workId,
     const QByteArray& attemptToken, QString* errorMessage = nullptr);
@@ -1357,18 +1278,17 @@ public:
     bool allowPrefetchBeyondActiveCapacity = false,
     qint64 maximumSpooledDiscoveryFiles = kMaximumSpooledDiscoveryFiles,
     qint64 volumeSoftSpooledFiles = kDiscoveryVolumeSoftSpooledFiles);
-  // Read-only probe with exactly leaseNextDirectory's eligibility (resumable
-  // session, non-deferred volume lane, state=0, no future cloud retry, parent
-  // state IN(2,3) or cloud-backed parent). Ignores active-candidate capacity,
-  // which leasing reports separately (NeedValidationLease, never drained).
+  // Read-only check with the same rules as leaseNextDirectory: resumable session, volume not
+  // deferred, state=0, no future cloud retry, and a parent in state IN(2,3) or cloud-backed.
+  // Ignores active-candidate capacity, which leasing reports separately (NeedValidationLease, never
+  // drained).
   [[nodiscard]] static std::optional<bool> hasLeasableDirectory(
     QSqlDatabase& database, qint64 sessionId, QString* errorMessage = nullptr);
 
-  // Huge directories are streamed in bounded chunks while the parent retains
-  // its lease. Each chunk is admitted atomically under the global pending-file
-  // limit. Child work is not leaseable until finishDirectoryEnumeration
-  // publishes the parent. Recovery deletes any chunks belonging to an
-  // abandoned lease before returning that directory to Pending.
+  // Streams a huge directory in chunks while the parent keeps its lease. Each chunk is admitted
+  // atomically under the global pending-file limit. Child work can't be leased until
+  // finishDirectoryEnumeration publishes the parent. If the lease is abandoned, recovery deletes
+  // its chunks before the directory goes back to Pending.
   [[nodiscard]] static bool appendDirectoryEnumerationChunk(
     QSqlDatabase& database,
     const DiscoveryDirectory& leasedDirectory,
@@ -1379,10 +1299,9 @@ public:
     qint64* insertedChildDirectoryCount = nullptr,
     qint64* discoveredCandidateCountAfterCommit = nullptr);
 
-  // Journal reconciliation can add or remove a path after the directory
-  // frontier has been enumerated. Keep the same session-wide membership ledger
-  // in the journal transaction so a candidate plan cannot become exact while
-  // its fenced change queue is missing an add/delete.
+  // The journal can add or remove a path after the directory frontier was enumerated. Update the
+  // membership ledger in the journal transaction, so a candidate plan can't become exact while its
+  // fenced change queue is missing an add/delete.
   [[nodiscard]] static bool registerDiscoveryCandidatePathKeys(
     QSqlDatabase& database,
     qint64 sessionId,
@@ -1397,12 +1316,11 @@ public:
     QSqlDatabase& database,
     const DiscoveryDirectory& leasedDirectory,
     QString* errorMessage = nullptr);
-  // InvalidEntries terminalizes the directory and archives it as an
-  // IncompleteTraversal issue.  A TraversalFailed outcome with retry budget
-  // left records no issue and leaves the session untouched: the row waits
-  // (state=2, pending marker) for its child directories and file jobs to
-  // settle, and the completion drain then returns it to Pending for a fresh
-  // lease.  Once the budget is spent it is archived like InvalidEntries.
+  // InvalidEntries finishes the directory and archives it as an IncompleteTraversal issue.
+  // TraversalFailed with retries left records no issue and leaves the session alone: the row waits
+  // (state=2, pending marker) until its child directories and file jobs are done, then the
+  // completion drain returns it to Pending for a fresh lease. With no retries left it is archived
+  // like InvalidEntries.
   [[nodiscard]] static bool finishDirectoryEnumeration(
     QSqlDatabase& database,
     const DiscoveryDirectory& leasedDirectory,
@@ -1410,20 +1328,17 @@ public:
     QString* errorMessage = nullptr,
     DirectoryEnumerationFinishResult* result = nullptr);
 
-  // Intrinsic Windows system roots are policy exclusions, not traversal
-  // failures. Retire such a leased frontier row (and its cascaded child
-  // work) without creating a user-visible directory issue.
+  // Windows system roots are excluded by policy and are not traversal failures. Removes such a
+  // leased row and its child work without creating a directory issue for the user.
   [[nodiscard]] static bool retireIntrinsicProtectedDirectory(
     QSqlDatabase& database,
     const DiscoveryDirectory& leasedDirectory,
     QString* errorMessage = nullptr);
 
-  // A leased directory that no longer exists beneath its live scope anchor was
-  // deleted or moved away since its parent was listed.  That is an ordinary
-  // filesystem change, not a traversal failure: retire the row and its
-  // cascaded work, wake the parent, and close any earlier issue for the path
-  // as Missing.  No issue is recorded and coverage is not made partial.
-  // `details` must satisfy isAuthoritativeMissingDirectoryFailure().
+  // For a leased directory that was deleted or moved after its parent was listed. That is an
+  // ordinary file system change, so no issue is recorded and coverage is not made partial. Removes
+  // the row and its child work, wakes the parent and closes any earlier issue for the path as
+  // Missing. `details` must satisfy isAuthoritativeMissingDirectoryFailure().
   [[nodiscard]] static bool retireVanishedDirectory(
     QSqlDatabase& database,
     const DiscoveryDirectory& leasedDirectory,
@@ -1431,21 +1346,19 @@ public:
     QString* errorMessage = nullptr,
     DirectoryCompletionDrainResult* completionResult = nullptr);
 
-  // The leased path now names a different physical directory (the old one was
-  // moved or deleted and another took its name).  Drop the old frontier state,
-  // archived issues and cached files for the path, and requeue the row under
-  // the observed identity so the replacement is traversed with the normal
-  // no-follow proofs.  No issue is recorded.
+  // The leased path now names a different physical directory. Drops the old frontier state,
+  // archived issues and cached files for the path and requeues the row under the new identity, so
+  // the replacement is walked with the normal no-follow checks. No issue is recorded.
   [[nodiscard]] static bool requeueReplacedDirectory(
     QSqlDatabase& database,
     const DiscoveryDirectory& leasedDirectory,
     const QByteArray& observedFileId,
     QString* errorMessage = nullptr);
 
-  // Records a directory that could not be reopened or whose identity changed
-  // without aborting unrelated scopes. The session remains Partial and the
-  // directory stays terminal; recoverDirectoryIssues() re-probes it before
-  // later scans and requeues, drops, or keeps the issue.
+  // Records a directory that could not be reopened or whose identity changed, without stopping
+  // other scopes. The session stays Partial and the directory stays finished.
+  // recoverDirectoryIssues() probes it again before later scans and requeues, drops or keeps the
+  // issue.
   [[nodiscard]] static bool rejectLeasedDirectory(
     QSqlDatabase& database,
     const DiscoveryDirectory& leasedDirectory,
@@ -1460,12 +1373,11 @@ public:
     QString* errorMessage = nullptr,
     DirectoryCompletionDrainResult* completionResult = nullptr);
 
-  // Re-probes one active issue and applies the outcome: requeue a safe-reopen
-  // or identity-changed directory that exists again (dropping the issue when a
-  // different folder now has the name), or drop any issue whose directory no
-  // longer exists.  Returns false with a user-facing message
-  // when the issue stays active (still failing, scope unreachable, or an
-  // orphan awaiting its rebuilt walk).  No cached result is made actionable.
+  // Probes one active issue again and applies the outcome. A safe-reopen or identity-changed
+  // directory that exists again is requeued, and its issue is dropped if a different folder now has
+  // the name. Any issue whose directory is gone is dropped. Returns false with a message for the
+  // user when the issue stays active (still failing, scope unreachable, or an orphan waiting for
+  // its rebuilt walk). No cached result becomes actionable.
   [[nodiscard]] static bool retryDirectoryIssue(
     QSqlDatabase& database,
     qint64 issueId,
@@ -1473,9 +1385,8 @@ public:
     QString* errorMessage = nullptr,
     DirectoryIssueRetryResult* outcome = nullptr);
 
-  // One bounded recovery batch on a single connection (probing inline).
-  // Retained for tests and simple callers; production callers use
-  // recoverDirectoryIssues() so filesystem probes never hold the writer.
+  // One recovery batch on a single connection, probing inline. For tests and simple callers. The
+  // app uses recoverDirectoryIssues() so file system probes don't hold the writer.
   [[nodiscard]] static std::optional<DirectoryIssueRetryResult>
     recoverSafeReopenIssues(
       QSqlDatabase& database,
@@ -1492,10 +1403,9 @@ public:
       int maximumRows = 64,
       QString* errorMessage = nullptr);
 
-  // Directory-issue recovery split so that only the load and apply steps run
-  // on the writer. Recovery normalizes issue ordinals against current scopes
-  // before loading. Load and apply both reject retired work, including a
-  // completed session with a GC cursor; its independent history is preserved.
+  // Directory-issue recovery is split so only load and apply run on the writer. Issue ordinals are
+  // matched to the current scopes before loading. Load and apply both reject retired work,
+  // including a completed session with a GC cursor, and leave its history alone.
   [[nodiscard]] static std::optional<QVector<DirectoryIssueRecoveryCandidate>>
     loadDirectoryIssueRecoveryBatch(
       QSqlDatabase& database,
@@ -1519,9 +1429,8 @@ public:
       const DirectoryIssueRecoveryPass& pass,
       QString* errorMessage = nullptr);
 
-  // Drives load -> probe -> apply batches until the pass is exhausted, the
-  // budget is spent, or cancellation is requested.  moreRemaining reports
-  // that the budget stopped a pass which still had candidates.
+  // Runs load -> probe -> apply batches until the pass is done, the budget is spent or the caller
+  // cancels. moreRemaining means the budget stopped a pass that still had candidates.
   [[nodiscard]] static std::optional<DirectoryIssueRetryResult> recoverDirectoryIssues(
     const DirectoryIssueWriterRunner& runOnWriter,
     qint64 sessionId,
@@ -1552,11 +1461,9 @@ public:
     DirectoryCompletionDrainResult* completionResult = nullptr,
     CandidateMembershipCheckDelta* membershipCheck = nullptr);
 
-  // Marks a bounded set of current-generation membership paths at a durable
-  // validation boundary.  The operation is idempotent: a path whose marker
-  // already equals the plan generation contributes zero to newlyChecked.
-  // Callers normally invoke this inside an outer writer transaction by
-  // passing manageTransaction=false.
+  // Marks a limited set of current-generation membership paths as validated. Safe to repeat: a path
+  // already marked with the plan generation adds nothing to newlyChecked. Callers usually run it
+  // inside their own writer transaction with manageTransaction=false.
   [[nodiscard]] static bool markCandidateMembershipsCheckedInTransaction(
     QSqlDatabase& database,
     qint64 sessionId,
@@ -1566,10 +1473,9 @@ public:
     QString* errorMessage = nullptr,
     bool manageTransaction = true);
 
-  // Completes at most maximumRows enumerated directories from the durable
-  // completion queue and enqueues newly eligible parents in the same
-  // transaction. This is safe to call repeatedly during startup recovery,
-  // before leasing, and at finalization boundaries.
+  // Completes at most maximumRows enumerated directories from the saved completion queue and queues
+  // newly eligible parents in the same transaction. Safe to call repeatedly during startup
+  // recovery, before leasing and at finalization.
   [[nodiscard]] static std::optional<DirectoryCompletionDrainResult>
     drainDirectoryCompletionQueue(
       QSqlDatabase& database,
@@ -1578,9 +1484,8 @@ public:
       QString* errorMessage = nullptr,
       bool manageTransaction = true);
 
-  // Rebuilds counters and completion candidates for a bounded set of
-  // enumerated directories. Callers use this fail-closed repair only after a
-  // counter mismatch is reported by finishFileCandidates().
+  // Rebuilds counters and completion candidates for a limited set of enumerated directories. Call
+  // it only after finishFileCandidates() reports a counter mismatch.
   [[nodiscard]] static std::optional<DirectoryCompletionDrainResult>
     repairDirectoryCompletionState(
       QSqlDatabase& database,
@@ -1588,11 +1493,10 @@ public:
       int maximumRows = kDirectoryCompletionBatchSize,
       QString* errorMessage = nullptr);
 
-  // Returns only the named leased jobs to Pending. This is used by a rolling
-  // Prepared slot so cancellation cannot reset the concurrently committing
-  // Head slot's leases from the same discovery session.  When
-  // manageTransaction is false, the caller must already own the transaction;
-  // failures leave that transaction open for the caller to roll back.
+  // Returns only the named leased jobs to Pending. A rolling Prepared slot uses it so its
+  // cancellation can't reset the leases of the Head slot that is committing in the same session.
+  // With manageTransaction false the caller must already own the transaction, and on failure it
+  // stays open for the caller to roll back.
   [[nodiscard]] static bool returnLeasedFileJobs(
     QSqlDatabase& database,
     qint64 sessionId,
@@ -1613,12 +1517,10 @@ public:
     QString* errorMessage = nullptr,
     bool manageTransaction = true);
 
-  // Reopens one externally repaired included root whose active issue was a
-  // terminal incomplete traversal.  The operation is deliberately separate
-  // from safe-reopen retry: it replaces the whole scope frontier so stale
-  // partial descendants cannot be mixed with the repaired walk.  The caller
-  // supplies the issue/session identity observed during UI authorization;
-  // this method revalidates that identity in the same writer transaction.
+  // Reopens one externally repaired included root whose active issue was a final incomplete
+  // traversal. Separate from the safe-reopen retry because it replaces the whole scope frontier, so
+  // stale partial descendants can't mix with the new walk. The caller passes the issue/session
+  // identity seen during UI authorization, and it is checked again in the same writer transaction.
   [[nodiscard]] static bool restartIncompleteTraversalScope(
     QSqlDatabase& database,
     qint64 sessionId,
@@ -1629,9 +1531,9 @@ public:
     const QByteArray& volumeKey,
     QString* errorMessage = nullptr);
 
-  // Seeds only a reauthorized directory after an ambiguous journal change.
-  // The caller supplies the root-relative locator and the directory identity
-  // proven through the retained authorized root.
+  // Seeds only a reauthorized directory after an ambiguous journal change. The caller passes the
+  // root-relative locator and the directory identity proven through the authorized root it still
+  // holds.
   [[nodiscard]] static bool restartSubtree(
     QSqlDatabase& database,
     qint64 sessionId,
@@ -1644,10 +1546,9 @@ public:
     QString* errorMessage = nullptr,
     bool cloudBacked = false);
 
-  // Narrowing preserves the already-enumerated frontier and removes only
-  // incompatible pending work. Widening (including switching between the two
-  // single-media modes) resets directory enumeration while retaining the
-  // published file cache for ordinary hash reuse.
+  // Narrowing keeps the enumerated frontier and removes only pending work that no longer fits.
+  // Widening, including a switch between the two single-media modes, restarts directory enumeration
+  // but keeps the published file cache for hash reuse.
   [[nodiscard]] static bool transitionMediaMode(
     QSqlDatabase& database,
     qint64 sessionId,
@@ -1662,9 +1563,9 @@ public:
       QString* errorMessage = nullptr,
       const QStringList& configuredEnabledExclusions = {});
 
-  // Returns the exact current admission occupancy without scanning durable
-  // spool overflow. Callers use it to distinguish "frontier drained" from
-  // "active candidate queue is full" and keep healthy-volume discovery fair.
+  // Returns how full the active queue is, without scanning the spool. Callers use it to tell
+  // "frontier drained" from "active candidate queue is full" and to keep discovery fair across
+  // healthy volumes.
   [[nodiscard]] static std::optional<DiscoveryActiveCandidateCounts> activeCandidateCounts(
     const QSqlDatabase& database, qint64 sessionId, QString* errorMessage = nullptr);
   [[nodiscard]] static std::optional<qint64> spooledCandidateCount(
@@ -1680,40 +1581,34 @@ public:
     const QByteArray& pathKey,
     QString* errorMessage = nullptr);
 
-  // Uses maintained per-volume counters plus one indexed spool EXISTS probe.
-  // It intentionally does not count the discovery frontier or scan directories.
-  // Callers subtract their current sealed Head lease prefix when interpreting
-  // the returned active counts.
+  // Uses the per-volume counters plus one indexed spool EXISTS probe. It doesn't count the
+  // discovery frontier or scan directories. Callers subtract their current sealed Head lease prefix
+  // from the active counts.
   [[nodiscard]] static std::optional<DiscoverySuccessorWork> successorWork(
     const QSqlDatabase& database, qint64 sessionId, QString* errorMessage = nullptr);
 
 
-  // Uses only indexed EXISTS probes. This is the authoritative guard before
-  // a rolling Prepared slot reports terminal coverage or finalization begins.
+  // Uses only indexed EXISTS probes. Has to be checked before a rolling Prepared slot reports
+  // terminal coverage or finalization begins.
   [[nodiscard]] static std::optional<DiscoveryOutstandingWork> outstandingWork(
     const QSqlDatabase& database, qint64 sessionId, QString* errorMessage = nullptr);
 
-  // True when at least one volume is durably deferred and every remaining
-  // frontier row belongs to a deferred volume. Those jobs are parked until an
-  // explicit Retry slow scope action, so no bounded take can advance them.
-  // Active and spooled files are counted through their directory's
-  // pending_file_jobs, so only the per-volume directory lanes are probed.
+  // True when at least one volume is deferred and every remaining frontier row belongs to a
+  // deferred volume. Those jobs wait for an explicit Retry slow scope action, so no scan take can
+  // advance them. Active and spooled files are counted in their directory's pending_file_jobs, so
+  // probing the per-volume directory lanes is enough.
   [[nodiscard]] static std::optional<bool> onlyDeferredVolumeWorkRemains(
     const QSqlDatabase& database, qint64 sessionId, QString* errorMessage = nullptr);
 
-  // Close the candidate plan as soon as directory enumeration, completion
-  // propagation, journal fences, and volume admission have settled. Pending
-  // active/spooled file rows are intentionally ignored: they are already in
-  // the plan and may continue through validation while the exact target is
-  // shown. The operation is idempotent and closes from the membership
-  // counter, without a second filesystem traversal. An invalidated session
-  // is marked partial and is not counted.
-  // A FallbackTraversal whose non-journal volume is still marked
-  // Active may close only when the caller has joined discovery and
-  // revalidated every included root at that barrier. A newly-created
-  // BaselineDiscovery may use the same joined barrier: its subsequent
-  // consistency proof does not add candidates and must not delay the exact
-  // membership count while already-enumerated files validate.
+  // Closes the candidate plan once directory enumeration, completion, journal fences and volume
+  // admission are done. Pending active/spooled files don't matter: they are already in the plan and
+  // can still be validated while the exact target is shown. Safe to repeat. The total comes from
+  // the membership counter, without a second file system walk. An invalidated session is marked
+  // partial and not counted.
+  // A FallbackTraversal whose non-journal volume is still Active may close only after the caller
+  // has joined discovery and revalidated every included root. A new BaselineDiscovery may use the
+  // same barrier, because its later consistency check adds no candidates and shouldn't delay the
+  // exact membership count.
   [[nodiscard]] static std::optional<DiscoveryProgress> closeCandidatePlanIfDiscoverySettled(
     QSqlDatabase& database,
     qint64 sessionId,
@@ -1721,10 +1616,9 @@ public:
     bool revalidatedFallbackTraversalBarrier = false,
     const DiscoveryCandidatePlanIdentity* expectedIdentity = nullptr);
 
-  // A deferred volume retains all frontier, spool, candidate, and journal
-  // rows, but is excluded from directory/file leasing and from the global
-  // active-candidate cap. The state is durable session data and therefore
-  // survives cancellation, crashes, and restart without changing coverage.
+  // A deferred volume keeps all its frontier, spool, candidate and journal rows but is skipped by
+  // directory/file leasing and by the global active-candidate cap. The state is saved with the
+  // session, so it survives cancellation, crashes and restarts. Coverage doesn't change.
   [[nodiscard]] static bool deferVolume(
     QSqlDatabase& database,
     qint64 sessionId,
@@ -1734,17 +1628,16 @@ public:
     double metadataThroughputPerSecond,
     QString* errorMessage = nullptr);
 
-  // Retrying only removes the durable admission barrier. It never discards or
-  // rewinds work, so the existing pending frontier resumes in place.
+  // Only lifts the deferral. No work is dropped or rewound, so the pending frontier resumes where
+  // it was.
   [[nodiscard]] static bool retryDeferredVolume(
     QSqlDatabase& database,
     qint64 sessionId,
     const QByteArray& volumeKey,
     QString* errorMessage = nullptr);
 
-  // Called after the scheduler has cancelled/joined the affected volume's
-  // native work. Leased candidates are returned to Pending rather than being
-  // rejected, so retry resumes the same durable jobs without omission.
+  // Call after the scheduler has cancelled/joined the volume's native work. Leased candidates go
+  // back to Pending and are not rejected, so a retry resumes the same jobs and misses none.
   [[nodiscard]] static bool returnLeasedFileJobsForVolume(
     QSqlDatabase& database,
     qint64 sessionId,
@@ -1775,13 +1668,12 @@ public:
     QString* errorMessage = nullptr,
     bool manageTransaction = true);
 
-  // Reserve the immutable J1/materialization identity for one journal-backed
-  // session volume.  Repeating the call with the same identity is idempotent;
-  // a different fence, generation, authorization epoch, digest, journal id,
-  // or volume serial fails closed.  When an expected volume snapshot is
-  // supplied, a state/cursor/fence mismatch or active traversal sets the
-  // optional reservationDeferred flag so the caller can retry without
-  // treating a moving frontier as a terminal scan error.
+  // Reserves the immutable J1/materialization identity for one journal-backed session volume.
+  // Repeating the call with the same identity is safe. A different fence, generation, authorization
+  // epoch, digest, journal id or volume serial is refused. If an expected volume snapshot is
+  // passed, a state/cursor/fence mismatch or an active traversal sets the optional
+  // reservationDeferred flag. The caller can then retry, because a moving frontier is not a scan
+  // error.
   [[nodiscard]] static std::optional<JournalMaterializationWitness>
     reserveJournalMaterializationWitness(
       QSqlDatabase& database,
@@ -1804,12 +1696,10 @@ public:
       const QByteArray& volumeKey,
       QString* errorMessage = nullptr);
 
-  // Record one bounded half-open [from,to) page.  Every pending queue row in
-  // the range must have at least one durable disposition before the witness
-  // cursor advances.  OwnedValidation requires an existing durable candidate
-  // row in the table selected by its candidate kind; deferred/conflict
-  // obligations remain separate from the queue's applied state.  Replaying
-  // an already committed page is idempotent.
+  // Records one half-open [from,to) page. Every pending queue row in the range needs at least one
+  // saved disposition before the witness cursor advances. OwnedValidation needs an existing
+  // candidate row in the table its candidate kind selects. Deferred/conflict obligations are kept
+  // apart from the queue's applied state. Replaying a committed page is safe.
   [[nodiscard]] static std::optional<JournalMaterializationPageResult>
     recordJournalMaterializationPage(
       QSqlDatabase& database,
@@ -1821,12 +1711,10 @@ public:
       QString* errorMessage = nullptr,
       bool manageTransaction = true);
 
-  // Returns the bounded pending queue ownership for one journal page.  USN
-  // page intervals use the same convention as UsnJournal::readSince(): the
-  // start is inclusive and the returned checkpoint is an exclusive end.  A
-  // page containing more than kMaximumJournalPageRecords pending rows fails
-  // closed instead of silently truncating the ownership set.  Terminal rows
-  // are intentionally omitted; they no longer need validation ownership.
+  // Returns the ids of the pending queue rows in one journal page. Ranges work as in
+  // UsnJournal::readSince(): the start is inclusive and the returned checkpoint is an exclusive
+  // end. A page with more than kMaximumJournalPageRecords pending rows fails, so the list is never
+  // silently cut. Terminal rows are left out because they no longer need validation.
   [[nodiscard]] static std::optional<QVector<qint64>>
     loadPendingJournalChangeIdsForPage(
       const QSqlDatabase& database,
@@ -1836,12 +1724,11 @@ public:
       qint64 toUsnExclusive,
       QString* errorMessage = nullptr);
 
-  // Load the immutable queue descriptors for one bounded half-open USN page.
-  // Pending-only is the default; includeTerminal is reserved for replay and
-  // recovery, where Applied and Rejected rows are also returned.  The witness
-  // supplies the session/volume identity and fixed J1 fence.  This API is
-  // read-only: it never leases rows, advances a cursor, or changes queue
-  // state.  An oversized range fails closed instead of truncating silently.
+  // Loads the queue rows of one half-open USN page. Returns only pending rows unless
+  // includeTerminal is set, which is for replay and recovery and adds Applied and Rejected rows.
+  // The witness supplies the session/volume identity and the fixed J1 fence. Read-only: it never
+  // leases rows, advances a cursor or changes queue state. An oversized range fails and is never
+  // silently cut.
   [[nodiscard]] static std::optional<QVector<JournalChangeDescriptor>>
     loadJournalChangeDescriptorsForPage(
       const QSqlDatabase& database,
@@ -1852,12 +1739,10 @@ public:
       bool includeTerminal = false,
       QString* errorMessage = nullptr);
 
-  // Directoryless journal successors use this bounded lane to own resolved
-  // path obligations before normal cache publication.  Admission records the
-  // immutable admissionScanRunId and operationId for replay/audit only; the
-  // current worker is assigned by leaseJournalCandidates().  No API here
-  // creates a directory, touches scan_discovery_files, advances the journal
-  // cursor, or writes cache rows.
+  // Journal successors without a directory use this lane to own resolved paths before normal cache
+  // publication. Admission stores admissionScanRunId and operationId for replay/audit only.
+  // leaseJournalCandidates() assigns the current worker. None of these functions creates a
+  // directory, touches scan_discovery_files, advances the journal cursor or writes cache rows.
   [[nodiscard]] static bool admitJournalCandidates(
     QSqlDatabase& database,
     qint64 sessionId,
@@ -1869,9 +1754,8 @@ public:
     QString* errorMessage = nullptr,
     bool manageTransaction = true);
 
-  // Indexed locator probes for both full-path and compact leaf rows.
-  // Membership alone is not ownership; only pending/leased normal rows and
-  // private spool rows prevent admission of a fresh journal event.
+  // Indexed lookups for both full-path and compact leaf rows. Membership alone is not ownership.
+  // Only pending/leased normal rows and private spool rows block a new journal event.
   [[nodiscard]] static std::optional<bool> hasActiveNormalJournalPathOwner(
     QSqlDatabase& database,
     qint64 sessionId,
@@ -1879,14 +1763,12 @@ public:
     const JournalCandidateRecord& candidate,
     QString* errorMessage = nullptr);
 
-  // Look up the durable descriptor for one immutable journal event before
-  // re-admitting a replay.  The event key is bounded and unique within a
-  // session generation; admission/operation ownership is deliberately not
-  // part of the lookup so a restarted operation can adopt the same event.
-  // A missing event is a successful empty result; a non-empty error means the
-  // plan identity or query could not be validated.  The returned descriptor
-  // is the original resolved snapshot, including its original access time;
-  // callers must not replace it with incidental metadata from a later open.
+  // Looks up the saved record of one journal event before a replay admits it again. The event key
+  // is unique within a session generation. The admission/operation owner is not part of the lookup,
+  // so a restarted operation can adopt the same event. A missing event is a successful empty
+  // result, while a non-empty error means the plan identity or query could not be validated. The
+  // record is the original resolved snapshot, including its access time. Callers must not replace
+  // it with metadata from a later open.
   [[nodiscard]] static std::optional<JournalCandidateRecord>
     findJournalCandidateByEvent(
       QSqlDatabase& database,
@@ -1898,9 +1780,8 @@ public:
       const QByteArray& pathKey,
       QString* errorMessage = nullptr);
 
-  // Pending rows are adopted by the current worker regardless of which
-  // admission run created them.  The current lease run/token are written in
-  // the same transaction as the state transition and must match on finish.
+  // The current worker adopts pending rows no matter which admission run created them. The lease
+  // run/token are written in the same transaction as the state change and must match on finish.
   [[nodiscard]] static std::optional<JournalCandidateLeaseResult>
     leaseJournalCandidates(
       QSqlDatabase& database,
@@ -1926,11 +1807,9 @@ public:
     bool manageTransaction = true,
     CandidateMembershipCheckDelta* membershipCheck = nullptr);
 
-  // Returning an obsolete lease deliberately does not reauthorize the current
-  // plan.  Exact session/generation/current lease ownership is sufficient to
-  // settle a crash/cancel boundary without admitting new work.  An empty ID
-  // list returns one bounded page for the exact lease; callers repeat while
-  // moreLeased is true.
+  // Returns an old lease without reauthorizing the current plan. Owning the session, generation and
+  // current lease is enough to clean up after a crash or cancel without admitting new work. An
+  // empty ID list returns one page for that lease. Repeat while moreLeased is true.
   [[nodiscard]] static std::optional<JournalCandidateReturnResult>
     returnJournalCandidates(
       QSqlDatabase& database,
@@ -1942,11 +1821,10 @@ public:
       QString* errorMessage = nullptr,
       bool manageTransaction = true);
 
-  // Marks the staged run as belonging to an active journal page.  The marker
-  // is written in the same transaction as the lane lease and remains present
-  // across cancellation/recovery until the page publication transaction
-  // clears it.  A marker is keyed by scanRunId so recovery can reject partial
-  // journal stage rows before the generic partial-run promotion path.
+  // Marks the staged run as part of an active journal page. The marker is written in the lease
+  // transaction and stays through cancellation/recovery until the page publication transaction
+  // clears it. It is keyed by scanRunId, so recovery can reject partial journal stage rows before
+  // the generic partial-run promotion.
   [[nodiscard]] static bool markJournalStageRun(
     QSqlDatabase& database,
     qint64 scanRunId,
@@ -1962,9 +1840,8 @@ public:
     qint64 scanRunId,
     QString* errorMessage = nullptr);
 
-  // Exact-owner clear used by the successful page publication transaction or
-  // by cancellation after its staged rows have been discarded.  A stale
-  // owner cannot clear a newer marker.
+  // Clears the marker for its own owner, either in the page publication transaction or on
+  // cancellation after the staged rows were discarded. A stale owner can't clear a newer marker.
   [[nodiscard]] static bool clearJournalStageRunMarker(
     QSqlDatabase& database,
     qint64 scanRunId,
@@ -1981,9 +1858,9 @@ public:
       qint64 scanRunId,
       QString* errorMessage = nullptr);
 
-  // Exact-owner clear is allowed only after the run has no staged rows and
-  // none of the marker's exact file IDs remains state=1.  An absent marker is
-  // idempotent; a mismatched owner or an incomplete cleanup fails closed.
+  // Clears the marker for its own owner, and only after the run has no staged rows and none of the
+  // marker's file IDs is still in state=1. A missing marker is fine. A different owner or an
+  // incomplete cleanup is refused.
   [[nodiscard]] static bool clearPreparedStageRunMarker(
     QSqlDatabase& database,
     qint64 scanRunId,
@@ -1994,8 +1871,8 @@ public:
     QString* errorMessage = nullptr,
     bool manageTransaction = true);
 
-  // Applying a page and moving the volume cursor are one transaction. The
-  // cursor can therefore never pass a change that was not durably handled.
+  // Applies the page and moves the volume cursor in one transaction, so the cursor can't pass a
+  // change that wasn't handled and saved.
   [[nodiscard]] static bool commitJournalPage(
     QSqlDatabase& database,
     qint64 sessionId,
@@ -2006,10 +1883,9 @@ public:
     QString* errorMessage = nullptr,
     bool manageTransaction = true);
 
-  // Remove a bounded prefix of terminal queue rows at or before a committed
-  // cursor. Pending rows are never touched, so a failed or partial page can
-  // still block the checkpoint and be retried. This is safe to call
-  // repeatedly after the canonical journal checkpoint has committed.
+  // Removes a limited number of terminal queue rows at or before a committed cursor. Pending rows
+  // are never touched, so a failed or partial page still blocks the checkpoint and can be retried.
+  // Safe to call repeatedly after the journal checkpoint has committed.
   [[nodiscard]] static std::optional<JournalQueuePruneResult> pruneJournalQueue(
     QSqlDatabase& database,
     qint64 sessionId,
@@ -2018,23 +1894,22 @@ public:
     int maximumRows,
     QString* errorMessage = nullptr);
 
-  // Lease only a bounded prefix. A crash or startup recovery returns state-1
-  // rows to Pending; no cache-verifier finding is cleared by leasing alone.
+  // Leases only a limited prefix. A crash or startup recovery returns state-1 rows to Pending.
+  // Leasing alone doesn't clear a cache-verifier finding.
   [[nodiscard]] static QVector<CacheValidationRequeueItem> leaseCacheValidationRequeue(
     QSqlDatabase& database,
     int maximumCount = kDiscoveryFileCommitBatchSize,
     QString* errorMessage = nullptr);
 
-  // Starts one foreground scan operation. Terminal rejections from an older
-  // operation become retryable, while the operation-owned coordinator calls
-  // this only once so a rejected path cannot loop within the same scan.
+  // Starts one foreground scan operation. Final rejections from an older operation can be retried.
+  // The coordinator calls this once per operation, so a rejected path can't loop within the same
+  // scan.
   [[nodiscard]] static bool beginCacheValidationRequeueOperation(
     QSqlDatabase& database, QString* errorMessage = nullptr);
 
-  // Accepted/rejected keys must be distinct state-1 leases owned by this scan
-  // take. Accepted rows and their obsolete findings are removed only in the
-  // same transaction that publishes the validated file. Rejections remain as
-  // terminal diagnostics and cannot be redispatched indefinitely.
+  // Accepted/rejected keys must be distinct state-1 leases owned by this scan take. Accepted rows
+  // and their old findings are removed only in the transaction that publishes the validated file.
+  // Rejections stay as diagnostics and can't be dispatched over and over.
   [[nodiscard]] static bool finishCacheValidationRequeue(
     QSqlDatabase& database,
     const QVector<QByteArray>& acceptedPathKeys,
@@ -2048,9 +1923,9 @@ public:
     const QVector<QByteArray>& leasedPathKeys,
     QString* errorMessage = nullptr);
 
-  // Journal/traversal publication knows the authoritative exact locator.
-  // Clear stale verifier artifacts for those keys atomically with the file
-  // deletion or replacement; unrelated hard-link locators are untouched.
+  // Journal/traversal publication knows the real locator. Clear the old verifier rows for those
+  // keys in the same transaction as the file deletion or replacement. Unrelated hard-link locators
+  // are not touched.
   [[nodiscard]] static bool clearCacheValidationArtifacts(
     QSqlDatabase& database,
     const QVector<QByteArray>& exactPathKeys,
@@ -2064,18 +1939,17 @@ public:
       QString* errorMessage = nullptr,
       bool manageTransaction = true);
 
-  // targetDirectoryId=0 performs the bounded startup/backlog sweep; a positive
-  // ID handles one committed clean-directory completion notification.
+  // targetDirectoryId=0 runs the startup/backlog sweep. A positive ID handles one committed
+  // clean-directory completion.
   [[nodiscard]] static std::optional<SuccessfulFilePrunePageResult>
   pruneSuccessfulFileWorkPage(
     QSqlDatabase& database, qint64 sessionId, int expectedGeneration,
     qint64 targetDirectoryId, SuccessfulFilePruneCursor& cursor,
     QString* errorMessage = nullptr, int maxDirectories = 32, int maxFiles = 128);
 
-  // Idle-only continuation for the current, completely closed session. Unlike
-  // superseded GC, this retains scopes, volumes and journal checkpoint proof.
-  // Active/resumable sessions are never changed. Retain continuation between
-  // calls; it is advanced only after a successful transaction commit.
+  // Idle cleanup of the current, fully closed session. Unlike superseded GC it keeps scopes,
+  // volumes and the journal checkpoint proof. Active/resumable sessions are never changed. Keep the
+  // continuation between calls. It advances only after a successful commit.
   [[nodiscard]] static std::optional<SupersededSessionGcResult> pruneCompletedSessionPage(
     QSqlDatabase& database,
     qint64 sessionId,
@@ -2096,16 +1970,15 @@ public:
   [[nodiscard]] static qint64 databaseFreeSpaceReserveBytes() noexcept;
   static void setDatabaseFreeSpaceReserveBytes(qint64 bytes) noexcept;
 
-  // The reserve probe is safe before each bounded growth allowance and never
-  // initiates a checkpoint.
+  // Safe to call before each growth allowance. Never starts a checkpoint.
   [[nodiscard]] static bool maintainStorageReserve(
     const QString& databasePath,
     qint64 estimatedGrowthBytes,
     qint64* requiredFreeBytes = nullptr,
     QString* errorMessage = nullptr);
 
-  // Cleanup admission: kCleanupFreeSpaceFloorBytes plus the growth estimate.
-  // Reports the probed free bytes so callers can react to space pressure.
+  // Requires kCleanupFreeSpaceFloorBytes plus the growth estimate. Reports the free bytes it
+  // measured so callers can react to low space.
   [[nodiscard]] static bool maintainCleanupStorageReserve(
     const QString& databasePath,
     qint64 estimatedGrowthBytes,
@@ -2116,17 +1989,17 @@ public:
   static void setStorageAvailableBytesForTesting(std::optional<qint64> bytes);
 #endif
 
-  // Pure, saturating admission calculation for a two-slot rolling pipeline.
-  // The predicted Head WAL growth is max(32 MiB, 1.5 * p95 bytes/row *
-  // target). A fixed conservative p95 is used until measurements exist.
+  // Pure, saturating admission estimate for the two-slot rolling pipeline. Predicted Head WAL
+  // growth is max(32 MiB, 1.5 * p95 bytes/row * target). Until there are measurements, a fixed
+  // conservative p95 is used.
   [[nodiscard]] static RollingSlotResourceAdmission evaluateRollingSlotAdmission(
     qint64 currentWalBytes,
     qint64 targetCandidatesPerSlot,
     qint64 observedP95WalBytesPerRow = 0,
     qint64 observedP95CandidateBytes = 0);
 
-  // A WAL size is a safety input, not telemetry: existing-but-unreadable or
-  // non-regular sidecars fail closed instead of being treated as zero bytes.
+  // Admission depends on this size, so a WAL file that exists but can't be read, or isn't a regular
+  // file, is an error and doesn't count as zero bytes.
   [[nodiscard]] static WalFileSizeResult inspectWalFileSize(
     const QString& databasePath);
 
@@ -2141,9 +2014,9 @@ public:
     qint64* requiredFreeBytes = nullptr,
     QString* errorMessage = nullptr);
 
-  // At a safe pre-commit Head boundary, checkpoint only when the predicted
-  // post-commit WAL would reach the warning threshold. A pinned reader is a
-  // hard, explicit failure; the caller must stop before publishing the slot.
+  // Call at a safe point before a Head commit. Checkpoints only if the predicted WAL after the
+  // commit would reach the warning threshold. A pinned reader is a hard failure, and the caller
+  // must stop before publishing the slot.
   [[nodiscard]] static bool prepareWalForRollingCommit(
     QSqlDatabase& database,
     const QString& databasePath,
@@ -2152,19 +2025,18 @@ public:
     RollingSlotResourceAdmission* admission = nullptr,
     QString* errorMessage = nullptr);
 
-  // Detailed form used by the rolling worker. A pinned WAL snapshot is a
-  // retryable reader-barrier condition, not an ordinary resource rejection or
-  // a scan error. The bool API above remains available for callers and
-  // tests that only need the fail/continue result.
+  // Detailed form for the rolling worker. A pinned WAL snapshot means a reader is in the way and
+  // the call can be retried. It is neither an ordinary resource rejection nor a scan error. The
+  // bool version above is for callers and tests that only need fail/continue.
   [[nodiscard]] static RollingWalPreparationResult prepareWalForRollingCommitDetailed(
     QSqlDatabase& database,
     const QString& databasePath,
     qint64 targetCandidates,
     qint64 observedP95WalBytesPerRow = 0);
 
-  // Force a full checkpoint, then run one bounded superseded-session GC page.
-  // The caller should retry the 2,048-row disk admission once and pause with
-  // durable partial results if the reserve is still unsafe.
+  // Runs a full checkpoint, then one superseded-session GC page. The caller should retry the
+  // 2,048-row disk admission once and, if the reserve is still unsafe, pause with the partial
+  // results saved.
   [[nodiscard]] static RollingStoragePressureReliefResult
     relieveRollingSlotStoragePressure(
       QSqlDatabase& database,
@@ -2172,8 +2044,8 @@ public:
       qint64 currentSessionId,
       int maximumGcRows = kMaximumSupersededSessionGcRows);
 
-  // WAL work is intentionally separate so callers can invoke it only at a
-  // committed Head-slot boundary after stale readers have been retired.
+  // Separate so callers can run WAL work only at a committed Head-slot boundary, after stale
+  // readers are gone.
   [[nodiscard]] static bool maintainWalAtHeadBoundary(
     QSqlDatabase& database,
     const QString& databasePath,

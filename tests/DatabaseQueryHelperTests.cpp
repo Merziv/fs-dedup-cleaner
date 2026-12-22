@@ -141,8 +141,8 @@ bool createBulkFilesFixture(
       "physical_file_id BLOB NOT NULL DEFAULT X'' CHECK(length(physical_file_id) IN (0,16)), "
       "first_indexed_ms INTEGER NOT NULL DEFAULT 0, last_attempt_ms INTEGER NOT NULL DEFAULT 0, "
       "last_successful_ms INTEGER NOT NULL DEFAULT 0, last_manual_run_id INTEGER NOT NULL DEFAULT 0)"),
-    // The publication-index resolver requires the empty shadow table to
-    // carry the counterpart of each index used by this fixture.
+    // The publication-index resolver needs the empty shadow table to have the counterpart of each
+    // index this fixture uses.
     QStringLiteral(
       "CREATE TABLE scan_publish_files("
       "file_id INTEGER PRIMARY KEY, dir_id INTEGER NOT NULL, leaf_name TEXT NOT NULL, "
@@ -227,12 +227,10 @@ bool createBulkFilesFixture(
   return true;
 }
 
-// Keep the database physically small while making the production LoadGroups
-// statement spend observable time inside SQLite.  The view expands a constant
-// duplicate row across a bounded Cartesian product; the grouped query must
-// still visit every expanded row before it can return its aggregate/window
-// result.  This exercises cancellation of the real query helper rather than
-// replacing it with a protocol-only hanging executable.
+// Keeps the database small while the production LoadGroups statement spends measurable time inside
+// SQLite. The view expands one duplicate row across a limited Cartesian product, and the grouped
+// query has to visit every expanded row before it returns. That way the test cancels the real query
+// helper and needs no fake hanging executable.
 bool createSlowGroupsViewFixture(
   const QString& path, const int crossJoinCount, QString* errorMessage = nullptr)
 {
@@ -389,10 +387,10 @@ QVariant fixtureValue(const QString& path, const QString& sql)
   return value;
 }
 
-// The production results-revision objects for a bulk fixture, plus the findings
-// table they watch and the change log. Copies of resultsRevisionTableSql() and
-// resultsRevisionTriggers() in DatabaseSchema.cpp; keep them equal, or
-// readResultsRevisionState() fails and nothing is stamped.
+// The production results-revision objects for a bulk fixture, plus the findings table they watch
+// and the change log. Copied from resultsRevisionTableSql() and resultsRevisionTriggers() in
+// DatabaseSchema.cpp. If the copies differ, readResultsRevisionState() fails and nothing is
+// stamped.
 bool addResultsRevisionObjects(const QString& path, QString* errorMessage = nullptr)
 {
   const QString publicationUpdate = QStringLiteral(
@@ -693,8 +691,8 @@ int runHangOnCueHelperFixture(int argc, char* argv[])
       return 5;
   }
 
-  // Row 2 mirrors an excluded skipped-folder row: emitted as a Data frame
-  // without a preceding Progress announce, advancing the cursor past Row 1.
+  // Row 2 acts like a row in a skipped folder: it comes as a Data frame with no Progress announce
+  // before it and moves the cursor past Row 1.
   {
     dedup::DatabaseQueryHelperEvent row2Data;
     row2Data.type = dedup::DatabaseQueryHelperEventType::Data;
@@ -1367,8 +1365,8 @@ private slots:
       database.setDatabaseName(path);
       QVERIFY(database.open());
       QSqlQuery query(database);
-      // Exercise publication-swapped names as well as bounded membership:
-      // both configured roots are unavailable and must never be opened here.
+      // Covers publication-swapped names and the limited membership. Both configured roots are
+      // unavailable and must never be opened here.
       QVERIFY(query.exec(QStringLiteral("DROP INDEX idx_files_group_active")));
       QVERIFY(query.exec(QStringLiteral("DROP INDEX idx_scan_publish_group_active")));
       QVERIFY(query.exec(QStringLiteral(
@@ -1506,9 +1504,9 @@ private slots:
     dedup::DatabaseQueryHelperClient::Options options;  // default grace: 250 ms
     options.helperPath = QDir(QCoreApplication::applicationDirPath())
                            .filePath(QStringLiteral("fs_dedup_database_relocation_helper_hang.exe"));
-    // terminate() cannot reach a helper without an event loop, so the old
-    // stop always burned the whole 250 ms grace before the kill: it can never
-    // produce a sample under 200 ms. A loaded machine may need a second try.
+    // terminate() cannot reach a helper without an event loop, so a stop that waits for it burns
+    // the whole 250 ms grace and never gives a sample under 200 ms. A loaded machine may need a
+    // second try.
     qint64 elapsedMs = 0;
     for (int attempt = 0; attempt < 3; ++attempt)
     {
@@ -1538,9 +1536,8 @@ private slots:
     QVERIFY(directory.isValid());
     const QString path = QDir(directory.path()).filePath(QStringLiteral("small-groups.sqlite"));
     QString fixtureError;
-    // Eight virtual duplicate rows are enough to prove that the same view
-    // fixture produces a real LoadGroups aggregate before the cancellation
-    // test exercises a much larger virtual input.
+    // Eight virtual duplicate rows are enough to show that the view fixture gives a real LoadGroups
+    // aggregate. The cancellation test then uses a much larger virtual input.
     QVERIFY2(
       createSlowGroupsViewFixture(path, 3, &fixtureError),
       qPrintable(fixtureError));
@@ -1573,9 +1570,8 @@ private slots:
     QVERIFY(directory.isValid());
     const QString path = QDir(directory.path()).filePath(QStringLiteral("slow-groups.sqlite"));
     QString fixtureError;
-    // 2^24 virtual duplicate rows keep the fixture tiny while making the
-    // production GROUP BY/COUNT(*) OVER() query remain in SQLite long enough
-    // for the cancellation monitor to observe actual helper CPU time.
+    // 2^24 virtual duplicate rows keep the fixture tiny but hold the production GROUP BY/COUNT(*)
+    // OVER() query in SQLite long enough for the cancellation monitor to see helper CPU time.
     QVERIFY2(
       createSlowGroupsViewFixture(path, 24, &fixtureError),
       qPrintable(fixtureError));
@@ -1675,9 +1671,9 @@ private slots:
               std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
 
-            // Keep the regression bounded even if a platform/build changes
-            // the child CPU accounting resolution. The assertions below still
-            // fail if cancellation was not observed during real SQL work.
+            // Limits the test time if a platform or build changes the child CPU accounting
+            // resolution. The assertions below still fail if cancellation was not seen during real
+            // SQL work.
             cancellationIssuedMs.store(
               elapsedSinceStartMs(), std::memory_order_release);
             cancellation.store(true, std::memory_order_release);
@@ -1701,9 +1697,9 @@ private slots:
                    .arg(observedCpuDeltaMs.load(std::memory_order_acquire))
                    .arg(timer.elapsed())));
     QVERIFY(result.cancelled);
-    // Cancellation keeps the file (a completed summary stays valid), so what a
-    // killed build leaves behind must never read as a complete summary: the
-    // rollback journal restores the empty reservation on the next open.
+    // Cancelling keeps the file (a completed summary stays valid), so what a killed build leaves
+    // behind must never read as a complete summary. The rollback journal restores the empty
+    // reservation on the next open.
     if (QFileInfo::exists(request.groupsSummaryPath))
     {
       const QString leftover =
@@ -1998,8 +1994,8 @@ private slots:
         }
       }
     }
-    // Threshold changes share the same unfiltered summary, including the
-    // inclusive boundaries and a view with no matching rows at all.
+    // Threshold changes share one unfiltered summary, including the inclusive boundaries and a view
+    // with no matching rows.
     request.groupSort = 0;
     request.offsetGroups = 0;
     const QByteArray summaryBefore = [&]() {
@@ -2072,8 +2068,8 @@ private slots:
     const auto built = client.run(request);
     QVERIFY2(built.success, qPrintable(built.errorMessage));
     QVERIFY(QFileInfo::exists(request.groupsSummaryPath));
-    // A cancelled request never changes a completed summary, so the next
-    // request must still be served from it instead of rebuilding.
+    // A cancelled request leaves a completed summary alone, so the next request must be served from
+    // it without a rebuild.
     std::atomic_bool cancelToken{true};
     const auto cancelled = client.run(request, &cancelToken);
     QVERIFY(!cancelled.success);
@@ -2175,8 +2171,8 @@ private slots:
     QVERIFY(result.groupsSummaryCacheHit);
     QVERIFY2(result.groupsLoadPhaseTimings.contains(QStringLiteral("patch=")),
              qPrintable(result.groupsLoadPhaseTimings));
-    // Findings are not part of the summary key: their writer reports the
-    // groups it changed and the summary patches exactly those groups.
+    // Findings are not part of the summary key. Their writer reports the groups it changed and the
+    // summary patches only those.
     const QString groupKey = result.groups.first().key;
     const auto patchTo = [&](const QStringList& keys) {
       request.groupsSummaryPatchBaseRevision = request.groupsSummaryRevision;
@@ -2254,8 +2250,8 @@ private slots:
     const auto built = client.run(request);
     QVERIFY2(built.success, qPrintable(built.errorMessage));
     QCOMPARE(built.manifestPath, request.groupsSummaryPath);
-    // Copies of duplicateGroupOrderByClause() and of the page query in
-    // DatabaseManager::loadDuplicateGroupsSummaryFromDatabase; keep them equal.
+    // Copied from duplicateGroupOrderByClause() and from the page query in
+    // DatabaseManager::loadDuplicateGroupsSummaryFromDatabase. The copies have to match.
     const QStringList orderBy{
       QStringLiteral("copies DESC, total_size DESC, hash ASC, size_bytes ASC, "
                      "media_type ASC, width ASC, height ASC"),
@@ -2334,8 +2330,8 @@ private slots:
     for (const auto& [sort, minimumCopies] : {std::pair{0, 2}, std::pair{6, 2}, std::pair{0, 3}})
       assertIndexPlan(sort, minimumCopies);
 
-    // Requesting a previously unindexed sort hits the existing summary and creates
-    // its sort index lazily on first use without leaving a rollback journal behind.
+    // Asking for a sort without an index hits the existing summary and creates the index on first
+    // use, with no rollback journal left behind.
     request.groupSort = 2;
     const auto lazyHit = client.run(request);
     QVERIFY2(lazyHit.success, qPrintable(lazyHit.errorMessage));
@@ -2518,7 +2514,7 @@ private slots:
     QVERIFY(reread.groupsSummaryCacheHit);
     QVERIFY2(!reread.groupsLoadPhaseTimings.contains(QStringLiteral("adopt=")),
              qPrintable(reread.groupsLoadPhaseTimings));
-    // The group sort is not part of the durable stamp.
+    // The group sort is not part of the saved stamp.
     ++request.groupsSummaryRevision;
     request.groupSort = 2;
     const auto sorted = client.run(request);
@@ -2599,7 +2595,7 @@ private slots:
       request.scopes << QStringLiteral("D:/elsewhere");
     else if (change == QLatin1String("null stamp after patch"))
     {
-      // An unlogged write patched in session clears the durable stamp.
+      // An unlogged write patched in session clears the saved stamp.
       error = execFixtureSql(path, {QStringLiteral("DELETE FROM files WHERE file_id=5")});
       QVERIFY2(error.isEmpty(), qPrintable(error));
       request.groupsSummaryPatchBaseRevision = 1;
@@ -2667,8 +2663,8 @@ private slots:
                && !patched.groupsLoadPhaseTimings.contains(QStringLiteral("adopt=")),
              qPrintable(patched.groupsLoadPhaseTimings));
     QCOMPARE(patched.groups.first().occurrences, 3);
-    // The raw delete left no link, so no chain proves the patch against the stamp:
-    // proven only against this session's base, the view key stays, adoption is off.
+    // The raw delete left no link, so no chain proves the patch against the stamp. It is proven
+    // only against this session's base: the view key stays and adoption is off.
     QCOMPARE(fixtureValue(request.groupsSummaryPath, stampSql).toString(), QStringLiteral("null"));
     QCOMPARE(fixtureValue(request.groupsSummaryPath,
                           QStringLiteral("SELECT length(view_key) FROM summary_meta")).toInt(), 64);
@@ -2908,8 +2904,8 @@ private slots:
              qPrintable(unavailableRebuilt.groupsLoadPhaseTimings));
     QCOMPARE(unavailableRebuilt.totalGroupCount, qint64{0});
 
-    // Adding an online child (availability=1) under an unavailable parent (availability=2)
-    // must change the summary key and rebuild so the child's group reappears.
+    // Adding an online child (availability=1) under an unavailable parent (availability=2) must
+    // change the summary key and rebuild, so the child's group comes back.
     error = execFixtureSql(
       path,
       {QStringLiteral(
@@ -3349,10 +3345,9 @@ private slots:
     QStringList stages;
     dedup::DatabaseQueryHelperClient client;
 
-    // Cancelling before helper admission must leave the manual lane
-    // resumable even though no Data frame (and therefore no cursor) exists.
-    // In particular, a default false `moreRemaining` must never be treated
-    // as proof that the scope is exhausted.
+    // Cancelling before helper admission must leave the manual lane resumable even though there is
+    // no Data frame and so no cursor. A default false `moreRemaining` does not prove that the scope
+    // is exhausted.
     std::atomic_bool cancelBeforeData = true;
     const auto cancelledBeforeData = client.run(request, &cancelBeforeData);
     QVERIFY(cancelledBeforeData.cancelled);
@@ -3360,11 +3355,9 @@ private slots:
     QVERIFY(cancelledBeforeData.cacheCleanup.moreRemaining);
     QCOMPARE(cancelledBeforeData.cacheCleanup.checkedPaths, 0);
 
-    // Set cancellation at the second path-progress event.  The first row's
-    // Data frame has already been emitted and consumed by then, while the
-    // next native open is still outstanding.  The terminal cancellation must
-    // preserve the streamed prefix and its cursor instead of replacing it
-    // with an exhausted/default result.
+    // Cancel at the second path-progress event. By then the first row's Data frame has been
+    // consumed and the next native open is still running. The cancelled result must keep the
+    // streamed prefix and its cursor and must not turn into an exhausted/default one.
     std::atomic_bool cancelAfterData = false;
     int cachePathsSeen = 0;
     const auto cancelledAfterData = client.run(
@@ -3407,9 +3400,8 @@ private slots:
     QVERIFY(stages.join(QLatin1Char(' ')).contains(
       QStringLiteral("Authorizing"), Qt::CaseInsensitive));
 
-    // The foreground coordinator uses the same helper operation with a
-    // larger bounded slice. It must remain a secure metadata-only pass and
-    // still stream the completed rows through the existing protocol.
+    // The foreground coordinator runs the same helper operation with a larger slice. It must still
+    // be a secure metadata-only pass that streams finished rows through the existing protocol.
     request.cacheVerificationMode =
       dedup::DatabaseQueryHelperCacheVerificationMode::ManualFull;
     request.cacheVerificationOrder =
@@ -3449,8 +3441,8 @@ private slots:
       inspectedFiles.push_back(inspected->identity);
     }
 
-    // The fixture really is the mismatch: the exact-case key range of the
-    // configured folder does not contain the cached row, the path text does.
+    // Proves the mismatch: the exact-case key range of the configured folder misses the cached row,
+    // but the path text contains it.
     QByteArray skippedPrefix =
       dedup::binaryPathKeyForDatabase(QStringView(skippedFolder)).value_or(QByteArray{});
     QVERIFY(!skippedPrefix.isEmpty());
@@ -3527,9 +3519,8 @@ private slots:
 
     dedup::DatabaseQueryHelperClient client;
 
-    // Run 1: cache verification, shaped as the idle cache cleanup sends it.
-    // The skipped folder is only in the lexical list; there is no key range
-    // for it at all.
+    // Run 1: cache verification as the idle cache cleanup sends it. The skipped folder is only in
+    // the lexical list and has no key range at all.
     auto request = makeRequest(path);
     request.operation = dedup::DatabaseQueryHelperOperation::VerifyCachePage;
     request.group = {};
@@ -3554,9 +3545,8 @@ private slots:
     // The row is still counted as checked, so a manual run's remainder stays
     // consistent with its target count.
     QCOMPARE(result.cacheCleanup.checkedPaths, 2);
-    // The file under the skipped folder exists and matches its cached row. It
-    // is still not verified: it is reported in excludedPathKeys (not stalePathKeys)
-    // without being opened.
+    // The file under the skipped folder exists and matches its cached row, but it is not verified.
+    // It goes to excludedPathKeys (not stalePathKeys) without being opened.
     QCOMPARE(result.cacheCleanup.verifiedPathKeys, QStringList{keptPath});
     QVERIFY(result.cacheCleanup.stalePathKeys.isEmpty());
     QCOMPARE(result.cacheCleanup.excludedPathKeys, QStringList{skippedPath});
@@ -3565,9 +3555,9 @@ private slots:
     QVERIFY(announcedPaths.contains(keptPath));
     QVERIFY(!announcedPaths.contains(skippedPath));
 
-    // Run 2: the foreground duplicate-group check before "Keep best", shaped
-    // as the reconciliation sender builds it. The skipped folder is in both
-    // lists; its exact-case key range misses the cached row (asserted above).
+    // Run 2: the foreground duplicate-group check before "Keep best", as the reconciliation sender
+    // builds it. The skipped folder is in both lists, but its exact-case key range misses the
+    // cached row (asserted above).
     auto groupRequest = makeRequest(path);
     groupRequest.operation = dedup::DatabaseQueryHelperOperation::VerifyDuplicateGroupPage;
     groupRequest.group = group;
@@ -3673,8 +3663,8 @@ private slots:
       query.bindValue(3, 0);
       query.bindValue(4, QByteArray(16, '\0'));
       QVERIFY2(query.exec(), qPrintable(query.lastError().text()));
-      // A stale automatic-maintenance binding is not authoritative for a
-      // ManualFull run. The run-scope reservation above owns that proof.
+      // A ManualFull run must not trust a stale automatic-maintenance binding. Its proof is the
+      // run-scope reservation above.
       QVERIFY(query.prepare(QStringLiteral(
         "INSERT INTO cache_validation_sweeps("
         "scope_path_key,scope_locator,root_volume_serial,root_file_id) VALUES(?,?,?,?)")));
@@ -3878,9 +3868,8 @@ private slots:
     QCOMPARE(legacy.cacheCleanup.changedPathKeys, QStringList{cachedPaths.at(0)});
     QCOMPARE(legacy.cacheCleanup.resumeAfterPathKeyBlob, legacyKey);
 
-    // Publish the first row's state as the writer does.  This makes the next
-    // timestamped lane disjoint from the legacy lane and lets the test count
-    // every row processed by this run exactly once.
+    // Save the first row's state as the writer does. The next timestamped lane then doesn't overlap
+    // the legacy lane, and the test can count every row of this run once.
     {
       const QString stateConnection = QStringLiteral("lane_state_%1")
                                         .arg(QUuid::createUuid().toString(QUuid::Id128));
@@ -3943,8 +3932,8 @@ private slots:
       QSqlDatabase::removeDatabase(stateConnection);
     }
 
-    // A continuation in the completed timestamped lane must be terminal;
-    // neither row may be selected again for the same validation run.
+    // A continuation in the finished timestamped lane must be terminal. Neither row may be selected
+    // again for the same validation run.
     request.cacheTimestampLane = dedup::DatabaseQueryHelperCacheTimestampLane::SuccessfullyVerified;
     request.cacheCursorPathKey.clear();
     request.cacheCursorRowId = 0;
@@ -3966,9 +3955,8 @@ private slots:
     QCOMPARE(exhausted.cacheCleanup.checkedPaths, 0);
     QVERIFY(!exhausted.cacheCleanup.moreRemaining);
 
-    // Canonical-order ManualFull uses the same secure verifier query but no
-    // timestamp lane. Rows already stamped by this run must still be excluded
-    // if its cursor is restarted from the beginning.
+    // Canonical-order ManualFull uses the same secure verifier query without a timestamp lane. Rows
+    // this run already stamped must still be excluded if its cursor restarts from the beginning.
     request.cacheVerificationOrder =
       dedup::DatabaseQueryHelperCacheVerificationOrder::Canonical;
     request.cachePreferOldest = false;
@@ -4061,8 +4049,8 @@ private slots:
     request.cacheMaxRows = 64;
     request.cacheMaxElapsedMs = 1500;
     request.excludedScopes.clear();
-    // 600 distinct skipped folders (exceeding kDatabaseQueryHelperMaxScopes = 512),
-    // with the 600th folder spelled in different letter case than the cached path.
+    // 600 distinct skipped folders, more than kDatabaseQueryHelperMaxScopes = 512. The 600th is
+    // spelled in a different letter case than the cached path.
     for (int index = 0; index < 600; ++index)
     {
       request.lexicalExcludedScopes.push_back(
@@ -4086,7 +4074,7 @@ private slots:
     QVERIFY(chunk1->finalChunk);
     QCOMPARE(chunk1->scopes.size(), 600 - dedup::kDatabaseQueryHelperMaxScopes);
 
-    // Fail-closed checks for malformed chunk frames and ambiguous headers.
+    // Malformed chunk frames and ambiguous headers must be refused.
     auto badHeader = *header;
     badHeader.lexicalExcludedScopes = {QStringLiteral("C:/inline")};
     QVERIFY(!dedup::encodeDatabaseQueryHelperRequest(badHeader).has_value());
@@ -4143,9 +4131,9 @@ private slots:
 
     const auto restoreCue = qScopeGuard([]() { qunsetenv("FSDC_TEST_HELPER_HANG_CUE"); });
 
-    // Case 1 & 2: helper hangs immediately after delivering Row 2 (unannounced),
-    // while currentCachePath still holds Row 1 (announced earlier). The client
-    // must NOT synthesize a timeout outcome for Row 1 or rewind the cursor.
+    // Case 1 & 2: the helper hangs right after delivering Row 2 (unannounced) while
+    // currentCachePath still holds Row 1 (announced earlier). The client must NOT make up a timeout
+    // outcome for Row 1 or rewind the cursor.
     for (const bool preserveUncertain : {false, true})
     {
       qputenv("FSDC_TEST_HELPER_HANG_CUE", QByteArrayLiteral("after-unannounced-row"));
@@ -4180,7 +4168,7 @@ private slots:
       QCOMPARE(result.cacheCleanup.resumeAfterLastAttemptMs, qint64{11});
       QCOMPARE(result.cacheCleanup.resumeAfterLastSuccessfulMs, qint64{21});
       QCOMPARE(result.cacheCleanup.resumeAfterFirstIndexedMs, qint64{31});
-      // Seed frame + Row 1 frame + Row 2 frame; no bogus synthesized 4th chunk.
+      // Seed frame + Row 1 frame + Row 2 frame, with no made-up 4th chunk.
       QCOMPARE(result.cacheCleanupChunks.size(), 3);
     }
 
@@ -4372,8 +4360,8 @@ private slots:
 
     dedup::DatabaseQueryHelperClient client;
 
-    // 1. Single-slice completion of 3 rows: batched SQL fetch still streams 1 seed
-    //    frame + 3 per-row Data frames and marks sweep Complete (state=2) immediately.
+    // 1. Three rows finish in one slice. The batched SQL fetch still streams 1 seed frame + 3
+    //   per-row Data frames and marks the sweep Complete (state=2) right away.
     const auto smallReq = makeAutoRequest(smallScope, 512);
     QVERIFY(!smallReq.cacheScopePathKey.isEmpty());
     const auto smallResult = client.run(smallReq);
@@ -4396,9 +4384,9 @@ private slots:
     QVERIFY(smallRow.lastCompletedMs > 0);
     QCOMPARE(smallRow.checkedCount, qint64{3});
 
-    // 2. Exact-cap boundary (3 files with cap=3) leaves state=Running with cursor,
-    //    then the follow-up empty probe loads that cursor directly and emits the
-    //    zero-delta completion marker to transition state=Complete and clear cursor.
+    // 2. The exact cap (3 files with cap=3) leaves state=Running with a cursor. The follow-up empty
+    //   probe loads that cursor and emits the zero-delta completion marker, which sets
+    //   state=Complete and clears the cursor.
     const auto capReq = makeAutoRequest(smallScope, 3);
     const auto capSlice1 = client.run(capReq);
     QVERIFY2(capSlice1.success, qPrintable(capSlice1.errorMessage));
@@ -4426,8 +4414,8 @@ private slots:
     QVERIFY(capRow2.lastCompletedMs > 0);
     QCOMPARE(capRow2.checkedCount, qint64{6});
 
-    // 3. Empty scope (0 indexed rows) transitions to Complete immediately with
-    //    checked_count=0 and empty cursor.
+    // 3. An empty scope (0 indexed rows) goes straight to Complete with checked_count=0 and an
+    //   empty cursor.
     const auto emptyReq = makeAutoRequest(emptyScope, 512);
     QVERIFY(!emptyReq.cacheScopePathKey.isEmpty());
     const auto emptyResult = client.run(emptyReq);
@@ -4443,9 +4431,9 @@ private slots:
     QVERIFY(emptyRow.lastCompletedMs > 0);
     QCOMPARE(emptyRow.checkedCount, qint64{0});
 
-    // 4. AutomaticSlice > 64 rows (70 rows under 512 cap) completes in one batched
-    //    SQL fetch while still streaming 70 individual per-row Data frames.
-    //    Also verify protocol accepts 512 and rejects 513 for AutomaticSlice.
+    // 4. AutomaticSlice > 64 rows (70 rows under the 512 cap) finishes in one batched SQL fetch but
+    //   still streams 70 per-row Data frames. The protocol accepts 512 and rejects 513 for
+    //   AutomaticSlice.
     auto overCapReq = makeAutoRequest(batchScope, 513);
     QVERIFY(!dedup::encodeDatabaseQueryHelperRequest(overCapReq).has_value());
     const auto batchReq = makeAutoRequest(batchScope, 512);
@@ -4842,8 +4830,9 @@ private slots:
     QVERIFY2(pageMismatch(upperFinalMatch, client.run(directUpperFinal)).isEmpty(),
              qPrintable(pageMismatch(upperFinalMatch, client.run(directUpperFinal))));
 
-    // Backslash queries ("\" and "100\%") must succeed with no SQLite ESCAPE syntax error
-    // and match literally (0 matches against canonical '/' paths; '\' never acts as a wild escape).
+    // Backslash queries ("\" and "100\%") must succeed without a SQLite ESCAPE syntax error and
+    // match literally: 0 matches against canonical '/' paths, and '\' never acts as a wildcard
+    // escape.
     for (const QString& backslashQuery : {QStringLiteral("\\"), QStringLiteral("100\\%")})
     {
       request.searchQuery = backslashQuery;
@@ -4925,7 +4914,7 @@ private slots:
       DuplicateQueryService::removeGroupsSummary(request.groupsSummaryPath);
     });
 
-    // Manually create a legacy v1 group_summary SQLite file lacking schema_version and Overview columns.
+    // A legacy v1 group_summary SQLite file without schema_version and the Overview columns.
     {
       const QString connName =
         QStringLiteral("legacy_v1_create_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
@@ -5277,8 +5266,8 @@ private slots:
     // LIKE metacharacters '%' and '_' stay literal on the non-ASCII GLOB path.
     verifyQuery(QStringLiteral("\u017B\u00D3\u0141\u0106_100%"), 1);
 
-    // Windows forbids '*' and '?' in real paths, so test GLOB metacharacters
-    // ('*', '?', '[') plus LIKE metacharacters ('%', '_', '\') directly on summary rows.
+    // Windows forbids '*' and '?' in real paths, so test the GLOB ('*', '?', '[') and LIKE ('%',
+    // '_', '\') metacharacters directly on summary rows.
     const QString metaConn =
       QStringLiteral("non_ascii_meta_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
     const auto rmMeta = qScopeGuard([&]() { QSqlDatabase::removeDatabase(metaConn); });

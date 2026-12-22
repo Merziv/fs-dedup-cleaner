@@ -17,9 +17,8 @@ Item {
 
     objectName: "locationsPage"
 
-    // A paused manual cache verification owns its durable cursor just like a
-    // running one. Scope changes would invalidate that snapshot, so keep all
-    // scope mutations visibly disabled until the run is cancelled.
+    // Running or paused, a manual verification owns its saved cursor, and changing the scope would
+    // invalidate its snapshot. Scope controls stay disabled until the run is cancelled.
     readonly property bool manualVerificationBusy:
         Number(page.controller.cacheVerificationState || 0) >= 1
         && Number(page.controller.cacheVerificationState || 0) <= 5

@@ -86,8 +86,8 @@ void ProgressMailboxTests::coalescesToLatestWithOnePayloadFreeCallback()
   QVERIFY(producer.publish(7, TrackedPacket{2, secondLifetime}));
   secondLifetime.reset();
 
-  // Replacing the packet releases the first lifetime immediately. If the Qt
-  // callback captured a payload, firstWeak would remain live until dispatch.
+  // Replacing the packet releases the first one at once. If the Qt callback captured a payload,
+  // firstWeak would stay alive until dispatch.
   QVERIFY(firstWeak.expired());
   QVERIFY(!secondWeak.expired());
   QCOMPARE(counter.count, 0);
@@ -117,8 +117,8 @@ void ProgressMailboxTests::filtersEpochsAndGatesCancellationAndClose()
   QVERIFY(!mailbox.cancel(10));
   QVERIFY(producer.publish(11, 11));
 
-  // The callback queued for epoch 10 carries no packet and therefore drains
-  // the current epoch-11 packet instead of delivering stale epoch-10 data.
+  // The callback queued for epoch 10 carries no packet, so it drains the current epoch-11 packet
+  // and delivers no stale epoch-10 data.
   deliverQueuedMetaCalls(context);
   QCOMPARE(static_cast<int>(delivered.size()), 1);
   QCOMPARE(delivered.front(), std::make_pair(quint64{11}, 11));

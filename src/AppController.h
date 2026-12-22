@@ -114,9 +114,8 @@ class AppController : public QObject
       scanIndexResetStateChanged)
   Q_PROPERTY(double progress READ progress NOTIFY progressChanged)
   Q_PROPERTY(int scanProcessed READ scanProcessed NOTIFY scanProgressCountsChanged)
-  // scanChecked remains the operation-local validation-event counter for
-  // compatibility.  The user-facing count uses the generation-scoped
-  // unique snapshot when it is authoritative and known.
+  // scanChecked counts validation events of this operation and is kept for compatibility. The UI
+  // count uses the generation's unique snapshot when it is trusted and known.
   Q_PROPERTY(qint64 scanChecked READ scanChecked NOTIFY scanProgressCountsChanged)
   Q_PROPERTY(qint64 scanDisplayChecked READ scanDisplayChecked NOTIFY scanProgressCountsChanged)
   Q_PROPERTY(bool scanDisplayCheckedKnown READ scanDisplayCheckedKnown NOTIFY scanProgressCountsChanged)
@@ -325,8 +324,8 @@ class AppController : public QObject
     QString selectedGroupLoadStatus READ selectedGroupLoadStatus NOTIFY
       selectedGroupLoadStateChanged)
   Q_PROPERTY(bool scanPaused READ scanPaused NOTIFY scanPausedChanged)
-  // scanPaused drives the QML pause affordances.  Logic that must distinguish
-  // a pause request from its acknowledgement uses the typed scanPauseState.
+  // QML uses scanPaused for its pause controls. To tell a pause request from its acknowledgement,
+  // use scanPauseState.
   Q_PROPERTY(int scanPauseState READ scanPauseState NOTIFY scanPauseStateChanged)
   Q_PROPERTY(bool canResumePausedScan READ canResumePausedScan NOTIFY scanPauseStateChanged)
   Q_PROPERTY(
@@ -700,9 +699,8 @@ public:
     Stopping = 1,
     WaitingForAtomicBoundary = 2,
     Ready = 3,
-    // The callback gate, scheduler, or writer has started closing.  At this
-    // point aborting would leave ownership ambiguous, so only the guarded
-    // force-exit path can remain available after its timeout.
+    // The callback gate, scheduler or writer has started closing. Aborting now would leave
+    // ownership unclear, so after the timeout only the guarded force exit is left.
     IrreversibleClosing = 4,
   };
   Q_ENUM(ShutdownPhase)
@@ -731,8 +729,8 @@ public:
   };
   Q_ENUM(ShutdownWaitOwner)
 
-  // Cache-health verification has an explicit dispatch/worker state.  A
-  // rejected request must never leave the UI in an apparently active state.
+  // Dispatch/worker state of cache verification. A rejected request must not leave the UI looking
+  // active.
   enum class CacheHealthPhase : std::uint8_t
   {
     Idle = 0,
@@ -785,9 +783,8 @@ public:
     LoadingPage = 2,
     Refreshing = 3,
     Failed = 4,
-    // A scan intentionally preempted an otherwise valid reader.  This is a
-    // neutral, settled state: the existing model remains usable and the
-    // automatic reader is not retried until the scan has finished.
+    // A scan cancelled a healthy reader. The current model stays usable, and automatic loading
+    // waits until the scan has finished.
     Deferred = 5,
   };
   Q_ENUM(DuplicateGroupsLoadPhase)
@@ -1274,13 +1271,13 @@ public:
   Q_INVOKABLE void dismissDatabaseCandidate();
   Q_INVOKABLE void retryDatabaseLocation();
   Q_INVOKABLE void returnDatabaseToDefault();
-  // Hides the inactive-backup notice for this session; the backup file and
-  // the manifest record are unchanged.
+  // Hides the inactive-backup notice for this session. The backup file and manifest record don't
+  // change.
   Q_INVOKABLE void dismissDatabaseStorageNotice();
   Q_INVOKABLE void openDatabaseDirectory() const;
   Q_INVOKABLE void copyDatabasePath() const;
-  // Requests the QML-owned exit decision. The UI must call
-  // beginControlledShutdown() only after any required acknowledgement.
+  // Asks QML whether to exit. The UI must call beginControlledShutdown() only after any required
+  // acknowledgement.
   Q_INVOKABLE void requestApplicationExit();
   Q_INVOKABLE void beginControlledShutdown();
   Q_INVOKABLE void cancelControlledShutdown();
@@ -1387,7 +1384,7 @@ private:
     qint64 m_startMs;
   };
 
-  // Drive letter -> completed bounded capability probe, shared within one bulk call.
+  // Drive letter -> finished capability probe, shared within one bulk call.
   using TrashCapabilityMemo = QHash<QString, dedup::TrashCapability>;
 
   struct DatabaseInitResult
@@ -1423,10 +1420,8 @@ private:
     qint64 excludedWorkRowsRetired = 0;
     bool excludedWorkMoreRemaining = false;
     QString excludedWorkRepairError;
-    // A scan cache can outlive the profile configuration.  In that
-    // case startup records an intentional empty profile rather than guessing
-    // configuration from content tables, and surfaces this warning after the
-    // database is ready.
+    // The scan cache can outlive the profile. Startup then saves an empty profile instead of
+    // guessing settings from the content tables, and shows this warning once the database is ready.
     QString profileRecoveryWarning;
   };
 
@@ -1488,8 +1483,8 @@ private:
   {
     quint64 generation = 0;
     dedup::SourceVolumeHealthProbeResult probe;
-    // QStorageInfo fields per normalized root; merged into the status rows the
-    // synchronous refresh already created.
+    // QStorageInfo fields per normalized root, merged into the status rows from the synchronous
+    // refresh.
     QHash<QString, QVariantMap> storageByRoot;
   };
 
@@ -1526,9 +1521,8 @@ private:
     bool recovered = false;
     bool hasIssues = false;
     DatabaseManager::CacheValidationRunRecord run;
-    // Recovery loads the scope checkpoints together with the run summary so
-    // the controller can publish the same current scope and normalize any
-    // zero-remainder scope before exposing the resumed state.
+    // Scope checkpoints are loaded with the run summary, so the controller shows the right scope
+    // and can fix scopes with nothing left before it offers to resume.
     QVector<DatabaseManager::CacheValidationRunScopeRecord> runScopes;
   };
 
@@ -1715,22 +1709,20 @@ private:
     bool cancelled = false;
   };
 
-  // Aggregate Scan Issues counts are deliberately separate from the paged
-  // dialog request.  The badge can refresh while a scan is active without
-  // materializing or sorting issue rows.
+  // Scan Issues counts are separate from the paged dialog query, so the badge can refresh during a
+  // scan without loading or sorting issue rows.
   struct DirectoryIssueCountLoadRequest
   {
     QString databasePath;
     qint64 sessionId = 0;
     quint64 dataEpoch = 0;
     QStringList enabledExcludedScopes;
-    // The active badge is refreshed frequently; the all-history total is
-    // loaded lazily while the issues dialog is open.
+    // The active badge refreshes often. The all-history total is loaded only while the issues
+    // dialog is open.
     bool includeHistory = true;
     quint64 generation = 0;
-    // A count started before a scan may complete after the scan has published
-    // a newer durable issue snapshot. Bind the reader to the scan generation
-    // so an old SQLite snapshot cannot roll the live badge backwards.
+    // A count started before a scan can finish after the scan has saved newer issues. The scan
+    // generation keeps that old snapshot from rolling the badge back.
     quint64 scanGeneration = 0;
     quint64 progressRevision = 0;
   };
@@ -1777,8 +1769,8 @@ private:
     qint64 superseded = 0;
     qint64 stillActive = 0;
     bool moreRemaining = false;
-    // Missing or replaced directories prune their cached files outside a scan;
-    // the duplicate-group summary must then be rebuilt even after a cancel.
+    // Missing or replaced directories had their cached files pruned outside a scan. The
+    // duplicate-group summary must be rebuilt then, even after a cancel.
     bool cachedRowsPruned = false;
     QString errorMessage;
     quint64 dataEpoch = 0;
@@ -1984,16 +1976,13 @@ private:
     const dedup::MaintenanceService::StorageOptimizationResult& initialResult);
   void settleStorageMaintenanceAfterReinitialize(
     bool initializationSucceeded, const QString& detail = {});
-  // A confirmed scan-cache reset holds the application reader barrier from
-  // writer detachment through the replacement-cache reopen.  Keep its release
-  // at the initialization boundary so no reader can observe the reset window.
+  // A confirmed cache reset holds the reader barrier from the moment the writer is detached until
+  // the new cache is open. It is released when initialization ends, so no reader sees the gap.
   void settleScanCacheResetAfterReinitialize();
   void onStorageOptimizationFinished();
-  // Once the user has confirmed a destructive reset, all application-owned
-  // database readers are cancelled and no new reader work may be admitted
-  // until the replacement cache has been reopened.  Keep this state separate
-  // from scanCacheResetRequested because the mandatory schema-reset prompt
-  // uses a different request path.
+  // After the user confirms a reset, all database readers are cancelled and no new ones may start
+  // until the new cache is open. Separate from scanCacheResetRequested, because the required schema
+  // reset uses a different request path.
   void beginScanCacheResetDrain();
   [[nodiscard]] bool scanCacheResetDrainIdle() const;
   [[nodiscard]] QString storageMaintenanceTrashBlockReason() const;
@@ -2002,9 +1991,8 @@ private:
   bool ensureDatabaseReady(const QString& blockedMessage);
   bool deferScopeMutationDuringForegroundWork();
   bool shouldReloadGroupsAfterScopeMutation();
-  // Schedule low-priority maintenance after a bounded idle delay.  A normal
-  // request keeps the short cadence; a completed pass may use the longer
-  // cooldown so an empty cache-health pass does not churn the UI.
+  // Schedule low-priority maintenance after an idle delay. A finished pass may use the longer
+  // cooldown so an empty pass doesn't keep the UI busy.
   void scheduleBackgroundMaintenance();
   void scheduleBackgroundMaintenance(int delayMs);
   static bool pathContains(const QString& parentPath, const QString& childPath);
@@ -2115,9 +2103,8 @@ private:
   bool startBackgroundStaleCleanup();
   void startCacheHealthProgressWatchdog();
   void stopCacheHealthProgressWatchdog();
-  // QFutureWatcher can become idle before its queued finished callback is
-  // delivered.  Keep that boundary authoritative, but also recover a stale
-  // presentation flag when no future/callback owns the lane anymore.
+  // QFutureWatcher can be idle before its queued finished callback arrives, so wait for that
+  // callback. Clear a stale flag only when no future or callback owns the lane.
   bool reconcileIdleBackgroundCleanup();
   void updateCacheHealthPhase(CacheHealthPhase phase, const QString& waitReason = {});
   void setCacheVerificationState(CacheVerificationState state, const QString& reason = {});
@@ -2272,9 +2259,8 @@ private:
   qint64 m_profileStateRevision = 0;
   QByteArray m_profileConfigurationDigest;
   std::function<void(ScanRequest&)> m_scanRequestConfiguratorForTesting;
-  // Production force-exit bypasses every application-owned lock, destructor,
-  // and flush. Tests replace only the final OS termination primitive so they
-  // can prove that no blocking shutdown work precedes it.
+  // Force exit skips every lock, destructor and flush in the app. Tests replace only the last OS
+  // call, to show that nothing before it blocks.
   std::function<void()> m_forceProcessTerminationForTesting;
   // Replaces the shell open call of openFile/openContainingFolder; runs on their worker thread.
   std::function<void(const QString& absolutePath)> m_shellOpenForTesting;
@@ -2305,12 +2291,10 @@ private:
   QStringList m_enabledExcludedScopes;
   bool m_scanning = false;
   bool m_scanFinishing = false;
-  // Remain fail-closed in Finalizing until the authoritative committed
-  // duplicate-group page has reloaded after a scan terminal result.
+  // After a scan ends, stay in Finalizing until the committed duplicate groups have reloaded.
   bool m_scanResultsReloadPending = false;
-  // Actionable terminal failures and partial-coverage reasons must survive
-  // the committed-results reload. Otherwise its successful page query can
-  // replace the real scan failure with a misleading "results ready" banner.
+  // The scan's failure or partial-coverage reason has to outlive the results reload. Otherwise a
+  // successful page query replaces it with "results ready".
   QString m_scanResultsReloadCompletionStatus;
   bool m_partialPersistenceInProgress = false;
   ScanPhase m_scanPhase = ScanPhase::Idle;
@@ -2326,14 +2310,12 @@ private:
   bool m_hasDurableScanSession = false;
   QVariantList m_scanScopeProgress;
   QVariantList m_scanVolumeProgress;
-  // Provenance of the last accepted durable breakdown, not the most recent
-  // UI health rerender or instantaneous scheduler observation.
+  // When the last saved breakdown was accepted. UI rerenders and scheduler samples don't change it.
   qint64 m_scanBreakdownSampleElapsedMs = -1;
   QString m_scanBreakdownSampleOperationId;
   quint64 m_scanBreakdownSampleEpoch = 0;
-  // A durable snapshot revision is monotonic within one scan operation. It
-  // prevents a newer Prepared/overlay packet from restamping an older copied
-  // scope/volume snapshot merely because its telemetry revision is newer.
+  // Only grows within one scan operation. Stops a newer Prepared packet from marking an old
+  // scope/volume snapshot as new just because its telemetry revision is newer.
   quint64 m_scanBreakdownSampleRevision = 0;
   QVector<ScanScopeProgress> m_scanBreakdownSampleScopes;
   QVector<ScanVolumeProgress> m_scanBreakdownSampleVolumes;
@@ -2352,13 +2334,13 @@ private:
   bool m_scanIndexResetRequired = false;
   bool m_scanIndexResetInProgress = false;
   bool m_scanIndexResetDeclined = false;
-  // Every successful reset ends in a durable location-review acknowledgement.
-  // This is deliberately separate from the schema-reset-required state so a
-  // crash during replacement cannot silently make the new cache actionable.
+  // Every successful reset ends with the user reviewing the cache location, and that state is
+  // saved. It is separate from the schema-reset flag so a crash during the replacement can't
+  // quietly make the new cache usable.
   bool m_scanCacheResetReviewRequired = false;
-  // A retry may be requested while the post-reset location-review gate is
-  // still pending.  Keep that pre-existing gate durable if the retry fails;
-  // only a reset that started without a gate may clear its transient marker.
+  // A reset can be retried while the location review from an earlier one is still open. If the
+  // retry fails, that review stays required. Only a reset that started without one may clear its
+  // marker.
   bool m_scanCacheResetReviewWasRequired = false;
   qint64 m_scanIndexCacheBytes = 0;
   int m_scanIndexSourceSchemaVersion = 0;
@@ -2367,11 +2349,11 @@ private:
   int m_scanProcessed = 0;
   qint64 m_scanProcessedBaseline = 0;
   bool m_scanProcessedBaselineKnown = false;
-  // Committed membership progress stays separate from live validation-event
-  // throughput. The normal strip is not switched to commit-only refreshes.
+  // Committed unique count, kept apart from live validation events. The normal strip doesn't switch
+  // to refreshing only on commits.
   ScanUniqueCheckedSnapshot m_scanUniqueChecked;
-  // Retain identity after invalidating the value. A delayed retired session
-  // cannot repopulate an otherwise empty snapshot for the same operation.
+  // Kept after the value is invalidated, so a late packet from an old session can't refill the
+  // empty snapshot of the same operation.
   qint64 m_scanUniqueCheckedSessionFloor = 0;
   int m_scanUniqueCheckedGenerationFloor = 0;
   int m_scanTotal = 0;
@@ -2383,10 +2365,8 @@ private:
   bool m_scanRecheckPass = false;
   bool m_durableSessionFallbackTraversal = false;
   QByteArray m_durableSessionFallbackDigest;
-  // Candidate-plan invalidation is a hard boundary even when the durable
-  // session reuses its generation number.  Keep the barrier until a strictly
-  // newer generation is observed so late Prepared packets cannot resurrect
-  // the retired denominator or ETA.
+  // Stays set until a strictly newer generation shows up, because the saved session can reuse its
+  // generation number. Late Prepared packets must not bring back the old total or ETA.
   bool m_scanCandidatePlanInvalidated = false;
   int m_scanInvalidatedPlanGeneration = 0;
   qint64 m_scanRemainingKnown = 0;
@@ -2473,9 +2453,8 @@ private:
   quint64 m_scanTerminalWaitDetailStatusRevision = 0;
   quint64 m_scanTelemetryRevision = 0;
   quint64 m_lastAcceptedWorkerTelemetryRevision = 0;
-  // Progress packets may pause while a native metadata call or database query
-  // is outstanding. Keep the displayed per-volume age and plateau cause live
-  // without touching scan or database state.
+  // Progress packets can stop during a native metadata call or database query. This timer keeps the
+  // per-volume age and plateau cause current without touching scan or database state.
   QTimer m_scanPlateauHeartbeatTimer;
   // GUI event-loop stall probe (always on). -1 until the first tick arms it.
   QTimer m_guiStallProbeTimer;
@@ -2561,8 +2540,8 @@ private:
   bool m_partialResultsAvailable = false;
   // Armed at scan end; the next groups load answers hasPartialResults off the GUI thread.
   bool m_partialResultsRefreshPending = false;
-  // Results are intentionally unavailable to destructive UI actions until their database-backed
-  // group reload completes. This prevents a cancelled scan's live snapshot from becoming actionable.
+  // Destructive UI actions wait until the groups have reloaded from the database. A cancelled
+  // scan's live snapshot must not become actionable.
   bool m_resultsReadyForTrash = false;
   bool m_restorePersistedResultsAfterIncompleteScan = false;
   bool m_showingPreviousResults = false;
@@ -2768,10 +2747,8 @@ private:
   std::shared_ptr<std::atomic_bool> m_partialResultsRefreshCancelToken;
   std::shared_ptr<std::atomic_bool> m_excludedScopePruneCancelToken;
   std::shared_ptr<std::atomic_bool> m_bulkMarkCancelToken;
-  // Issue dialog reads are independent cancellable jobs.  They are read-only
-  // and may be abandoned during controlled shutdown without changing the
-  // durable issue archive.  Keeping one token per watcher prevents a stale
-  // completion from being mistaken for a newly requested page/action.
+  // One cancel token per watcher, so an old result isn't taken for the page or action requested
+  // last. These jobs only read, and shutdown may abandon them without touching the saved issues.
   std::shared_ptr<std::atomic_bool> m_directoryIssuesLoadCancelToken;
   std::shared_ptr<std::atomic_bool> m_directoryIssueCountCancelToken;
   std::shared_ptr<std::atomic_bool> m_directoryIssueExclusionPreviewCancelToken;
@@ -2801,17 +2778,13 @@ private:
   bool m_idleStoragePending = true;
   qint64 m_idleStorageRetryAfterMs = 0;
   qint64 m_nextAutomaticVerificationMs = 0;
-  // Keeps synthetic controller fixtures deterministic without weakening the
-  // production default. Manual Verify remains available when disabled; only
-  // automatic idle scheduling is suppressed.
+  // Tests turn this off to stop automatic idle scheduling. Manual Verify still works.
   bool m_automaticBackgroundMaintenanceEnabledForTesting = true;
   QTimer m_backgroundCleanupProgressTimer;
   QString m_backgroundCleanupResumeAfterPathKey;
   bool m_backgroundCleanupPassActive = false;
-  // Identifies the operation currently owned by m_backgroundCleanupWatcher.
-  // The user's ManualFull request can be accepted while an older automatic
-  // slice is still draining, so controller intent alone is not sufficient for
-  // truthful progress text.
+  // What m_backgroundCleanupWatcher is running right now. The user can request ManualFull while an
+  // older automatic slice is finishing, so the request alone would give wrong progress text.
   bool m_backgroundCleanupActiveManualSlice = false;
   QString m_backgroundCleanupOperationId;
   bool m_backgroundCleanupActiveStorageOnly = false;
@@ -2855,10 +2828,11 @@ private:
   quint64 m_pendingSelectedLocationIndexDataEpoch = 0;
   bool m_preserveStatusForTrashSelectedFilesReload = false;
   void invalidateGroupsSummary();
-  // Marks only these groups as changed so the next load patches the summary
-  // instead of rebuilding it; falls back to invalidateGroupsSummary().
+  // Marks these groups as changed so the next load patches the summary. Falls back to
+  // invalidateGroupsSummary().
   void invalidateGroupsSummaryForGroups(const QStringList& groupKeys);
-  // Applies accumulated idle patch keys with a page-preserving reload before the helper limit.
+  // Reloads the current page to apply patch keys collected while idle, before they reach the
+  // helper's limit.
   void reloadGroupsForPendingSummaryPatches();
   // Deletes retired summaries; keeps each one that could not be removed for a later retry.
   void removeRetiredGroupsSummaries();
@@ -2906,10 +2880,8 @@ private:
   qint64 m_excludedWorkRepairReadySessionId = 0;
   QByteArray m_excludedWorkRepairReadyDigest;
   QByteArray m_scanStartExpectedConfigurationDigest;
-  // Startup performs the bounded directory-issue probe synchronously.  Keep its
-  // readiness separate from excluded-work repair so a scan can dispatch
-  // immediately after initialization while still forcing a fresh probe on
-  // the next scan operation.
+  // Startup runs the directory-issue probe synchronously. This is separate from the excluded-work
+  // repair state so the first scan can start right away while the next one still probes again.
   qint64 m_directoryIssueRecoveryReadySessionId = 0;
   QString m_excludedWorkRepairError;
   qint64 m_directoryIssueActiveCount = 0;

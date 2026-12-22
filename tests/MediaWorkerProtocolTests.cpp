@@ -51,8 +51,8 @@ void MediaWorkerProtocolTests::legacyResponseDefaultsDiagnostics()
   auto encoded = dedup::encodeMediaWorkerResponse(
     {dedup::MediaWorkerStatus::DecodeFailed, {}, {}});
   QVERIFY(encoded.has_value());
-  // Version 1 responses without the optional diagnostics trailer remain
-  // readable by the current client.
+  // The current client must still read version 1 responses without the optional diagnostics
+  // trailer.
   encoded->chop(2);
   const quint32 payloadBytes = static_cast<quint32>(encoded->size() - 12);
   (*encoded)[8] = static_cast<char>(payloadBytes & 0xffU);

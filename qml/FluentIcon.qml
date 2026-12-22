@@ -1,7 +1,7 @@
 import QtQuick
 
-// A single Segoe Fluent Icons glyph.  Decorative by default; give it an
-// accessible name only when it carries meaning that no nearby text states.
+// A Segoe Fluent Icons glyph. Decorative by default. Give it an accessible name only when no nearby
+// text says the same.
 Text {
     id: icon
 

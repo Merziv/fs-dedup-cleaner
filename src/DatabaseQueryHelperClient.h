@@ -71,10 +71,9 @@ public:
     DatabaseManager::DirectoryIssueRecord directoryIssueRecord;
     qint64 directoryIssueDescendantCount = 0;
     DatabaseManager::StorageDiagnostics storageDiagnostics;
-    // VerifyCachePage data frames are retained individually so the parent
-    // can publish streamed proofs in bounded writer transactions.  The
-    // aggregate above remains for status and diagnostics; callers
-    // must not assume it represents one atomic page.
+    // One entry per VerifyCachePage Data frame, so the parent can publish proofs in small writer
+    // transactions. The aggregate above is for status and diagnostics and does not stand for one
+    // atomic page.
     QVector<DatabaseManager::CacheCleanupResult> cacheCleanupChunks;
   };
 

@@ -1,7 +1,7 @@
 #pragma once
 
-// USN journal fence capture, bounded candidate queue, journal page resolution,
-// materialized journal replay, and shared media/scope path matching helpers.
+// USN journal handling for scans: fence capture, candidate queue, page resolution and materialized
+// replay, plus shared helpers for matching media and scope paths.
 
 #include "DbWriteCoordinator.h"
 #include "DurableScanState.h"
@@ -156,10 +156,8 @@ struct ResolvedJournalChange
 {
   dedup::UsnChangeRecord change;
   QString indexedPath;
-  // All cached locators for this physical identity.  The old LIMIT 1
-  // lookup could select an unrelated hard-link alias and delete the wrong
-  // row during a rename.  Keep the complete set for exact old-locator
-  // selection while leaving independent hard-link locators untouched.
+  // All cached paths for this physical identity. A rename has to pick the old path from the full
+  // set, because taking just any row could delete the row of an unrelated hard link.
   QStringList indexedIdentityPaths;
   QString renameFromPath;
   QString resolvedPath;
@@ -174,9 +172,9 @@ struct ResolvedJournalChange
   QByteArray volumeKey;
 };
 
-// Value-owned native resolution context. A caller may retain this context in
-// an operation ticket without keeping a rolling slot or any of its lambdas
-// alive. The SQLite connection remains local to the executing reader thread.
+// Context for native resolution, held by value. A caller may keep it in an operation ticket without
+// keeping a rolling slot or its lambdas alive. The SQLite connection stays local to the reader
+// thread that runs it.
 struct JournalPageResolutionInputs final
 {
   ScanJournalBaseline baseline;
@@ -205,13 +203,12 @@ struct MaterializedJournalReplay final
 {
   dedup::UsnReadPage page;
   JournalPageResolutionResult resolved;
-  // A queue row whose immutable candidate is currently leased cannot be
-  // revalidated by the foreground journal path.  Keep that distinction out of
-  // the native-reader fallback so the same row is not admitted twice.
+  // The foreground journal path can't revalidate a queue row while its candidate is leased. Keep
+  // such rows out of the native-reader fallback so none is admitted twice.
   bool deferred = false;
-  // The queued effect could not be replayed from an immutable candidate.  The
-  // caller may use the page checkpoint only as a bounded native-reader fence;
-  // its empty resolved vector must never be treated as an applied page.
+  // The queued effect couldn't be replayed from an immutable candidate. Use the page checkpoint
+  // only as a fence for the native reader. The empty resolved vector doesn't mean the page was
+  // applied.
   bool nativeFallback = false;
 };
 

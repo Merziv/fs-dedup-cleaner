@@ -53,17 +53,16 @@ qint64 checkedCountWithBaseline(const qint64 processed, const qint64 baseline) n
 
 bool isPauseAcknowledgementStage(const QString& stage)
 {
-  // ScanWorker emits this stable control message from its cooperative pause
-  // wait.  Discovery/validation progress arriving after the request is not an
-  // acknowledgement and must not make the UI claim that the scan is paused.
+  // ScanWorker sends this control message from its pause wait. Discovery/validation progress that
+  // arrives after the request doesn't mean the scan has paused.
   return stage.trimmed().startsWith(
     QStringLiteral("Paused. Resume to continue."), Qt::CaseInsensitive);
 }
 
 QSemaphore& databaseQueryHelperSemaphore()
 {
-  // One disposable helper may own a live-database snapshot at a time.  Jobs
-  // waiting here have not opened SQLite and therefore cannot pin the WAL.
+  // Only one helper may hold a snapshot of the live database at a time. Jobs waiting here haven't
+  // opened SQLite, so they can't pin the WAL.
   static QSemaphore semaphore(1);
   return semaphore;
 }
@@ -373,8 +372,7 @@ QString formatBytes(qint64 bytes)
 
 QString fileNameFromPath(const QString& path)
 {
-  // Avoid constructing QFileInfo just to extract the filename; this is called from sort
-  // comparators that run O(N log N) times, so the QFileInfo overhead adds up quickly.
+  // Don't build a QFileInfo just for the filename. Sort comparators call this O(N log N) times.
   const qsizetype sepFwd = path.lastIndexOf(QLatin1Char('/'));
   const qsizetype sepBack = path.lastIndexOf(QLatin1Char('\\'));
   const qsizetype sep = qMax(sepFwd, sepBack);
@@ -446,9 +444,9 @@ std::optional<dedup::DiscoverySessionSeed> discoveryConfigurationForAuthorizatio
   const dedup::MediaMode mediaMode,
   const quint64 authorizationEpoch)
 {
-  // Scan exclusions are path rules. A separate destructive-capability refresh
-  // may include physical exclusions, but their availability must not determine
-  // whether the scan's included-root contract can be used.
+  // Scan exclusions are path rules. The separate refresh for destructive actions may include
+  // physical exclusions, but whether those are available must not decide if the scan's included
+  // roots can be used.
   if (authorization.completion != dedup::ScopeAuthorizationCompletion::Completed
       || !authorization.snapshot
       || std::ranges::any_of(authorization.quarantinedScopes, [](const auto& scope) {
@@ -523,8 +521,8 @@ std::optional<dedup::DiscoveryConfigurationStatus> classifyApplicationScanConfig
   const dedup::DiscoverySessionSeed& desired,
   QString* errorMessage)
 {
-  // Do not revive an older Both session behind a newer single-media scan.
-  // Single-media frontiers are discarded on the next accepted scan start.
+  // Don't bring back an older Both session behind a newer single-media scan. Single-media frontiers
+  // are dropped when the next accepted scan starts.
   QString latestError;
   const auto latest = database.latestDurableScanSession(&latestError);
   if (!latestError.isEmpty())

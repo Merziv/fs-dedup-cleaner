@@ -31,13 +31,11 @@ namespace {
 
 #ifdef Q_OS_WIN
 
-// Image decoding remains within the established 512 MiB process ceiling. Qt
-// 6.11's FFmpeg backend can map substantially more codec and full-resolution
-// frame state before it scales MOV and high-resolution MP4 input: a real MOV
-// fixture peaks near 696 MiB. Video workers are serialized by ThumbnailProvider,
-// so a 1 GiB per-process ceiling stays a bounded 1 GiB aggregate allowance.
-// The deadline, CPU cap, one-process limit, and kill-on-close policy remain
-// active for both worker kinds.
+// Image decoding keeps the 512 MiB process limit. Qt 6.11's FFmpeg backend can map much more codec
+// and full-resolution frame memory before it scales MOV and high-resolution MP4 (a real MOV fixture
+// peaks near 696 MiB), so video workers get 1 GiB. ThumbnailProvider runs video workers one at a
+// time, so 1 GiB is also the total. The deadline, CPU cap, one-process limit and kill-on-close
+// apply to both kinds.
 constexpr SIZE_T kImageWorkerProcessMemoryLimitBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr SIZE_T kVideoWorkerProcessMemoryLimitBytes = 1024ULL * 1024ULL * 1024ULL;
 
@@ -262,8 +260,8 @@ MediaWorkerClient::Result MediaWorkerClient::decodeThumbnail(
   startup.StartupInfo.hStdOutput = childOutput.get();
   startup.StartupInfo.hStdError = nullError.get();
 
-  // Born inside the job (PROC_THREAD_ATTRIBUTE_JOB_LIST below): if this process dies at any
-  // point, even inside CreateProcessW, kill-on-close ends the helper instead of orphaning it.
+  // The helper starts inside the job (PROC_THREAD_ATTRIBUTE_JOB_LIST below). If this process dies
+  // at any point, even inside CreateProcessW, kill-on-close ends the helper too.
   UniqueHandle job(CreateJobObjectW(nullptr, nullptr));
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
   limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -368,8 +366,8 @@ MediaWorkerClient::Result MediaWorkerClient::decodeThumbnail(
     static_cast<void>(TerminateJobObject(job.get(), exitCode));
     if (WaitForSingleObject(process.get(), 250U) != WAIT_OBJECT_0)
     {
-      // Terminate the known process handle directly as well and keep the
-      // client-side reap bounded so retries never race a still-live helper.
+      // Terminate the process handle directly as well, and limit how long the client waits for it,
+      // so a retry never runs beside a helper that is still alive.
       static_cast<void>(TerminateProcess(process.get(), exitCode));
       static_cast<void>(WaitForSingleObject(process.get(), 750U));
     }

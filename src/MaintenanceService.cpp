@@ -31,24 +31,21 @@
 
 namespace {
 
-// Transaction detail remains explicitly opt-in in Release and Debug builds.
-// QT_LOGGING_RULES=fsdedup.database.cleanup.debug=true enables diagnosis.
+// Transaction detail is off by default in both Release and Debug builds. Enable it with
+// QT_LOGGING_RULES=fsdedup.database.cleanup.debug=true.
 Q_LOGGING_CATEGORY(storageCleanupDetails, "fsdedup.database.cleanup", QtInfoMsg)
 
-// A small freelist is cheaper to drain incrementally.  Once the database has
-// at least this much reclaimable space, VACUUM INTO is worth the exclusive
-// boundary and gives the user a useful, measurable optimization outcome.
+// Small freelists are cheaper to drain incrementally. From this much reclaimable space on, VACUUM
+// INTO is worth the exclusive access and the user can see the difference.
 constexpr qint64 kStorageMaterialReclaimBytes = 256LL * 1024LL * 1024LL;
 
-// Idle cleanup runs between scans in slices this long. Every GC transaction
-// is still a separate writer quantum with its own cancellation check, so a
-// longer slice only removes per-slice setup and scheduling gaps; it never
-// holds the writer longer or delays a new scan.
+// Length of one idle cleanup slice between scans. A longer slice only saves setup and scheduling
+// gaps. Each GC transaction is still its own writer step with its own cancellation check, so the
+// writer isn't held longer and new scans aren't delayed.
 constexpr int kIdleStorageSliceMs = 400;
 constexpr qint64 kIdleCleanupGrowthBytes = 16LL * 1024LL * 1024LL;
 
-// Below the scan reserve every freed page matters, so reclamation runs much
-// more often instead of waiting for the normal 30 s cadence.
+// Below the scan reserve every freed page counts, so reclaim much more often than the normal 30 s.
 constexpr qint64 kSpacePressureVacuumIntervalMs = 1'000;
 constexpr qint64 kNormalVacuumIntervalMs = 30'000;
 
@@ -210,18 +207,15 @@ PostValidationTablePruneResult runPostValidationTablePrune(
   const std::atomic_bool* intrinsicCancellationToken)
 {
   PostValidationTablePruneResult prune;
-  // An empty, successfully completed verifier page is enough to admit
-  // malformed-row cleanup so databases containing only malformed rows never
-  // stall forever.
+  // One empty verifier page that finished successfully is enough to start malformed-row cleanup.
+  // Otherwise a database with only malformed rows would stall forever.
   if (completedVerifierPage && invalidBatchSize > 0)
   {
     prune.invalidRowsRemoved = DatabaseManager::deleteInvalidCacheRowsFromDatabase(
       database, invalidBatchSize, &prune.invalidDeleteError, invalidCancellationToken);
   }
-  // Retire cached rows under intrinsically protected Windows roots as a
-  // separate, low-priority maintenance quantum.  It runs only for automatic
-  // idle cleanup so manual runs and cancellation boundaries never acquire
-  // extra writer work behind the user's operation.
+  // Drop cached rows under protected Windows roots as a separate low-priority step. Only automatic
+  // idle cleanup does this, so a manual run or a cancel never waits for extra writer work.
   if (runIntrinsicPrune
       && (intrinsicCancellationToken == nullptr
           || !intrinsicCancellationToken->load(std::memory_order_acquire)))
@@ -231,9 +225,8 @@ PostValidationTablePruneResult runPostValidationTablePrune(
       database, qMax(64, invalidBatchSize), &intrinsicError, intrinsicCancellationToken);
     if (!intrinsic.errorMessage.isEmpty() || !intrinsicError.isEmpty())
     {
-      // Policy cleanup is best effort.  A transient writer/cancel failure
-      // must not turn an otherwise successful verifier slice into a scan or
-      // maintenance failure.
+      // Policy cleanup is best effort. A temporary writer error or a cancel here must not fail a
+      // verifier slice that succeeded.
       qCWarning(dedup::diagnostics::database)
         << "Deferred intrinsic protected-row cleanup did not complete"
         << (intrinsicError.isEmpty() ? intrinsic.errorMessage : intrinsicError);
@@ -308,10 +301,9 @@ void runPostValidationWalAndStorageMaintenance(
     }
   }
 
-  // Once the verifier's own publication and WAL checkpoint have reached a
-  // safe boundary, give ordinary idle maintenance a bounded GC or reclamation
-  // slice.  Manual verification owns its foreground cadence and must not run
-  // attached storage maintenance.
+  // The verifier has published and checkpointed the WAL, so ordinary idle maintenance can take a
+  // short GC or reclamation slice now. Manual verification runs at its own foreground pace and must
+  // not trigger storage maintenance.
   if (request.verificationMode == Service::CacheVerificationMode::AutomaticSlice
       && request.attachedStorageMaintenanceAllowed
       && !result.error.has_value() && !result.cancelled && !result.partialCoverageBlocked
@@ -331,9 +323,8 @@ void runPostValidationWalAndStorageMaintenance(
     }
     catch (const DbWriteCoordinator::Cancelled&)
     {
-      // Optional idle storage work must not turn a successfully committed
-      // verification page into a failed result when cancellation wins its
-      // race at the second writer boundary.
+      // The verification page is already committed. If cancellation wins at the second writer step,
+      // only this optional storage work is lost, so don't report the page as failed.
       result.storageMaintenanceError = QStringLiteral(
         "Incremental storage maintenance was cancelled.");
     }
@@ -346,9 +337,6 @@ void runPostValidationWalAndStorageMaintenance(
   }
 }
 
-// Combine streamed verification frames without ever making one publication
-// transaction larger than the caller's frame budget.  The normal helper emits
-// one row per frame, but this also accepts a small seed/summary frame.
 QStringList precomputeLexicalExcludedPrefixes(const QStringList& scopes)
 {
   QStringList prefixes;
@@ -451,11 +439,9 @@ void appendPublicationChunk(
     destination.validationRunId = source.validationRunId;
   if (source.targetGeneration > 0)
     destination.targetGeneration = source.targetGeneration;
-  // A streamed manual-verification row carries the complete keyset tuple in
-  // its top-level result as well as in sweepProgress.  Keep that tuple on a
-  // bounded publication batch so the run-scope checkpoint committed with the
-  // batch resumes after the exact row, including timestamped oldest-first
-  // lanes.
+  // A row streamed by manual verification carries its full keyset tuple in the top-level result as
+  // well as in sweepProgress. Keep it on the batch so the scope checkpoint resumes after the right
+  // row, including in the timestamped oldest-first lanes.
   if (!source.resumeAfterPathKey.isEmpty())
     destination.resumeAfterPathKey = source.resumeAfterPathKey;
   if (!source.resumeAfterPathKeyBlob.isEmpty())
@@ -495,11 +481,10 @@ void appendPublicationChunk(
   }
 }
 
-// The helper's final result carries the cursor/seed/termination metadata that
-// is not part of a row Data frame.  Subtract the streamed row prefix from that
-// aggregate so a final summary transaction cannot double-count it.  This also
-// preserves the one timed-out row synthesized by the client after a helper
-// process is terminated during a native open.
+// The helper's final result has cursor, seed and termination data that no row Data frame carries.
+// Subtract the rows already streamed so the final summary transaction doesn't count them twice.
+// This also keeps the one timed-out row that the client adds when the helper is killed during a
+// native open.
 DatabaseManager::CacheCleanupResult makePublicationTail(
   const DatabaseManager::CacheCleanupResult& aggregate,
   const QVector<DatabaseManager::CacheCleanupResult>& streamed,
@@ -592,12 +577,9 @@ DatabaseManager::CacheCleanupResult makePublicationTail(
   tail.unresolvedPaths = qMax(0, aggregate.unresolvedPaths - streamedUnresolvedCount);
   tail.removedPaths = qMax(0, aggregate.removedPaths - streamedRemovedCount);
 
-  // Streamed row frames deliberately carry no sweep seed, so their per-scope
-  // progress is not persisted by applyCacheValidationResultToDatabase().  The
-  // metadata tail owns every seed and must therefore publish the aggregate
-  // cursor/counters exactly once.  Subtracting streamed progress here removed
-  // the durable checked/removed counts even though the file deletion itself
-  // committed successfully.
+  // Streamed rows carry no sweep seed, so applyCacheValidationResultToDatabase() doesn't save their
+  // per-scope progress. This tail has all the seeds and must publish the full cursor and counters
+  // once. Don't subtract streamed progress here, or the saved checked and removed counts are lost.
   tail.sweepProgress = aggregate.sweepProgress;
   return tail;
 }
@@ -613,9 +595,9 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
   const bool manualFull = request.verificationMode == Service::CacheVerificationMode::ManualFull;
   result.preserveUncertainRows = !manualFull;
 
-  // Manual runs own their lane and tuple cursor durably.  Load that small
-  // scope table once before helper admission so a continuation never falls
-  // back to the canonical sweep cursor or restarts the untracked lane.
+  // Manual runs save their own lane and cursor. Load the small scope table once before starting the
+  // helper, so a continuation doesn't fall back to the canonical sweep cursor or restart the
+  // untracked lane.
   QHash<QByteArray, DatabaseManager::CacheValidationRunScopeRecord> manualScopeState;
   QByteArray durableRoundRobinCursor;
   if (manualFull && request.verificationRunId > 0)
@@ -663,14 +645,13 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
       return result;
     }
   }
-  // Stable volume-lane ordering gives each physical volume an opportunity in
-  // every manual slice, even when the durable run was created in scope order.
+  // Order by volume so each physical volume gets a turn in every manual slice, even if the run was
+  // created in scope order.
   if (manualFull && !manualScopeState.isEmpty())
   {
-    // Interleave scopes from distinct physical volumes instead of grouping
-    // all paths from one volume together.  Each scope still receives one
-    // bounded quantum per round, but a volume with many configured children
-    // cannot delay the first quantum from another volume.
+    // Take scopes from different physical volumes in turn. Each scope still gets one quantum per
+    // round, but a volume with many configured folders can't hold up the first quantum of another
+    // volume.
     struct VolumeLane final
     {
       quint64 serial = 0;
@@ -719,11 +700,9 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
       ++laneOffset;
     }
 
-    // The run record is the durable scheduler cursor.  Rotate the already
-    // volume-interleaved order after the last scope that actually reached a
-    // helper boundary.  Without this rotation every 2-second continuation
-    // starts at the first volume/scope again; a large first lane can therefore
-    // starve later volumes even though their own cursors are durable.
+    // The run record says where scheduling stopped. Start after the last scope that reached the
+    // helper. Otherwise every 2-second continuation starts at the first scope again, and a large
+    // first lane can starve later volumes.
     if (!scopes.isEmpty())
     {
       auto cursorIt = scopes.cend();
@@ -735,11 +714,9 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
                    == durableRoundRobinCursor;
           });
       }
-      // Older controller callbacks may not carry the scheduler cursor yet.
-      // Fall back to the durable per-scope last-attempt clock in that case;
-      // choosing the least-recently attempted lane is still stable across
-      // process restarts and prevents the first configured scope from being
-      // selected on every continuation.
+      // Older controller callbacks may not have the scheduler cursor yet. Then use the saved
+      // last-attempt time per scope and pick the one attempted longest ago. That order survives a
+      // restart and doesn't pick the first scope on every continuation.
       if (cursorIt == scopes.cend())
       {
         qint64 oldestAttempt = std::numeric_limits<qint64>::max();
@@ -756,9 +733,8 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
             cursorIt = candidate;
           }
         }
-        // The selected scope itself is the next admission point.  The normal
-        // rotation below advances past the durable cursor, so move one step
-        // back for this least-recently-attempted fallback.
+        // The selected scope should run next. The rotation below moves past the cursor, so step
+        // back by one.
         if (cursorIt != scopes.cbegin())
           --cursorIt;
         else
@@ -802,21 +778,17 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
     DatabaseManager::CacheValidationRunScopeRecord before;
     DatabaseManager::CacheValidationRunScopeRecord after;
   };
-  // Each helper invocation owns one scope quantum.  Retain the durable scope
-  // snapshot produced at that boundary so a streamed row payload can commit
-  // its exact cursor/counters atomically with the rows it represents.  The
-  // final scopeUpdates vector is intentionally kept separately: it may contain
-  // a lane transition (untracked -> timestamped) that must not be published when
-  // an earlier payload is stopped by WAL/admission pressure.
+  // Each helper call handles one quantum of one scope. Save the scope state from that point so a
+  // streamed batch can commit its cursor and counters together with its rows. The final
+  // scopeUpdates vector is separate because it may hold a lane change (untracked -> timestamped),
+  // which must not be published when WAL or admission pressure stops an earlier batch.
   QVector<ScopeCheckpointBoundary> scopeCheckpointBoundaries;
   bool completedVerifierPage = false;
 
-  // Manual verification is foreground work, but its writer still has to
-  // preserve the same database-volume reserve as a scan.  Use a conservative
-  // bounded estimate for the next publication so a successful helper page
-  // can never strand the database below the 5 GiB recovery margin.  The
-  // estimate is intentionally independent of filesystem file sizes: these
-  // operations only update indexed metadata and validation state.
+  // Manual verification runs in the foreground but still has to leave the same free-space reserve
+  // as a scan. Estimate the next publication on the high side so it can't push the database volume
+  // below the 5 GiB recovery margin. File sizes don't matter here, because only indexed metadata
+  // and validation state are updated.
   const auto estimatedPublicationGrowth = [](const qint64 rows) {
     constexpr qint64 kBytesPerRow = 16LL * 1024LL;
     constexpr qint64 kMinimumGrowth = 32LL * 1024LL * 1024LL;
@@ -873,9 +845,9 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
     result.sweepSeeds += partial.sweepSeeds;
     if (!partial.resumeAfterPathKeyBlob.isEmpty() || partial.resumeAfterRowId > 0)
     {
-      // The durable per-scope cursors in sweepProgress remain authoritative.
-      // Keep the aggregate cursor moving as well so live status and
-      // aggregate-only callers never report an empty cursor after real work.
+      // The saved per-scope cursors in sweepProgress are the real ones. Move the aggregate cursor
+      // too, so live status and callers that only read the aggregate don't see an empty cursor
+      // after work was done.
       result.resumeAfterPathKey = partial.resumeAfterPathKey;
       result.resumeAfterPathKeyBlob = partial.resumeAfterPathKeyBlob;
       result.resumeAfterRowId = partial.resumeAfterRowId;
@@ -919,12 +891,9 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
       dedup::binaryPathKeyForDatabase(QStringView(scope)).value_or(QByteArray{});
     if (scopeKey.isEmpty())
       continue;
-    // Manual run scopes are durable work items.  Once a scope has completed
-    // (with or without issues), do not reopen it on every continuation slice.
-    // Repeating a completed scope was both wasteful and, for an unavailable
-    // root, an immediate retry loop that prevented healthy lanes from making
-    // forward progress.  A new full run gets a new run id and therefore
-    // starts those scopes afresh.
+    // Skip scopes this run already completed, with or without issues. Reopening an unavailable root
+    // on every slice would be an immediate retry loop that holds up the healthy lanes. A new full
+    // run has a new run id and starts these scopes again.
     if (manualFull)
     {
       auto durableIt = manualScopeState.find(scopeKey);
@@ -934,13 +903,11 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
                != DatabaseManager::CacheValidationRunState::CompletedWithIssues
           && durableIt->state != DatabaseManager::CacheValidationRunState::Superseded)
       {
-        // The reservation target is the immutable work envelope for this
-        // ManualFull run.  A paused or interrupted scope can be left with a
-        // zero remainder and a non-terminal state.  Reopening
-        // that scope admits rows outside the saved target (or another
-        // ordering lane) and makes checked_count exceed the run total.
-        // Normalize the durable boundary without invoking the helper; a new
-        // full pass gets a new run id and a fresh target snapshot.
+        // The target count is fixed for this ManualFull run. A paused or interrupted scope can have
+        // nothing left to check and still not be in a final state. Reopening it would let in rows
+        // from outside the saved target or from another lane and push checked_count past the run
+        // total, so finish it here without calling the helper. A new full pass gets a new run id
+        // and target.
         durableIt->state = durableIt->unresolvedCount > 0
                              ? DatabaseManager::CacheValidationRunState::CompletedWithIssues
                              : DatabaseManager::CacheValidationRunState::Completed;
@@ -985,11 +952,10 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
     helperRequest.dataEpoch = request.context.dataEpoch;
     helperRequest.cacheScope = scope;
     helperRequest.cacheScopePathKey = scopeKey;
-    // Skipped folders go here, not into helperRequest.excludedScopes: a key
-    // range is exact-case, would leave the cached row in place, and would hide
-    // the row from a manual run whose target count still includes it. Narrow to
-    // the minimal entries relevant to this scope; lists above 512 are chunked
-    // across stdin continuation frames by DatabaseQueryHelperClient.
+    // Don't put skipped folders in helperRequest.excludedScopes. A key range is case-sensitive,
+    // would leave the cached row in place, and would hide it from a manual run whose target still
+    // counts it. Send only the entries that matter for this scope. DatabaseQueryHelperClient splits
+    // lists above 512 into stdin continuation frames.
     helperRequest.lexicalExcludedScopes =
       lexicalExcludedScopesForScope(scope, request.lexicalExcludedScopes);
     const auto scopeStateIt = manualScopeState.constFind(scopeKey);
@@ -998,9 +964,8 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
       hasDurableScopeState
         ? std::optional<DatabaseManager::CacheValidationRunScopeRecord>(*scopeStateIt)
         : std::nullopt;
-    // Never broadcast a scalar resumeAfterPathKey across scopes in
-    // AutomaticSlice: the helper loads each scope's durable cursor from
-    // cache_validation_sweeps when cacheCursorPathKey is empty.
+    // In AutomaticSlice never send one resumeAfterPathKey to all scopes. With an empty
+    // cacheCursorPathKey the helper loads each scope's cursor from cache_validation_sweeps.
     helperRequest.cacheCursorPathKey = hasDurableScopeState
       ? scopeStateIt->cursorPathKey
       : (manualFull
@@ -1029,9 +994,8 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
       == DatabaseManager::CacheValidationTimestampLane::SuccessfullyVerified
         ? dedup::DatabaseQueryHelperCacheTimestampLane::SuccessfullyVerified
         : dedup::DatabaseQueryHelperCacheTimestampLane::NeverSuccessfullyVerified;
-    // A broad configured root may contain another configured root. Let the
-    // most-specific lane own those rows so a cache entry is never probed
-    // twice in one pass.
+    // A configured root may contain another one. The most specific scope owns those rows, so no
+    // cache entry is checked twice in a pass.
     for (const QString& candidate : std::as_const(scopes))
     {
       if (candidate.compare(scope, Qt::CaseInsensitive) != 0
@@ -1040,9 +1004,9 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
         helperRequest.excludedScopes.push_back(candidate);
       }
     }
-    // A manual slice is deliberately fair: one 64-row quantum per scope
-    // before the next coordinator continuation.  The larger 4,096 budget is
-    // the operation envelope, not a license for the first volume to drain it.
+    // To be fair, a manual slice gives each scope one 64-row quantum before the next coordinator
+    // continuation. The 4,096 budget is for the whole operation, so the first volume must not use
+    // it all.
     const int scopeRows = manualFull
       ? qMax(1, qMin(64, remainingRows))
       : qMin(quantum, remainingRows);
@@ -1140,10 +1104,8 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
           static_cast<void>(readLease->updateProcessIdentity(processId));
       });
     readLease.reset();
-    // Keep the immutable Data-frame boundaries until the bounded writer
-    // publication below.  This is intentionally done for both successful and
-    // cancelled helpers so a cooperative timeout cannot discard completed
-    // proofs.
+    // Keep the Data frame boundaries until the writer publishes below, for cancelled helpers too.
+    // Otherwise a cooperative timeout would throw away finished checks.
     const int frameStart = streamedFrames.size();
     streamedFrames += helper.cacheCleanupChunks;
     Cleanup scopeOutcome = helper.cacheCleanup;
@@ -1151,11 +1113,9 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
 
     if (helper.success)
     {
-      // A cancellation can arrive after the helper has emitted its terminal
-      // result but before the coordinator reaches the durable scope
-      // checkpoint.  Never let that terminal `moreRemaining=false` transition
-      // a partially published lane to Completed: the next slice must resume
-      // from the streamed cursor and finish the lane explicitly.
+      // A cancel can arrive after the helper's final result but before the scope checkpoint. Don't
+      // let that final `moreRemaining=false` mark a partly published lane as Completed. The next
+      // slice has to resume from the streamed cursor and finish it.
       if (request.context.cancellationRequested())
       {
         scopeOutcome.moreRemaining = true;
@@ -1170,19 +1130,17 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
         [](const auto& seed) { return !seed.authorized; });
       if (!manualFull && unavailableRoot && scopeOutcome.checkedPaths == 0)
       {
-        // The helper completed its protocol successfully, but the scope itself
-        // was unavailable.  Persist that fact without immediately reopening
-        // the same offline root in an endless automatic-slice loop.
+        // The helper worked but the scope itself was unavailable. Save that, and don't reopen the
+        // same offline root right away in an endless loop of automatic slices.
         scopeOutcome.moreRemaining = false;
         for (auto& progress : scopeOutcome.sweepProgress)
         {
           progress.moreRemaining = false;
         }
       }
-      // A successful empty page is still forward progress: the verifier
-      // reached the indexed cache query and proved that this scope has no
-      // eligible well-formed rows at its current cursor.  Allow the separate
-      // bounded malformed-row maintenance quantum to run after that proof.
+      // An empty page that succeeded is progress too: the verifier ran the query and found no
+      // eligible well-formed rows for this scope at its cursor. After that, malformed-row
+      // maintenance may run.
       completedVerifierPage = completedVerifierPage || !unavailableRoot;
       merge(scopeOutcome);
       if (manualFull)
@@ -1194,10 +1152,9 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
     }
     else if (helper.cancelled || request.context.cancellationRequested())
     {
-      // Data frames are streamed as each row completes. Preserve them even
-      // when cancellation kills the helper while the next native open is in
-      // progress; the caller will atomically publish this bounded prefix and
-      // resume from its durable cursor later.
+      // Data frames arrive as each row finishes. Keep them even if cancellation kills the helper
+      // during the next native open. The caller publishes them atomically and later resumes from
+      // the saved cursor.
       scopeOutcome.moreRemaining = true;
       for (auto& progress : scopeOutcome.sweepProgress)
       {
@@ -1206,15 +1163,14 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
       }
       merge(scopeOutcome);
       result.cancelled = true;
-      // Finish the durable per-scope checkpoint below before leaving.  The
-      // writer commits the streamed prefix and this cursor/state together.
+      // Save this scope's checkpoint below before leaving. The writer commits the streamed rows
+      // together with this cursor and state.
       stopAfterScope = true;
     }
     else if (!currentPath.isEmpty() && !currentPathKey.isEmpty() && currentRowId > 0)
     {
-      // The helper stopped while the current native open was outstanding.
-      // Earlier Data frames remain publishable; this one path becomes a
-      // durable unresolved outcome so the next quantum advances past it.
+      // The helper stopped during a native open. Earlier Data frames can still be published. Save
+      // this one path as unresolved so the next quantum moves past it.
       Cleanup unavailable;
       unavailable.preserveUncertainRows = !manualFull;
       unavailable.moreRemaining = true;
@@ -1255,10 +1211,9 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
         false,
         true,
         unavailable.errorMessage});
-      // The timed-out native open is a completed, cursor-advancing outcome in
-      // its own right.  Treat it as a streamed row so its run-scope checkpoint
-      // is committed in the same bounded transaction as the retained finding
-      // instead of leaving the row payload ahead of the durable cursor.
+      // The native open that timed out counts as a finished result and moves the cursor forward.
+      // Treat it as a streamed row so its scope checkpoint commits in the same transaction as the
+      // finding. Otherwise the rows would get ahead of the saved cursor.
       unavailable.validationRunId = scopeOutcome.validationRunId > 0
                                      ? scopeOutcome.validationRunId
                                      : request.verificationRunId;
@@ -1274,11 +1229,10 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
     {
       Cleanup unavailable;
       unavailable.preserveUncertainRows = !manualFull;
-      // A helper crash, protocol failure, or pre-path timeout did not prove
-      // any cache row stale. Retain every row and record the scope as
-      // unavailable, but do not turn an automatic idle slice into an
-      // immediate retry loop. Manual runs settle this scope as
-      // CompletedWithIssues below and a later full run can retry it.
+      // A helper crash, protocol failure or timeout before the first path says nothing about the
+      // cached rows. Keep them all and mark the scope unavailable, but don't let an automatic idle
+      // slice retry it in a loop. Manual runs mark it CompletedWithIssues below, and a later full
+      // run can retry it.
       unavailable.moreRemaining = false;
       unavailable.sweepSeeds.push_back({
         scopeKey,
@@ -1335,9 +1289,8 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
       }
       if (unavailableScope || scopeUnavailable)
       {
-        // An unavailable root is attempted once in this full run.  It is
-        // retained as a run issue and retried by the next explicit full run,
-        // rather than causing an immediate endless continuation loop.
+        // An unavailable root is tried once per full run. It is recorded as an issue and tried
+        // again when the user starts another full run, which avoids an endless continuation loop.
         durable.state = DatabaseManager::CacheValidationRunState::CompletedWithIssues;
         durable.lastError = unavailableScope && !observed.sweepSeeds.isEmpty()
                               ? observed.sweepSeeds.first().lastError
@@ -1346,17 +1299,14 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
           durable.lastError = QStringLiteral(
             "The verifier helper could not complete this scope; it will be retried by the next full run.");
         durable.completedMs = durable.lastAttemptMs;
-        // The unavailable rows remain cached and non-actionable.  Preserve
-        // their positive remainder for the run-local UI and the next full
-        // run; they were not verified successfully.
+        // The unavailable rows stay cached and can't be acted on. Keep their remaining count for
+        // this run's UI and for the next full run, because they were not verified.
       }
       else if (durable.remainingCount == 0)
       {
-        // Remaining work, rather than a cancellation/continuation hint, is
-        // authoritative.  A cancelled helper deliberately reports
-        // moreRemaining=true so its committed prefix can resume, but once
-        // that prefix exhausts the immutable target there is no successor
-        // lane to admit.
+        // Go by the remaining work and ignore the moreRemaining hint. A cancelled helper always
+        // reports moreRemaining=true so its committed rows can resume, but if those rows were the
+        // last of the target there is no lane left to run.
         durable.state = durable.unresolvedCount > 0
                           ? DatabaseManager::CacheValidationRunState::CompletedWithIssues
                           : DatabaseManager::CacheValidationRunState::Completed;
@@ -1452,11 +1402,9 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
         result.resumeAfterRowId});
     }
 
-    // A ManualFull invocation is a foreground slice, not merely one page
-    // from each scope.  Continue with another fair round while the bounded
-    // row/time envelope permits it.  Durable scope state is the authority for
-    // deciding whether another round exists; completed and unavailable lanes
-    // are skipped at the top of the loop and cannot starve healthy volumes.
+    // A ManualFull call is a foreground slice and may take more than one page from each scope. Keep
+    // doing rounds while the row and time budget allows it. The saved scope state decides whether
+    // there is another round. Completed and unavailable lanes are skipped at the top of the loop.
     if (manualFull && scopeIndex >= scopes.size() && remainingRows > 0
         && !request.context.cancellationRequested()
         && (request.maxElapsedMs <= 0 || sliceClock.elapsed() < request.maxElapsedMs))
@@ -1480,15 +1428,10 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
     }
   }
 
-  // A helper may have already streamed a bounded prefix when cancellation was
-  // requested. Publish that prefix with a non-cancellable writer token; the
-  // cancellation applies to admission of the next slice, not to an already
-  // complete atomic database batch. With no streamed rows we can return
-  // immediately as before.
-  // Cancellation can arrive in the small gap between the last helper frame
-  // and writer admission. Treat that boundary like an acknowledged cancel so
-  // streamed proofs are still committed instead of being discarded by the
-  // writer token before the caller resumes the run.
+  // The helper may have streamed rows before the cancel arrived, or the cancel may land between the
+  // last frame and the writer. Publish those rows with a writer token that can't be cancelled, so
+  // finished checks aren't lost. The cancel only stops the next slice. If nothing was streamed,
+  // return right away.
   if (request.context.cancellationRequested())
     result.cancelled = true;
   const bool publishAfterCancellation =
@@ -1510,10 +1453,9 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
       result.removedPaths});
   }
 
-  // Data frames are immutable row proofs.  Publish at most 256 checked rows
-  // per SQLite transaction, then apply a small metadata tail for cursors,
-  // seeds, and a possible timed-out row.  This keeps WAL growth and rollback
-  // work bounded even when ManualFull returns a 4,096-row helper slice.
+  // Publish at most 256 checked rows per SQLite transaction, then a small tail with cursors, seeds
+  // and a possible timed-out row. This limits WAL growth and rollback work even when ManualFull
+  // returns 4,096 rows.
   struct PublicationPayload final
   {
     Cleanup cleanup;
@@ -1531,11 +1473,10 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
     {
       if (frameIndex >= boundary.frameStart && frameIndex < boundary.frameEnd)
       {
-        // A helper normally emits one row per frame, but keep the checkpoint
-        // exact even if a future helper page emits more than one 256-row
-        // publication batch.  Only the final frame of a helper quantum may
-        // carry a lane transition/completed state; earlier frames advance a
-        // copy of the pre-quantum record by their own progress and cursor.
+        // The helper normally sends one row per frame, but the checkpoint must also be right if a
+        // page ever spans more than one 256-row batch. Only the last frame of a quantum may carry a
+        // lane change or completed state. Earlier frames advance a copy of the previous record by
+        // their own progress and cursor.
         if (frameIndex == boundary.frameEnd - 1)
           return boundary.after;
         auto checkpoint = boundary.before;
@@ -1635,10 +1576,8 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
     rowFrame.cancelled = false;
     rowFrame.errorMessage.clear();
     const QByteArray frameScopeKey = scopeKeyForFrame(rowFrame, frameIndex);
-    // Manual helper quanta are currently <=64 rows, but retaining the
-    // one-scope boundary here also protects the invariant if the helper page
-    // size grows later.  A run-scope cursor must never be paired with rows
-    // from another scope in one atomic checkpoint.
+    // Also flush when the scope changes. A scope cursor must not be committed with rows from
+    // another scope, even if helper pages grow beyond the current 64 rows.
     if (publicationBatchRows > 0
         && (publicationBatchScopeKey != frameScopeKey
             || publicationBatchRows + frame.checkedPaths > 256))
@@ -1655,8 +1594,8 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
   flushPublicationBatch();
   if (streamedFrames.isEmpty() && result.checkedPaths > 0)
   {
-    // A helper result without streamed chunks is published as one payload;
-    // it is still bounded by the request's manual slice limit.
+    // Nothing was streamed, so publish the whole result at once. The manual slice limit still caps
+    // its size.
     publicationPayloads.push_back(
       PublicationPayload{static_cast<const Cleanup&>(result), checkpointForAggregate(result)});
     publishedRows = result.checkedPaths;
@@ -1782,12 +1721,9 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
                break;
              }
            }
-           // A streamed prefix is intentionally durable even when the owning
-           // operation has just been cancelled. The caller will not submit a
-           // successor until its persisted cursor is reloaded.  For ManualFull
-           // payloads, the run-scope cursor/counters are committed in this
-           // same transaction; a later payload can therefore never leave
-           // durable rows ahead of the resumable checkpoint.
+           // Streamed rows are saved even if the operation was just cancelled. The caller reloads
+           // the saved cursor before it submits more. ManualFull commits the scope cursor and
+           // counters in this same transaction, so rows never get ahead of the checkpoint.
            Cleanup currentPublication;
            const bool checkpointPayload =
              manualFull && verificationRunId > 0 && publicationPayload.scopeCheckpoint.has_value();
@@ -1834,21 +1770,17 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
                break;
              }
            }
-           // `currentPublication` intentionally contains only metadata that
-           // must be calculated inside the writer transaction (affected
-           // group identities/counts). The verified, missing, changed, and
-           // unresolved row prefix lives in the immutable input payload.
-           // Retain both after a successful commit so a later payload's
-           // resource/write failure reports the exact durable prefix rather
-           // than zero rows (or the helper's uncommitted full page).
+           // `currentPublication` holds only what has to be calculated inside the writer
+           // transaction (affected group identities and counts). The verified, missing, changed and
+           // unresolved rows are in the input payload. Keep both after a commit, so if a later
+           // payload fails the error reports the rows that were really saved.
            Cleanup committedPayload = payload;
            copyCommittedPublicationMetadata(committedPayload, currentPublication);
            appendPublicationChunk(outcome.publication, committedPayload);
          }
-         // Scope cursors and run-level counters are committed together.  The
-         // row publications above remain individually bounded transactions;
-         // this short metadata transaction closes the old crash window where
-         // a cursor could advance without the run summary (or vice versa).
+         // Commit scope cursors and run counters together. Otherwise a crash could leave the cursor
+         // ahead of the run summary or the other way round. The row transactions above stay
+         // separate and small.
          if (outcome.success && !scopeUpdates.isEmpty() && verificationRunId > 0)
          {
            if (!database.transaction())
@@ -1899,9 +1831,8 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
       writerCancellation);
     if (!apply.success)
     {
-      // Earlier bounded payloads may already have committed together with
-      // their run-scope checkpoints before a later resource/writer stop.
-      // Expose only the durable prefix (empty if nothing committed).
+      // Earlier payloads may have been committed with their scope checkpoints before a later one
+      // stopped. Report only what was saved, which is empty if nothing was committed.
       const Cleanup& committed = apply.publication;
       result.checkedPaths = committed.checkedPaths;
       result.removedPaths = committed.removedPaths;
@@ -1975,9 +1906,8 @@ dedup::MaintenanceService::CleanupResult cleanupStaleCacheWithHelper(
     copyCommittedPublicationMetadata(result, apply.publication);
     if (!apply.prune.invalidDeleteError.isEmpty())
     {
-      // Malformed-row cleanup is independent best-effort maintenance.  Its
-      // index/query failure must not make a completed verifier page repeat
-      // forever with an unchanged cursor.
+      // Malformed-row cleanup is separate, best-effort work. If its index or query fails, the
+      // finished verifier page must not repeat forever with the same cursor.
       qCWarning(dedup::diagnostics::database)
         << "Deferred malformed-cache cleanup did not complete"
         << apply.prune.invalidDeleteError;
@@ -2073,10 +2003,9 @@ dedup::MaintenanceService::CleanupResult
       progressCallback(update);
     }
   };
-  // Do not run malformed-row cleanup before the verifier has produced
-  // observable cursor progress.  On very large databases even a bounded
-  // DELETE can spend time selecting its first row; verification is the
-  // user-requested foreground evidence and must get the first database slice.
+  // Clean malformed rows only after the verifier has moved its cursor. On very large databases even
+  // a limited DELETE can take long to find its first row, and the user is waiting for the
+  // verification.
   const QString connectionName =
     QStringLiteral("maintenance_read_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
   std::optional<DatabaseReadLease> readLease;
@@ -2190,9 +2119,9 @@ dedup::MaintenanceService::CleanupResult
       ScopeBinding{scope, normalizedScope, pathKey, -1, {}, {}, false});
   }
 
-  // Each scope root is authorized just before its own verification quantum: one
-  // offline or cloud-backed root must not hide the progress of the whole slice.
-  // The shared budget counts the root handles every bounded snapshot retains.
+  // Authorize each scope root just before its own quantum, so one offline or cloud-backed root
+  // doesn't hide the progress of the whole slice. The shared budget counts the root handles that
+  // all the snapshots hold.
   const auto sharedHandleBudget = std::make_shared<dedup::OperationHandleBudget>();
   QVector<std::shared_ptr<const dedup::ScopeAuthorizationSnapshot>> scopeSnapshots;
   scopeSnapshots.resize(scopeBindings.size());
@@ -2455,10 +2384,9 @@ dedup::MaintenanceService::CleanupResult
     const ScopeBinding& binding = scopeBindings.at(bindingIndex);
     if (!binding.authorized)
     {
-      // Never turn an unavailable root into millions of per-file "missing"
-      // findings.  The durable sweep row marks the whole scope unavailable;
-      // rows remain cached and are non-actionable until the root is proven
-      // online again.
+      // Don't turn an unavailable root into millions of "missing" files. The saved sweep row marks
+      // the whole scope unavailable. Its rows stay cached and can't be acted on until the root is
+      // proven online again.
       continue;
     }
     if (cancellationToken && cancellationToken->load(std::memory_order_acquire))
@@ -2502,9 +2430,8 @@ dedup::MaintenanceService::CleanupResult
       scopeOptions.resumeAfterPathKeyBlob.clear();
       scopeOptions.resumeAfterRowId = 0;
     }
-    // Fairness is deliberate: every configured scope receives one bounded
-    // page before another page is considered on a later maintenance slice.
-    // This prevents a large first scope from starving later small scopes.
+    // Every configured scope gets one page per maintenance slice, so a large first scope can't
+    // starve small ones after it.
     scopeOptions.maxCheckedPaths = qMin(scopeQuantumPaths, remainingPaths);
     if (scopeOptions.maxElapsedMs > 0 && sliceElapsed.isValid())
     {
@@ -2521,9 +2448,9 @@ dedup::MaintenanceService::CleanupResult
         const DatabaseManager::CacheValidationRow& row) {
         if (scopeIndexForPath(row.path) != bindingIndex)
         {
-          // The enclosing scope query can contain a more-specific configured
-          // scope.  Advance the outer cursor but do not probe or archive that
-          // row; the more-specific pass owns it.
+          // This scope's query can include rows of a more specific configured scope. Move the
+          // cursor past them but don't check or archive them here. The more specific pass does
+          // that.
           return DatabaseManager::CacheValidationObservation{};
         }
         return validationProbe(row);
@@ -2629,10 +2556,8 @@ dedup::MaintenanceService::CleanupResult
         partial.resumeAfterRowId});
     }
   }
-  // Do not manufacture Running rows for scopes which did not receive a
-  // verification quantum in this slice.  In particular, a short elapsed
-  // budget must preserve their previous durable state rather than making the
-  // UI claim that they are all actively verifying zero files.
+  // Don't write Running rows for scopes that got no turn in this slice. When time runs out early
+  // they must keep their saved state, or the UI would show them all verifying zero files.
   probeResult.sweepSeeds.erase(
     std::remove_if(
       probeResult.sweepSeeds.begin(),
@@ -2642,13 +2567,12 @@ dedup::MaintenanceService::CleanupResult
       }),
     probeResult.sweepSeeds.end());
   closeConnection();
-  // Release the coordinator lease before root revalidation and before the
-  // writer/checkpoint path.  The QSqlDatabase connection is already closed.
+  // Release the read lease before revalidating roots and before the writer and checkpoint. The
+  // QSqlDatabase connection is already closed.
   readLease.reset();
 
-  // Revalidate every retained root locator before allowing the writer to
-  // apply deletes.  A retained root handle alone is not enough: the path may
-  // have been replaced while the read slice was running.
+  // Check every root path again before the writer applies deletes. Holding the root handle isn't
+  // enough, because the path may have been replaced while the read slice ran.
   for (const auto& snapshot : std::as_const(scopeSnapshots))
   {
     if (!snapshot || !snapshot->handleBudget() || snapshot->authorizedScopes().empty())
@@ -2698,9 +2622,8 @@ dedup::MaintenanceService::CleanupResult
     }
   }
 
-  // Keep the verified paths available for the writer transaction below.
-  // Moving here would leave the captured apply payload empty and report
-  // removals without deleting their database rows.
+  // Copy here, don't move. The writer transaction below still needs the verified paths, and an
+  // emptied payload would report removals without deleting their rows.
   static_cast<DatabaseManager::CacheCleanupResult&>(result) = probeResult;
   if (result.cancelled)
   {
@@ -3082,9 +3005,8 @@ dedup::MaintenanceService::StorageOptimizationResult
     }
     result.after = result.before;
     const int quantumMs = qBound(1, request.maximumElapsedMs, request.dedicated ? 500 : kIdleStorageSliceMs);
-    // Cleanup frees space, so it is admitted down to the small cleanup floor
-    // rather than the scan reserve; otherwise a nearly full drive could never
-    // be relieved by the work that relieves it.
+    // Cleanup frees space, so it only needs the small cleanup floor and may run below the scan
+    // reserve. Otherwise a nearly full drive could never be cleaned up.
     qint64 freeBytes = std::numeric_limits<qint64>::max();
     std::ignore =
       DurableScanState::maintainCleanupStorageReserve(databasePath, 0, &freeBytes, nullptr);
@@ -3329,17 +3251,17 @@ dedup::MaintenanceService::StorageOptimizationResult
           result.errorMessage = QStringLiteral("Space reclamation made no progress; retained pages will be retried later.");
         }
       }
-      // A cache without incremental auto-vacuum cannot shrink in place; only
-      // explicit Optimize may request its validated replacement.
+      // A cache without incremental auto-vacuum can't shrink in place. Only an explicit Optimize
+      // may request its validated replacement.
       if (!request.dedicated && result.after.autoVacuumMode != 2)
         result.reclamationPending = false;
       if (request.dedicated && result.continuation.eligibleSweepExhausted)
       {
         result.sessionGc.moreRemaining = true;
         result.sessionGc.errorMessage = result.continuation.retainedBlocker;
-        // Reusable pages do not belong to the held frontier. Return them in
-        // bounded steps before reporting the partial/held outcome. Do not
-        // repeat the eligibility sweep on every reclamation-only slice.
+        // Reusable pages don't belong to the held frontier, so return them in small steps before
+        // reporting a partial or held result. Don't repeat the eligibility sweep on slices that
+        // only reclaim.
         if (!result.reclamationPending || result.after.autoVacuumMode != 2 || result.deferred)
         {
           result.deferred = true;

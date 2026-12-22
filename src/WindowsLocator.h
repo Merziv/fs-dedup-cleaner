@@ -56,8 +56,8 @@ public:
     return m_lexical;
   }
 
-  // Stable versioned BLOB identity: "WL", version, kind, followed by UTF-16LE lexical units.
-  // Component case is intentionally significant. Physical authority is never inferred from it.
+  // Stable versioned BLOB key: "WL", version, kind, then the UTF-16LE lexical units. Component case
+  // matters on purpose. Never infer physical authority from it.
   [[nodiscard]] const QByteArray& binaryKey() const noexcept
   {
     return m_binaryKey;
@@ -78,8 +78,8 @@ public:
     return m_kind == Kind::Unc;
   }
 
-  // Produces a backslash locator suitable for a Windows API. This remains locator text, not
-  // authorization; callers must still open and validate an anchored handle.
+  // Returns a backslash locator for Windows API calls. It is text and authorizes nothing: callers
+  // still have to open and validate an anchored handle.
   [[nodiscard]] QString nativeText() const;
 
 private:
@@ -103,9 +103,8 @@ private:
 [[nodiscard]] std::expected<NormalizedLocator, PathSyntaxError>
   parseWindowsAbsoluteLocator(QStringView input);
 
-// Validates one literal filesystem component with the same UTF-16, DOS-name,
-// ADS, trailing-dot/space, and character rules used by the absolute parser.
-// Empty, ".", and ".." are not valid literal relative components.
+// Validates one literal path component with the same UTF-16, DOS-name, ADS, trailing-dot/space and
+// character rules as the absolute parser. Empty, "." and ".." are not valid.
 [[nodiscard]] std::expected<void, PathSyntaxError>
   validateWindowsPathComponent(QStringView component);
 

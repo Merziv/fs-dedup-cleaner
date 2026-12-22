@@ -18,21 +18,17 @@
 
 namespace dedup {
 
-// Immutable, path-redacted scheduling topology for one scan. Production plans
-// are derived only from retained authorized Included-scope handles. The
-// resolved-scope seam keeps coalescing tests deterministic without probing the
-// host's unrelated drives.
+// Immutable scheduling topology for one scan, without paths. Production plans come only from the
+// held handles of authorized Included scopes. With already resolved scopes, tests can check
+// coalescing without probing the host's other drives.
 class ScanVolumePlan final
 {
 public:
-  // Closed, path-redacted trace of every native topology capability used while
-  // resolving an authorized scope. The resolver deliberately has no system-
-  // drive enumeration, unbound physical-device access, or reparse-target discovery:
-  // it can inspect only a retained Included-scope handle, the active volume
-  // GUID derived from that handle, and any physical disk extent explicitly
-  // returned by that volume. Extent-device handles have zero requested access
-  // and are used only for storage-property queries, never raw content I/O.
-  // It never enumerates or guesses physical disks.
+  // Trace of every native topology call made while resolving an authorized scope, without paths.
+  // The resolver only looks at a held Included-scope handle, the active volume GUID derived from
+  // it, and the disk extents that volume returns. It never enumerates drives, guesses physical
+  // disks or follows reparse targets. Extent-device handles are opened with zero access and used
+  // only for storage-property queries, never to read content.
   enum class TopologyAccessKind : std::uint8_t
   {
     AuthorizedScopeHandle,
@@ -48,27 +44,24 @@ public:
   {
     TopologyAccessKind kind = TopologyAccessKind::AuthorizedScopeHandle;
     qsizetype scopeIndex = -1;
-    // Per-plan opaque ordinal. A nonzero value binds the handle-derived volume
-    // GUID observation to its extent/classification operations without
-    // exposing the GUID or any locator to diagnostics or tests.
+    // Opaque per-plan number. A nonzero value ties the volume GUID lookup to its extent and
+    // classification calls without showing the GUID or a locator to diagnostics or tests.
     quint64 activeVolumeToken = 0;
   };
 
   using TopologyAccessObserver = std::function<void(const TopologyAccess&)>;
 
-  // A closed, path-redacted seam for deterministic topology cancellation and
-  // handle-budget tests. Production callers leave probeOverrideForTesting
-  // empty; native active-volume IOCTLs and the cancellable scope-metadata
-  // worker then use the same stop token and plan-wide deadline.
+  // For tests of topology cancellation and the handle budget, without paths. Production leaves
+  // probeOverrideForTesting empty, and the native volume IOCTLs and the scope-metadata worker then
+  // share the same stop token and plan-wide deadline.
   struct TopologyProbeRequest final
   {
     TopologyAccessKind kind = TopologyAccessKind::ActiveVolumeDiskExtents;
     qsizetype scopeIndex = -1;
     quint64 activeVolumeToken = 0;
-    // Testing-only discriminator for a classification request. When set, the
-    // request represents the extent-resolved PhysicalDriveN fallback. Native
-    // production code obtains this value only from the authorized volume's
-    // disk-extents query; it is never a free-form locator.
+    // For tests: when set, the classification request stands for the PhysicalDriveN fallback found
+    // through disk extents. Production gets this number only from the authorized volume's
+    // disk-extents query, never from a free-form locator.
     std::optional<quint32> physicalDiskNumber;
     std::stop_token stopToken;
     std::chrono::steady_clock::time_point deadline;
@@ -87,20 +80,18 @@ public:
   struct TopologyProbeOptions final
   {
     std::stop_token stopToken;
-    // The budget is shared by every active-volume query in one plan. Once it
-    // expires, remaining scopes fall back conservatively instead of extending
-    // scan cancellation with one timeout per volume.
+    // Shared by all active-volume queries in one plan. When it runs out, the remaining scopes use
+    // the conservative fallback, so cancelling a scan doesn't wait for one timeout per volume.
     std::chrono::milliseconds totalTimeout{250};
     TopologyProbeOverride probeOverrideForTesting;
-    // Runs on the isolated metadata worker immediately before any synchronous
-    // final-name, remote-protocol, or active-volume open. Tests may hold this
-    // boundary until request.stopToken is set; production leaves it empty.
+    // Runs on the metadata worker right before any synchronous final-name, remote-protocol or
+    // active-volume open. Tests may block here until request.stopToken is set. Production leaves it
+    // empty.
     SynchronousTopologyHook beforeSynchronousTopologyForTesting;
     bool simulatePendingIoTimeoutForTesting = false;
-    // Forces the isolated scope-metadata worker launch to fail after exact
-    // duplicated-handle ownership has transferred. The failed task must enter
-    // the single capped quarantine; no CloseHandle or join may run on the scan
-    // caller. Production leaves this false.
+    // Makes the scope-metadata worker launch fail after it has taken over the duplicated handles.
+    // The failed task has to go to the single quarantine slot, and no CloseHandle or join may run
+    // on the scan caller. Production leaves this false.
     bool simulateWorkerStartFailureForTesting = false;
   };
 
@@ -120,10 +111,9 @@ public:
     QString rootPath;
     ResourceGovernor::VolumeClass volumeClass = ResourceGovernor::VolumeClass::Unknown;
     bool network = false;
-    // Production sets these only after querying disk extents from the active
-    // handle-derived volume GUID. They are a performance hint: a failed local
-    // query is deliberately collapsed into the single conservative local
-    // bucket, while intersecting extent sets are treated as one device.
+    // Production sets these only after querying the disk extents of the handle's active volume
+    // GUID. They are a performance hint: a failed local query falls into the one conservative local
+    // bucket, and overlapping extent sets count as one device.
     QVector<quint32> physicalDiskNumbers;
     bool physicalIdentityAttempted = false;
     bool physicalIdentityResolved = false;
@@ -150,8 +140,8 @@ public:
     topologyProbeQuarantineTelemetryForTesting() noexcept;
   [[nodiscard]] static bool releaseSyntheticTopologyProbeQuarantineForTesting() noexcept;
   [[nodiscard]] static bool releaseFailedTopologyWorkerQuarantineForTesting() noexcept;
-  // Canonicalizes only the UNC forms returned by handle-based final-name
-  // queries. An empty result means the name cannot establish a share identity.
+  // Normalizes only the UNC forms that handle-based final-name queries return. Empty means the name
+  // cannot identify a share.
   [[nodiscard]] static QString networkDeviceKeyForFinalName(const QString& finalName);
 
   [[nodiscard]] const QVector<Device>& devices() const noexcept
@@ -170,22 +160,19 @@ private:
   QHash<qsizetype, qsizetype> m_scopeToDevice;
 };
 
-// Application-owned bounded worker pool. Descriptors wait in per-device and
-// per-scope queues; a worker receives both memory and reader admission through
-// a nonblocking governor permit before it removes a task for execution.
+// Limited worker pool with per-device and per-scope queues. A worker gets memory and reader
+// admission through a nonblocking governor permit before it takes a task.
 class WorkScheduler final
 {
   struct State;
 
 public:
-  // Nonzero values identify an independently cancellable unit of work (for
-  // example, one rolling scan slot).  Zero is retained as the default for
-  // callers that use the scheduler as one ungrouped operation.
+  // Nonzero values name a unit of work that can be cancelled on its own, such as one rolling scan
+  // slot. Zero is the default for callers that don't use groups.
   using TaskGroupId = std::uint64_t;
 
-  // Why a device with queued metadata work could not dispatch its next
-  // candidate.  This is diagnostic state only: it never probes or reserves a
-  // resource, and it does not change admission policy.
+  // Why a device with queued metadata work could not dispatch its next candidate. For diagnostics
+  // only: it never probes or reserves anything and does not affect admission.
   enum class MetadataDispatchBlocker : std::uint8_t
   {
     None,
@@ -194,8 +181,8 @@ public:
     DeviceAdmissionBudget,
     ReaderPermit,
     VolumeAdmission,
-    // The queue head could not be advanced and no narrower admission result
-    // was available. This is a diagnostic fallback, not a second FIFO.
+    // The queue head could not move and no more specific reason was known. Only a diagnostic
+    // fallback. There is no second FIFO.
     FifoHeadTask,
   };
 
@@ -203,10 +190,9 @@ public:
     ResourceGovernor::GlobalQueuedMemoryCapBytes;
   static constexpr std::uint64_t PerDeviceOutstandingBytes =
     ResourceGovernor::PerVolumeOutstandingBudgetBytes;
-  // A continuously ready device whose oldest runnable head has waited this
-  // many successful dispatches overrides weighted ordering once. The normal
-  // WDRR deficit is still charged, so the configured device weights resume
-  // immediately after the bounded-age dispatch.
+  // When the oldest runnable head of a ready device has waited this many successful dispatches, it
+  // overrides the weighted order once. The WDRR deficit is still charged, so the device weights
+  // apply again right after.
   static constexpr std::uint64_t MaximumDispatchAge = 64;
 
   struct Config final
@@ -215,18 +201,15 @@ public:
     {
       std::uint64_t throughputPerSecond = 0;
       std::uint64_t p95Nanoseconds = 0;
-      // Production derives this from the oldest start and newest completion
-      // in the 20-second window. Tests may inject it to exercise the
-      // pathological-volume policy without sleeping for a full window. A zero
-      // value explicitly represents one complete synthetic window.
+      // In production, the time from the oldest start to the newest completion in the 20-second
+      // window. Tests may set it to try the pathological-volume policy without waiting. Zero means
+      // one complete synthetic window.
       std::uint64_t windowNanoseconds = 0;
-      // Deterministic replacement for the production occupancy measurement.
-      // Production callers never set the metrics callback and therefore can
-      // never override saturation.
+      // Replaces the measured occupancy in tests. Production never sets the metrics callback, so it
+      // cannot override saturation.
       std::optional<bool> saturatedWindow;
-      // Optional deterministic occupancy seam. 1000 means metadata admission
-      // was saturated for the complete synthetic window. When present this
-      // takes precedence over saturatedWindow.
+      // For tests: 1000 means metadata admission was saturated for the whole synthetic window.
+      // Takes precedence over saturatedWindow.
       std::optional<std::uint16_t> saturationPermille;
     };
 
@@ -235,21 +218,19 @@ public:
     std::size_t descriptorLimit = 0;
     std::uint64_t queuedDescriptorBytesLimit = GlobalQueuedDescriptorBytes;
     ResourceGovernor::Limits governorLimits;
-    // Closed deterministic seams for lifecycle regression tests. Production
-    // callers leave these empty. The counter is incremented for the complete
-    // lifetime of each worker, including constructor rollback.
+    // For lifecycle tests. Production leaves these empty. The counter covers the whole lifetime of
+    // each worker, including constructor rollback.
     std::function<void(unsigned)> beforeWorkerLaunchForTesting;
     std::function<void()> beforeWorkerWaitForTesting;
     std::function<void()> afterRollbackStopRequestForTesting;
     std::function<void()> beforeDescriptorWaitForTesting;
     std::shared_ptr<std::atomic_int> liveWorkerCountForTesting;
-    // Deterministic adaptive-policy seam. The callback runs while the
-    // scheduler mutex is held and must not call back into this scheduler.
+    // For adaptive-policy tests. Runs with the scheduler mutex held, so it must not call back into
+    // this scheduler.
     std::function<MetadataValidationMetrics(std::uint64_t)> metadataMetricsForTesting;
-    // Deterministic monotonic-clock seam for scheduler telemetry tests. The
-    // production scheduler leaves this empty and uses steady_clock directly.
-    // It is intentionally sampled only at scheduler state transitions and
-    // telemetry snapshots; it never drives worker scheduling.
+    // Monotonic clock for telemetry tests. Production leaves it empty and uses steady_clock. It is
+    // read only at scheduler state changes and telemetry snapshots and never drives worker
+    // scheduling.
     std::function<std::chrono::steady_clock::time_point()> nowForTesting;
   };
 
@@ -262,9 +243,8 @@ public:
     std::uint64_t queuedDescriptorBytes = 0;
     std::uint64_t outstandingReadBufferBytes = 0;
     std::stop_token stopToken;
-    // Metadata-only validation is still bounded by the scheduler worker,
-    // descriptor, memory, handle, and per-device metadata limits, but it must
-    // not occupy a native content-reader permit.
+    // Metadata-only validation must not take a content-reader permit. The worker, descriptor,
+    // memory, handle and per-device metadata limits still apply to it.
     bool needsContentReader = true;
   };
 
@@ -304,9 +284,8 @@ public:
     }
     [[nodiscard]] std::size_t descriptorCount() const noexcept;
     [[nodiscard]] std::uint64_t queuedDescriptorBytes() const noexcept;
-    // Counter-neutral ownership split. Both returned and retained leases stay
-    // bound to the same configured device, and the aggregate scheduler
-    // reservation is unchanged.
+    // Splits ownership without changing any counter. The returned and the remaining lease stay
+    // bound to the same device, and the scheduler's total reservation is the same.
     [[nodiscard]] DescriptorLease
       splitOff(std::size_t descriptorCount, std::uint64_t queuedDescriptorBytes) noexcept;
     void release() noexcept;
@@ -369,9 +348,8 @@ public:
     std::uint32_t readerLimit = 1;
     std::uint32_t activeReaders = 0;
     std::uint32_t metadataValidationLimit = 1;
-    // The best limit that has been proven for this volume during the current
-    // scheduler configuration.  A trial is never allowed to forget the last
-    // known-good value, so a noisy window cannot leave the device overdriven.
+    // Best limit proven for this volume in the current scheduler configuration. A trial never
+    // forgets it, so a noisy window cannot leave the device overloaded.
     std::uint32_t metadataValidationBestLimit = 1;
     std::uint32_t activeMetadataValidations = 0;
     std::uint64_t queuedMetadataValidations = 0;
@@ -380,44 +358,36 @@ public:
     std::uint64_t metadataValidationThroughputPerSecond = 0;
     std::uint64_t metadataValidationP95Nanoseconds = 0;
     std::uint32_t metadataValidationSaturationPermille = 0;
-    // Cumulative raw occupancy evidence for the current scheduler
-    // configuration. Busy time counts validators that actually own a task;
-    // capacity time counts configured validator slots while metadata work is
-    // queued or active. Neither value treats admission saturation as work.
+    // Total raw occupancy for the current scheduler configuration. Busy time counts validators that
+    // own a task. Capacity time counts configured validator slots while metadata work is queued or
+    // active. Admission saturation does not count as work.
     std::uint64_t metadataValidatorBusyNanoseconds = 0;
     std::uint64_t metadataValidatorCapacityNanoseconds = 0;
     std::uint64_t metadataWorkAvailableNanoseconds = 0;
-    // Cumulative demand evidence for intervals in which at least one
-    // metadata-validation task was queued.  These are deliberately distinct
-    // from metadataWorkAvailableNanoseconds: active-only validation work is
-    // not demand evidence for a conditional utilization denominator.
+    // Totals for intervals with at least one metadata-validation task queued. Separate from
+    // metadataWorkAvailableNanoseconds, because active work alone is no sign of demand for a
+    // utilization denominator.
     std::uint64_t metadataQueuedDemandNanoseconds = 0;
     std::uint64_t metadataQueuedDemandBusyNanoseconds = 0;
     std::uint64_t metadataQueuedDemandCapacityNanoseconds = 0;
     std::uint32_t metadataValidationWindowSamples = 0;
-    // Bounded latency reservoir retained for percentile calculation.  The
-    // window sample count above remains the exact (saturating) completion
-    // count, while this value proves that a very fast device cannot grow the
-    // scheduler's in-memory sample set without bound during a 20-second
-    // production window.
+    // Latency samples kept for percentiles. The window sample count above is the full (saturating)
+    // number of completions. This one shows that a very fast device cannot grow the sample set
+    // without limit during a 20-second window.
     std::uint32_t metadataValidationStoredSamples = 0;
     std::uint32_t metadataValidationSaturatedWindows = 0;
     std::uint32_t metadataValidationRegressionWindows = 0;
     std::uint32_t metadataValidationTrialWindows = 0;
     bool metadataValidationTrialActive = false;
     bool metadataValidationPathological = false;
-    // Path-redacted explanation of the last adaptation decision.  This is
-    // intentionally a bounded enum-like string for diagnostics/UI details,
-    // never a path or a native error string.
+    // Reason for the last adaptation decision, one of a limited set of strings for diagnostics and
+    // UI details. Never a path or a native error string.
     QString metadataValidationDecisionReason;
     MetadataDispatchBlocker metadataDispatchBlocker = MetadataDispatchBlocker::None;
     MetadataDispatchBlocker metadataLastDispatchBlocker = MetadataDispatchBlocker::None;
-    // Block count/time are bounded cumulative evidence for the configured
-    // scheduler. Age is the current interval only. A non-empty blocker is the
-    // last observed admission failure for queued metadata work and is cleared
-    // by a successful metadata dispatch or when that queue drains; an active
-    // validator count dropping below its limit alone is not proof of
-    // runnability.
+    // Block count and time are totals for the configured scheduler. Age covers the current interval
+    // only. The blocker is the last admission failure seen for queued metadata work. A successful
+    // metadata dispatch or an empty queue clears it, but an active count below the limit does not.
     std::uint64_t metadataDispatchBlockCount = 0;
     std::uint64_t metadataDispatchBlockedNanoseconds = 0;
     std::uint64_t metadataDispatchBlockerAgeNanoseconds = 0;
@@ -438,10 +408,9 @@ public:
     std::uint64_t ioFailures = 0;
   };
 
-  // Small, allocation-free view used by producers that only need to decide
-  // whether another metadata-validation task can be queued for one device.
-  // Unlike telemetrySnapshot(), this reads one device under the scheduler
-  // mutex and never copies the whole device vector or queries the governor.
+  // Small view for producers that only need to know whether one device can take another
+  // metadata-validation task. Unlike telemetrySnapshot(), it reads one device under the scheduler
+  // mutex, allocates nothing, and never copies the device vector or queries the governor.
   struct MetadataAdmissionSnapshot final
   {
     bool valid = false;
@@ -467,10 +436,9 @@ public:
     std::uint64_t metadataValidatorBusyNanoseconds = 0;
     std::uint64_t metadataValidatorCapacityNanoseconds = 0;
     std::uint64_t metadataWorkAvailableNanoseconds = 0;
-    // Queue-nonempty demand integrals for this device.  Busy and capacity are
-    // measured in validator-worker-nanoseconds and only accrue while queued
-    // metadata work exists; they do not claim that the queue was eligible
-    // past unrelated resource gates.
+    // Totals for this device while metadata work is queued. Busy and capacity are in
+    // validator-worker-nanoseconds. They don't claim that the queue could have passed other
+    // resource gates.
     std::uint64_t metadataQueuedDemandNanoseconds = 0;
     std::uint64_t metadataQueuedDemandBusyNanoseconds = 0;
     std::uint64_t metadataQueuedDemandCapacityNanoseconds = 0;
@@ -481,19 +449,16 @@ public:
     std::uint64_t metadataDispatchBlockerAgeNanoseconds = 0;
   };
 
-  // Bounded, allocation-light raw occupancy view for progress/diagnostics.
-  // The global capacity accumulator is capped by the configured worker count;
-  // consumers must still pair it with durable and scheduler backlog before
-  // presenting a utilization percentage.
+  // Raw occupancy for progress and diagnostics, with little allocation. Global capacity is capped
+  // by the configured worker count. Consumers must still pair it with the saved and scheduler
+  // backlog before showing a utilization percentage.
   struct MetadataUtilizationSnapshot final
   {
     unsigned workerCount = 0;
     std::uint64_t activeMetadataValidations = 0;
     std::uint64_t queuedMetadataValidations = 0;
-    // Cumulative bytes from accepted native-read samples for this scheduler
-    // configuration.  This scalar is maintained lock-free so the hot read
-    // path does not need a second scheduler-mutex acquisition merely for
-    // lightweight progress telemetry.
+    // Total bytes from accepted native-read samples in this scheduler configuration. Kept lock-free
+    // so the hot read path doesn't take the scheduler mutex a second time just for progress.
     std::uint64_t sampledReadBytes = 0;
     std::uint64_t metadataValidatorBusyNanoseconds = 0;
     std::uint64_t metadataValidatorCapacityNanoseconds = 0;
@@ -543,37 +508,34 @@ public:
     workerCountForHardwareConcurrency(unsigned logicalCpuCount) noexcept;
   [[nodiscard]] static std::size_t descriptorLimitForWorkers(unsigned workerCount) noexcept;
 
-  // Reconfiguration is accepted only while idle. It starts a fresh governor,
-  // which intentionally resets all passive speed telemetry for the new scan.
+  // Accepted only while idle. Starts a new governor, which resets all passive speed telemetry for
+  // the new scan.
   [[nodiscard]] bool configure(ScanVolumePlan plan);
   [[nodiscard]] DescriptorAcquireResult
     reserveDescriptors(const DescriptorRequest& request, const std::stop_token& stopToken = {});
   [[nodiscard]] DescriptorAcquireResult tryReserveDescriptors(const DescriptorRequest& request);
   [[nodiscard]] SubmitOutcome submit(TaskRequest request, Task task, CancelTask onCancelled = {});
-  // Atomically converts one caller-owned external descriptor lease into a
-  // queued task reservation. On failure the lease remains valid and owned by
-  // the caller, so scratch memory never becomes unaccounted.
+  // Atomically turns one caller-owned external descriptor lease into a queued task reservation. On
+  // failure the caller still owns a valid lease, so scratch memory is always accounted for.
   [[nodiscard]] SubmitOutcome submitReplacingDescriptors(
     TaskRequest request,
     DescriptorLease& replacedDescriptor,
     Task task,
     CancelTask onCancelled = {});
-  // A yielded task is atomically transferred from active back to the tail of
-  // its scope queue after its reader permit has been released. The transfer
-  // never creates a second descriptor, so all configured task and byte bounds
-  // remain valid while sibling scopes get their next dispatch opportunity.
+  // Atomically moves a yielded task from active to the tail of its scope queue, after its reader
+  // permit is released. No second descriptor is created, so all task and byte limits still hold
+  // while sibling scopes get their turn.
   [[nodiscard]] SubmitOutcome
     submitResumable(TaskRequest request, ResumableTask task, CancelTask onCancelled = {});
   void cancelPending() noexcept;
-  // Cancels queued work belonging only to the requested group and interrupts
-  // synchronous native I/O currently executing for that group on Windows.
-  // Other groups remain queued and runnable.
+  // Cancels the group's queued work and, on Windows, interrupts synchronous native I/O running for
+  // it. Other groups stay queued and runnable.
   void cancelPending(TaskGroupId taskGroupId) noexcept;
   [[nodiscard]] bool waitForIdle(std::chrono::milliseconds timeout) const;
   [[nodiscard]] bool waitForIdle(
     TaskGroupId taskGroupId, std::chrono::milliseconds timeout) const;
-  // Lifetime barrier for callers whose tasks capture stack references. This
-  // deliberately has no timeout: returning early would permit use-after-free.
+  // For callers whose tasks capture stack references. No timeout on purpose: returning early would
+  // be a use-after-free.
   void waitForIdle() const noexcept;
   void waitForIdle(TaskGroupId taskGroupId) const noexcept;
 
@@ -582,17 +544,15 @@ public:
   void recordReadFailure(const QString& deviceKey) noexcept;
   [[nodiscard]] TelemetrySnapshot telemetrySnapshot() const;
   [[nodiscard]] MetadataUtilizationSnapshot metadataUtilizationSnapshot() const;
-  // O(1) per-device metadata admission/telemetry query. The returned snapshot
-  // is marked invalid when the scheduler is not configured, closed, or the
-  // slot is invalid, allowing callers to stop producing without taking a full
-  // telemetry snapshot.
+  // O(1) metadata admission and telemetry for one device. The snapshot is marked invalid when the
+  // scheduler is not configured or closed, or the slot is invalid, so callers can stop producing
+  // without a full telemetry snapshot.
   [[nodiscard]] MetadataAdmissionSnapshot metadataAdmissionSnapshot(qsizetype deviceSlot) const;
   [[nodiscard]] std::shared_ptr<ResourceGovernor> resourceGovernor() const;
 
-  // Idempotent join-only shutdown. Queued work is discarded; running tasks
-  // finish cooperatively and every owned worker is joined before an external
-  // caller returns. A call made by an owned worker cannot join itself, so it
-  // transfers that join to one scheduler-owned closer thread.
+  // Joins all workers. Safe to call more than once. Queued work is dropped, running tasks finish
+  // cooperatively, and every worker is joined before an external caller returns. A worker cannot
+  // join itself, so a call from one hands the join to a single closer thread.
   void close() noexcept;
   [[nodiscard]] bool isClosed() const noexcept;
 

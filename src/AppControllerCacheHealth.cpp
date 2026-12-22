@@ -399,9 +399,8 @@ bool AppController::cacheVerificationCanStart() const
          && !m_scopes.isEmpty()
          && !m_shuttingDown && !m_scanCacheResetDrainActive
          && !m_scanCacheResetReinitializationPending && !m_scanning && !m_scanFinishing
-         // Startup recovery owns this watcher before the controller has a
-         // user-facing manual run.  A Verify-all request is safe to queue
-         // behind that bounded recovery; a second reservation is not.
+         // Startup recovery uses this watcher before the user has a run of their own. A Verify all
+         // request may queue behind that recovery, but a second reservation may not.
          && (!m_manualCacheVerificationRunWatcher.isRunning()
              || m_manualCacheVerificationRecovering)
          && !m_trashOperationInProgress && !m_scanIndexResetInProgress
@@ -504,8 +503,7 @@ void AppController::loadCacheVerificationState()
   m_cacheVerificationOrder = m_cacheVerificationPrioritizeOldest
                                ? CacheVerificationOrder::OldestFirst
                                : CacheVerificationOrder::Canonical;
-  // Run identity, cursors and counters are durable database state, never
-  // QSettings values.
+  // The run id, cursors and counters live in the database, never in QSettings.
   m_manualCacheVerification = false;
   m_manualCacheVerificationRecovering = false;
   m_manualCacheVerificationResumeAfterAutomaticCleanup = false;
@@ -610,20 +608,16 @@ void AppController::reserveManualCacheVerificationRun()
           if (!database.commit())
           {
             const QString commitError = database.lastError().text();
-            // A failed SQLite commit may leave the transaction active (for
-            // example after a transient busy/WAL failure).  Explicitly roll
-            // it back before returning to the writer coordinator so the next
-            // reservation cannot inherit a poisoned connection.
+            // A failed SQLite commit can leave the transaction open (after a busy/WAL error, for
+            // example). Roll it back so the next reservation gets a clean connection.
             database.rollback();
             operation.errorMessage = commitError;
             return operation;
           }
 
-          // The reservation is committed before target counting so the
-          // expensive count queries do not hold the writer transaction open.
-          // If preparation fails after that boundary, settle the durable run
-          // immediately; otherwise startup recovery would later resurrect a
-          // run that never reached its first verification slice.
+          // The reservation is committed before counting so the slow count queries don't hold the
+          // write transaction. If preparation fails after that, finish the run here, or startup
+          // recovery would bring back a run that never reached its first slice.
           const auto settlePreparedRun = [&](const QString& failure) {
             QString settlementError;
             const qint64 settledMs = QDateTime::currentDateTimeUtc().toMSecsSinceEpoch();
@@ -690,9 +684,8 @@ void AppController::reserveManualCacheVerificationRun()
                 if (!database.commit())
                 {
                   const QString commitError = database.lastError().text();
-                  // SQLite may leave a failed COMMIT transaction active.  Do
-                  // not return a poisoned writer connection to the shared
-                  // coordinator.
+                  // A failed COMMIT can leave the transaction open. Roll back before the shared
+                  // writer gets the connection back.
                   database.rollback();
                   settlementError = commitError;
                 }
@@ -708,9 +701,9 @@ void AppController::reserveManualCacheVerificationRun()
                                                        "settled: %2)")
                                           .arg(failure, settlementError);
           };
-          // Count only after the short reservation transaction has committed.
-          // Use the same lane/scope predicates as the helper, so the target
-          // describes this run rather than the entire multi-volume cache.
+          // Count after the short reservation transaction has committed. Use the helper's
+          // lane/scope predicates so the target covers this run and not the whole multi-volume
+          // cache.
           qint64 totalRows = 0;
           bool countSucceeded = true;
           for (const QString& locator : scopes)
@@ -772,9 +765,8 @@ void AppController::reserveManualCacheVerificationRun()
                 {DatabaseManager::CacheValidationOrderingLane::Timestamped,
                  DatabaseManager::CacheValidationTimestampLane::SuccessfullyVerified},
               }};
-            // Oldest-first partitions the same eligible set across three
-            // disjoint indexed lanes. Canonical order reads the complete set
-            // once through the path-key lane.
+            // Oldest-first splits the same rows into three separate indexed lanes. Canonical order
+            // reads them all once through the path-key lane.
             const int orderedLaneCount =
               record.ordering == DatabaseManager::CacheValidationRunOrdering::OldestFirst ? 3 : 1;
             qint64 scopeRows = 0;
@@ -827,8 +819,8 @@ void AppController::reserveManualCacheVerificationRun()
           if (countSucceeded)
           {
             operation.totalRows = totalRows;
-            // Keep the prepared target durable as well. Recovery must not
-            // reconstruct the total from a transient controller snapshot.
+            // Save the target too, because recovery must not rebuild the total from controller
+            // state.
             QSqlQuery target(database);
             target.prepare(QStringLiteral(
               "UPDATE cache_validation_runs SET remaining_count=?, updated_ms=? WHERE id=?"));
@@ -920,11 +912,9 @@ void AppController::recoverManualCacheVerificationRuns()
           return operation;
         }
 
-        // A crash can leave the top-level run and one or more scope rows at
-        // different durable boundaries.  A scope with no remaining work is
-        // already terminal even if its old state is Running/Interrupted (or
-        // carries stale retry text). Normalize that scope before publishing
-        // the recovered run so a later resume cannot reopen an exhausted lane.
+        // A crash can leave the run and its scope rows in different states. A scope with nothing
+        // left is finished even if its row still says Running/Interrupted or has old retry text.
+        // Fix it before publishing the recovered run, or a resume would reopen a finished lane.
         bool normalizedScope = false;
         const qint64 normalizationNow = QDateTime::currentDateTimeUtc().toMSecsSinceEpoch();
         for (auto& scope : runScopes)
@@ -981,11 +971,9 @@ void AppController::recoverManualCacheVerificationRuns()
         operation.runScopes = runScopes;
         if (!runScopes.isEmpty())
         {
-          // Scope cursors and counters are committed in the same transaction as
-          // each verified page.  The top-level row is a presentation summary
-          // written afterward and can legitimately lag if the process exits at
-          // that boundary.  Reconstruct it from the durable scope rows so
-          // restart never regresses already-checkpointed progress.
+          // Scope cursors and counters are saved in the same transaction as each verified page. The
+          // top-level row is written afterwards and can be behind if the process exits in between.
+          // Rebuild it from the scope rows so a restart doesn't lose saved progress.
           auto saturatingAdd = [](const qint64 current, const qint64 value) {
             const qint64 bounded = qMax<qint64>(0, value);
             return current > std::numeric_limits<qint64>::max() - bounded
@@ -1073,9 +1061,8 @@ void AppController::onManualCacheVerificationRunReserved()
       setBackgroundCleanupInfo(
         QStringLiteral("Saved cache verification could not be recovered: %1")
           .arg(result.errorMessage));
-      // Recovery is a restartable background operation.  If it fails before
-      // a resumable run is attached, release the maintenance lane so the
-      // ordinary verifier can still make progress.
+      // If recovery fails before a resumable run is attached, release the maintenance lane so
+      // normal verification can go on. Recovery can be restarted later.
       scheduleBackgroundMaintenance();
       emit cacheVerificationChanged();
       emit cacheHealthChanged();
@@ -1119,8 +1106,8 @@ void AppController::onManualCacheVerificationRunReserved()
     {
       if (startAfterRecovery)
       {
-        // No resumable run was found; the accepted request can now reserve
-        // its own ManualFull run without requiring another click.
+        // No run to resume, so the accepted request can reserve its own ManualFull run without
+        // another click.
         m_manualCacheVerification = true;
         m_cacheVerificationMode = CacheVerificationMode::ManualFull;
         setCacheVerificationState(CacheVerificationState::Preparing);
@@ -1137,9 +1124,8 @@ void AppController::onManualCacheVerificationRunReserved()
     }
     if (startAfterRecovery)
     {
-      // A saved interrupted run was recovered while a fresh Verify-all
-      // request was waiting.  Keep the request authoritative and supersede
-      // the recovered run before reserving a new snapshot.
+      // An interrupted run was recovered while a new Verify all request was waiting. The request
+      // wins: supersede the recovered run before reserving a new snapshot.
       const auto& recoveredRun = result.run;
       m_manualCacheVerification = true;
       m_cacheVerificationNumericRunId = recoveredRun.id;
@@ -1165,10 +1151,9 @@ void AppController::onManualCacheVerificationRunReserved()
     const auto& run = result.run;
     if (run.targetGeneration <= 0)
     {
-      // A run without an immutable scan-run snapshot would query current
-      // rows while retaining the old target, so checked_count could exceed
-      // that target and later rows could leak into the pass. Retire it
-      // instead of dispatching an unbounded zero-generation helper request.
+      // Without a scan-run snapshot this run would query current rows against its old target, so
+      // checked_count could exceed it and later rows could slip in. Drop the run instead of sending
+      // the helper an unlimited request with generation zero.
       m_manualCacheVerification = true;
       m_cacheVerificationNumericRunId = run.id;
       m_cacheVerificationRunId = QString::number(run.id);
@@ -1190,9 +1175,8 @@ void AppController::onManualCacheVerificationRunReserved()
       cacheVerificationConfigurationDigest(m_scopes, m_excludedScopes);
     if (run.configurationDigest != expectedDigest)
     {
-      // A saved run from a different scope/exclusion configuration is never
-      // resumed against this database snapshot.  Persist the explicit
-      // superseded state, then leave automatic maintenance available.
+      // Never resume a run saved with a different scope/exclusion configuration. Save it as
+      // superseded and leave automatic maintenance available.
       m_manualCacheVerification = true;
       m_cacheVerificationNumericRunId = run.id;
       m_cacheVerificationRunId = QString::number(run.id);
@@ -1228,9 +1212,9 @@ void AppController::onManualCacheVerificationRunReserved()
     m_cacheVerificationSavedRunCompatible = true;
     if (m_cacheVerificationRemaining == 0)
     {
-      // A pause/cancel can race the final durable scope checkpoint. The
-      // immutable target is already exhausted, so reopening the helper would
-      // repeat an ordering lane and corrupt the checked/target invariant.
+      // A pause or cancel can arrive just as the last scope checkpoint is saved. The target is used
+      // up by then, and starting the helper again would repeat a lane and break the checked/target
+      // count.
       const bool completedWithIssues = m_cacheVerificationEncounteredIssues;
       setCacheVerificationState(
         completedWithIssues ? CacheVerificationState::CompletedWithIssues
@@ -1268,10 +1252,9 @@ void AppController::onManualCacheVerificationRunReserved()
   m_cacheVerificationEncounteredIssues = false;
   m_cacheVerificationWaitReason.clear();
 
-  // Pause/cancel/restart may be requested while the durable reservation is
-  // still being created.  There is no helper token to cancel yet, so settle
-  // the freshly reserved run here instead of silently starting its first
-  // slice after the user's request.
+  // Pause, cancel or restart can arrive while the run is still being reserved, when there is no
+  // helper token to cancel. Finish the new run here, or its first slice would start after the
+  // user's request.
   if (m_manualCacheVerificationRestartPending)
   {
     m_manualCacheVerificationRestartPending = false;
@@ -1344,9 +1327,8 @@ void AppController::persistManualCacheVerificationRun(
                               .value_or(QByteArray{});
   run.lastError = errorMessage;
   const qint64 wallClockNow = QDateTime::currentDateTimeUtc().toMSecsSinceEpoch();
-  // Several state transitions can be emitted in one event-loop turn. Give
-  // every snapshot a strictly increasing durable revision so writer tasks
-  // cannot tie and apply an older terminal/Running state after a newer one.
+  // Several state changes can happen in one event-loop turn. Give each one a higher revision, or
+  // writer tasks can tie and an older state overwrites a newer one.
   const qint64 now = qMax(wallClockNow, m_cacheVerificationLastPersistRevisionMs + 1);
   m_cacheVerificationLastPersistRevisionMs = now;
   run.updatedMs = now;
@@ -1503,9 +1485,8 @@ void AppController::refreshCacheHealthPresentation()
     }
     else
     {
-      // Until the cache-health summary has been loaded, show scan progress.
-      // Once the sweep summary is available, scan progress is deliberately
-      // not used as cache-health evidence.
+      // Show scan progress until the cache-health summary has loaded. After that, scan progress
+      // says nothing about cache health.
       for (const QVariant& progressVariant : m_scanScopeProgress)
       {
         const QVariantMap progress = progressVariant.toMap();
@@ -1644,9 +1625,9 @@ void AppController::requestCacheHealthSummary()
   }
   if (m_databaseReadCoordinator && !m_databaseReadCoordinator->admissionOpen())
   {
-    // A scan checkpoint/reader barrier owns the admission boundary. Keep the
-    // last durable summary visible and coalesce this refresh for the next
-    // safe boundary instead of opening a new SQLite snapshot.
+    // The scan's checkpoint/reader barrier decides when reads may start. Keep showing the last
+    // saved summary and merge this refresh into the next safe point, without opening a new SQLite
+    // snapshot.
     m_cacheHealthSummaryRefreshPending = true;
     return;
   }
@@ -1733,10 +1714,9 @@ void AppController::startCacheHealthSummaryLoad()
       return result;
     });
   m_cacheHealthSummaryWatcher.setFuture(std::move(future));
-  // cacheVerificationCanStart() deliberately waits for this short read lease
-  // so a manual run cannot begin while a summary snapshot is still open.
-  // Its Q_PROPERTY uses cacheVerificationChanged as the notifier, therefore
-  // both edges of the watcher lifecycle must invalidate that binding.
+  // cacheVerificationCanStart() waits for this short read so a manual run can't start while the
+  // snapshot is open. The property's notifier is cacheVerificationChanged, so emit it when the
+  // watcher starts and when it ends.
   emit cacheVerificationChanged();
 }
 
@@ -1760,9 +1740,8 @@ void AppController::onCacheHealthSummaryFinished()
   }
   if (m_manualCacheVerificationStartAfterSummary)
   {
-    // A direct user request owns the foreground maintenance lane. Do not
-    // launch a coalesced summary successor after its cancelled reader closes;
-    // the manual run publishes a fresh durable summary at its next boundary.
+    // The user's request has the maintenance lane now. Don't start another summary read after the
+    // cancelled one closes. The manual run will publish a fresh summary at its next save.
     m_manualCacheVerificationStartAfterSummary = false;
     m_cacheHealthSummaryRefreshPending = false;
     QTimer::singleShot(0, this, &AppController::continueStartingFullCacheVerification);
@@ -1794,8 +1773,8 @@ void AppController::onCacheHealthSummaryFinished()
   }
   else if (!m_cacheHealthSummaryLoaded)
   {
-    // No prior snapshot exists, so allow the compatibility presentation to
-    // explain why authoritative summaries are unavailable.
+    // There is no earlier snapshot, so let the compatibility view explain why summaries are
+    // unavailable.
     m_cacheHealthSummaryLoaded = true;
     m_cacheHealthSummarySchemaAvailable = false;
     m_cacheHealthSummaries.clear();
@@ -1877,11 +1856,9 @@ void AppController::startFullCacheVerification()
       return;
     }
 
-    // A pause/cancel can race the final scope checkpoint.  The saved target
-    // is already exhausted, so reopening it would re-enter an ordering lane
-    // and let the checked count exceed the immutable target.  Finish the old
-    // run while its durable identity is still attached, then let this click
-    // create a fresh snapshot below.
+    // A pause or cancel can arrive just as the last scope checkpoint is saved. The target is used
+    // up, and reopening the run would re-enter a lane and push the checked count past it. Finish
+    // the old run while its id is still attached, then create a new snapshot for this click.
     const bool completedWithIssues =
       m_cacheVerificationEncounteredIssues || m_cacheVerificationUnresolved > 0;
     setCacheVerificationState(
@@ -1948,9 +1925,8 @@ void AppController::startFullCacheVerification()
   setBackgroundCleanupInfo(QStringLiteral("Preparing full cache verification..."));
   emit cacheHealthChanged();
 
-  // Claim every restartable maintenance lane immediately. A summary reader
-  // may still need to settle first, but the already-running automatic slice
-  // must receive its cancellation signal from this same user action.
+  // Take over the maintenance lanes right away. A summary reader may have to finish first, but the
+  // running automatic slice gets its cancel signal now.
   if (m_backgroundCleanupWatcher.isRunning())
   {
     m_manualCacheVerificationResumeAfterAutomaticCleanup = true;
@@ -2010,10 +1986,9 @@ void AppController::continueStartingFullCacheVerification()
   }
   m_manualCacheVerificationStartAfterRecovery = false;
 
-  // A summary query is a low-priority, restartable read. Accept the user's
-  // request immediately, cancel that reader, and reserve the durable run only
-  // after its watcher has settled. This prevents WAL-reader overlap without
-  // making Verify all now require a second click.
+  // The summary query is low priority and can be restarted. Accept the request, cancel that reader,
+  // and reserve the run once its watcher is done. That keeps WAL readers from overlapping without
+  // asking for a second click.
   if (m_cacheHealthSummaryWatcher.isRunning())
   {
     m_manualCacheVerificationStartAfterSummary = true;
@@ -2031,10 +2006,9 @@ void AppController::continueStartingFullCacheVerification()
   }
   m_manualCacheVerificationStartAfterSummary = false;
 
-  // Manual verification has priority over the restartable automatic slice,
-  // but both use the same watcher/writer lane.  Stop the automatic work at its
-  // current durable boundary before reserving the manual run.  The finished
-  // callback below resumes this accepted request; no second click is needed.
+  // Manual verification goes before the automatic slice, but both use the same watcher/writer lane.
+  // Stop the automatic work at its current save point first. The finished callback below continues
+  // this request without a second click.
   if (m_backgroundCleanupWatcher.isRunning())
   {
     m_manualCacheVerificationResumeAfterAutomaticCleanup = true;
@@ -2050,9 +2024,8 @@ void AppController::continueStartingFullCacheVerification()
     emit cacheHealthChanged();
     return;
   }
-  // Reserve the durable run before leasing any verification page.  The
-  // reservation callback sets the real SQLite run id and only then admits the
-  // first helper slice.
+  // Reserve the run before leasing any page. The callback sets the real SQLite run id and only then
+  // starts the first helper slice.
   reserveManualCacheVerificationRun();
 }
 
@@ -2100,10 +2073,9 @@ void AppController::resumeFullCacheVerification()
   }
   if (!m_cacheVerificationSavedRunCompatible && m_cacheVerificationNumericRunId <= 0)
   {
-    // A Verify-all request may have been paused while it was still handing
-    // ownership over from AutomaticSlice.  No durable ManualFull run exists
-    // yet, so resume preparation rather than treating the empty run identity
-    // as an incompatible saved run.
+    // Verify all may have been paused while it was still taking over from AutomaticSlice. There is
+    // no saved ManualFull run yet, so continue preparing instead of treating the missing id as an
+    // incompatible run.
     m_manualCacheVerificationPauseRequested = false;
     m_manualCacheVerificationCancelRequested = false;
     m_cacheHealthVerificationInProgress = true;
@@ -2119,16 +2091,15 @@ void AppController::resumeFullCacheVerification()
     setCacheVerificationState(
       CacheVerificationState::Failed,
       QStringLiteral("The saved verification no longer matches the configured scopes."));
-    // The saved run is no longer resumable, so release the manual ownership
-    // gate and let periodic maintenance continue independently.
+    // The saved run can't be resumed any more. Release the manual gate so periodic maintenance can
+    // continue.
     scheduleBackgroundMaintenance();
     return;
   }
   if (m_backgroundCleanupWatcher.isRunning())
   {
-    // A cancelled manual run deliberately releases the lane to automatic
-    // cleanup.  Resume must reclaim it deterministically instead of treating
-    // the already-running automatic slice as a manual one.
+    // Cancelling a manual run hands the lane to automatic cleanup. Resume has to take it back
+    // first, because the slice running now is not a manual one.
     m_manualCacheVerificationResumeAfterAutomaticCleanup = true;
     setBackgroundCleanupInfo(QStringLiteral(
       "Stopping automatic cache cleanup before resuming full verification..."));
@@ -2141,10 +2112,8 @@ void AppController::resumeFullCacheVerification()
   }
   if (m_backgroundCleanupInProgress)
   {
-    // The watcher is the authoritative owner of an active cleanup boundary.
-    // A stale in-progress bit can survive a rejected/settled dispatch without
-    // a finished callback; treating that bit as a live worker leaves Resume
-    // waiting forever for a callback that cannot arrive.
+    // Only the watcher tells whether a cleanup is running. The in-progress flag can be left over
+    // from a rejected dispatch, and then Resume would wait forever for a callback that never comes.
     setBackgroundCleanupInProgress(false);
     m_backgroundCleanupRequested = false;
     m_backgroundCleanupCancelToken.reset();
@@ -2164,8 +2133,8 @@ void AppController::resumeFullCacheVerification()
       CacheVerificationState::Failed,
       QStringLiteral("The verifier could not be resumed because database services rejected it."));
     m_cacheHealthVerificationInProgress = false;
-    // A rejected resume must not keep automatic maintenance suppressed.  The
-    // durable interrupted run remains available for a later explicit retry.
+    // A rejected resume must not keep automatic maintenance off. The interrupted run stays saved,
+    // so the user can try again later.
     scheduleBackgroundMaintenance();
     emit cacheHealthChanged();
   }
@@ -2175,11 +2144,9 @@ void AppController::cancelFullCacheVerification()
 {
   if (!cacheVerificationCanCancel())
   {
-    // A reset may cancel the owning AutomaticSlice and receive its finished
-    // callback before the next reset-drain turn.  The controller is then left
-    // in Cancelling with no watcher that can produce another boundary.  Make
-    // the cancellation operation idempotent and settle that already-finished
-    // boundary so callers such as the scan-cache reset can continue safely.
+    // A reset can cancel the AutomaticSlice and get its finished callback before the next drain
+    // turn. The controller is then stuck in Cancelling with no watcher left to end it. Finish it
+    // here, so calling cancel again is safe and the cache reset can continue.
     if (m_manualCacheVerification
         && m_cacheVerificationState == CacheVerificationState::Cancelling
         && !m_backgroundCleanupWatcher.isRunning() && !m_backgroundCleanupInProgress
@@ -2267,9 +2234,8 @@ void AppController::restartFullCacheVerification()
     m_manualCacheVerificationRestartPending = true;
     m_manualCacheVerificationCancelRequested = true;
     m_manualCacheVerificationPauseRequested = false;
-    // The automatic watcher owns the boundary.  Its completion callback must
-    // continue the restart handoff after returning that work, rather than
-    // leaving the request stuck in Cancelling with no successor reservation.
+    // The automatic slice is still running. Its completion callback has to continue the restart, or
+    // the request stays stuck in Cancelling.
     m_manualCacheVerificationResumeAfterAutomaticCleanup = true;
     setCacheVerificationState(
       CacheVerificationState::Cancelling,
@@ -2282,9 +2248,8 @@ void AppController::restartFullCacheVerification()
   }
   if (m_backgroundCleanupInProgress)
   {
-    // The watcher is the authoritative owner of an automatic-cleanup
-    // boundary.  Clear a stale presentation flag instead of waiting for a
-    // finished callback that cannot arrive.
+    // The watcher decides whether a cleanup is running. Clear the stale flag, because no finished
+    // callback will come.
     setBackgroundCleanupInProgress(false);
     m_backgroundCleanupRequested = false;
     m_backgroundCleanupCancelToken.reset();
@@ -2371,9 +2336,8 @@ bool AppController::startBackgroundStaleCleanup()
     return false;
   }
 
-  // Do not let a stale presentation flag block the next bounded slice.  A
-  // finished watcher is still allowed to deliver its result through the
-  // queued callback; only an unowned idle state is cleared immediately.
+  // A stale flag must not block the next slice. A finished watcher still delivers its result
+  // through the queued callback. Only an idle state that nobody owns is cleared here.
   if (reconcileIdleBackgroundCleanup())
   {
     return true;
@@ -2462,9 +2426,8 @@ bool AppController::startBackgroundStaleCleanup()
   cleanupRequest.storageMaintenanceOnly = storageOnly;
   cleanupRequest.attachedStorageMaintenanceAllowed = maintenanceNow >= m_idleStorageRetryAfterMs;
   cleanupRequest.storageContinuation = m_idleStorageContinuation;
-  // Helper startup and cooperative cancellation grace sit outside the slice
-  // budget, so always give the helper wall timeout at least 1 s of headroom
-  // beyond its cooperative slice budget.
+  // Helper startup and the cancellation grace period don't count toward the slice budget, so the
+  // wall timeout is at least 1 s longer.
   cleanupRequest.queryHelperWallTimeoutMs =
     manualSlice ? 3500 : kBackgroundCleanupQueryHelperWallTimeoutMs;
   cleanupRequest.context = dedup::OperationContext{
@@ -2545,9 +2508,9 @@ void AppController::requestBackgroundCleanupProgress(
   m_backgroundCleanupLastRemovedPaths.store(qMax(
     m_backgroundCleanupLastRemovedPaths.load(std::memory_order_relaxed), update.removedPaths));
 
-  // The count-only callback carries no scope.  Keep a truthful generic scope
-  // and phase until the richer per-scope callback is available; never leave
-  // the UI in the pre-dispatch "Verifying" state while a worker is active.
+  // The count-only callback doesn't name a scope. Show a generic scope and phase until the
+  // per-scope callback is available, so the UI doesn't sit in the "Verifying" state from before the
+  // dispatch while a worker is active.
   bool manualVerificationScopeChanged = false;
   if (m_cacheHealthVerificationInProgress)
   {
@@ -2645,8 +2608,8 @@ void AppController::flushBackgroundCleanupProgress(const quint64 generation)
 
   if (m_cacheHealthVerificationInProgress)
   {
-    // Worker callbacks are cumulative within the current maintenance slice.
-    // Adding every callback would double-count 64/128/192... updates.
+    // Callbacks are cumulative within the slice (64, 128, 192...), so adding them up would count
+    // files twice.
     const qint64 currentSliceChecked = qMax(0, checkedPaths);
     if (m_backgroundCleanupActiveManualSlice)
     {
@@ -2708,10 +2671,9 @@ void AppController::flushBackgroundCleanupProgress(const quint64 generation)
 void AppController::onBackgroundStaleCleanupFinished()
 {
   const GuiHandlerTimer guiHandlerTimer("onBackgroundStaleCleanupFinished");
-  // A stale-state reconciliation may queue this callback after the future
-  // has already become idle.  Consume the completion at most once; otherwise
-  // the real QFutureWatcher::finished signal and the recovery callback could
-  // both advance the manual cursor or schedule duplicate maintenance.
+  // Stale-state recovery can queue this callback after the future is already idle. Handle the
+  // completion once, or it and the real finished signal could both move the manual cursor or
+  // schedule maintenance twice.
   if (!m_backgroundCleanupInProgress && m_backgroundCleanupCompletionHandled)
   {
     return;
@@ -2731,10 +2693,8 @@ void AppController::onBackgroundStaleCleanupFinished()
   stopCacheHealthProgressWatchdog();
   m_backgroundCleanupProgressTimer.stop();
   m_backgroundCleanupProgressUpdateQueued.store(false, std::memory_order_release);
-  // Classify the operation that actually completed, not the controller's
-  // current desired state. A user may request ManualFull while an older
-  // AutomaticSlice is still settling; treating that automatic result as a
-  // manual slice would corrupt the new run lifecycle.
+  // Go by the mode of the slice that finished. The user may have requested ManualFull while an
+  // older AutomaticSlice was ending, and treating that result as manual would corrupt the new run.
   const bool manualSlice =
     cleanupResult.verificationMode
     == dedup::MaintenanceService::CacheVerificationMode::ManualFull;
@@ -2774,9 +2734,8 @@ void AppController::onBackgroundStaleCleanupFinished()
   }
   if (!cleanupResult.storageMaintenanceOnly)
   {
-    // The cleanup reports the exact groups it changed; patch those. Malformed
-    // rows are deleted without a group report, and without any report a real
-    // change also needs a full rebuild.
+    // The cleanup reports which groups it changed, so patch only those. Malformed rows are deleted
+    // without a group report, and a real change without any report also needs a full rebuild.
     if (!cleanupResult.affectedDuplicateGroupKeys.isEmpty()
         && cleanupResult.malformedRowsRemoved == 0)
       invalidateGroupsSummaryForGroups(cleanupResult.affectedDuplicateGroupKeys);
@@ -2792,10 +2751,8 @@ void AppController::onBackgroundStaleCleanupFinished()
       resumePendingScan && cleanupResult.moreRemaining && !cleanupResult.cancelled
       && cleanupResult.errorMessage.isEmpty() && !cleanupResult.error.has_value())
     {
-      // The helper may finish its bounded page just before observing the scan
-      // coordinator's cancellation token.  Treat that completed page as the
-      // requested durable pause boundary instead of admitting another manual
-      // slice ahead of the already accepted scan.
+      // The helper may finish its page just before it sees the scan's cancellation. Count that page
+      // as the pause point, or another manual slice would start ahead of the accepted scan.
       cleanupResult.cancelled = true;
       cleanupResult.termination =
         dedup::MaintenanceService::CacheVerificationTermination::Cancelled;
@@ -2812,8 +2769,8 @@ void AppController::onBackgroundStaleCleanupFinished()
   const bool storageHandoff = m_storageMaintenanceWaitingForAutomaticCleanup;
   if (storageHandoff)
   {
-    // The completed automatic transaction is the accepted Optimize request's
-    // safe handoff. Do not admit summary/results readers ahead of that request.
+    // The finished automatic slice hands over to the accepted Optimize request. Don't let summary
+    // or results readers in before it.
     cleanupResult.cancelled = true;
     const quint64 generation = m_storageMaintenanceGeneration;
     QTimer::singleShot(0, this, [this, generation]() {
@@ -2862,10 +2819,8 @@ void AppController::onBackgroundStaleCleanupFinished()
   }
   m_backgroundCleanupCancelToken.reset();
   m_backgroundCleanupRequested = false;
-  // A user selection may have been queued while the low-priority verifier was
-  // being cancelled.  Its durable writer boundary is complete at this point,
-  // so let the latest selection proceed before another maintenance slice is
-  // scheduled.
+  // The user may have selected a group while the verifier was being cancelled. The writer is done
+  // now, so load the latest selection before scheduling another slice.
   if (!storageHandoff)
     dispatchPendingSelectedFilesAfterMaintenance();
   if (m_shuttingDown)
@@ -2879,11 +2834,9 @@ void AppController::onBackgroundStaleCleanupFinished()
 
     if (m_manualCacheVerificationRestartPending)
     {
-      // Restart owns this handoff.  Do not let the ordinary cancellation
-      // branch below turn a fresh-start request into a permanently stopped
-      // verification.  Finish the old durable run while its identity is
-      // still attached, then reserve the replacement on the next event-loop
-      // turn.
+      // Restart handles this. The cancel branch below would turn a fresh start into a stopped
+      // verification. Finish the old run while its id is still attached, then reserve the new one
+      // on the next event-loop turn.
       m_manualCacheVerificationRestartPending = false;
       m_manualCacheVerificationCancelRequested = false;
       m_manualCacheVerificationPauseRequested = false;
@@ -2916,9 +2869,8 @@ void AppController::onBackgroundStaleCleanupFinished()
       m_manualCacheVerificationCancelRequested
       || m_cacheVerificationState == CacheVerificationState::Cancelling)
     {
-      // The user cancelled while the old AutomaticSlice still owned the
-      // maintenance watcher.  No ManualFull run has been admitted yet, so
-      // settle the accepted request without turning the handoff into Failed.
+      // The user cancelled while the old AutomaticSlice still had the watcher. No ManualFull run
+      // has started, so this must not end as Failed.
       m_manualCacheVerificationCancelRequested = false;
       m_manualCacheVerificationPauseRequested = false;
       m_manualCacheVerificationYieldForForeground = false;
@@ -2942,9 +2894,8 @@ void AppController::onBackgroundStaleCleanupFinished()
           && !m_manualCacheVerificationYieldForForeground
           && !m_manualCacheVerificationResumeAfterForeground))
     {
-      // Pause arrived while an AutomaticSlice still owned the maintenance
-      // watcher. This handoff is the safe boundary: do not dispatch, and keep the
-      // unreserved request so Resume starts preparation exactly once.
+      // Pause arrived while an AutomaticSlice still had the watcher. This is a safe place to stop.
+      // Don't dispatch, and keep the request so Resume prepares it once.
       m_manualCacheVerificationPauseRequested = false;
       m_manualCacheVerificationCancelRequested = false;
       m_manualCacheVerificationYieldForForeground = false;
@@ -2957,9 +2908,8 @@ void AppController::onBackgroundStaleCleanupFinished()
       setBackgroundCleanupInfo(QStringLiteral(
         "Full cache verification paused before its first slice; Resume will continue preparation."));
       emit cacheHealthChanged();
-      // A scan accepted while this slice was still settling parked itself
-      // behind the pause; the automatic-slice handoff must resume it exactly
-      // like the manual-slice path does, or the start stays wedged.
+      // A scan accepted while this slice was finishing is waiting behind the pause. Resume it here
+      // as the manual-slice path does, or the scan start hangs.
       if (m_scanStartPendingAfterCleanup)
       {
         m_scanStartPendingAfterCleanup = false;
@@ -2973,9 +2923,8 @@ void AppController::onBackgroundStaleCleanupFinished()
       m_manualCacheVerificationYieldForForeground
       || m_manualCacheVerificationResumeAfterForeground)
     {
-      // Foreground browsing won the race while AutomaticSlice was draining.
-      // Keep the manual request pending; its reservation/continuation is
-      // resumed only after the foreground operation settles.
+      // Foreground browsing got in first while AutomaticSlice was finishing. Keep the manual
+      // request pending and continue it when the foreground work is done.
       m_manualCacheVerificationYieldForForeground = false;
       m_manualCacheVerificationPauseRequested = false;
       m_manualCacheVerificationCancelRequested = false;
@@ -3094,7 +3043,7 @@ void AppController::onBackgroundStaleCleanupFinished()
       + (!hasError && cleanupResult.moreRemaining
            ? kBackgroundMaintenanceIdleDelayMs
            : kBackgroundMaintenanceCompletedPassDelayMs);
-    // A cancelled or failed slice yielded or stopped; the next completed slice reloads instead.
+    // After a cancelled or failed slice, the next completed slice reloads instead.
     if (!hasError)
       reloadGroupsForPendingSummaryPatches();
   }
@@ -3266,10 +3215,9 @@ void AppController::onBackgroundStaleCleanupFinished()
   const bool launchedScan = launchPendingScan();
   if (!launchedScan && (cleanupResult.moreRemaining || !m_scopes.isEmpty() || m_idleStoragePending))
   {
-    // A completed sweep is one pass, not the end of verification.  Start a
-    // fresh low-priority pass.  Continuations stay on the short cadence,
-    // while an exhausted pass gets a longer cooldown so an empty cache does
-    // not churn the UI every few seconds.
+    // A finished sweep is only one pass, so start another at low priority. Continuations keep the
+    // short delay. After a full pass the delay is longer, so an empty cache doesn't update the UI
+    // every few seconds.
     const int nextDelayMs =
       m_idleStoragePending && m_idleStorageRetryAfterMs <= maintenanceNow
         ? storageContinuationDelayMs
@@ -3288,8 +3236,8 @@ void AppController::applyCacheValidationGroupChanges(
       && std::any_of(cleanupResult.sweepSeeds.cbegin(), cleanupResult.sweepSeeds.cend(),
         [](const auto& seed) { return !seed.authorized; }))
   {
-    // A keeper on an unavailable scope can make a mark on another drive unsafe.
-    // Marks do not retain that relationship, so invalidate them conservatively.
+    // If the keeper is on an unavailable scope, a mark on another drive may no longer be safe.
+    // Marks don't record their keeper, so clear them all.
     marksChanged = !m_markedForTrash.isEmpty();
     allMarksInvalidated = true;
     cancelReconciledMarks();
@@ -3318,10 +3266,9 @@ void AppController::applyCacheValidationGroupChanges(
       marksChanged = removeMarkedForTrashByKey(markKey) || marksChanged;
     }
   };
-  // A changed row is no longer the verified occurrence the user marked.  Drop
-  // that mark at the same maintenance boundary as the cache requeue so a
-  // stale full-group path cache cannot keep an obsolete destructive action
-  // enabled after the selected group is refreshed.
+  // A changed row is no longer the verified copy the user marked. Drop its mark together with the
+  // requeue, or a stale full-group path cache keeps the delete action enabled after the selected
+  // group refreshes.
   removeInvalidatedMarks(cleanupResult.stalePathKeys);
   removeInvalidatedMarks(cleanupResult.excludedPathKeys);
   removeInvalidatedMarks(cleanupResult.changedPathKeys);
@@ -3342,8 +3289,9 @@ void AppController::applyCacheValidationGroupChanges(
 
   if (!silent && !m_markedForTrash.isEmpty() && !m_staleMarkProbeInFlight)
   {
-    // UI mark hygiene only: stat the marks off the GUI thread (TrashService prunes missing files
-    // itself and re-verifies every candidate), then drop them if nothing changed meanwhile.
+    // Only tidies the marks in the UI. Stat them off the GUI thread and drop missing ones if
+    // nothing changed meanwhile. TrashService prunes missing files and verifies every candidate
+    // itself.
     m_staleMarkProbeInFlight = true;
     QPointer<AppController> controller(this);
     auto callbackGate = m_asyncCallbackGate;
@@ -3411,10 +3359,9 @@ void AppController::applyCacheValidationGroupChanges(
     refreshMarkedStateInSelectedVariants();
   }
 
-  // Cache verification publishes exact duplicate signatures inside the same
-  // transaction that removes stale rows.  Counts alone are not evidence that
-  // the selected group changed: malformed or unrelated rows must never cause
-  // an 80 GiB index to restart its full group query.
+  // Verification publishes the duplicate signatures in the same transaction that removes stale
+  // rows. Counts alone don't show that the selected group changed, and malformed or unrelated rows
+  // must not restart its full query on an 80 GiB index.
   const bool selectedGroupAffected =
     !m_selectedGroupKey.isEmpty()
     && cleanupResult.affectedDuplicateGroupKeys.contains(m_selectedGroupKey);
@@ -3424,10 +3371,9 @@ void AppController::applyCacheValidationGroupChanges(
     {
       return;
     }
-    // The visible selected-file model is retained while its replacement query
-    // runs, but every action cache for an affected group must be discarded.
-    // Otherwise a later bulk action could reuse paths from before maintenance
-    // changed or removed one of the group's verified rows.
+    // The visible selected files stay while the new query runs, but drop every action cache of an
+    // affected group. A later bulk action could otherwise use paths that maintenance changed or
+    // removed.
     m_fullFilesByGroup.remove(groupKey);
     m_groupPathsByKey.remove(groupKey);
     m_groupMarkStateByKey.remove(groupKey);
@@ -3471,8 +3417,8 @@ void AppController::applyCacheValidationGroupChanges(
     }
     if (impact.occurrencesAfter < 2)
     {
-      // Keep an actively selected companion until the authorized selected-file
-      // query confirms removal; all other affected rows can disappear now.
+      // Keep a selected companion until the selected-file query confirms it is gone. Other affected
+      // rows can go now.
       if (impact.groupKey != m_selectedGroupKey)
       {
         m_duplicateGroupData.erase(group);
@@ -3523,8 +3469,8 @@ void AppController::applyCacheValidationGroupChanges(
     }
   }
 
-  // Threshold crossings can remove a visible member or admit an off-page group.
-  // Reload only the bounded query page, retaining the selected-file and mark caches.
+  // Crossing a threshold can remove a visible group or bring in one from another page. Reload only
+  // this page and keep the selected-file and mark caches.
   if (filteredMembershipChanged)
   {
     m_matchingDuplicateGroupTotalCountKnown = false;
@@ -3612,10 +3558,9 @@ void AppController::resumeManualCacheVerificationAfterForeground()
     || (m_cacheVerificationState == CacheVerificationState::Pausing
         && !m_manualCacheVerificationYieldForForeground))
   {
-    // Foreground work may settle the same AutomaticSlice handoff that a user
-    // is pausing.  Preserve the pause at this boundary and leave the
-    // unreserved ManualFull request resumable; do not force a reservation or
-    // helper dispatch from a stale continuation.
+    // Foreground work can finish the AutomaticSlice handoff while the user is pausing it. Keep the
+    // pause and leave the ManualFull request resumable. A stale continuation must not reserve a run
+    // or start the helper.
     m_manualCacheVerificationResumeAfterForeground = false;
     m_manualCacheVerificationYieldForForeground = false;
     m_manualCacheVerificationPauseRequested = false;
@@ -3636,9 +3581,8 @@ void AppController::resumeManualCacheVerificationAfterForeground()
   m_cacheHealthVerificationInProgress = true;
   if (m_cacheVerificationNumericRunId <= 0)
   {
-    // Foreground work can win while an AutomaticSlice is still draining and
-    // before ManualFull has reserved its durable run.  Resume that original
-    // preparation instead of dispatching a run-less verification slice.
+    // Foreground work can get in before ManualFull has reserved its run. Go back to preparing
+    // instead of dispatching a slice without a run.
     setCacheVerificationState(CacheVerificationState::Preparing);
     updateCacheHealthPhase(CacheHealthPhase::Queued);
     setBackgroundCleanupInfo(QStringLiteral("Preparing full cache verification..."));
@@ -3696,12 +3640,9 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
   m_cacheHealthCheckedThisRun = m_cacheVerificationChecked;
   if (!result.sweepProgress.isEmpty())
   {
-    // Manual slices are fair across scopes.  The first progress entry is not
-    // necessarily the scope whose durable checkpoint was written last, so it
-    // must not overwrite the operation-owned current-scope indicator after a
-    // multi-scope slice.  Prefer the last entry that carries observable work
-    // or a durable cursor, then fall back to the last named scope for an empty
-    // but completed boundary.
+    // Manual slices are shared fairly between scopes, so the first progress entry isn't always the
+    // one saved last and must not overwrite the current scope. Use the last entry with visible work
+    // or a saved cursor, or the last named scope if the slice was empty.
     const auto hasDurableProgress = [](const auto& progress) {
       return progress.checkedPaths > 0 || progress.removedPaths > 0
              || progress.changedPaths > 0 || progress.unresolvedPaths > 0
@@ -3739,10 +3680,8 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
                                     ? m_cacheVerificationClock.elapsed()
                                     : m_cacheVerificationElapsedMs;
   m_cacheVerificationWaitReason = result.errorMessage;
-  // Counters and current scope are operation-owned Q_PROPERTY values.  They
-  // change at every durable manual slice, including a slice that immediately
-  // queues its successor, so notify them before any terminal/continuation
-  // branch returns.
+  // Counters and current scope change with every manual slice, including one that queues the next
+  // right away. Notify before any branch below returns.
   const bool shutdownStopping = m_shuttingDown || m_controlledShutdownRequested;
   emit cacheVerificationChanged();
   if (!shutdownStopping && !m_manualCacheVerificationPauseRequested)
@@ -3780,8 +3719,7 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
     m_cacheHealthVerificationInProgress = false;
     updateCacheHealthPhase(CacheHealthPhase::Interrupted, m_cacheVerificationWaitReason);
     setBackgroundCleanupInfo(QStringLiteral("Full cache verification paused."));
-    // Pausing keeps the run resumable and suppresses automatic slices until
-    // the user explicitly resumes it.
+    // A paused run can be resumed, and automatic slices stay off until the user does that.
     emit cacheHealthChanged();
     advanceShutdownIfNeeded();
   };
@@ -3793,10 +3731,8 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
     {
       m_manualCacheVerificationCancelRequested = false;
       m_manualCacheVerificationPauseRequested = false;
-      // Persist the terminal state while the old durable run identity is still
-      // attached to the controller. Clearing the identity first leaves the old
-      // row Running and makes startup recovery resurrect a run the user already
-      // superseded.
+      // Save the final state while the old run id is still attached. Clearing the id first leaves
+      // the row Running, and startup recovery would bring back a run the user replaced.
       setCacheVerificationState(
         CacheVerificationState::Superseded,
         QStringLiteral("Superseded by a new full verification requested by the user."));
@@ -3816,11 +3752,9 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
 
   if (targetInvariantViolated)
   {
-    // The target is an immutable snapshot.  Continuing after a helper reports
-    // more completed rows would silently verify rows outside that snapshot or
-    // revisit an exhausted lane.  Keep the display bounded, persist an
-    // explicit failure, and require a fresh run rather than fabricating a
-    // larger target.
+    // The target is a fixed snapshot. If the helper reports more finished rows than that, going on
+    // would verify rows outside it or repeat a finished lane. Cap the displayed count, save the
+    // failure and require a new run. Don't raise the target.
     m_manualCacheVerificationPauseRequested = false;
     m_manualCacheVerificationCancelRequested = false;
     const QString invariantReason = QStringLiteral(
@@ -3841,18 +3775,15 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
 
   const bool targetExhausted =
     m_cacheVerificationTotal >= 0 && m_cacheVerificationRemaining == 0;
-  // A helper can report cancellation together with its final streamed
-  // publication error after the last row has already been durably committed.
-  // That is a successful terminal boundary, not a failed verification.  The
-  // cancellation path below still handles every non-terminal prefix.
+  // The helper can report cancellation together with its last publication error after the final row
+  // is already saved. That counts as finished. Cancellation before the final row is handled below.
   const bool cancellationAtFinalBoundary = result.cancelled && targetExhausted;
 
   if (result.cancelled && !targetExhausted)
   {
-    // An explicit Pause or shutdown wins over a foreground yield.  Both paths
-    // cancel the current bounded helper, but only Pause/shutdown should leave
-    // the durable ManualFull run in Paused; otherwise the next foreground
-    // completion would silently resume it.
+    // Pause or shutdown wins over a foreground yield. Both cancel the helper, but only
+    // Pause/shutdown leaves the ManualFull run Paused. Otherwise the next foreground completion
+    // would resume it on its own.
     if (m_manualCacheVerificationPauseRequested || shutdownStopping)
     {
       pauseAtDurableBoundary();
@@ -3883,8 +3814,8 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
       m_cacheHealthVerificationInProgress = false;
       updateCacheHealthPhase(CacheHealthPhase::Interrupted, m_cacheVerificationWaitReason);
       setBackgroundCleanupInfo(QStringLiteral("Full cache verification cancelled; progress was saved."));
-      // Cancel releases the low-priority maintenance lane.  The durable run
-      // remains Interrupted/resumable, while periodic cleanup may continue.
+      // Cancel releases the maintenance lane. The run stays Interrupted and resumable while
+      // periodic cleanup continues.
       scheduleBackgroundMaintenance();
     }
     emit cacheHealthChanged();
@@ -3909,9 +3840,7 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
     m_cacheHealthVerificationInProgress = false;
     updateCacheHealthPhase(CacheHealthPhase::Error, m_cacheVerificationWaitReason);
     setBackgroundCleanupInfo(m_cacheVerificationWaitReason);
-    // A failed manual slice has a durable run state and must not strand the
-    // ordinary low-priority cleanup lane.  The saved manual run remains
-    // resumable, while automatic cleanup can safely continue.
+    // The failed run is saved and can be resumed, so it must not block automatic cleanup.
     scheduleBackgroundMaintenance();
     emit cacheHealthChanged();
     advanceShutdownIfNeeded();
@@ -3920,10 +3849,9 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
 
   if (blockedAtResourceBoundary)
   {
-    // A safe publication can be refused after the streamed prefix has been
-    // committed.  That is resumable partial coverage, not a successful full
-    // pass.  Keep the durable ManualFull run attached and retain a positive
-    // remainder even when the helper had no next page to report.
+    // Publication can be refused after part of the results was saved. That is partial coverage and
+    // can be resumed. Keep the ManualFull run attached and the remaining count above zero, even
+    // when the helper has no next page.
     if (m_cacheVerificationRemaining <= 0)
     {
       m_cacheVerificationRemaining = m_cacheVerificationTotal >= 0
@@ -3949,8 +3877,8 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
     updateCacheHealthPhase(CacheHealthPhase::Interrupted, waitReason);
     setBackgroundCleanupInfo(
       QStringLiteral("Full cache verification paused: %1").arg(waitReason));
-    // Interrupted runs are resumable and do not own the automatic maintenance
-    // lane, so the normal scheduler may continue while the user can resume.
+    // An interrupted run can be resumed but doesn't own the maintenance lane, so the normal
+    // scheduler may continue.
     scheduleBackgroundMaintenance();
     emit cacheHealthChanged();
     advanceShutdownIfNeeded();
@@ -3959,10 +3887,8 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
 
   if (result.moreRemaining && !targetExhausted)
   {
-    // A bounded slice can finish cleanly just before observing a pause,
-    // cancel, foreground-yield, or quit request.  Settle at this durable
-    // boundary instead of dispatching another slice that would be rejected
-    // and misclassified as Failed.
+    // A slice can finish just before it sees a pause, cancel, foreground yield or quit. Stop here.
+    // Another slice would be rejected and shown as Failed.
     if (m_manualCacheVerificationPauseRequested || shutdownStopping)
     {
       pauseAtDurableBoundary();
@@ -4041,9 +3967,8 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
   }
   else if (m_cacheVerificationTotal >= 0)
   {
-    // An unavailable scope is completed for this pass but its unexamined rows
-    // remain cached for the next full run.  Keep that remainder visible rather
-    // than claiming that every target row was checked.
+    // An unavailable scope counts as done for this pass, but its rows weren't checked and stay
+    // cached for the next full run. Show them as remaining.
     m_cacheVerificationRemaining =
       qMax<qint64>(0, m_cacheVerificationTotal - m_cacheVerificationChecked);
   }
@@ -4095,9 +4020,8 @@ AppController::BackgroundMaintenanceDispatch AppController::dispatchBackgroundMa
     return BackgroundMaintenanceDispatch::Rejected;
   }
 
-  // A saved manual verification owns the cache-verifier cursor.  Automatic
-  // idle cleanup must not steal it while the user has paused or cancelled the
-  // run; the explicit Resume action is the only way to reopen admission.
+  // A manual verification that is paused or cancelling still owns the verifier cursor. Idle cleanup
+  // must not take it until the run is resumed or has finished cancelling.
   if (m_manualCacheVerification
       && (m_cacheVerificationState == CacheVerificationState::Paused
           || m_cacheVerificationState == CacheVerificationState::Cancelling))
@@ -4106,9 +4030,8 @@ AppController::BackgroundMaintenanceDispatch AppController::dispatchBackgroundMa
   }
   if (m_manualCacheVerification && m_cacheVerificationNumericRunId <= 0)
   {
-    // A manual helper must never run with a synthetic run id.  Keep the
-    // request queued until the durable reservation callback supplies SQLite's
-    // actual row id.
+    // A manual helper needs the real SQLite run id. Keep the request queued until the reservation
+    // callback supplies it.
     return BackgroundMaintenanceDispatch::Queued;
   }
 
@@ -4182,8 +4105,8 @@ AppController::BackgroundMaintenanceDispatch AppController::dispatchBackgroundMa
                        || startBackgroundStaleCleanup();
   if (!started)
   {
-    // A failed dispatch is not an active verification.  Retain a useful
-    // retry status, but do not leave the Verify button stuck in Verifying….
+    // The dispatch failed, so nothing is verifying. Keep a useful retry status, but don't leave the
+    // Verify button stuck in Verifying….
     m_backgroundCleanupRequested = false;
     m_pendingBackgroundMaintenance = true;
     updateCacheHealthPhase(
@@ -4284,10 +4207,9 @@ bool AppController::reconcileIdleBackgroundCleanup()
     return false;
   }
 
-  // A completed future can briefly be idle while QFutureWatcher's queued
-  // finished signal is waiting in this thread's event queue.  Let the normal
-  // completion handler consume that result instead of clearing the lane and
-  // starting a second worker beside it.
+  // The future can be done while QFutureWatcher's finished signal is still queued on this thread.
+  // Let the normal handler take that result instead of clearing the lane and starting a second
+  // worker.
   if (m_backgroundCleanupCompletionHandled)
   {
     setBackgroundCleanupInProgress(false);
@@ -4324,9 +4246,8 @@ bool AppController::reconcileIdleBackgroundCleanup()
     return true;
   }
 
-  // No worker and no finished future owns this state.  This is the stale bit
-  // left by a rejected/aborted dispatch; clear only the presentation and
-  // admission flags, leaving the durable cursor untouched.
+  // No worker and no finished future owns this state, so the flag is left over from a rejected or
+  // aborted dispatch. Clear only the display and admission flags and leave the saved cursor alone.
   setBackgroundCleanupInProgress(false);
   m_backgroundCleanupRequested = false;
   m_backgroundCleanupCancelToken.reset();
@@ -4362,9 +4283,9 @@ void AppController::clearRoutineBackgroundCleanupPresentation()
   if (routineStatus)
   {
     m_cacheHealthStatus.clear();
-    // refreshCacheHealthPresentation() compares against the already-cleared
-    // value.  Notify this edge explicitly so an uninitialized/compatibility
-    // controller cannot leave QML displaying the old routine footer.
+    // refreshCacheHealthPresentation() compares with the value already cleared here. Notify
+    // explicitly, or QML can keep showing the old footer on an uninitialized/compatibility
+    // controller.
     emit cacheHealthChanged();
   }
   refreshCacheHealthPresentation();

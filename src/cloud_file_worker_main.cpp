@@ -198,8 +198,8 @@ public:
   }
   bool hydrate(InspectedFile& metadata)
   {
-    // ReOpenFile refers to the proven object, never path text. This handle is
-    // asynchronous and metadata-only; CfHydratePlaceholder checks caller rights.
+    // ReOpenFile works on the proven object and never looks at path text. This handle is
+    // asynchronous and metadata-only. CfHydratePlaceholder checks the caller's rights.
     HANDLE raw = ReOpenFile(native(metadata.handle), FILE_READ_ATTRIBUTES | SYNCHRONIZE,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
       FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
@@ -256,8 +256,8 @@ public:
     if (isCloudFile(metadata->identity.attributes, metadata->identity.reparseTag) && !hydrate(*metadata))
       return failure(stop() ? CloudFileStatus::Cancelled : CloudFileStatus::DeferredProvider,
         QStringLiteral("OneDrive content is not available yet; work remains pending."));
-    // Reopen the already proven object, never the pathname: a replacement
-    // between hydration and content open must not itself be hydrated.
+    // Reopen the proven object, never the path: a file swapped in between hydration and the content
+    // open must not be hydrated too.
     InspectedFile file;
     file.identity = metadata->identity;
     file.ancestorIdentities = metadata->ancestorIdentities;

@@ -208,11 +208,9 @@ bool sameScanBreakdown(
   return true;
 }
 
-// A bounded durable-frontier take deliberately reports this hand-off after its
-// transaction commits, then ScanWorker immediately begins the next take on the
-// same worker future.  It is not terminal finalization: presenting it as such
-// made a healthy continuation look like the UI was waiting on its own result
-// reload.
+// A frontier take reports this handoff after its commit, and ScanWorker starts the next take on the
+// same future right away. The scan is not finalizing. Shown that way, a healthy scan looks like it
+// is waiting for its own result reload.
 bool isDurableFrontierContinuationStage(const QString& stage)
 {
   return stage.startsWith(QStringLiteral("Validated batch committed."));
@@ -260,12 +258,10 @@ AppController::ScanWaitReason inferredScanWaitReason(
     return AppController::ScanWaitReason::Finalization;
   if (headState == AppController::RollingSlotState::Committing)
     return AppController::ScanWaitReason::DatabaseCommit;
-  // `stageRowsPending` includes records that are still being collected in a
-  // producer buffer.  It is useful advanced telemetry, but it does not mean
-  // that the SQLite writer is holding up the scan.  Inferring a writer wait
-  // from it made the normal strip claim "Saving progress" while discovery or
-  // validation was still moving.  Only an observed queue delay is evidence
-  // that the writer is the current bottleneck.
+  // `stageRowsPending` includes records still being collected in a producer buffer, so it doesn't
+  // mean the SQLite writer is holding up the scan. Using it here would show "Saving progress" while
+  // discovery or validation is still moving. Only a measured queue delay shows that the writer is
+  // the bottleneck.
   Q_UNUSED(stageRowsPending);
   if (writerQueueDelayMs > 0)
     return AppController::ScanWaitReason::WriterBackpressure;
@@ -380,10 +376,8 @@ QString AppController::scanStartBlockReason() const
   }
   if (m_databaseInitializing || !m_databaseReady)
   {
-    // Once initialization has settled unsuccessfully, preserve the terminal
-    // rejection instead of replacing its actionable detail with the generic
-    // startup message.  While initialization is still running, the dynamic
-    // wait reason remains more useful to the user.
+    // If initialization failed, keep its error instead of the generic startup message. While it is
+    // still running, the current wait reason is more useful.
     if (!m_databaseInitializing && m_scanStartPhase == ScanStartPhase::Blocked
         && !m_scanStartBlockReason.isEmpty())
     {
@@ -869,9 +863,8 @@ QString AppController::scanPlateauReason() const
     return m_scanWaitDetail;
   }
   const qint64 secondsSinceProgress = scanProgressSecondsSinceUpdate();
-  // A short native/database boundary is normal.  Only surface a plateau
-  // after fifteen seconds so the main strip does not flash a stale warning
-  // between ordinary validation batches.
+  // Short native or database waits are normal. Report a plateau only after fifteen seconds, so the
+  // main strip doesn't flash a warning between validation batches.
   if (secondsSinceProgress >= 15)
   {
     if (m_scanRollingHeadSlotState.compare(QStringLiteral("committing"), Qt::CaseInsensitive)
@@ -920,11 +913,9 @@ QString AppController::scanPlateauReason() const
   {
     return QStringLiteral("Preparing the next bounded batch while validation continues.");
   }
-  // A nonzero cumulative writer wait or a staged prefix is not a current
-  // writer blocker. Both normally remain present while validation resumes;
-  // treating either as an active save leaves Details contradicting the live
-  // "Checking files" state after every commit. Typed waits and the current
-  // committing slot above are the authoritative evidence for a save.
+  // Total writer wait time and staged rows are normal while validation runs, so they don't mean a
+  // save is in progress. Treating them as one makes Details contradict "Checking files" after every
+  // commit. The typed waits and committing slot above show a real save.
   if (m_duplicateGroupsLoadWatcher.isRunning())
   {
     return QStringLiteral("Refreshing committed duplicate groups in the background.");
@@ -970,11 +961,9 @@ void AppController::recordScanRateSample(const qint64 wallTimeMs, const qint64 p
     return;
   }
 
-  // Worker telemetry can arrive much more frequently than the UI needs to
-  // repaint.  Keep at most one progress sample per second, replacing the
-  // most recent sample with the newest monotonic count inside that interval.
-  // This keeps the 60-second window bounded without changing its wall-clock
-  // denominator.
+  // Worker telemetry can come much faster than the UI repaints. Keep at most one sample per second
+  // and update the latest one in between. That limits the 60-second window without changing the
+  // wall-clock time it divides by.
   ScanRateSample& newest = m_scanRateSamples.last();
   if (boundedProcessed == m_scanRateLastProcessed)
   {
@@ -1009,11 +998,9 @@ void AppController::recordScanRateSample(const qint64 wallTimeMs, const qint64 p
 
 double AppController::wallClockScanRate(const bool allowWarmup) const
 {
-  // The worker's rate is retained as the compatibility/final-result value.
-  // During a live scan prefer a controller-side rate whose denominator is
-  // wall-clock time.  That denominator includes native metadata waits and
-  // ordered database commits, and therefore cannot leave an old burst rate
-  // on screen while the operation is actually paused.
+  // The worker's rate is used for compatibility and the final result. During a scan use a rate over
+  // wall-clock time, which includes metadata waits and commits, so an old burst rate doesn't stay
+  // on screen while the scan is paused.
   if (!m_scanning)
   {
     return m_scanValidationFilesPerSecond;
@@ -1063,9 +1050,9 @@ void AppController::recordMetadataUtilization(
   qint64 elapsedMs, quint64 busyNs, quint64 capacityNs, quint64 availableNs,
   quint64 active, quint64 queued, unsigned workers)
 {
-  // These integrals measure task occupancy, not CPU usage. Capacity accrues
-  // only while metadata work is queued or running; report that fraction of
-  // wall time separately so an empty feeder cannot masquerade as utilization.
+  // These measure how busy the task slots are, not CPU use. Capacity only counts while metadata
+  // work is queued or running. Report that share of wall time separately, so an empty feeder
+  // doesn't look like full use.
   if (m_metadataUtilizationOperationId != m_activeScanOperationId
       || m_metadataUtilizationEpoch != m_dataEpoch
       || (!m_metadataUtilizationSamples.isEmpty()
@@ -1124,10 +1111,9 @@ void AppController::recordNativeReadProgress(const quint64 sampledReadBytes)
                              && m_nativeReadProgressEpoch == m_dataEpoch;
   if (sameOperation && sampledReadBytes > m_scanSampledReadBytes)
   {
-    // A multi-gigabyte file can be read for minutes before its candidate
-    // completes. Actual successful read samples are work, unlike a timer,
-    // a retained throughput value, or a worker merely remaining active.
-    // This must not invent a checked/discovered file or a rate/ETA sample.
+    // A multi-gigabyte file can be read for minutes before it counts as done. Successful reads are
+    // real work, unlike a timer, an old throughput value or a worker that is merely active. Don't
+    // derive a checked/discovered file or a rate/ETA sample from them.
     m_lastScanProgressAtMs = QDateTime::currentMSecsSinceEpoch();
   }
   m_nativeReadProgressOperationId = m_activeScanOperationId;
@@ -1201,8 +1187,8 @@ void AppController::logScanProgressSnapshot(const bool oneSecondHeartbeat)
           {QStringLiteral("queuedDemandCapacityNs"), static_cast<qulonglong>(device.metadataQueuedDemandCapacityNanoseconds)},
         });
       }
-      // One entry per physical device on the existing one-second snapshot;
-      // never walk candidate queues or infer an admission failure here.
+      // One entry per physical device, once a second with the snapshot. Never walk the candidate
+      // queues or guess an admission failure here.
       m_scanMetadataUtilization.insert(QStringLiteral("devices"), devices);
     }
     else
@@ -1217,10 +1203,9 @@ void AppController::logScanProgressSnapshot(const bool oneSecondHeartbeat)
     m_scanMetadataUtilization.clear();
   }
 
-  // Log the same accepted, generation-checked state exposed to the UI, not
-  // raw Head/Prepared packets or inferred commit counts. This bounded numeric
-  // snapshot makes reuse, content hashing and real idle intervals observable
-  // without polling SQLite, copying scheduler queues or logging file paths.
+  // Log the same accepted, generation-checked state the UI shows, never raw Head/Prepared packets
+  // or guessed commit counts. The numbers show reuse, content hashing and real idle time without
+  // polling SQLite, copying scheduler queues or logging file paths.
   QJsonObject fields;
   fields.insert(QStringLiteral("schema_version"), 1);
   fields.insert(QStringLiteral("scan_generation"), static_cast<qint64>(m_scanGeneration));
@@ -1267,18 +1252,17 @@ void AppController::logScanProgressSnapshot(const bool oneSecondHeartbeat)
   fields.insert(QStringLiteral("writer_queue_delay_ms"), m_scanRollingWriterQueueDelayMs);
   fields.insert(QStringLiteral("metadata_utilization"),
                 QJsonObject::fromVariantMap(m_scanMetadataUtilization));
-  // Correlate durable volume backlog with physical scheduler slots without
-  // querying SQLite or logging locators, volume identities or free-form
-  // errors. A volume ordinal is local to this snapshot; several volumes may
-  // legitimately share one physical scheduler slot. Never sum per-scope
-  // counters here: overlapping scopes can repeat a volume's file counts.
+  // Relates the saved backlog of each volume to the scheduler slots. Don't query SQLite here or log
+  // locators, volume identities or free-form errors. The volume ordinal is only valid in this
+  // snapshot, and several volumes can share one physical slot. Never sum the per-scope counters:
+  // overlapping scopes can repeat a volume's file counts.
   const bool breakdownCurrent = m_scanBreakdownSampleElapsedMs >= 0
     && m_scanBreakdownSampleOperationId == m_activeScanOperationId
     && m_scanBreakdownSampleEpoch == m_dataEpoch;
   const qint64 observedElapsedMs = m_scanLifecycleTimer.isValid()
     ? qMax(m_scanElapsedMs, m_scanLifecycleTimer.elapsed()) : m_scanElapsedMs;
-  // Age is since controller acceptance, not a fresh database probe. The
-  // worker can retain a durable snapshot while later validation is active.
+  // Age since the controller accepted the snapshot, with no new database probe. The worker can hold
+  // on to a saved snapshot while later validation runs.
   fields.insert(QStringLiteral("volume_work_source"),
                 QStringLiteral("last-accepted-durable-breakdown"));
   fields.insert(QStringLiteral("volume_work_age_basis"),
@@ -1324,9 +1308,8 @@ void AppController::flushScanProgressUi(const bool oneSecondHeartbeat)
   if (!m_scanProgressUiNotificationPending && !m_scanProgressUiProgressPending
       && !m_scanProgressUiStatusPending)
   {
-    // Emit the telemetry notifier once per heartbeat while a scan is active
-    // so QML reevaluates the wall-clock rate as it naturally decays during a
-    // quiet native or writer interval.
+    // Notify once per heartbeat during a scan so QML re-reads the rate as it decays during a quiet
+    // native call or write.
     if (m_scanning)
     {
       emit scanProgressCountsChanged();
@@ -1531,9 +1514,8 @@ void AppController::requestScanStart(const bool requestedRestart)
     return;
   }
 
-  // Stop idle cache verification before synchronous scope authorization and
-  // contract resolution. Both paths use the same writer/readers, so doing the
-  // expensive checks first can make Restart appear to do nothing.
+  // Stop idle verification before the synchronous scope checks. Both use the same writer and
+  // readers, so checking first can make Restart look like it does nothing.
   if (m_backgroundCleanupWatcher.isRunning())
   {
     if (m_manualCacheVerification)
@@ -1591,17 +1573,15 @@ void AppController::requestScanStart(const bool requestedRestart)
     scanExcludedScopes,
     dedup::MediaMode::Both,
     m_dataEpoch);
-  // Included roots that are currently unavailable remain configured and are
-  // safely skipped by the scan. They cannot participate in a contract-bound
-  // excluded-work repair, so leave the digest empty and let the scan worker's
-  // existing authorization path handle them fail-closed.
+  // Included roots that are unavailable stay configured and the scan skips them. They can't take
+  // part in an excluded-work repair, so leave the digest empty and let the scan worker's
+  // authorization refuse them.
   m_scanStartExpectedConfigurationDigest = scanConfiguration.has_value()
                                              ? scanConfiguration->configurationDigest
                                              : QByteArray{};
 
-  // Re-evaluate the current authorized roots immediately before dispatch so a
-  // root replacement or configuration rollback cannot leave the button's
-  // previously displayed contract stale.
+  // Check the authorized roots again right before dispatch. A replaced root or a configuration
+  // rollback can make the contract shown on the button stale.
   refreshIdleScanContract();
   m_scanStartRestartFromBeginning =
     m_scanStartRestartFromBeginning || m_discardSingleMediaScan;
@@ -1613,12 +1593,10 @@ void AppController::requestScanStart(const bool requestedRestart)
     setStatus(QStringLiteral("Getting ready to scan..."));
     return;
   }
-  // Exclusion repair remains required whenever path exclusions are
-  // configured.  Directory-issue recovery is only a scan-start gate when the
-  // authoritative current-session count says there is active issue work to
-  // probe.  A scope enable/disable mutation can invalidate the generic
-  // readiness token even when no issue rows exist; in that case there is no
-  // recovery work to wait for and scanning must remain synchronous.
+  // Path exclusions always need the repair. Directory-issue recovery holds up a scan start only
+  // when the current session has active issues. Enabling or disabling a scope can clear the ready
+  // token with no issues at all, and then there is nothing to wait for and the scan must start
+  // synchronously.
   const bool excludedWorkRepairProofSessionMatches =
     m_excludedWorkRepairReadySessionId == m_directoryIssueSessionId
     && m_directoryIssueRecoveryReadySessionId == m_directoryIssueSessionId;
@@ -1646,12 +1624,9 @@ void AppController::requestScanStart(const bool requestedRestart)
   }
   m_scanStartPendingAfterCleanup = false;
 
-  // Any application-owned read snapshot can pin the WAL after the scan writer
-  // starts growing it.  A low WAL at this instant is not a safe admission
-  // proof: the reader may already be executing a long aggregate and can turn
-  // the first few commits into a pinned checkpoint.  Cancel registered readers
-  // and wait for their leases to leave before dispatching the scan, regardless
-  // of the current WAL size.
+  // Any open reader can pin the WAL once the scan starts writing. A small WAL now proves nothing,
+  // because a long aggregate may already be running and turn the first commits into a pinned
+  // checkpoint. Cancel all readers and wait for them, whatever the WAL size.
   if (!databaseReadersIdle())
   {
     if (m_duplicateGroupsLoadCancelToken)
@@ -1674,10 +1649,9 @@ void AppController::requestScanStart(const bool requestedRestart)
   }
   m_scanStartDeferredForDatabaseReader = false;
 
-  // Consume the proof only after the reader-drain gate has actually opened.
-  // A deferred retry re-enters startScan(); clearing it before that gate
-  // succeeds causes the retry to schedule a second repair pass forever while
-  // the first pass's reader is being cancelled.
+  // Use up the proof only after the readers have drained. A deferred retry calls startScan() again,
+  // and without the proof it would keep scheduling another repair pass while the first one's reader
+  // is being cancelled.
   m_excludedWorkRepairReadySessionId = 0;
   m_excludedWorkRepairReadyDigest.clear();
   m_directoryIssueRecoveryReadySessionId = 0;
@@ -1691,8 +1665,8 @@ void AppController::requestScanStart(const bool requestedRestart)
   const bool restartFromBeginning = std::exchange(m_scanStartRestartFromBeginning, false);
   m_scanStartRequestPending = false;
   m_scanStartRequestDataEpoch = 0;
-  // Grouping and folder disclosure are intentionally session-only review
-  // state. A new scan starts a new result session even when hashes are reused.
+  // Grouping and opened folders belong to one review session. A new scan starts a new one, even
+  // when hashes are reused.
   resetLocationGroupingSessionState();
   selectGroup(QString());
   m_activeScanSchedulingMode = nextScanSchedulingMode();
@@ -1701,9 +1675,8 @@ void AppController::requestScanStart(const bool requestedRestart)
   m_scanning = true;
   emit storageDiagnosticsChanged();
   clearRoutineBackgroundCleanupPresentation();
-  // Start the no-progress clock at accepted dispatch rather than waiting for
-  // the first worker packet.  Bootstrap, reader admission, or native-open
-  // stalls before that packet must still become visible to the user.
+  // Start the no-progress clock now, before the first worker packet. A stall in bootstrap, reader
+  // admission or a native open has to show up too.
   m_lastScanProgressAtMs = QDateTime::currentMSecsSinceEpoch();
   const ScanKind startingKind = restartFromBeginning ? ScanKind::NewBaseline : m_scanKind;
   const ScanPhase startingPhase =
@@ -1816,9 +1789,9 @@ void AppController::requestScanStart(const bool requestedRestart)
   }
   if (retainCommittedGroups)
   {
-    // The group identities remain useful context while discovery runs, but stale marks and
-    // selected-file details must not cross the scan epoch. Rebuilding also moves thumbnail
-    // requests to the new data epoch so older preview jobs are cancelled.
+    // The groups are still useful to look at during discovery, but old marks and file details must
+    // not carry into the new scan. The rebuild also moves thumbnails to the new data epoch and
+    // cancels older preview jobs.
     rebuildGroupVariantsFromData();
   }
 
@@ -1861,8 +1834,8 @@ void AppController::requestScanStart(const bool requestedRestart)
   m_activeScanOperationId = dedup::diagnostics::createOperationId(QStringLiteral("scan"));
   request.context.operationId = m_activeScanOperationId;
   request.context.dataEpoch = m_dataEpoch;
-  // ScanControl is the sole cancellation/publication arbiter. Do not expose a
-  // writable alias through OperationContext, which would bypass CommitOwned.
+  // Only ScanControl decides on cancellation and publication. Don't expose a writable token through
+  // OperationContext, it would bypass CommitOwned.
   request.context.cancellationToken.reset();
 
   releaseDatabaseReadBarrierSession(m_databaseReadBarrierSession);
@@ -2102,9 +2075,8 @@ void AppController::requestScanStart(const bool requestedRestart)
       static_cast<void>(progressProducer.publish(scanGeneration, std::move(boundProgress)));
     });
   m_scanWatcher.setFuture(future);
-  // Preparation has completed.  Keep the scan's own phase authoritative from
-  // this point onward; the start coordinator must not remain in Dispatching
-  // while the worker is running or after it finishes.
+  // Preparation is done. From here the scan's own phase counts, and the start coordinator must not
+  // stay in Dispatching while the worker runs or after it finishes.
   setScanStartState(ScanStartPhase::Idle);
   m_scanStartOperationId.clear();
   m_retryDeferredVolumeKeys.clear();
@@ -2183,21 +2155,18 @@ void AppController::resumeScan()
     return;
   }
 
-  // A pause can last longer than the plateau threshold.  Start a fresh
-  // no-progress window when the user resumes so the old pre-pause age cannot
-  // immediately surface as a stale "No recent progress" warning while the
-  // worker is acknowledging the resume request.  Publish the reset before
-  // the pause-state signal: QML observes that signal synchronously and must
-  // never render the pre-pause age for the first Resuming frame.
+  // A pause can be longer than the plateau threshold. Restart the no-progress clock on resume, or
+  // the old age shows "No recent progress" while the worker acknowledges. Do it before the
+  // pause-state signal: QML reads it synchronously and would show the old age for the first
+  // Resuming frame.
   m_lastScanProgressAtMs = QDateTime::currentMSecsSinceEpoch();
   emit scanPlateauDiagnosticsChanged();
   resetScanRateBaseline();
   m_scanValidationFilesPerSecond = 0.0;
   m_scanEstimatedRemainingMs = -1;
   m_scanEtaStable = false;
-  // The compatibility worker rate and ETA are both operation telemetry.  A
-  // long pause must not leave either pre-pause value visible while the first
-  // post-resume packet is still in flight.
+  // The worker's rate and ETA are both out of date after a long pause. Neither may stay visible
+  // while the first packet after the resume is in flight.
   emit scanProgressCountsChanged();
   emit scanTelemetryChanged();
   ScanCoordinator::resume(m_scanControl);
@@ -2416,8 +2385,8 @@ void AppController::setScanPauseState(const ScanPauseState state)
     clearRecentScanDiscoveryMovement();
   }
   m_scanPauseState = state;
-  // The boolean scanPaused property drives the QML pause affordances: a
-  // pause request is already a non-runnable state, while Resuming is not.
+  // scanPaused drives the QML pause controls. A requested pause already counts as paused, Resuming
+  // does not.
   m_scanPaused = pausedOrPausing;
   if (stateChanged)
   {
@@ -2449,9 +2418,8 @@ void AppController::clearRecentScanDiscoveryMovement()
 
 void AppController::setScanPhase(const ScanPhase phase)
 {
-  // Cancellation is intentionally sticky. Late worker progress is useful for
-  // telemetry, but it must never make the controls look runnable again while
-  // cancellation persistence or the authoritative result reload is pending.
+  // Cancellation sticks. Late worker progress is fine as telemetry, but the controls must not look
+  // usable again while the cancellation is being saved or the results reload.
   const ScanPhase effectivePhase =
     m_scanning && m_scanPhase == ScanPhase::Cancelling && phase != ScanPhase::Cancelling
       ? ScanPhase::Cancelling
@@ -2530,8 +2498,8 @@ void AppController::applyScanState(
 
 void AppController::resetScanProgressState()
 {
-  // Like processed/plan counts, the committed membership snapshot survives
-  // idle UI/reader settlement. New operations and plan invalidation reset it.
+  // The committed count survives idle UI and reader changes, like the processed/plan counts. A new
+  // operation or a plan invalidation resets it.
   m_scanBreakdownSampleElapsedMs = -1;
   m_scanBreakdownSampleOperationId.clear();
   m_scanBreakdownSampleEpoch = 0;
@@ -2613,9 +2581,8 @@ void AppController::applyScanTelemetry(const ScanProgress& progress)
     static_cast<quint64>(qMax<qint64>(0, progress.rollingLastCompletedHeadSlotSequence));
   const bool rollingCommitMetricsOperationChanged =
     m_scanRollingCommitMetricsGeneration != m_scanGeneration;
-  // Commit duration/overlap are historical Head metrics. Prepared packets
-  // are explicitly non-authoritative, and an older completed Head identity
-  // must not regress the sample already displayed for this operation.
+  // Commit duration and overlap describe past Head commits. Prepared packets don't count, and an
+  // older Head must not replace the sample already shown for this operation.
   const bool acceptRollingCommitMetrics =
     progress.rollingCommitMetricsAuthoritative
     && (m_scanRollingCommitMetricsResetPending
@@ -2711,9 +2678,8 @@ void AppController::applyScanTelemetry(const ScanProgress& progress)
       : (typedCancellationStep <= ScanCancellationStep::Complete
       ? typedCancellationStep
       : m_scanCancellationStep);
-  // Preserve the worker's operation-wide ordering token when present. The
-  // controller still advances its own token for compatibility packets from an
-  // older worker that did not populate telemetryRevision.
+  // Use the worker's own revision when it has one. The controller counts up itself for packets from
+  // older workers without telemetryRevision.
   const quint64 nextTelemetryRevision =
     progress.telemetryRevision != 0
       ? progress.telemetryRevision
@@ -2918,12 +2884,9 @@ void AppController::refreshSourceVolumeStatus(const QStringList& scopeLocators)
     m_sourceVolumeStatusByRoot.insert(key, std::move(status));
   }
 
-  // A controlled shutdown owns the remaining operation lifecycle.  A status
-  // refresh can still arrive from a late scope/configuration callback, but it
-  // must not hand a new locator batch back to the health worker after the
-  // shutdown cancellation boundary has been requested.  Otherwise the
-  // finished callback below can immediately start another probe and keep the
-  // shutdown coordinator waiting indefinitely.
+  // During a controlled shutdown, a late scope or configuration callback can still refresh the
+  // status. Don't give the health worker another batch then, or its finished callback starts yet
+  // another probe and shutdown waits forever.
   if (m_controlledShutdownRequested || m_shuttingDown)
   {
     m_pendingSourceVolumeHealthLocators.clear();
@@ -3021,9 +2984,8 @@ void AppController::onSourceVolumeHealthProbeFinished()
       || m_scanCacheResetReinitializationPending
       || result.generation != m_sourceVolumeHealthGeneration)
   {
-    // Do not retain a late configuration handoff for the next completion
-    // callback.  Shutdown/reset cancellation is terminal for this probe batch;
-    // normal status refresh resumes only after the request is aborted.
+    // Don't keep a late request for the next callback. Shutdown or reset ends this batch, and
+    // status refresh resumes only when that request is aborted.
     m_pendingSourceVolumeHealthLocators.clear();
     return;
   }
@@ -3248,10 +3210,8 @@ void AppController::applyScanProgressBreakdown(
     volumeVariants.push_back(item);
   }
 
-  // An empty volume snapshot is a meaningful reset (for example after a
-  // cancelled scan or when the durable session is cleared).  Recompute the
-  // deferred summary on every packet instead of leaving the previous
-  // volume's warning visible indefinitely.
+  // An empty volume snapshot is a real reset, for example after a cancelled scan or when the saved
+  // session is cleared. Recompute the summary on every packet, or the old volume's warning stays.
   QStringList deferredLabels;
   for (const ScanVolumeProgress& volume : volumes)
   {
@@ -3478,8 +3438,8 @@ void AppController::onScanFinished()
     terminalDirectoriesPending,
     result.changedFilesProcessed,
     result.changedFilesPending);
-  // Scan history reads these before the terminal snapshot: it can be empty
-  // and it restarts the idle clocks.
+  // Scan history reads these before the final snapshot, which can be empty and restarts the idle
+  // clocks.
   const QVector<ScanVolumeProgress> liveVolumes = m_lastScanVolumeProgress;
   const QHash<QString, qint64> volumeLastProgressAtMs = m_volumeLastProgressAtMs;
   applyScanProgressBreakdown(result.scopeProgress, result.volumeProgress);
@@ -3503,21 +3463,14 @@ void AppController::onScanFinished()
   const bool currentOperation = !m_activeScanOperationId.isEmpty()
                                 && result.operationId == m_activeScanOperationId
                                 && result.dataEpoch == m_dataEpoch;
-  // A cancellation can finish the worker from a local bounded take while
-  // the controller has already accepted a larger durable discovery snapshot
-  // through the progress mailbox.  Keep that same-generation high-water in
-  // the terminal view; otherwise scan_finished briefly (and persistently in
-  // the status model) rewinds a live count such as 471,420 to the last local
-  // 12,288-row take.  An explicit plan invalidation is the one boundary where
-  // the earlier lower bound is intentionally retired and must not be revived.
+  // A cancelled worker may finish with only its local take, while the controller already accepted a
+  // larger discovery count of the same generation. Keep the larger one, or a count like 471,420
+  // drops to the last local 12,288 rows. Only an explicit plan invalidation may discard it.
   const int terminalPlanGeneration = qMax(0, result.candidatePlanGeneration);
-  // An invalidation marker retires the current membership plan, but the
-  // worker that owned the old rolling slot can still finish afterwards.  Its
-  // terminal result may have a newer telemetry revision and a final-looking
-  // denominator, so revision ordering alone cannot make it authoritative.
-  // Treat a same/older generation result as retired until a strictly newer
-  // replacement generation has been accepted.  A generationless terminal
-  // packet is also retired while this boundary is sticky.
+  // After an invalidation the worker of the old slot can still finish, with a newer telemetry
+  // revision and a total that looks final. The revision alone proves nothing, so treat results of
+  // the same or an older generation, or without one, as retired until a strictly newer generation
+  // has been accepted.
   const bool terminalOlderSession = result.uniqueChecked.authoritative
     && result.uniqueChecked.dataEpoch == m_dataEpoch
     && result.uniqueChecked.sessionId > 0
@@ -3527,8 +3480,8 @@ void AppController::onScanFinished()
   const bool terminalOlderPlan = terminalOlderSession || (terminalPlanGeneration > 0
                                   && m_scanCandidatePlanGeneration > 0
                                   && terminalPlanGeneration < m_scanCandidatePlanGeneration);
-  // A retired slot may carry its own invalidation marker.  That marker cannot
-  // retire a newer plan already accepted from this operation.
+  // A retired slot can carry its own invalidation marker. It must not drop a newer plan this
+  // operation has already accepted.
   const bool terminalPlanInvalidationAccepted =
     result.candidatePlanInvalidated && !terminalOlderPlan;
   const bool terminalNewerPlanAfterInvalidation =
@@ -3565,10 +3518,8 @@ void AppController::onScanFinished()
       m_scanUniqueCheckedGenerationFloor = m_scanUniqueChecked.generation;
     }
   }
-  // A terminal local take can belong to a retired rolling plan.  Its issue
-  // aggregate must not overwrite the newer count already accepted from the
-  // current operation; only a compatible terminal snapshot may close the
-  // live badge update stream.
+  // The final take may belong to a retired plan. Its issue count must not overwrite the newer one.
+  // Only a compatible final snapshot may end the live badge updates.
   if (currentOperation && terminalPlanGenerationCompatible
       && result.activeDirectoryIssues >= 0)
   {
@@ -3579,12 +3530,10 @@ void AppController::onScanFinished()
       emit directoryIssuesChanged();
     }
   }
-  // Prepared rolling telemetry can already have been accepted by the UI when
-  // cancellation retires that slot.  The terminal ScanResult then contains
-  // only the committed Head/local prefix and may be smaller than the checked
-  // count the user just saw.  Retain the accepted count only for this exact
-  // operation and compatible plan; an explicit invalidation/new generation
-  // is the boundary at which the old count must be discarded.
+  // The UI may already show Prepared progress when cancellation retires that slot. The final
+  // ScanResult holds only the committed part and can be smaller than the count the user just saw.
+  // Keep the accepted count within this operation, and drop it only after an invalidation or for a
+  // new generation.
   const bool preserveAcceptedProcessed = currentOperation
                                          && (terminalPlanGenerationCompatible
                                              || terminalRetiredPlan);
@@ -3638,10 +3587,9 @@ void AppController::onScanFinished()
     && (preserveAcceptedRetiredPlan
           ? m_scanPlannedTotalFinal
           : result.plannedTotalFinal || preserveAcceptedFinalPlan);
-  // Keep terminal diagnostics on the same effective snapshot as the model.
-  // A cancelled local take may report a smaller planned/remaining pair than
-  // the accepted discovery high-water, while a final fenced plan remains
-  // authoritative and is allowed to shrink after reconciliation.
+  // Diagnostics use the same values as the model. A cancelled local take can report smaller
+  // planned/remaining counts than discovery had accepted. A final fenced plan is trusted and may
+  // shrink after reconciliation.
   const qint64 terminalPlannedTotal = preserveAcceptedRetiredPlan
                                         ? qMax<qint64>(
                                             qMax<qint64>(0, m_scanPlannedTotal),
@@ -3798,8 +3746,8 @@ void AppController::onScanFinished()
   m_partialPersistenceInProgress = partialPersistencePending;
   if ((!hasScanError && !wasCancelled) || cancelledCommittedResultsAvailable)
   {
-    // Answered by the terminal groups load when one starts; if no groups load
-    // follows, refreshPartialResultsFlagIfPending() answers it off the GUI thread.
+    // The final groups load answers this if one starts. Otherwise
+    // refreshPartialResultsFlagIfPending() does it off the GUI thread.
     m_partialResultsRefreshPending = true;
   }
   if (partialPersistencePending)
@@ -3811,26 +3759,23 @@ void AppController::onScanFinished()
       notifyMarkedForTrashChanged();
     }
   }
-  // Keep scan completion independent of excluded-source availability. The
-  // existing destructive health is retained; an explicit recycle request
-  // refreshes its physical authority before any files can be moved.
+  // A scan can complete with excluded sources unavailable. Keep the current destructive-action
+  // health. An explicit recycle request refreshes the physical authority before moving any file.
   const bool retainedCommittedModelVisible =
     m_sessionResultsAvailable
     && m_duplicateGroupProvenance == DuplicateGroupProvenance::Committed
     && !m_duplicateGroupData.isEmpty() && !m_duplicateGroupModel->isEmpty();
-  // `processed` and `committedResultsAvailable` are not publication proofs:
-  // journal-only takes can advertise an available committed session without
-  // publishing a file row.  Only the operation-level accepted counters and
-  // staging/persistence flags can prove that this failure left no newly
-  // published result row requiring an authoritative terminal reload.  Other
-  // namespace/journal state may still have changed, so any retained view is
-  // deliberately read-only until a later authoritative load.
+  // `processed` and `committedResultsAvailable` don't prove a publication: a journal-only take can
+  // report a committed session without writing a file row. Only the accepted counters and the
+  // staging/persistence flags show that this failure published nothing and needs no reload. Other
+  // namespace or journal state may have changed, so a kept view is read-only until a later full
+  // load.
   const bool noNewDurableScanWork = result.committedFileResults == 0
                                     && result.stageRowsCommitted == 0
                                     && !result.partialPersistenceScheduled;
-  // A failure after this scan already published rows must reload them even
-  // without an earlier session to restore (e.g. the first scan after a cache
-  // reset); otherwise the visible groups are cleared and nothing reloads them.
+  // If the scan published rows before it failed, reload them even without an earlier session to
+  // restore (the first scan after a cache reset, for example). Otherwise the groups are cleared and
+  // nothing brings them back.
   const bool failedScanPublishedResults = hasScanError && !noNewDurableScanWork;
   const bool noPublicationScanFailure =
     hasScanError && !wasCancelled && !partialCoverageBlocked
@@ -3839,12 +3784,10 @@ void AppController::onScanFinished()
     noPublicationScanFailure && preFailureDuplicateGroupsLoadActive;
   if (invalidatePreFailureDuplicateGroupsLoad)
   {
-    // Any group reader still active or queued when this scan failed observed a
-    // pre-failure snapshot.  It can complete successfully after cancellation
-    // on the same data epoch, so fence its generation before scheduling any
-    // ordinary post-failure restoration.  Drop any request queued behind that
-    // reader as well; it belongs to the same stale pre-failure view and will be
-    // replaced below by a fresh request.
+    // A groups reader still running or queued when the scan failed has a snapshot from before the
+    // failure. It can succeed even after cancellation, on the same data epoch, so advance the
+    // generation before any restore. Drop the request queued behind it too. A new one replaces it
+    // below.
     if (m_duplicateGroupsLoadCancelToken)
     {
       m_duplicateGroupsLoadCancelToken->store(true, std::memory_order_release);
@@ -3878,12 +3821,10 @@ void AppController::onScanFinished()
     && effectiveTerminationReason == dedup::ScanTerminationReason::UserCancellation
     && effectiveCancellationOrigin == dedup::ScanCancellationOrigin::User;
   const qint64 finalPlannedTotal = terminalPlannedTotal;
-  // ScanResult.processed counts only this invocation's validation events, so
-  // a successor traversal can close an exact plan one event short of the
-  // committed membership (e.g. 832 events for an 833-file plan). A scan that
-  // completed its final plan publishes the authoritative unique-checked count
-  // instead; cancelled, failed, partial-coverage and continuation outcomes
-  // keep the event high-water because the plan was not exhausted.
+  // ScanResult.processed counts only this run's validation events, so a continued traversal can end
+  // one short of the plan (832 events for an 833-file plan). A scan that completed its final plan
+  // publishes the unique-checked count instead. Cancelled, failed, partial and continuation results
+  // keep the event count because the plan wasn't finished.
   const bool completedWithAuthoritativeCount =
     !hasScanError && !result.cancelled && !partialCoverageBlocked
     && !result.automaticConsistencyContinuation && terminalPlannedTotalFinal
@@ -3929,10 +3870,8 @@ void AppController::onScanFinished()
                                                   QStringLiteral("unavailable folders")));
   }
 
-  // Keep the worker's terminal admission diagnosis visible in the UI.  The
-  // generic partial-coverage wording is useful context, but replacing an
-  // actionable low-space or WAL/read-barrier reason here leaves users without
-  // a way to understand why progress stopped.
+  // Show the worker's own reason. The generic partial-coverage text alone would hide a low-space or
+  // WAL/read-barrier problem and leave the user guessing why the scan stopped.
   const QString partialCoverageDetail = result.waitDetail.isEmpty()
                                           ? QString()
                                           : QStringLiteral(" %1").arg(result.waitDetail);
@@ -4002,12 +3941,9 @@ void AppController::onScanFinished()
   }
   markScanTerminalWaitDetailStatusCurrent();
 
-  // The authoritative group reload must not erase a terminal outcome that
-  // still requires user attention or explains incomplete coverage.  In
-  // particular, an automatic consistency continuation and temporarily
-  // unavailable scopes are successful durable boundaries, but replacing
-  // their message with the generic "Results ready" text hides the work that
-  // remains or the scope that was skipped.
+  // The groups reload must not erase a result the user still has to see. A consistency continuation
+  // or an unavailable scope ends normally, but "Results ready" would hide the remaining work or the
+  // skipped scope.
   const bool preserveTerminalOutcomeStatus =
     hasScanError || partialCoverageBlocked || result.automaticConsistencyContinuation
     || !skippedSummary.isEmpty();
@@ -4025,9 +3961,8 @@ void AppController::onScanFinished()
   {
     m_progress = result.cancelled || !result.errorMessage.isEmpty() ? 0.0 : 1.0;
   }
-  // Keep scanChecked() == baseline + processed equal to the completed
-  // authoritative count so the event-based properties cannot contradict the
-  // displayed count after a successor traversal.
+  // Keep scanChecked() == baseline + processed equal to the completed count, so event-based
+  // properties don't contradict the displayed count after a continued traversal.
   const qint64 publishedProcessed = completedWithAuthoritativeCount
                                       ? qMax<qint64>(0, completedChecked - terminalProcessedBaseline)
                                       : terminalProcessed;
@@ -4053,8 +3988,8 @@ void AppController::onScanFinished()
                                         qMax(0, result.candidatePlanGeneration));
   if (terminalPlanInvalidationAccepted)
   {
-    // Keep the boundary alive until the terminal result has been accepted by
-    // the controller and any committed-results reload has settled.
+    // Keep this set until the controller has accepted the final result and any results reload is
+    // done.
     m_scanCandidatePlanInvalidated = true;
     m_scanInvalidatedPlanGeneration = qMax(0, result.candidatePlanGeneration);
   }
@@ -4143,8 +4078,8 @@ void AppController::onScanFinished()
   {
     clearGroupFileCaches(true);
     m_sessionResultsAvailable = true;
-    // Live rows were built while scanning. Restore their thumbnail URLs immediately instead of
-    // leaving blank previews while a large committed-group refresh is still running.
+    // Live rows were built during the scan. Restore their thumbnail URLs now, or the previews stay
+    // blank while a large group refresh runs.
     rebuildGroupVariantsFromData();
     if (!m_scanResultsReloadCompletionStatus.isEmpty())
     {
@@ -4165,11 +4100,9 @@ void AppController::onScanFinished()
     m_scanResultsReloadPending = true;
     emit scanStartStateChanged();
     refreshGroupsFromDatabase();
-    // A terminal reload must always have an owner.  The refresh helper can
-    // decline synchronously while a reset is draining, the database is not
-    // ready, or the effective scope/path set is empty.  In that case no
-    // finished callback can clear Finalizing, so settle safely with the old
-    // committed model left read-only and let an explicit retry reload it.
+    // The refresh can decline right away during a reset drain, with the database not ready or with
+    // no scopes/paths. No finished callback would then end Finalizing, so finish here, leave the
+    // old model read-only and let an explicit retry reload it.
     if (
       m_scanResultsReloadPending && !m_duplicateGroupsLoadCompletionPending
       && !m_duplicateGroupsLoadWatcher.isRunning()
@@ -4179,9 +4112,9 @@ void AppController::onScanFinished()
         QStringLiteral(
           "Couldn't load the new results. Showing previous results."));
     }
-    // Keep the terminal coverage diagnosis visible even when the database is still initializing
-    // and the reload cannot yet start.  The durable reload completion may replace this later, but
-    // it must not erase the reason that caused the operation to stop.
+    // Show the coverage reason even when the database is still initializing and the reload can't
+    // start. The finished reload may change this text later but has to keep the reason the scan
+    // stopped.
     if (m_scanResultsReloadPending && partialCoverageBlocked)
     {
       setStatus(
@@ -4195,30 +4128,26 @@ void AppController::onScanFinished()
     }
     if (m_scanResultsReloadPending)
     {
-      // These finalization messages are still owned by the terminal scan
-      // boundary.  Renew the detail only while the queued reload remains
-      // current; a later reload error is handled by the callback above and
-      // must be allowed to supersede the old wait diagnosis.
+      // These messages still belong to the finished scan. Renew the detail only while the queued
+      // reload is current. A later reload error goes through the callback above and has to replace
+      // it.
       markScanTerminalWaitDetailStatusCurrent();
     }
   }
   else if (preserveCommittedModelAfterScanFailure)
   {
-    // A failed scan that published neither staged nor canonical rows has no
-    // new result publication requiring a global terminal COUNT/group reload.
-    // Keep the existing view read-only while exposing the primary failure
-    // immediately; later authoritative browsing can reconcile any unrelated
-    // journal or namespace changes.
+    // The failed scan published no rows, so no global count or group reload is needed. Keep the
+    // current view read-only and show the failure right away. Later browsing picks up any journal
+    // or namespace changes.
     m_sessionResultsAvailable = true;
     setShowingPreviousResults(true);
   }
   else
   {
     clearGroupFileCaches(true);
-    // An empty visible model can still have a persisted session that needs a
-    // cancellable ordinary restoration query after a zero-publication
-    // failure.  Keep the session marker alive for that query; otherwise its
-    // successful result would be treated as an unsolicited page load.
+    // The view can be empty although a saved session is still there to restore after a failure that
+    // published nothing. Keep the session flag for that query, or its result is treated as a page
+    // load nobody asked for.
     m_sessionResultsAvailable = queueOrdinaryRestoreAfterScanFailure;
     clearContainer(m_duplicateGroupData, true);
     m_duplicateGroupProvenance = DuplicateGroupProvenance::None;
@@ -4257,9 +4186,8 @@ void AppController::onScanFinished()
   m_partialPersistenceScanGeneration = 0;
   if (!m_scanResultsReloadPending)
   {
-    // No authoritative results reload remains. Leave Finalizing before
-    // releasing queued best-effort maintenance so the foreground-work guard
-    // does not requeue the same request indefinitely.
+    // No results reload is left. Leave Finalizing before releasing queued maintenance, or the
+    // foreground guard keeps requeueing it.
     m_scanFinishing = false;
     emit storageDiagnosticsChanged();
     refreshIdleScanContract();
@@ -4276,16 +4204,14 @@ void AppController::onScanFinished()
     }
     else if (queueOrdinaryRestoreAfterScanFailure)
     {
-      // This restoration is ordinary foreground browsing, not a terminal
-      // scan-finalization gate.  Settle Finalizing first so a subsequent scan
-      // can cancel/drain this reader through the normal coordinator barrier.
+      // This restore is ordinary browsing and not part of ending the scan. Leave Finalizing first,
+      // so the next scan can cancel this reader through the coordinator barrier.
       const QString scanFailureStatus = m_statusMessage;
       refreshGroupsFromDatabase();
       if (!scanFailureStatus.isEmpty())
       {
-        // Keep the primary scan failure visible while the cancellable
-        // restoration query runs.  Its request status revision is now stale,
-        // so the ordinary reader cannot replace this actionable diagnosis.
+        // Keep the scan failure visible while the restore query runs. Setting it again makes the
+        // query's status revision stale, so the reader can't replace it.
         setStatus(scanFailureStatus);
       }
     }
@@ -4332,12 +4258,10 @@ void AppController::applyPartialScanPersistenceResult(
     return;
   }
 
-  // Partial persistence is the terminal writer boundary for a cancelled
-  // operation.  The worker publishes the membership receipt only after its
-  // bounded merge has committed, so accept that receipt before clearing the
-  // operation/epoch context below.  In particular, do not let a same-plan
-  // receipt from an older epoch repopulate the UI after a reset or a newer
-  // scan has taken ownership of the controller.
+  // The partial save is the last write of a cancelled scan. The worker sends the membership receipt
+  // only after its merge has committed, so accept it before clearing the operation/epoch below. A
+  // receipt from an older epoch must not refill the UI after a reset or once a newer scan is
+  // running, even with the same plan.
   bool uniqueCheckedChanged = false;
   const ScanUniqueCheckedSnapshot incomingUniqueChecked = persistenceResult.uniqueChecked;
   const bool uniqueCheckedContextMatches =
@@ -4441,9 +4365,8 @@ void AppController::applyPartialScanPersistenceResult(
         : m_pendingScanCommittedFileResults + persistenceResult.persistedRows;
     m_sessionResultsAvailable = true;
     m_duplicateGroupProvenance = DuplicateGroupProvenance::Partial;
-    // The partial merge is complete; the following database load is the only
-    // source that may become actionable.  Do not retain a stale live snapshot
-    // under the previous-results policy after cancellation.
+    // The partial merge is done, and only the database load below may become actionable. Don't keep
+    // showing an old live snapshot as previous results after a cancellation.
     setShowingPreviousResults(false);
     if (ordinaryRefreshAfterUserCancellation)
     {
@@ -4622,11 +4545,9 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
   {
     return;
   }
-  // Production delivery binds the original operation and epoch at dispatch.
-  // A reset/cancellation can advance the data epoch before the scan generation
-  // retires; never relabel those late packets as belonging to the new state.
-  // Unbound packets come from direct in-process callers without a dispatch
-  // binding.
+  // The operation and epoch are set at dispatch. A reset or cancellation can advance the data epoch
+  // before the scan ends, so never relabel late packets as current. Packets without them come from
+  // direct in-process callers.
   if (!progressPacket.operationId.isEmpty()
       && (progressPacket.operationId != m_activeScanOperationId
           || progressPacket.dataEpoch != m_dataEpoch))
@@ -4640,17 +4561,14 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
           || (progressPacket.uniqueChecked.sessionId == m_scanUniqueCheckedSessionFloor
               && progressPacket.uniqueChecked.generation < m_scanUniqueCheckedGenerationFloor)))
   {
-    // Generation numbers are comparable only inside their owning session.
-    // An old session with a numerically higher generation cannot reset a
-    // newer session's plan or repopulate its invalidated membership count.
+    // Generation numbers only compare within one session. An old session with a higher number must
+    // not reset a newer session's plan or refill its invalidated count.
     return;
   }
 
-  // Worker telemetry may arrive in a burst while a large validation slot is
-  // being drained.  Keep the model monotonic, but publish the accepted
-  // snapshot on the one-second heartbeat so the main strip does not repaint
-  // once per worker packet.  Direct/unit-test calls still flush at scope exit
-  // when the heartbeat is not running.
+  // Worker packets can come in bursts. Keep the model monotonic, but publish on the one-second
+  // heartbeat so the strip doesn't repaint for every packet. Without the heartbeat (direct or
+  // unit-test calls) the flush happens at scope exit.
   m_scanProgressUiBatching = true;
   const auto uiBatchGuard = qScopeGuard([this]() {
     m_scanProgressUiBatching = false;
@@ -4659,11 +4577,9 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
       flushScanProgressUi();
     }
   });
-  // The mailbox may already contain a packet from a superseded rolling slot.
-  // Discovery-only packets deliberately carry processed == 0, and a stale
-  // Prepared packet may have a lower processed count than the committed Head.
-  // Their plan counters are still useful, so merge those counters before
-  // deciding whether the rest of the packet is current enough to apply.
+  // The mailbox may hold a packet from an old slot. Discovery-only packets have processed == 0, and
+  // a stale Prepared packet can be behind the committed Head. Their plan counters are still useful,
+  // so merge those before deciding whether the rest is current.
   const bool telemetryRevisionIsStale =
     progressPacket.telemetryRevision != 0
     && progressPacket.telemetryRevision <= m_lastAcceptedWorkerTelemetryRevision;
@@ -4686,10 +4602,9 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
   const bool stalePlanGeneration = packetPlanGeneration > 0
                                    && m_scanCandidatePlanGeneration > 0
                                    && packetPlanGeneration < m_scanCandidatePlanGeneration;
-  // Durable invalidation can reuse the same session generation.  The marker
-  // is emitted once, while Prepared callbacks from the retired plan may
-  // arrive later with a newer telemetry revision, so remember the boundary
-  // in the controller instead of treating those packets as a new snapshot.
+  // Invalidation can reuse the same generation. Its marker is sent once, while Prepared packets of
+  // the old plan can arrive later with a newer telemetry revision. Remember the invalidation here
+  // so they don't count as a new snapshot.
   const bool newerPlanGenerationAfterInvalidation =
     telemetryRevisionIsCurrent && !progressPacket.candidatePlanInvalidated
     && m_scanCandidatePlanInvalidated && reportedPlanGeneration > 0
@@ -4765,9 +4680,8 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
   }
   const qint64 packetChecked = checkedCountWithBaseline(newProcessed, newProcessedBaseline);
   const qint64 acceptedChecked = checkedCountWithBaseline(m_scanProcessed, newProcessedBaseline);
-  // The unique snapshot is the only safe source for the user-facing checked
-  // value once it is authoritative.  Do not let repeated validation events
-  // raise a session-wide discovery lower bound or an exact plan denominator.
+  // Once the unique snapshot is trusted, it is the only safe source for the checked count in the
+  // UI. Repeated validation events must not raise the discovered count or the plan total.
   const bool packetUniqueCheckedKnown = !planDataIsStale && !planInvalidationAccepted
                                         && uniqueCheckedSnapshotIsKnown(m_scanUniqueChecked);
   const qint64 packetUniqueChecked = packetUniqueCheckedKnown
@@ -4791,10 +4705,9 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
                                           ? (packetUniqueCheckedKnown
                                                ? packetUniqueChecked : qint64{0})
                                           : acceptedChecked;
-  // The invalidation marker only retires the old membership plan; its
-  // counters may have been copied from an in-flight Head/Prepared packet by
-  // the latest-only mailbox.  Keep the already accepted checked prefix, not
-  // any discovered/planned value carried alongside the marker.
+  // The marker only drops the old plan. The mailbox may have copied its counters from a running
+  // Head/Prepared packet, so keep the checked count already accepted and ignore the
+  // discovered/planned values that came with it.
   const qint64 invalidationPlanFloor = qMax(packetChecked, acceptedChecked);
   const qint64 retiredPlanFloor = qMax(m_scanDiscoveredCandidates, packetChecked);
   const qint64 candidateDiscovered = planInvalidationAccepted
@@ -4808,20 +4721,16 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
                                                 : qMax<qint64>(
                                                     m_scanDiscoveredCandidates,
                                                     packetDiscoveredFloor));
-  // Before discovery closes, the plan is a growing lower bound and must not
-  // move backwards.  The first current, authoritative closure packet is
-  // different: its planned total is the fenced snapshot membership and may
-  // be smaller than the last lower bound (for example, journal removals can
-  // delete candidates after they were discovered).  Keep discovered work
-  // monotonic, but let that packet replace the planned denominator.  Once the
-  // final latch is set, later packets remain unable to rewrite it.
+  // Until discovery closes, the plan only grows. The first current closing packet is different: its
+  // total is the final membership and can be smaller, because journal removals can delete
+  // candidates after discovery. Let it replace the planned total, but never lower the discovered
+  // count. After that, later packets of the same plan can't change the total.
   const bool acceptsFinalPlan = !planDataIsStale
                                 && (!m_scanPlannedTotalFinal || startsNewPlanGeneration)
                                 && telemetryRevisionIsCurrent
                                 && progressPacket.plannedTotalFinal;
-  // A final zero is meaningful: the closed membership fence may contain no
-  // candidates after journal reconciliation.  For non-final packets, retain
-  // the bounded int total when the extended field is not populated.
+  // A final zero is valid: journal reconciliation can leave no candidates. For other packets use
+  // the int total when the extended field isn't set.
   const qint64 packetPlanned = acceptsFinalPlan
                                  ? qMax<qint64>(0, progressPacket.plannedTotal)
                                  : (progressPacket.plannedTotal > 0
@@ -4854,11 +4763,9 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
                                                            qMax<qint64>(
                                                              packetPlanned,
                                                              candidateDiscovered)))));
-  // Once discovery has closed, its total is a snapshot boundary.  A late
-  // rolling-slot packet may still carry a larger local spool count, but it
-  // cannot mutate that confirmed total (or make an already calculated ETA
-  // look valid against a different denominator).  Keep the packet available
-  // for diagnostics, while ignoring all of its mutable telemetry below.
+  // The total is fixed once discovery has closed. A late slot packet can still carry a larger local
+  // count, but it must not change the total or make the ETA fit a different one. Log the packet and
+  // ignore its mutable telemetry below.
   const bool planGrewAfterFinal =
     !startsNewPlanGeneration && !planDataIsStale && !planInvalidationAccepted
     && m_scanPlannedTotalFinal
@@ -4884,12 +4791,10 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
       QStringLiteral("scan_plan_growth_after_final_ignored"),
       std::move(fields));
   }
-  // Plan closure is an operation-level fact, independent of the processed
-  // count carried by a rolling slot.  Discovery can close after the last
-  // committed Head packet, so an authoritative closure packet may carry
-  // processed == 0 (or a lower Prepared count).  Telemetry revision is the
-  // freshness gate for this plan fact; once accepted it remains latched for
-  // this scan operation and stale discovery packets cannot reopen it.
+  // Closing the plan is independent of a slot's processed count. It can happen after the last Head
+  // commit, so the closing packet may have processed == 0 or a lower Prepared count. The telemetry
+  // revision decides whether it is current. Once accepted, it stays closed for this operation and
+  // old discovery packets can't reopen it.
   const bool newPlannedFinal = stalePlanGeneration
                                  ? m_scanPlannedTotalFinal
                                  : (startsNewPlanGeneration
@@ -4904,8 +4809,7 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
                                                       && progressPacket.plannedTotalFinal));
   const bool applyMutablePacket = telemetryRevisionIsCurrent && processedCountIsCurrent
                                   && !planGrewAfterFinal && !stalePlanGeneration;
-  // A provisional total is an estimate only while the plan is open; stale
-  // packets keep the accepted marker rather than toggling it.
+  // The total is an estimate only while the plan is open. Stale packets don't change the flag.
   const bool newPlannedProvisional =
     !newPlannedFinal && !planInvalidationAccepted
     && ((stalePlanGeneration || planDataIsStale || !telemetryRevisionIsCurrent)
@@ -4932,10 +4836,8 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
                                       - (applyMutablePacket ? packetChecked : acceptedChecked));
   const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
   const qint64 newElapsed = qMax<qint64>(m_scanElapsedMs, progressPacket.elapsedMs);
-  // An older-generation packet must not disturb the ETA belonging to the
-  // current plan.  A packet that opens a newer generation, however, cannot
-  // reuse an estimate calculated against the retired denominator when its
-  // processed prefix is not current enough to apply.
+  // A packet of an older generation must not touch the current ETA. A packet that opens a newer one
+  // can't keep an ETA computed for the old total when its processed count is too old to apply.
   const bool preserveEtaForStalePacket =
     planDataIsStale && !planInvalidationAccepted;
   const bool resumeRateWindowReady =
@@ -5001,10 +4903,9 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
     || newPlannedFinal != m_scanPlannedTotalFinal || newRemaining != m_scanRemainingKnown
     || (startsNewPlanGeneration
         && packetPlanGeneration != m_scanCandidatePlanGeneration);
-  // A fresh telemetry revision is a heartbeat, not evidence of work.  Track
-  // only candidate/discovery movement or a typed scheduler/writer transition
-  // so elapsed-time and rate-only packets cannot postpone the 15-second
-  // plateau warning indefinitely.
+  // A new telemetry revision is only a heartbeat. Count candidate/discovery movement or a typed
+  // scheduler/writer change as progress, or packets with just elapsed time and rate would put off
+  // the 15-second plateau warning forever.
   const bool directorySnapshotMoved =
     progressPacket.directoriesSnapshotAuthoritative
     && (qMax<qint64>(0, progressPacket.directoriesCompleted) != m_directoriesCompleted
@@ -5079,9 +4980,8 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
     recordScanRateSample(nowMs, newProcessed);
   }
 
-  // ScanWorker carries the aggregate from its authoritative durable progress
-  // snapshot.  It is valid even when a discovery-only packet has not advanced
-  // file processing, but stale telemetry must not replace a newer aggregate.
+  // ScanWorker takes this count from its saved progress. It is valid even when a discovery-only
+  // packet processed no files, but old telemetry must not replace a newer count.
   bool issueCountChanged = false;
   if (telemetryRevisionIsCurrent && !stalePlanGeneration && !sameGenerationRetiredPlan
       && progressPacket.activeDirectoryIssuesAuthoritative
@@ -5119,8 +5019,8 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
     m_scanPlannedTotal = newPlanned;
     m_scanPlannedTotalFinal = newPlannedFinal;
     m_scanPlannedTotalProvisional = newPlannedProvisional;
-    // A later generation inside one operation or a restarted plan reported by
-    // the worker/durable session checks files already counted, so title it as a re-check.
+    // A later generation, or a restarted plan the worker reports, checks files that were already
+    // counted, so label it as a re-check.
     m_scanRecheckPass = nextRecheckPass;
     if (startsNewPlanGeneration)
     {
@@ -5148,10 +5048,9 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
     m_lastScanProgressAtMs = nowMs;
   }
 
-  // Stale packets may advance the known plan, but they cannot move the phase,
-  // status, telemetry, or current-directory details backwards. A control
-  // acknowledgement from this operation is handled separately below.
-  // This is also the discovery-only fast path.
+  // Stale packets can still advance the known plan, but they must not move phase, status, telemetry
+  // or the current directory back. A control acknowledgement is handled below. Discovery-only
+  // packets also take this short path.
   if (!applyMutablePacket)
   {
     if ((m_scanPlannedTotalFinal || m_scanPlannedTotalProvisional)
@@ -5177,18 +5076,12 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
         }
       }
     }
-    // A pause acknowledgement is a control boundary, not ordinary telemetry.
-    // It may legitimately carry the last packet from the retiring worker slot
-    // (lower processed count or an older telemetry revision), so accept the
-    // state transition before the monotonic telemetry gate returns.  Without
-    // this, the UI can remain in Pausing forever even though the worker has
-    // reached its safe point.
+    // Handle this before the telemetry gate returns. The acknowledgement can be an old packet
+    // (lower count or older revision), and skipping it would leave the UI in Pausing forever.
     if (m_scanPauseState == ScanPauseState::Pausing && pauseAcknowledgement)
     {
       setScanPauseState(ScanPauseState::Paused);
-      // A heartbeat may still hold the status from the packet that preceded
-      // this acknowledgement.  Do not let that deferred text overwrite the
-      // terminal pause message on the next heartbeat.
+      // Drop the queued status text, or the next heartbeat would overwrite the pause message.
       m_scanProgressUiPendingStatus.clear();
       m_scanProgressUiStatusPending = false;
       m_lastScanProgressAtMs = nowMs;
@@ -5203,9 +5096,8 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
   }
   else if (m_scanPauseState == ScanPauseState::Resuming && !pauseAcknowledgement)
   {
-    // The worker protocol has no separate resume packet.  The first ordinary
-    // progress packet after the resume request is its
-    // acknowledgement; until then the button remains in Resuming state.
+    // The worker sends no resume packet. The first ordinary progress packet after the request is
+    // the acknowledgement.
     setScanPauseState(ScanPauseState::Running);
   }
 
@@ -5216,21 +5108,17 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
     && progressPacket.volumeProgress.isEmpty();
   const bool hasBreakdownPayload =
     !progressPacket.scopeProgress.isEmpty() || !progressPacket.volumeProgress.isEmpty();
-  // The issue-count authority belongs to a different aggregate than the
-  // durable discovery breakdown.  Prepared packets may therefore carry a
-  // current durable scope/volume snapshot while deliberately withholding an
-  // issue-count aggregate.  Packets opt into this independently via
-  // directoriesSnapshotAuthoritative; a revision-zero packet (no committed
-  // durable breakdown yet, or a direct in-process caller) is classified here.
+  // Issue counts and the discovery breakdown are separate. A Prepared packet can carry a current
+  // scope/volume snapshot without issue counts and says so through
+  // directoriesSnapshotAuthoritative. This handles revision-zero packets (nothing committed yet, or
+  // a direct in-process caller).
   const bool unversionedBreakdownAuthoritative =
     progressPacket.durableBreakdownRevision == 0
     && (progressPacket.directoriesSnapshotAuthoritative
         || (!nonAuthoritativePacket
             && (hasBreakdownPayload || !pausePacketWithoutBreakdown))
-        // An unversioned Prepared packet may be the first breakdown ever
-        // observed.  Accept that one snapshot, but once a sample has been
-        // recorded its unknown revision is no longer allowed to restamp or
-        // replace it.
+        // An unversioned Prepared packet may be the first breakdown we see, so take it once. After
+        // that an unknown revision cannot replace the sample or reset its age.
         || (nonAuthoritativePacket
             && m_scanBreakdownSampleElapsedMs < 0
             && hasBreakdownPayload));
@@ -5251,32 +5139,25 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
     progressPacket.phase == dedup::ScanPhase::Idle
       ? m_scanPhase
       : static_cast<ScanPhase>(static_cast<std::uint8_t>(progressPacket.phase));
-  // Prepared rolling telemetry and a pause acknowledgement are not ordering
-  // points for the active Head slot.  Keep the current phase while the scan
-  // is active so a successor packet cannot make a commit/finalization boundary
-  // appear to move backwards.  The existing durable-continuation
-  // normalization below still maps an internal Finalizing packet to the
-  // visible baseline state when appropriate.
+  // Prepared packets and pause acknowledgements say nothing about the order of the Head slot. Keep
+  // the current phase, or a successor packet would make finalization look like it went backwards.
+  // The check below still shows an internal Finalizing packet as baseline.
   if ((nonAuthoritativePacket || pauseAcknowledgement)
       && m_scanPhase != ScanPhase::Idle)
   {
     incomingPhase = m_scanPhase;
   }
-  // ScanWorker uses Finalizing internally to close one atomic durable take.
-  // Its run() loop immediately redispatches the next take; only the terminal
-  // QFuture completion enters AppController::onScanFinished().  Keep the UI
-  // in its active baseline state so it neither claims finalization nor hides
-  // useful cached-validation telemetry during that hand-off.
+  // ScanWorker uses Finalizing to close one durable take, and run() starts the next one right away.
+  // The scan only ends in onScanFinished(), so keep showing baseline and the cached-validation
+  // telemetry in between.
   if (
     m_scanning && incomingPhase == ScanPhase::Finalizing
     && isDurableFrontierContinuationStage(progressPacket.stage))
   {
     incomingPhase = ScanPhase::BaselineHashing;
   }
-  // Directory counters are part of the durable discovery snapshot, not the
-  // issue-count aggregate.  Unversioned arrays may still be accepted for
-  // display, but without this explicit authority marker they cannot rewrite the global
-  // frontier counters.
+  // Directory counters come from the discovery snapshot. Unversioned arrays may be shown, but only
+  // a packet with directoriesSnapshotAuthoritative may change the global frontier counters.
   const bool directorySnapshotAccepted =
     breakdownRevisionAccepted && progressPacket.directoriesSnapshotAuthoritative;
   const qint64 packetDirectoriesCompleted = directorySnapshotAccepted
@@ -5293,10 +5174,9 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
     packetDirectoriesPending,
     progressPacket.changedFilesProcessed,
     progressPacket.changedFilesPending);
-  // Prepared rolling-slot telemetry may still carry a valid newer durable
-  // breakdown even when its issue-count aggregate is non-authoritative.  Use
-  // the independent durable revision gate above; repeated/cached snapshots
-  // never restamp the sample age, and an older revision cannot replace it.
+  // A Prepared packet can have a newer breakdown even without issue counts, so check only the
+  // breakdown revision. Repeated snapshots do not reset the sample age and older ones do not
+  // replace it.
   if (breakdownRevisionAccepted)
   {
     applyScanProgressBreakdown(progressPacket.scopeProgress, progressPacket.volumeProgress);
@@ -5338,9 +5218,8 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
   QString progressStatus;
   if (pauseStateAtPacket == ScanPauseState::Pausing)
   {
-    // The worker may still publish an in-flight discovery packet after the
-    // request.  Keep the request visible instead of replacing it with a
-    // misleading discovery/hash status.
+    // A discovery packet already in flight can still arrive after the request. Keep showing the
+    // pause.
     progressStatus = QStringLiteral("Pausing...");
   }
   else if (pauseStateAtPacket == ScanPauseState::Paused)

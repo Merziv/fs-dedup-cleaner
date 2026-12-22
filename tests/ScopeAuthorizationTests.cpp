@@ -411,8 +411,8 @@ public:
     if (RemoveDirectoryW(reinterpret_cast<LPCWSTR>(nativePath.utf16())) == FALSE
         && m_owner != nullptr)
     {
-      // A live junction must never reach QTemporaryDir's recursive cleanup.
-      // Retain the harmless test directory if Windows refuses the unlink.
+      // A live junction must never reach QTemporaryDir's recursive cleanup. If Windows refuses the
+      // unlink, keep the harmless test directory.
       m_owner->setAutoRemove(false);
     }
   }
@@ -1357,9 +1357,9 @@ void ScopeAuthorizationTests::scanVolumePlanUsesOnlyAuthorizedIncludedScopes()
   const QString excluded = QDir(root.path()).filePath(QStringLiteral("excluded"));
   const QString unavailable = QDir(root.path()).filePath(QStringLiteral("unavailable"));
 
-  // AppController removes disabled scopes before authorization. This fixture
-  // therefore models the exact scheduler boundary: one enabled Included root,
-  // one enabled Excluded root, and one enabled but unavailable Included root.
+  // AppController removes disabled scopes before authorization, so this fixture has what the
+  // scheduler boundary sees: one enabled Included root, one enabled Excluded root, and one enabled
+  // but unavailable Included root.
   const dedup::ScopeAuthorizationResult authorization = dedup::authorizePersistedScopes(
     QVector<dedup::PersistedScope>{
       {dedup::PersistedScopeKind::Included, included},
@@ -1522,10 +1522,9 @@ void ScopeAuthorizationTests::scanVolumePlanCoalescesDosDriveAliasWithHandleBoun
     QCOMPARE(token, sharedActiveVolumeToken);
   }
 
-  // The closed trace intentionally exposes no operation that accepts a drive
-  // list, an arbitrary device path, or a reparse target. Every recorded access is
-  // bound either to one of the two retained Included handles or to the active
-  // volume GUID derived from that handle.
+  // The closed trace has no operation that accepts a drive list, an arbitrary device path, or a
+  // reparse target. Every recorded access is bound to one of the two kept Included handles or to
+  // the active volume GUID derived from that handle.
   QCOMPARE(accesses.size(), qsizetype{14});
   QVERIFY(alias->remove());
 #else
@@ -1682,8 +1681,8 @@ void ScopeAuthorizationTests::topologyClassificationFallsBackToResolvedPhysicalD
     mixedExtentPlan.devices().constFirst().volume.volumeClass,
     dedup::ResourceGovernor::VolumeClass::Unknown);
 
-  // No extent proof means no storage-property probe, even if such a probe
-  // could provide a faster classification. Never guess a physical disk.
+  // Without extent proof there is no storage-property probe, even if one could classify faster.
+  // Never guess a physical disk.
   classificationCalls.store(0, std::memory_order_release);
   observedPhysicalDisks.clear();
   options.probeOverrideForTesting =
@@ -2056,9 +2055,8 @@ void ScopeAuthorizationTests::topologyWorkerStartFailureQuarantinesOwnedHandleWi
   QCOMPARE(blocked.devices().size(), qsizetype{1});
   QCOMPARE(blocked.deviceKeyForScope(0), QStringLiteral("scheduler:unknown-local"));
 
-  // Merely requesting the next production plan must start cleanup on the
-  // already-owned failed task. No caller-side test release, CloseHandle, or
-  // join is allowed.
+  // Requesting the next production plan must by itself start cleanup of the already-owned failed
+  // task. No test release, CloseHandle, or join on the caller's side is allowed.
   QElapsedTimer reaped;
   reaped.start();
   while (dedup::ScanVolumePlan::topologyProbeQuarantineTelemetryForTesting()
@@ -2317,9 +2315,9 @@ void ScopeAuthorizationTests::quarantinesJunctionScopeToApplicationDirectory()
                       .arg(junctionError)));
   }
   QCOMPARE(junctionStatus, JunctionCreationStatus::Created);
-  // QTemporaryDir cleanup must never encounter a live junction to the build
-  // directory: recursive cleanup can otherwise traverse the mount point and
-  // remove unrelated build artifacts. This guard is destroyed before root.
+  // QTemporaryDir cleanup must never meet a live junction to the build directory. Recursive cleanup
+  // can traverse the mount point and delete unrelated build artifacts. This guard is destroyed
+  // before root.
   const ScopedDirectoryJunction junctionCleanup(junction, &root);
   QVERIFY(dedup::isIntrinsicProtectedRootFilesystemPath(dedup::nativePath(junction)));
 
@@ -2525,8 +2523,8 @@ void ScopeAuthorizationTests::directoryProofReusesParentWithoutAuthorizingARepla
   QVERIFY(QDir().mkpath(albumPath));
   QVERIFY(writeFile(QDir(albumPath).filePath(QStringLiteral("a.bin"))));
 
-  // The retained proof still opens the original directory object, but the
-  // mandatory locator-bound revalidation must reject that detached namespace.
+  // The kept proof still opens the original directory object, but the required locator-bound
+  // revalidation must reject that detached namespace.
   auto stale = openAuthorizedPathFromDirectoryProofForTesting(
     *authorization.snapshot, *proof, firstRelative);
   QVERIFY(stale.has_value());
@@ -2997,9 +2995,9 @@ void ScopeAuthorizationTests::mutationOpenRejectsPreviouslyReplacedRoot()
   QVERIFY2(rootSwapSucceeded, qPrintable(QString::number(swapError)));
   QVERIFY(QDir(movedRoot).exists());
 
-  // The retained physical root can still open the original object, but its
-  // display locator is stale. Mutation must perform a fresh locator-bound
-  // scope check and reject it before returning a destructive handle.
+  // The kept physical root can still open the original object, but its display locator is stale.
+  // Mutation must run a fresh locator-bound scope check and reject it before returning a
+  // destructive handle.
   const auto opened = openAuthorizedPathForTesting(
     *authorization.snapshot, 0, dedup::nativePath(QStringLiteral("parent/container/stable.bin")));
   QVERIFY(opened.has_value());

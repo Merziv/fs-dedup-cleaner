@@ -132,10 +132,9 @@ bool stopProcess(
     return true;
   }
 
-  // Always let QProcess observe the native exit before its destructor runs.
-  // One waitForFinished() is not enough: Windows can deliver the process signal
-  // just after the interval expires. Poll in small increments so the caller stays
-  // bounded while the event dispatcher reaps the child.
+  // QProcess has to see the exit before its destructor runs. One waitForFinished() is not enough,
+  // because Windows can signal the process just after the wait expires. Poll in small steps so the
+  // wait stays limited while the event dispatcher reaps the child.
   const auto waitForExit = [process](const qint64 timeoutMs) {
     QElapsedTimer timer;
     timer.start();
@@ -151,7 +150,8 @@ bool stopProcess(
     return process->state() == QProcess::NotRunning;
   };
 
-  // Helpers run no event loop, so terminate() (WM_CLOSE) is never seen; graceMs bounds the reap wait.
+  // Helpers run no event loop, so they never see terminate() (WM_CLOSE). graceMs limits the wait
+  // for the exit.
   process->kill();
   const qint64 boundedGrace = qBound<qint64>(qint64{0}, graceMs, qint64{250});
   if (boundedGrace > 0 && waitForExit(boundedGrace))
@@ -165,19 +165,18 @@ bool stopProcess(
   }
 #endif
   process->kill();
-  // QProcess must observe the native child exit before it is destroyed.  The
-  // job has already made the child kill-on-close, so this wait is bounded and
-  // cannot turn a WMI hang into an unbounded AppController destructor wait.
+  // QProcess has to see the child exit before it is destroyed. The job already kills the child on
+  // close, so this wait is limited and a WMI hang cannot block the AppController destructor
+  // forever.
   if (waitForExit(5'000))
   {
     return true;
   }
 
 #ifdef Q_OS_WIN
-  // TerminateJobObject/process->kill() should be decisive, but retain a
-  // final bounded reap attempt for a helper that is exiting through a broken
-  // console/COM teardown path.  Returning while QProcess still owns a live
-  // child is worse than spending this explicit, finite safety budget.
+  // TerminateJobObject or process->kill() should be enough, but give a helper that is exiting
+  // through a broken console or COM teardown one last limited wait. Returning while QProcess still
+  // owns a live child is worse than the delay.
   if (job != nullptr)
   {
     static_cast<void>(TerminateJobObject(job, 0xE003U));

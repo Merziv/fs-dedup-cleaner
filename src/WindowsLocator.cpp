@@ -116,9 +116,8 @@ bool isReservedDosBase(QStringView component)
 {
   const qsizetype dot = component.indexOf(QLatin1Char('.'));
   const QStringView baseView = component.first(dot < 0 ? component.size() : dot);
-  // Every reserved base is 3, 4, 6 or 7 ASCII characters.  An all-ASCII base
-  // upper-cases one-to-one, so other lengths can be rejected without the
-  // allocating upper-case copy that every path component used to pay for.
+  // Every reserved base is 3, 4, 6 or 7 ASCII characters, and ASCII upper-cases one-to-one. Other
+  // lengths can be ruled out without allocating an upper-case copy for every path component.
   if (std::ranges::all_of(baseView, [](const QChar character) {
         return character.unicode() < 0x80U;
       }))
@@ -324,9 +323,8 @@ ParseResult parseUnc(QStringView input, qsizetype serverOffset, bool wasExtended
   {
     return std::unexpected(error(ErrorCode::MalformedUnc, shareOffset));
   }
-  // These are Windows IPC namespaces, not filesystem shares. Treating them as
-  // ordinary UNC locators would bypass the explicit device/pipe namespace
-  // rejection above (for example, \\server\pipe\name).
+  // These are Windows IPC namespaces, not file shares. As ordinary UNC locators (for example,
+  // \\server\pipe\name) they would get past the device/pipe check above.
   if (equalsAsciiToken(share, "PIPE") || equalsAsciiToken(share, "MAILSLOT"))
   {
     return std::unexpected(error(ErrorCode::UnsupportedNamespace, shareOffset));
@@ -457,8 +455,8 @@ QString NormalizedLocator::nativeText() const
 {
   QString native = m_lexical;
   native.replace(QLatin1Char('/'), QLatin1Char('\\'));
-  // Prefix long ordinary spellings as well. Relying only on longPathAware plus the machine-wide
-  // registry policy would make a syntactically accepted locator fail nondeterministically.
+  // Prefix long ordinary spellings too. With only longPathAware and the machine-wide registry
+  // policy, an accepted locator could fail unpredictably.
   constexpr qsizetype kLegacyDirectoryPathLimit = 248;
   if (!m_wasExtended && native.size() < kLegacyDirectoryPathLimit)
   {

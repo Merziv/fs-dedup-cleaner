@@ -60,13 +60,10 @@ constexpr qint64 kStrictHashReadChunkBytes = 8LL * 1024LL * 1024LL;
 constexpr qint64 kProgressMiB = 1024LL * 1024LL;
 constexpr qint64 kProgressForwardIntervalMs = 250;
 constexpr qsizetype kShellAndDatabaseHandleHeadroom = 32;
-// Peer rows are streamed in the same bounded quanta used by the database
-// readers.  A destructive decision only needs one independently verified
-// survivor, but a stale/changed row before that survivor must not cause us to
-// stop early.  Keeping the page bounded avoids retaining an entire very large
-// duplicate group (or its identities) while preserving the fail-closed rule:
-// no candidate is ever moved unless a peer has passed the complete strict
-// identity and SHA-256 proof.
+// Peer rows come in pages so a very large duplicate group (or its identities) is never held in
+// memory at once. One verified survivor is enough, but a stale or changed row in front of it must
+// not end the search early. No candidate is moved until a peer has passed the full identity and
+// SHA-256 check.
 constexpr qsizetype kPeerVerificationPageSize = 256;
 constexpr QLatin1StringView kManualRecoveryPrefix("[manual] ");
 constexpr QLatin1StringView kAcknowledgedRecoveryPrefix("[acknowledged-unresolved] ");
@@ -133,10 +130,9 @@ struct PersistedFile
 struct VerificationJob
 {
   QVector<PersistedFile> candidates;
-  // Peer metadata is intentionally not retained here.  verifyJob() streams
-  // bounded pages from a worker-owned read connection and closes each page's
-  // query before doing filesystem/SHA-256 work, so a slow stale peer cannot
-  // pin the database or grow the operation's memory with the group size.
+  // Peer metadata is not kept here. verifyJob() reads pages on the worker's own read connection and
+  // closes each page's query before any filesystem or SHA-256 work, so a slow stale peer cannot pin
+  // the database and memory does not grow with the group.
   QByteArray hash;
   qint64 sizeBytes = 0;
   int mediaType = 0;
@@ -403,9 +399,8 @@ bool persistedIdentityFromQuery(
   identity->reparseTag = query.value(firstColumn + 4).toUInt();
   identity->attributes =
     identity->reparseTag == dedup::kNoReparseTag ? 0U : dedup::kFileAttributeReparsePoint;
-  // Legacy filesystems such as exFAT can legitimately report no NTFS change
-  // time. The destructive path still requires volume + file index, size,
-  // link-count, no-reparse traversal, and a fresh SHA-256 proof before and
+  // Filesystems such as exFAT may report no NTFS change time. The destructive path still requires
+  // volume + file index, size, link count, no-reparse traversal and a fresh SHA-256 before and
   // after the shell move.
   return identity->linkCount != 0 && identity->reparseTag == dedup::kNoReparseTag;
 }
@@ -422,11 +417,10 @@ bool matchesPersistedIdentity(
 bool matchesPersistedHashAdmission(
   const dedup::PhysicalFileIdentity& current, const dedup::PhysicalFileIdentity& persisted)
 {
-  // NTFS can commit a deferred last-access update after the scanner closes its
-  // read handle. That advances change time without changing the file object or
-  // its content. Admit only the same physical object and immutable structural
-  // shape to a fresh full SHA-256 proof; the newly verified live snapshot then
-  // becomes the exact identity required for staging and mutation.
+  // NTFS can commit a delayed last-access update after the scanner closes its read handle, which
+  // moves the change time without touching the file or its content. Let only the same physical
+  // object with unchanged structure through to a fresh full SHA-256 check. The newly verified live
+  // snapshot is then the identity required for staging and mutation.
   return dedup::samePhysicalFile(current, persisted) && current.sizeBytes == persisted.sizeBytes
          && current.linkCount == persisted.linkCount && !current.deletePending
          && !dedup::isReparsePoint(current.attributes)
@@ -454,10 +448,9 @@ bool isMissingPhysicalIdError(const dedup::FileIdentityError& error)
     return true;
   }
 #ifdef Q_OS_WIN
-  // OpenFileById returns ERROR_INVALID_PARAMETER for a well-formed extended
-  // file ID that no longer resolves through an otherwise valid NTFS handle.
-  // Callers use this only after re-opening the no-follow parent, validating
-  // its volume, and validating the journal's fixed-size file ID.
+  // OpenFileById returns ERROR_INVALID_PARAMETER for a well-formed extended file ID that no longer
+  // resolves, even through a valid NTFS handle. Callers use this only after reopening the no-follow
+  // parent, checking its volume and checking the journal's fixed-size file ID.
   return error.code == dedup::FileIdentityErrorCode::OpenFailed
          && error.operation == dedup::FileIdentityOperation::OpenRelative
          && error.nativeErrorDomain == dedup::NativeErrorDomain::Win32
@@ -571,8 +564,8 @@ std::optional<qsizetype> recoveryFileOpenPeakHandleReservation(const QString& lo
   {
     return std::nullopt;
   }
-  // openRecoveryFileForRead retains the absolute parent while opening a
-  // two-handle relative child chain.
+  // openRecoveryFileForRead holds the absolute parent while it opens a two-handle relative child
+  // chain.
   return *absolute + 1;
 }
 
@@ -597,10 +590,9 @@ std::optional<qsizetype> recycleDestinationVerificationHandleReservation(
   {
     return std::nullopt;
   }
-  // Extended IDs retain the two-handle path-opened destination and one
-  // OpenFileById handle for the final proof. Legacy file indexes cannot be
-  // reopened by ID, so their final proof retains two independent no-reparse
-  // path opens while proving absolute Recycle-Bin ancestry.
+  // With extended IDs the final proof holds the two-handle destination opened by path plus one
+  // OpenFileById handle. Legacy file indexes can't be reopened by ID, so their proof holds two
+  // independent no-reparse path opens while it checks the absolute Recycle Bin ancestry.
   const qsizetype finalReopenHandles =
     identitySource == dedup::PhysicalFileIdentity::Source::ExtendedFileId ? 1 : 2;
   const std::optional<qsizetype> finalProof = checkedHandleSum({2, finalReopenHandles, *ancestry});
@@ -619,9 +611,9 @@ std::optional<qsizetype> movementHandleReservation(
   {
     return std::nullopt;
   }
-  // Each entry is a distinct live-handle phase. Scope proof handles do not
-  // overlap the peer's relative rebound, and candidateAuthorized closes before
-  // the mutation handle overlaps the absolute rename destination.
+  // Each entry is a separate phase of live handles. Scope proof handles don't overlap the peer's
+  // relative rebound, and candidateAuthorized closes before the mutation handle overlaps the
+  // absolute rename destination.
   const std::optional<qsizetype> peerPhase =
     checkedHandleSum({peerPathHandles, std::max(peerPathHandles, scopeProofHandles)});
   const std::optional<qsizetype> candidateAuthorizationPhase = checkedHandleSum(
@@ -635,8 +627,8 @@ std::optional<qsizetype> movementHandleReservation(
   return std::max({*peerPhase, *candidateAuthorizationPhase, *candidateRenamePhase});
 }
 
-// The candidate phases of movementHandleReservation for a later candidate of
-// a run whose survivor is already held under its own exact path lease.
+// The candidate phases of movementHandleReservation, for later candidates of a run whose survivor
+// is already held under its own path lease.
 std::optional<qsizetype> heldSurvivorMovementHandleReservation(
   const qsizetype candidatePathHandles,
   const qsizetype scopeProofHandles,
@@ -665,8 +657,8 @@ std::optional<qsizetype> authorizedOperationHandleReservation(
     return std::nullopt;
   }
 
-  // The exact path remains held while scope proof and the relative path rebound
-  // run sequentially. Their transient handles are mutually exclusive.
+  // The path stays held while the scope proof and the relative rebound run one after the other, so
+  // their temporary handles never overlap.
   return checkedHandleSum({pathHandles, std::max(pathHandles, maximumScopeHandles)});
 }
 
@@ -677,8 +669,8 @@ std::optional<qsizetype> authorizedOperationHandleReservation(
     dedup::authorizedPathHandleReservation(relativePath), maximumScopeHandles);
 }
 
-// Strict hashing runs on bounded worker threads; reuse one chunk buffer per
-// thread instead of allocating 8 MiB for every file.
+// Strict hashing runs on worker threads. Reuse one buffer per thread instead of allocating 8 MiB
+// for every file.
 QByteArray& strictHashReadBuffer()
 {
   thread_local QByteArray buffer;
@@ -915,10 +907,10 @@ BudgetedInspectionResult openPhysicalFileByIdBudgeted(
   return BudgetedInspectedFile{std::move(exactLease), std::move(*opened)};
 }
 
-// Opens a no-reparse directory anchor on the journaled volume for OpenFileById.
-// Prefers the original parent directory (so reparse-point parents fail closed),
-// and falls back to the drive root only when the parent folder itself was
-// deleted or renamed (PathNotFound), strictly enforcing expectedVolumeSerial.
+// Opens a no-reparse directory on the journaled volume as the anchor for OpenFileById. Uses the
+// original parent directory first, so a reparse-point parent is refused. Falls back to the drive
+// root only when that folder itself was deleted or renamed (PathNotFound). expectedVolumeSerial
+// always has to match.
 std::optional<BudgetedInspectedFile> openRecoveryVolumeAnchorBudgeted(
   const QString& originalPath,
   const quint64 expectedVolumeSerial,
@@ -1074,8 +1066,8 @@ public:
   }
   [[nodiscard]] bool available() const
   {
-    // IFileOperation requires the calling thread to be in an STA. An existing
-    // incompatible apartment is never treated as usable.
+    // IFileOperation needs the calling thread in an STA. An existing incompatible apartment never
+    // counts as usable.
     return SUCCEEDED(m_result);
   }
 
@@ -1427,11 +1419,10 @@ bool recycledFileMatchesExpected(
     return false;
   }
 
-  // Extended file IDs keep the same object across the shell move, and its
-  // content was pinned by the strict digest, write-denied staging, and the
-  // PreDeleteItem snapshot proof, so re-reading it here proves nothing new.
-  // Legacy FAT-family indexes and attributes can change on recycle; there the
-  // digest is what ties the destination object to the verified bytes.
+  // With extended file IDs the object stays the same across the shell move, and its content was
+  // already pinned by the strict digest, write-denied staging and the PreDeleteItem snapshot check,
+  // so hashing it again proves nothing. Legacy FAT-family indexes and attributes can change on
+  // recycle, so there the digest ties the destination to the verified bytes.
   if (expectedIdentity.source != dedup::PhysicalFileIdentity::Source::ExtendedFileId)
   {
     if (destinationHashObserver) destinationHashObserver();
@@ -1985,15 +1976,15 @@ TrashService::RouteHandleBudgetMetrics TrashService::exerciseRecycleRouteHandleB
     leases.pop_back();
   };
 
-  // Production retains the peer/staged route leases, overlaps the staged
-  // locator with the parent hint through PreDeleteItem, then replaces the
-  // locator proof with the newly-created Recycle Bin destination proof.
+  // Same order as production: hold the peer and staged route leases, overlap the staged locator
+  // with the parent hint through PreDeleteItem, then swap the locator proof for the new Recycle Bin
+  // destination proof.
   const bool openedPreShell = acquire(peerPathHandles) && acquire(stagedPathHandles)
                               && acquire(stagedLocatorHandles) && acquire(parentHintHandles);
   if (openedPreShell)
   {
-    // Parent is the newest group; temporarily move it aside so the locator
-    // group can close while the parent remains retained.
+    // Parent is the newest group. Move it aside so the locator group can close while the parent
+    // stays held.
     dedup::OperationHandleBudget::Lease parentLease = std::move(leases.back());
     leases.pop_back();
 #ifdef Q_OS_WIN
@@ -2082,8 +2073,8 @@ TrashService::HandleBudgetMetrics TrashService::exerciseHandleBudgetForTesting(
         metrics.processHandlePeak = qMax(metrics.processHandlePeak, processHandleCount());
 #endif
         ++metrics.candidatesProcessed;
-        // Lease destruction here mirrors the production verifier: no candidate
-        // or survivor handle is retained across candidate/batch boundaries.
+        // As in the real verifier, leases end here: no candidate or survivor handle is held across
+        // candidates or batches.
       }
       return true;
     });
@@ -2187,7 +2178,7 @@ TrashService::Result TrashService::execute(const Request& request)
     const bool advanced =
       normalizedProcessed != forwardedProcessed || normalizedTotal != forwardedTotal;
     const bool boundary = normalizedProcessed == 0 || normalizedProcessed == normalizedTotal;
-    // Exact repeats carry nothing new; dropping them keeps sub-MiB runs from flooding the UI.
+    // Drop exact repeats so sub-MiB runs don't flood the UI.
     if (
       !newBar
       && (!advanced || (!boundary && !sinceProgressForward.hasExpired(kProgressForwardIntervalMs))))
@@ -2205,7 +2196,7 @@ TrashService::Result TrashService::execute(const Request& request)
   operationTimer.start();
   QElapsedTimer stageTimer;
   stageTimer.start();
-  // Counts and milliseconds only: a path must never reach this line.
+  // Counts and milliseconds only. Never log a path here.
   const auto logStage = [&](const char* stageName, const QString& counts = QString()) {
     qCInfo(dedup::diagnostics::trash).noquote().nospace()
       << "trash_stage stage=" << stageName << " stage_ms=" << stageTimer.restart()
@@ -2230,12 +2221,10 @@ TrashService::Result TrashService::execute(const Request& request)
   }
 
 #ifdef Q_OS_WIN
-  // Intrinsic Windows roots are a process-wide safety policy, not ordinary
-  // user exclusions. Check them before capability probing or any other
-  // filesystem observation so a stale result or a directly supplied scope
-  // cannot make a system/metadata directory actionable. The policy only
-  // matches the exact first component below a volume root; nested user
-  // directories with the same name remain valid.
+  // Protected Windows roots are off limits for the whole process, unlike user exclusions. Check
+  // them before the capability probe or any other filesystem access, so a stale result or a
+  // directly supplied scope cannot make a system or metadata directory actionable. Only the first
+  // component below a volume root counts, so nested user folders with the same name are fine.
   const auto rejectIntrinsicPath = [&](const QString& path, const QString& role) {
     if (!dedup::isIntrinsicProtectedRootFilesystemPath(dedup::nativePath(path)))
     {
@@ -2338,11 +2327,9 @@ TrashService::Result TrashService::execute(const Request& request)
   const auto capabilityForLocator = [&](const QString& locator) {
     dedup::BoundedTrashCapabilityOptions options;
     options.cancellationToken = request.context.cancellationToken;
-    // The controller may still be finishing the capability probe which made
-    // this action available. WorkerOccupied is therefore transient, not a
-    // negative capability result. Give that bounded probe time to retire,
-    // then run this destructive-operation probe with its own bounded window.
-    // A quarantined/non-cooperative provider still fails closed immediately.
+    // WorkerOccupied is temporary: the controller may still be finishing the capability probe that
+    // made this action available. Give it time to end, then run our own probe with its own time
+    // limit. A quarantined provider is still refused at once.
     const auto admissionDeadline =
       std::chrono::steady_clock::now()
       + (dedup::BoundedTrashCapabilityOptions::MaximumPlanTimeout * 2);
@@ -2384,8 +2371,8 @@ TrashService::Result TrashService::execute(const Request& request)
     const auto locatorKey = dedup::binaryPathKeyForDatabase(QStringView(locator));
     if (locatorKey && locatorOnlyExcludedKeys.contains(*locatorKey))
     {
-      // Locator-only rules are lexical deny rules. Opening one here would
-      // accidentally promote it into a physical authorization root.
+      // Locator-only rules only deny by path text. Opening one here would turn it into a physical
+      // authorization root.
       continue;
     }
     const dedup::BoundedTrashCapabilityResult capability = capabilityForLocator(locator);
@@ -2398,9 +2385,8 @@ TrashService::Result TrashService::execute(const Request& request)
     }
     if (!capability.completed() || capability.capability != dedup::TrashCapability::RecycleBin)
     {
-      // Omitting an enabled exclusion would authorize a broader destructive
-      // namespace than the user selected. Reject the whole operation before
-      // authorization or any filesystem observer can see a locator.
+      // Skipping an enabled exclusion would let us delete in places the user ruled out. Reject the
+      // whole operation before authorization or any filesystem observer sees a locator.
       result.strictUnsafePaths = request.candidatePaths;
       result.unsafeDuplicateCount = candidateCount;
       result.authorizationInvalid = true;
@@ -2550,12 +2536,10 @@ TrashService::Result TrashService::execute(const Request& request)
     {
       const dedup::AuthorizedScope& scope =
         authorizationSnapshot->authorizedScopes().at(static_cast<std::size_t>(index));
-      // A candidate is authorized by its owning included root. Other included
-      // roots cannot broaden that candidate's namespace, so making every read
-      // depend on their continued availability creates unrelated false
-      // failures on large multi-volume scans. Enabled exclusions are different:
-      // every one must remain bound because omitting one would broaden the
-      // destructive namespace.
+      // A candidate is authorized by its own included root. Other included roots cannot widen that,
+      // and requiring all of them to stay available would cause unrelated failures on large
+      // multi-volume scans. Exclusions are different: every enabled one has to stay bound, because
+      // leaving one out would widen what we may delete.
       if (
         index != route.scopeIndex
         && scope.kind() != dedup::PersistedScopeKind::Excluded)
@@ -2745,10 +2729,9 @@ TrashService::Result TrashService::execute(const Request& request)
     closeReadConnection();
     return result;
   }
-  // A scanner keeps one cache row per physical file.  When a marked locator
-  // is a hard-link alias of that row, database-only all-copies validation
-  // correctly rejects the marked alias but a later peer query can otherwise
-  // mistake the cached locator for an unmarked independent survivor.
+  // The scanner keeps one cache row per physical file. If a marked path is a hard link of that row,
+  // the all-copies check rejects the marked alias, but a later peer query could still take the
+  // cached path for an unmarked independent survivor.
   QSet<QString> unresolvedMarkedPhysicalKeys;
   const auto captureUnresolvedMarkedPhysicalIdentity =
     [&](const QString& path, const QByteArray& pathKey) {
@@ -2975,12 +2958,10 @@ TrashService::Result TrashService::execute(const Request& request)
       }
       if (authorized->path.openedIdentity().linkCount > 1)
       {
-        // A cache row represents only one locator for a physical file.  Moving
-        // a hard-linked candidate can therefore leave an unindexed alias that
-        // falsely appears to be an independent survivor (or can remove the
-        // last indexed copy when another marked path is processed).  Reject the
-        // candidate before peer selection; destructive hard-link handling is
-        // deliberately fail-closed.
+        // A cache row holds only one path of a physical file. Moving a hard-linked candidate could
+        // leave an unindexed alias that looks like an independent survivor, or remove the last
+        // indexed copy when another marked path is processed. Reject hard-linked candidates before
+        // peer selection.
         result.strictUnsafePaths.push_back(path);
         result.strictVerificationFailures.push_back(strictFailure(
           path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::NoIndependentPeer));
@@ -2997,10 +2978,9 @@ TrashService::Result TrashService::execute(const Request& request)
 
   QVector<VerificationJob> jobs;
   jobs.reserve(candidatesBySignature.size());
-  // The requested set is a single destructive decision.  If any marked path
-  // lacks a current cache row, do not move a different marked path based on a
-  // possibly collapsed hard-link alias or stale group membership.  The caller
-  // can rescan and explicitly retry the remaining marks.
+  // The marked set is one decision. If any marked path has no current cache row, move nothing: the
+  // other marks could rest on a collapsed hard-link alias or stale group membership. The caller can
+  // rescan and retry the remaining marks.
   if (!result.cancelled && !unresolvedMarkedCandidate)
   {
     for (auto it = candidatesBySignature.cbegin(); it != candidatesBySignature.cend(); ++it)
@@ -3083,8 +3063,8 @@ TrashService::Result TrashService::execute(const Request& request)
   QMutex progressMutex;
   // Guarded by progressMutex, so concurrent workers report a monotonic count.
   qint64 strictBytesRead = 0;
-  // Also guarded: extra survivor-search peers and the metadata-only retry read past the
-  // plan, so the total grows to stay 1 MiB ahead and the bar never sits full mid-read.
+  // Also guarded by progressMutex. Extra survivor-search peers and the metadata-only retry read
+  // past the plan, so the total grows to stay 1 MiB ahead and the bar is never full mid-read.
   int strictTotalMiB = plannedStrictMiB;
   const auto reportStrictBytes = [&](const qint64 chunkBytes) {
     QMutexLocker locker(&progressMutex);
@@ -3138,10 +3118,9 @@ TrashService::Result TrashService::execute(const Request& request)
 
     for (int attempt = 0; attempt < 2; ++attempt)
     {
-      // Reopen for the retry so its authorized snapshot begins after the
-      // metadata-only transition. Reusing the first AuthorizedPath would
-      // correctly fail its immutable locator proof against the new change
-      // time, preventing the bounded retry from ever succeeding.
+      // Reopen for the retry so its snapshot starts after the metadata-only change. The first
+      // AuthorizedPath would fail its locator proof against the new change time, and the retry
+      // could never succeed.
       auto authorized = openAuthorizedFile(file, requireRecycleBin, &hashResult.missing);
       if (!authorized)
       {
@@ -3196,9 +3175,9 @@ TrashService::Result TrashService::execute(const Request& request)
       {
         if (attempt == 0 && differsOnlyByChangeTime(*before, *after))
         {
-          // Windows can commit a deferred last-access update during the first
-          // strict read. Retry one complete hash from a fresh snapshot. No
-          // identity, shape, content, or survivor safeguard is weakened.
+          // Windows can commit a delayed last-access update during the first strict read. Retry one
+          // full hash from a fresh snapshot. All identity, shape, content and survivor checks still
+          // apply.
           continue;
         }
         hashResult.failure = StrictHashResult::Failure::UnstableSnapshot;
@@ -3274,12 +3253,10 @@ TrashService::Result TrashService::execute(const Request& request)
       }
       return StrictFailure::Reason::ReadFailed;
     };
-    // Do not materialize every locator in a large duplicate group before
-    // checking it.  Each worker owns a short-lived read connection, fetches a
-    // keyset page, closes the SQLite query, and then performs the potentially
-    // slow identity/SHA-256 work.  A valid independent survivor ends the
-    // stream immediately; otherwise all pages are considered so stale rows in
-    // front of a valid survivor do not weaken the established proof.
+    // Don't load every locator of a large group up front. Each worker reads one keyset page on its
+    // own short-lived connection, closes the query, then does the slow identity and SHA-256 work. A
+    // valid survivor ends the search. Otherwise every page is checked, so stale rows in front of a
+    // valid survivor don't matter.
     QString peerConnectionName;
     QSqlDatabase peerDatabase;
     const bool peerDatabaseOpened = openReadOnlyConnection(
@@ -3324,8 +3301,7 @@ TrashService::Result TrashService::execute(const Request& request)
       peerQuery.bindValue(3, job.width);
       peerQuery.bindValue(4, job.height);
       peerQuery.bindValue(5, cursorFileId);
-      // Fetch one look-ahead row so a full page can tell whether another
-      // bounded request is needed without materializing the next page.
+      // Fetch one extra row so a full page can tell whether another request is needed.
       peerQuery.bindValue(6, kPeerVerificationPageSize + 1);
       if (!peerQuery.exec())
       {
@@ -3344,9 +3320,8 @@ TrashService::Result TrashService::execute(const Request& request)
         cursorFileId = peerQuery.value(8).toLongLong();
         ++rowsRead;
 
-        // Keep the policy check before any physical identity open.  Legacy
-        // protected rows can still exist until idle pruning reaches them;
-        // they must never participate in a destructive peer decision.
+        // Check the policy before opening any identity. Protected rows from older caches can exist
+        // until idle pruning reaches them, and they may never count in a peer decision.
         if (!dedup::isIntrinsicProtectedRootPath(peerPath.toStdWString()))
         {
           const QByteArray peerPathKey = dedup::composeBinaryPathKey(
@@ -3374,9 +3349,8 @@ TrashService::Result TrashService::execute(const Request& request)
         hasRow = peerQuery.next();
       }
       peerQuery.finish();
-      // If the page was full, hasRow tells us whether the extra row exists;
-      // the cursor still points to the last row actually copied into the
-      // bounded page, so the extra row is revisited on the next query.
+      // On a full page, hasRow tells whether the extra row exists. The cursor points to the last
+      // row copied into the page, so the next query returns the extra row again.
       peerPageMayRemain = hasRow;
 
       for (PersistedFile& peer : peerPage)
@@ -3771,9 +3745,9 @@ TrashService::Result TrashService::execute(const Request& request)
   const auto endMoveRead = [&]() { currentMoveReadTimer.invalidate(); };
   const std::function<void(qint64)> reportMoveBytes = [&](const qint64 chunkBytes) {
     moveBytesRead += chunkBytes;
-    // Time each move-stage re-read from its own start on this single thread so
-    // short files never flash the MiB label; reportProgress() throttles later
-    // updates of the same bar through sinceProgressForward.
+    // Move-stage re-reads run on one thread. Time each from its own start so short files never
+    // flash the MiB label. reportProgress() throttles later updates of the same bar through
+    // sinceProgressForward.
     if (
       currentMoveReadTimer.isValid()
       && currentMoveReadTimer.hasExpired(kProgressForwardIntervalMs))
@@ -3866,8 +3840,8 @@ TrashService::Result TrashService::execute(const Request& request)
     return renamed;
   };
 
-  // The locked survivor of the current run of candidates. Its AuthorizedPath
-  // owns the exact path lease split from the admission that opened it.
+  // The locked survivor for the current run of candidates. Its AuthorizedPath owns the path lease
+  // split from the admission that opened it.
   struct HeldSurvivor
   {
     QString sourcePath;
@@ -3877,9 +3851,8 @@ TrashService::Result TrashService::execute(const Request& request)
   };
   std::optional<HeldSurvivor> heldSurvivor;
 #ifdef Q_OS_WIN
-  // Entered at the first shell recycle and kept for the rest of the loop, so
-  // later recycle calls only nest a reference instead of initializing and
-  // tearing down COM per file.
+  // Entered at the first shell recycle and kept for the rest of the loop, so later calls only add a
+  // reference instead of initializing and tearing down COM per file.
   std::optional<ScopedComInitialization> movementApartment;
 #endif
 
@@ -3892,9 +3865,8 @@ TrashService::Result TrashService::execute(const Request& request)
       break;
     }
     TrashJournal::ItemRecord& journalItem = journalOperation->items[index];
-    // Candidates of one duplicate group are contiguous and share one survivor.
-    // Keep that survivor locked across the run; switching runs releases the
-    // previous lock before the next admission.
+    // Candidates of one duplicate group are contiguous and share a survivor, which stays locked for
+    // the run. Switching runs releases the old lock before the next admission.
     const bool survivorHeld =
       heldSurvivor && heldSurvivor->sourcePath == candidate.survivingPeer.path
       && dedup::samePhysicalFile(
@@ -3914,8 +3886,8 @@ TrashService::Result TrashService::execute(const Request& request)
         ? 0
         : dedup::authorizedPathHandleReservation(candidateRoutes.front().relativePath);
     const std::optional<qsizetype> recoveryTransient = renameTransientHandleReservation(recyclePath);
-    // A held survivor keeps its exact path handles under its own lease, so
-    // this candidate only reserves the phases that follow it.
+    // A held survivor keeps its path handles under its own lease, so this candidate only reserves
+    // the phases after it.
     const std::optional<qsizetype> movementReservation =
       !recoveryTransient ? std::nullopt
       : survivorHeld
@@ -3958,10 +3930,9 @@ TrashService::Result TrashService::execute(const Request& request)
     };
     if (!survivorHeld)
     {
-      // The survivor was verified earlier on a short-lived read handle. Reopen
-      // it with write and delete sharing denied and hash it under that lock:
-      // for the rest of the run it can neither change nor disappear, so every
-      // duplicate moved in this run provably leaves this exact copy behind.
+      // The survivor was verified earlier through a short-lived read handle. Reopen it with write
+      // and delete sharing denied and hash it under that lock. For the rest of the run it can
+      // neither change nor disappear, so every duplicate moved in this run leaves this copy behind.
       auto peerAuthorized = openAuthorizedRoute(
         candidate.survivingPeer,
         peerRoutes.front(),
@@ -4124,27 +4095,24 @@ TrashService::Result TrashService::execute(const Request& request)
     movementLease.release();
     observeMovementPhase(
       NativeHandlePhase::CandidateAuthorizationReleased, mutationFile.lease.count());
-    // Recycle from the original locator so Windows records the user's name
-    // and Restore location. Keep the identity-authorized mutation handle
-    // until the shell-compatible handle has been proven to overlap it.
+    // Recycle from the original locator so Windows records the user's name and Restore location.
+    // Keep the mutation handle until the shell-compatible handle is proven to overlap it.
     std::optional<BudgetedInspectedFile> candidateFile(std::in_place, std::move(mutationFile));
     if (reachedBoundary(Boundary::CandidatePrepared)) return result;
     if (cancellationRequested(request))
     {
-      // No shell mutation occurred. Leave the pending row for identity-based
-      // recovery rather than assume that another process left the locator bound.
+      // The shell changed nothing. Leave the pending row for identity-based recovery, since another
+      // process may have changed what the locator points to.
       result.cancelled = true;
       break;
     }
 
-    // IFileOperation must be able to open the candidate with write/delete
-    // sharing. The mutation handle deliberately denies write access while the
-    // candidate is prepared and journaled.  Rebind through an overlapping handle:
-    // while the stronger handle is still alive, prove that the permissive
-    // handle names the exact same content snapshot and retains DELETE access
-    // for handle-relative rollback.  Only then release the stronger lease.
-    // Test-only recycle overrides keep the stronger lease so they cannot turn
-    // this handoff into an alternate production permission path.
+    // IFileOperation has to open the candidate with write and delete sharing, but the mutation
+    // handle denies writes while the candidate is prepared and journaled. So overlap the two: while
+    // the stronger handle is open, prove that the permissive one names the same content snapshot
+    // and has DELETE access for a handle-relative rollback, then release the stronger lease.
+    // Recycle overrides in tests keep the stronger lease so they can't become a second production
+    // permission path.
     if (!request.recycleOverrideForTesting)
     {
       bool shellLeaseBudgetExceeded = false;
@@ -4195,8 +4163,8 @@ TrashService::Result TrashService::execute(const Request& request)
         const QString error =
           QStringLiteral("The candidate could not be rebound for the Windows Recycle Bin (%1).")
             .arg(rebindDetail);
-        // No namespace mutation has occurred. Recovery will verify the original
-        // identity if the failed handoff left its locator ambiguous.
+        // Nothing has been moved or renamed. If the failed handoff left the locator ambiguous,
+        // recovery checks the original identity.
         const bool updated = updateJournal(
           {journalItem.itemId, QString(), TrashJournal::ItemState::Failed, error},
           &journalItem,
@@ -4220,8 +4188,8 @@ TrashService::Result TrashService::execute(const Request& request)
     if (reachedBoundary(Boundary::BeforeShellRecycle)) return result;
     if (cancellationRequested(request))
     {
-      // No shell mutation occurred. Leave the pending row for identity-based
-      // recovery rather than assume that another process left the locator bound.
+      // No shell change happened. Leave the pending row for identity-based recovery instead of
+      // assuming the locator still names the file.
       result.cancelled = true;
       break;
     }
@@ -4276,13 +4244,12 @@ TrashService::Result TrashService::execute(const Request& request)
     }
     if (recycled)
     {
-      // The survivor has been held with write and delete sharing denied since
-      // its locked hash, so its bytes cannot have changed; this proves it is
-      // still bound at its authorized locator before the candidate counts as
-      // moved. A failure restores the candidate from the Recycle Bin.
-      // A test-only simulated removal has no shell destination. Keep its
-      // original locator for identity/absence recovery and the existing Moved
-      // schema invariant; production success always supplies the verified bin path.
+      // The survivor has been held with write and delete sharing denied since its locked hash, so
+      // its bytes cannot have changed. Check that it is still at its authorized locator before the
+      // candidate counts as moved. A failure restores the candidate from the Recycle Bin.
+      // A simulated removal in tests has no shell destination, so keep its original locator for
+      // identity/absence recovery and the Moved schema rule. A successful production move always
+      // has the verified bin path.
       const std::optional<QString> journaledRecycledPath =
         !recycledPath.isEmpty() ? std::optional<QString>(recycledPath)
         : request.recycleOverrideForTesting ? std::optional<QString>(recyclePath)
@@ -4299,10 +4266,9 @@ TrashService::Result TrashService::execute(const Request& request)
         handleBudgetExceeded.store(true, std::memory_order_release);
         result.handleBudgetExceeded = true;
       }
-      // The authorized-locator proof rebinds the held object from its scope
-      // root and requires it to be live and not delete-pending. An absolute
-      // reopen would ask for write access, which this survivor's own lock
-      // refuses.
+      // The locator check reopens the held object from its scope root and requires it to be live
+      // and not delete-pending. Reopening by absolute path would ask for write access, which the
+      // survivor's own lock refuses.
       bool survivorStillBound = false;
       if (peerAdmission)
       {
@@ -4314,9 +4280,8 @@ TrashService::Result TrashService::execute(const Request& request)
       peerAdmission.lease.release();
       if (survivorStillBound)
       {
-        // One commit records both the verified Recycle Bin locator and the
-        // Moved state, so startup recovery on legacy-ID volumes never has to
-        // infer the destination with OpenFileById.
+        // One commit records the verified Recycle Bin locator and the Moved state, so startup
+        // recovery on legacy-ID volumes never has to guess the destination with OpenFileById.
         if (!updateJournal(
               {journalItem.itemId,
                journaledRecycledPath,
@@ -4489,8 +4454,8 @@ TrashService::Result TrashService::execute(const Request& request)
     result.cachePruned && journalOperation.has_value() && mutationsHealthy && !result.cancelled
     && !movedJournalItems.isEmpty() && !cancellationRequested(request))
   {
-    // Every moved item's cache row is already pruned; reconcile them in one
-    // durable commit instead of one fsync per file.
+    // The cache rows of all moved items are already pruned. Reconcile the items in one commit
+    // instead of one fsync per file.
     QVector<TrashJournal::ItemUpdate> reconcileUpdates;
     reconcileUpdates.reserve(movedJournalItems.size());
     for (const qint64 itemId : movedJournalItems)
@@ -4674,13 +4639,12 @@ TrashService::RecoveryResult TrashService::recoverIncompleteOperations(
     return deletePersistedCacheRow(database, pathKey);
   };
   using Decision = TrashJournal::Result<TrashJournal::ReconcileDecision>;
-  // Returns nullopt once a completed probe says Recycle Bin; otherwise returns
-  // either Cancelled (leaving the journal row untouched) or a Failed decision
-  // that keeps recovery away from this locator. WorkerOccupied only means
-  // another caller (the GUI) holds the single probe worker for a moment, so
-  // wait for it as execute() does while honouring cancellation promptly. A
-  // probe that still has no answer says nothing about the volume: that item
-  // stays retryable, never [manual].
+  // Returns nullopt once a finished probe says Recycle Bin. Otherwise returns Cancelled, which
+  // leaves the journal row untouched, or a Failed decision that keeps recovery away from this
+  // locator.
+  // WorkerOccupied only means another caller (the GUI) holds the single probe worker for a moment,
+  // so wait for it as execute() does and still react quickly to cancellation. A probe with no
+  // answer says nothing about the volume: that item stays retryable and never becomes [manual].
   const auto locatorBlock = [&](const QString& locator) -> std::optional<Decision> {
     const auto cancelledDecision = [&]() -> Decision {
       result.cancelled = true;
@@ -4737,8 +4701,8 @@ TrashService::RecoveryResult TrashService::recoverIncompleteOperations(
   };
   qint64 acknowledgedItems = 0;
 
-  // Step 2 runs on the calling thread: probes, opens, hashing and the staged rollback rename
-  // never hold the writer FIFO. Every filesystem step still precedes its journal write.
+  // Step 2 runs on the calling thread, so probes, opens, hashing and the staged rollback rename
+  // never hold the writer FIFO. Each filesystem step still comes before its journal write.
   const TrashJournal::ReconcileCallback decide =
     [&](const TrashJournal::ItemRecord& item) -> Decision {
     if (cancellationToken != nullptr && cancellationToken->load(std::memory_order_acquire))
@@ -4960,10 +4924,9 @@ TrashService::RecoveryResult TrashService::recoverIncompleteOperations(
           TrashJournal::Error{
             TrashJournal::ErrorCode::Cancelled, QStringLiteral("Recovery cancelled.")});
       }
-      // The original never left its path, so this item
-      // removes nothing and needs no digest proof. Comparing
-      // the journaled digest here turned an ordinary edit of
-      // the file into a permanent recovery failure.
+      // The original never left its path, so this item removes nothing and needs no digest check.
+      // Comparing the journaled digest here would turn an ordinary edit of the file into a
+      // permanent recovery failure.
       if (stagedFile.has_value())
       {
         return TrashJournal::ReconcileDecision{
@@ -5022,10 +4985,9 @@ TrashService::RecoveryResult TrashService::recoverIncompleteOperations(
             "Staged file content changed before the rollback "
             "rename."))};
       }
-      // The staged handle was opened with DELETE access and
-      // write sharing denied. Keep that exact handle through
-      // the content proof and rollback rename; reopening the
-      // locator here would drop the digest's object binding.
+      // The staged handle has DELETE access and denies write sharing. Use it for both the content
+      // check and the rollback rename. Reopening the locator here would lose the link between the
+      // digest and the object.
       recoveryBudgetExceeded = false;
       auto rolledBack = renameBudgetedInspectedFile(
         *stagedFile,
@@ -5170,8 +5132,8 @@ TrashService::RecoveryResult TrashService::recoverIncompleteOperations(
         return result;
       }
 
-      // Step 3: one short write per item. A crash before it leaves the item exactly as a crash
-      // inside the former single task did, because the filesystem step already happened.
+      // Step 3: one short write per item. If we crash before it, the filesystem step has already
+      // happened.
       auto updatedWrite = coordinatedWrite(
         writeCoordinator,
         [&](QSqlDatabase& database) -> TrashJournal::Result<TrashJournal::ItemRecord> {

@@ -16,7 +16,7 @@ public:
     qint64 cancellationGraceMs = 200;
   };
   using ProgressCallback = std::function<void(const CloudFileProgress&)>;
-  // Return false to cancel delivery (for example after durable lease invalidation).
+  // Return false to stop delivery, for example after the lease was invalidated.
   using DirectoryBatchCallback = std::function<bool(const QVector<NativeDirectoryEntry>&)>;
 
   CloudFileWorkerClient() = default;

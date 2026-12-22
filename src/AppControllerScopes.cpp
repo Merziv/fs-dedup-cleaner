@@ -386,10 +386,9 @@ void AppController::beginExcludedWorkRepairForScan()
           result.excludedWorkMoreRemaining = repair.first->moreRemaining;
         }
 
-        // Re-probe archived directory issues within a bounded time budget.
-        // Probes run on this worker thread, never on the writer; each pass
-        // visits a row once and rotates still-failing rows to the back, so a
-        // large archive drains across dispatches without delaying a scan.
+        // Re-probe archived directory issues within a time budget, on this worker thread and never
+        // on the writer. A pass visits each row once and moves rows that still fail to the back, so
+        // a large archive drains over several dispatches without delaying a scan.
         if (!cancelToken->load(std::memory_order_acquire))
         {
           dedup::DirectoryIssueRecoveryPass pass;
@@ -440,9 +439,8 @@ void AppController::onExcludedWorkRepairFinished()
   if (m_shuttingDown || m_scanCacheResetDrainActive
       || m_scanCacheResetReinitializationPending)
   {
-    // The watcher and cancellation token are settled before this guard.  A
-    // reset must discard any repair result and leave no queued scan-start
-    // continuation that could write to the replacement cache.
+    // After a reset, drop the repair result and any queued scan start, which could write to the new
+    // cache.
     m_scanStartRequestPending = false;
     m_scanStartRestartFromBeginning = false;
     m_scanStartPendingAfterCleanup = false;
@@ -455,8 +453,8 @@ void AppController::onExcludedWorkRepairFinished()
   if (result.directoryIssuesMissing + result.directoryIssuesReplaced > 0
       || !result.errorMessage.isEmpty())
   {
-    // Missing or replaced directories prune cached files without a group
-    // report; a failed pass may have committed such a batch before failing.
+    // Missing or replaced directories prune cached files without reporting groups. A failed pass
+    // may have committed such a batch first.
     invalidateGroupsSummary();
   }
   if (
@@ -523,14 +521,11 @@ void AppController::onExcludedWorkRepairFinished()
   m_excludedWorkRepairError.clear();
   requestDirectoryIssueCountRefresh();
   refreshIdleScanContract();
-  // A not-applicable result is authoritative for the requested digest, but
-  // deliberately has no matching durable session id.  During a configuration
-  // change the controller may still expose the newest session from the old
-  // digest, so recording result.sessionId (zero) would make every deferred
-  // retry look stale and repeat repair forever.  Anchor this safe no-session
-  // proof to the session view refreshed above.  A real repair result keeps its
-  // durable session id so a replacement racing the callback is rejected by
-  // the next preflight.
+  // A not-applicable result is valid for this digest but has no session id. While the configuration
+  // changes, the controller may still show the newest session of the old digest, so storing
+  // result.sessionId (zero) would make every retry look stale and repeat the repair forever. Use
+  // the session view refreshed above. A real repair keeps its own session id, so the next preflight
+  // rejects a replacement that raced this callback.
   const qint64 readySessionId = result.notApplicable
                                   ? m_directoryIssueSessionId
                                   : result.sessionId;

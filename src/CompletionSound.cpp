@@ -70,8 +70,8 @@ QByteArray recycleCompletionChimeWave()
       const double attackPhase = std::min(t / kAttackSeconds, 1.0);
       const double attack = std::pow(std::sin(0.5 * kPi * attackPhase), 2.0);
       const double envelope = attack * std::exp(-t / note.decaySeconds);
-      // A quickly fading second partial gives a mallet-like onset while the
-      // tail stays a pure, unobtrusive tone.
+      // The second partial fades quickly, which gives a mallet-like attack and leaves a pure, quiet
+      // tail.
       const double overtone =
         0.18 * std::exp(-t / (note.decaySeconds * 0.35))
         * std::sin(2.0 * kPi * 2.0 * note.frequency * t);

@@ -18,10 +18,8 @@ struct InspectedFile;
 class DatabaseRelocationService final
 {
 public:
-  // Relocation validation is deliberately bounded before SQLite is opened.  A
-  // database file can advertise a page geometry which is much larger than the
-  // bytes currently present on disk; both the physical file size and the
-  // advertised logical size are therefore checked.
+  // Checked before SQLite opens the file. The header can claim far more pages than are on disk, so
+  // both the file size and the claimed logical size are limited.
   inline static constexpr qint64 kMaximumDatabaseBytes =
     128LL * 1024LL * 1024LL * 1024LL;
   inline static constexpr qint64 kMaximumDatabasePages = 268435456LL;
@@ -37,8 +35,7 @@ public:
   enum class PrepareMode : std::uint8_t
   {
     ExistingDatabaseSnapshot,
-    // Only the safety-critical Trash journal is copied; profile configuration
-    // is owned by the fixed profile store.
+    // Copies only the Trash journal. Profile configuration belongs to the separate profile store.
     FreshPreservingTrash,
   };
 
@@ -131,9 +128,8 @@ public:
   {
     InspectRequest destination;
     PrepareMode mode = PrepareMode::ExistingDatabaseSnapshot;
-    // When supplied by the manifest owner, this must be a unique sibling of
-    // destinationDatabasePath. Recording it before copy begins makes an
-    // interrupted copy deterministic to recover without scanning a folder.
+    // Set by the manifest owner. Has to be a unique sibling of destinationDatabasePath. Recording
+    // it before the copy starts lets recovery find an interrupted copy without scanning a folder.
     QString temporaryDatabasePath;
     const std::atomic_bool* cancellationToken = nullptr;
     std::function<void(qint64, qint64, const QString&)> progressCallback;
@@ -168,8 +164,8 @@ public:
     bool sourceAuthoritative = true;
     int fullValidationCount = 0;
     QString destinationDatabasePath;
-    // The exact object published by the service is required for any later
-    // rollback.  A path-only rollback could delete a replacement object.
+    // The object the service published. Rollback needs it, because deleting by path could hit a
+    // replacement.
     std::optional<DatabaseStoragePhysicalIdentity> destinationDatabaseIdentity;
     ValidationResult validation;
     QString errorMessage;
@@ -179,25 +175,23 @@ public:
   [[nodiscard]] static CandidateInspection inspectExistingDestination(
     const QString& databasePath, const Hooks& hooks = {});
 
-  // The source must be closed and checkpointed. Any SQLite sidecar causes a
-  // fail-closed result; WAL/SHM files are never copied.  FreshPreservingTrash
-  // creates a detached content cache and preserves only Trash; it requires
-  // the caller to have extracted profile configuration before publication.
+  // The source must be closed and checkpointed. Any SQLite sidecar makes this fail, and WAL/SHM
+  // files are never copied. FreshPreservingTrash creates a separate content cache with only the
+  // Trash journal. The caller must have extracted the profile configuration before publishing.
   [[nodiscard]] static PreparedRelocation prepare(const PrepareRequest& request);
 
-  // Validates a closed destination database and returns it to DELETE journal
-  // mode so publication is a single-file operation.
+  // Validates a closed destination database and returns it to DELETE journal mode, so publishing
+  // moves a single file.
   [[nodiscard]] static ValidationResult validateDatabaseFile(
     const QString& databasePath,
     ValidationPolicy policy = ValidationPolicy::CurrentSchema,
     InspectedFile* heldLease = nullptr);
 
-  // Non-mutating compatibility inspection for a user-selected existing
-  // database. This accepts initialized schemas up to the current version so
-  // the normal one-time reset flow remains available after activation.
+  // Read-only check of an existing database picked by the user. Accepts initialized schemas up to
+  // the current version, so the one-time reset is still offered after activation.
   [[nodiscard]] static ValidationResult validateExistingDatabaseFile(const QString& databasePath);
-  // Only the controller's canonical inactive destination may opt into this
-  // exact empty guard check. Ordinary occupied destinations remain rejected.
+  // Only for the controller's own inactive destination holding this empty guard. Other occupied
+  // destinations are still rejected.
   [[nodiscard]] static bool validateCompatibilityGuard(
     const QString& path, const DatabaseStoragePhysicalIdentity& expected,
     QString* errorMessage = nullptr, InspectedFile* heldLease = nullptr);
@@ -205,21 +199,21 @@ public:
     const PendingDatabaseRelocation& pending, QString* errorMessage = nullptr);
   [[nodiscard]] static bool discardActivatedCompatibilityGuard(
     const PendingDatabaseRelocation& pending, QString* errorMessage = nullptr);
-  // Performs the bounded SQLite header/size check used before any expensive
-  // schema, journal, or integrity validation.  This is also used by the
-  // helper process to reject hostile sparse files before opening SQLite.
+  // Quick SQLite header and size check before the expensive schema, journal or integrity
+  // validation. The helper process uses it too, to reject hostile sparse files before opening
+  // SQLite.
   [[nodiscard]] static std::expected<DatabaseSizeInfo, QString>
     inspectDatabaseSize(const QString& databasePath);
-  // Conservative estimate for the configuration and Trash-journal tables retained by Start
-  // fresh. Returns -1 when the source cannot be inspected.
+  // Upper estimate, in bytes, of the database Start fresh creates. Returns -1 when the source
+  // cannot be inspected.
   [[nodiscard]] static qint64 estimateFreshDatabaseBytes(const QString& databasePath);
 
-  // Publishes only inside the destination directory. It never removes,
-  // renames, or otherwise changes the source database.
+  // Publishes only inside the destination directory. Never removes, renames or changes the source
+  // database.
   [[nodiscard]] static PublishResult publish(PreparedRelocation* prepared, const Hooks& hooks = {});
 
-  // Removes a destination this service published while the source is still
-  // authoritative. This intentionally requires an explicit confirmation.
+  // Removes a destination this service published while the source is still the active database.
+  // Needs explicit confirmation.
   [[nodiscard]] static bool rollbackPublishedDestination(
     const PublishResult& published,
     RollbackConfirmation confirmation,
@@ -229,10 +223,9 @@ public:
   [[nodiscard]] static bool
     discardPrepared(PreparedRelocation* prepared, QString* errorMessage = nullptr);
 
-  // Removes a database and its SQLite sidecars only after binding each target
-  // to its physical identity.  Callers must retain their manifest when this
-  // returns false because the cleanup target was ambiguous or could not be
-  // removed safely.
+  // Removes a database and its SQLite sidecars, each only after its physical identity is bound. On
+  // false the target was ambiguous or could not be removed safely, so callers must keep their
+  // manifest.
   [[nodiscard]] static bool removeDatabaseAndSidecars(
     const QString& databasePath, QString* errorMessage = nullptr);
   [[nodiscard]] static bool removeDatabaseAndSidecars(
@@ -240,9 +233,8 @@ public:
     const DatabaseStoragePhysicalIdentity& expectedDatabaseIdentity,
     QString* errorMessage = nullptr);
 
-  // Returns the physical footprint of the main database and all SQLite
-  // sidecars.  A missing sidecar contributes zero; an unreadable, non-regular,
-  // linked, or overflowed entry fails closed with std::nullopt.
+  // Bytes used by the main database and all SQLite sidecars. A missing sidecar counts as zero.
+  // Returns std::nullopt for an unreadable, non-regular or linked entry, or on overflow.
   [[nodiscard]] static std::optional<qint64>
     databaseFootprintBytesForAdmission(const QString& databasePath);
 

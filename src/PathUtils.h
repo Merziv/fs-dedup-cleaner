@@ -53,10 +53,9 @@ struct CompactMembershipKey
 };
 
 [[nodiscard]] QString normalizePathForCompare(const QString& path);
-// Normalized text key (see normalizePathForCompare) for lexical comparisons
-// such as detecting locators that differ only by letter case. Durable
-// discovery state uses binaryPathKeyForDatabase so case-sensitive identities do
-// not collide.
+// Normalized text key (see normalizePathForCompare), used for example to find paths that differ
+// only in letter case. Saved discovery state uses binaryPathKeyForDatabase so case-sensitive names
+// don't collide.
 [[nodiscard]] QString pathKeyForDatabase(const QString& path);
 [[nodiscard]] std::expected<QByteArray, PathSyntaxError> binaryPathKeyForDatabase(QStringView path);
 [[nodiscard]] std::optional<SplitCanonicalFilePath> splitCanonicalFilePath(QStringView path);

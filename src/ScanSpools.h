@@ -144,10 +144,9 @@ enum class EligibilitySpoolReadResult : std::uint8_t
   Error,
 };
 
-// Discovery can outpace hashing by millions of files. Keep only a bounded
-// producer queue in memory and persist eligible records to an auto-removed
-// temporary file. Content handles are opened only after the traversal threads
-// have joined and released all cursor leases.
+// Discovery can run millions of files ahead of hashing, so only a limited queue stays in memory and
+// eligible records go to a temporary file that is removed automatically. Content handles are opened
+// only after the traversal threads have joined and released all cursor leases.
 class EligibilitySpool final
 {
 public:
@@ -259,11 +258,12 @@ struct CleanupCohortDeviceFact final
   qint64 emittedCount = 0;
 };
 
-// Cleanup ordering is intentionally separate from the locator-bearing eligibility spool. This
-// bounded private SQLite index contains numeric scheduling facts only, so it cannot disclose raw
-// locations if a crash leaves a locked file behind. Immutable rows keep Deduplicate order in
-// sequence and discovery age in spool_offset; the materialized relation uses sequence only as its
-// priority ordinal. Cohort counts and scores are always derived transiently.
+// Cleanup order is kept apart from the eligibility spool, which holds file locators. This private
+// SQLite index has only numeric scheduling facts, so a locked file left by a crash can't reveal
+// paths.
+// In the immutable rows `sequence` is the Deduplicate order and `spool_offset` the discovery age.
+// The materialized relation uses `sequence` only as its priority ordinal. Cohort counts and scores
+// are always computed on the fly.
 class CleanupScheduleIndex final
 {
 public:
@@ -402,13 +402,11 @@ struct DeduplicateScheduleEntry final
   int deviceSlot = -1;
 };
 
-// Deduplicate mode keeps the compact locator spool prefix-compressed. A second
-// private fixed-width file stores one 64-bit spool offset per candidate,
-// partitioned into pre-sized scope sections. That permits device/sibling-scope
-// round-robin replay without putting paths in memory or introducing SQLite on
-// the default path. Cleanup's mode-equivalence pass additionally stores the
-// numeric discovery sequence; Deduplicate retains its fixed-width offset and
-// validation-flag records.
+// Deduplicate mode keeps the locator spool prefix-compressed. A second private fixed-width file
+// stores one 64-bit spool offset per candidate in pre-sized scope sections. That allows round-robin
+// replay across devices and sibling scopes without paths in memory or SQLite on the default path.
+// Cleanup's mode-equivalence pass also stores the numeric discovery sequence. Deduplicate records
+// hold only the offset and validation flag.
 class DeduplicateScheduleIndex final
 {
 public:
@@ -449,10 +447,9 @@ public:
 
   [[nodiscard]] bool hasRemainingEntriesForDevice(const qsizetype device) const noexcept;
 
-  // The replay order is also used as the deterministic physical-alias
-  // canonicalization order.  Schedule construction can happen before all
-  // validation futures have settled, so callers need a way to inspect that
-  // immutable order and then perform the normal replay from its beginning.
+  // Replay order also decides which physical alias is canonical. The schedule can be built before
+  // all validation futures finish, so callers need to inspect the order and then replay from the
+  // start.
   void rewind() noexcept;
 
   [[nodiscard]] QString fileName() const;

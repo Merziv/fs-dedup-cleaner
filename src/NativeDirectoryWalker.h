@@ -56,14 +56,12 @@ struct NativeDirectoryEntry final
   NativeDirectoryTimestamp creationTimeUtc;
   NativeDirectoryTimestamp lastAccessTimeUtc;
   NativeDirectoryTimestamp lastWriteTimeUtc;
-  // Identity of the exact directory handle whose enumeration cursor produced
-  // this entry. Authorized consumers use it to reject parent replacement
-  // between enumeration and their relative no-follow reopen.
+  // Identity of the directory handle that produced this entry. Lets authorized callers notice that
+  // the parent was replaced between enumeration and their relative no-follow reopen.
   NativeDirectoryIdentity parentIdentity;
-  // Physical identity reported by the same directory enumeration snapshot as
-  // the entry metadata. Authorized consumers can defer opening file content
-  // until every traversal cursor has released its handle lease while still
-  // detecting replacement between discovery and the later relative reopen.
+  // Physical identity from the same enumeration snapshot as the metadata. Authorized callers can
+  // wait to open the file until every traversal cursor has released its handles and still notice if
+  // it was replaced in between.
   NativeDirectoryIdentity identity;
   std::uint32_t reparseTag = 0;
 
@@ -110,9 +108,8 @@ struct NativeDirectoryWalkStatistics final
   std::uint64_t inaccessibleDirectoriesSkipped = 0;
   std::uint64_t vanishedDirectoriesSkipped = 0;
   std::uint64_t identityChangedDirectoriesSkipped = 0;
-  // Directories omitted by the intrinsic Windows safety policy.  They are
-  // deliberately not reported as traversal issues because the omission is
-  // expected and applies before any child handle is opened.
+  // Directories skipped by the built-in Windows safety policy. Not reported as issues, because the
+  // skip is expected and happens before any child handle is opened.
   std::uint64_t intrinsicDirectoriesSkipped = 0;
   std::uint64_t invalidNameEntriesSkipped = 0;
   std::uint64_t caseSensitiveDirectoriesObserved = 0;
@@ -136,36 +133,32 @@ struct NativeDirectoryWalkOptions final
     std::function<std::optional<std::error_code>(std::uintptr_t, const std::filesystem::path&)>;
   using ComponentValidityOverride =
     std::function<std::optional<bool>(const std::filesystem::path&)>;
-  // Optional caller policy evaluated before a directory entry is emitted or
-  // opened.  The intrinsic Windows policy is always evaluated first by the
-  // walker and cannot be disabled by this callback.
+  // Optional caller check that runs before a directory entry is emitted or opened. The built-in
+  // Windows policy always runs first and this callback can't turn it off.
   using DirectoryAdmissionCallback = std::function<bool(const NativeDirectoryEntry&)>;
 
-  // This is a hard bound for in-memory directory work. Generic traversal uses
-  // inline fallback. Authorized traversal spills exact identity-bound work to
-  // a delete-on-close disk frontier and reopens it no-follow from the retained
-  // root, so path width/depth does not create an additional handle bound.
+  // Hard limit on directories queued in memory. Past it, generic traversal continues inline.
+  // Authorized traversal spills identity-bound work to a delete-on-close file and reopens it
+  // no-follow from the root handle, so wide or deep trees don't need more handles.
   std::size_t maxPendingDirectories = 4096;
   std::size_t maxPendingDirectoryBytes = std::size_t{8U} * 1024U * 1024U;
-  // The identity-bound cold frontier is delete-on-close and share-denied, but
-  // it is still explicitly size-bounded so an unusually wide tree cannot
-  // consume unbounded private temporary storage.
+  // The spill file is delete-on-close and not shared, but it still needs a size limit so a very
+  // wide tree can't fill up temporary storage.
   std::uint64_t maxFrontierSpoolBytes = 256ULL * 1024ULL * 1024ULL;
-  // Windows traversal uses bounded cooperative workers. One preserves the
-  // deterministic single-reader path for rotational and network storage.
+  // Number of cooperative workers for Windows traversal. One keeps the deterministic single-reader
+  // path for rotational and network storage.
   std::size_t workerCount = 1;
-  // The current cache has case-folded text keys. Production scans must fail closed
-  // before publishing a tree that can contain case-distinct sibling names.
+  // Text keys in the current cache are case-folded. Production scans must refuse a tree that can
+  // hold names differing only in case before publishing it.
   bool rejectCaseSensitiveDirectories = false;
-  // Deterministic low-level seams for compatibility regressions. Production
-  // callers leave these empty and use the native directory/volume queries.
+  // Overrides for compatibility tests. Empty in production, which uses the native directory and
+  // volume queries.
   CaseSensitivityQuery caseSensitivityQueryOverride;
   CaseSensitivityQuery volumeCaseSensitiveLookupQueryOverride;
-  // FileAttributeTagInfo, FileIdInfo, and FileIdExtdDirectoryInfo are not
-  // implemented by some scan-capable filesystems (notably exFAT). A
-  // GetFileInformationByHandle metadata fallback is permitted only after the
-  // volume is proven unable to host reparse points. These seams make that compatibility path
-  // deterministic in tests; production callers leave them empty.
+  // Some filesystems we can scan, notably exFAT, don't implement FileAttributeTagInfo, FileIdInfo
+  // and FileIdExtdDirectoryInfo. Falling back to GetFileInformationByHandle is allowed only after
+  // the volume is proven unable to host reparse points. Tests set these to force that path.
+  // Production leaves them empty.
   VolumeCapabilityQuery volumeReparsePointSupportQueryOverride;
   std::optional<int> extendedMetadataErrorOverrideForTesting;
   std::optional<int> extendedDirectoryErrorOverrideForTesting;
@@ -173,8 +166,8 @@ struct NativeDirectoryWalkOptions final
   ComponentValidityOverride componentValidityOverrideForTesting;
   DirectoryAdmissionCallback directoryAdmissionCallback;
   ReparseAccessPolicy reparseAccess{ReparseAccessPolicy::RejectAll};
-  // A cloud worker enumerates one directory and leaves child opens to their
-  // separate durable jobs. This mode never descends or probes child content.
+  // For cloud workers, which list one directory and leave opening the children to separate saved
+  // jobs. Never descends or probes child content.
   bool metadataOnlyChildren = false;
 };
 
@@ -190,7 +183,7 @@ struct NativeDirectoryWalkResult final
   }
 };
 
-// Owner operations use the back for depth-first work; thieves use the front.
+// The owner works at the back, depth first. Thieves take from the front.
 class NativeDirectoryWorkDeque final
 {
 public:
@@ -217,18 +210,15 @@ class NativeDirectoryWalker final
 public:
   using EntryCallback = std::function<void(const NativeDirectoryEntry&)>;
   using CancellationCallback = std::function<bool()>;
-  // Requests a cooperative, resumable boundary from an authorized session.
-  // Unlike CancellationCallback this never makes the session terminal: the
-  // current cursor remains owned by the session and the next advance resumes
-  // at the first entry that has not yet been delivered.
+  // Asks an authorized session to stop at a point it can resume from. Unlike CancellationCallback
+  // this never ends the session. The session keeps its cursor, and the next advance starts at the
+  // first entry not yet delivered.
   using YieldCallback = std::function<bool()>;
   using DescendCallback = std::function<bool(const NativeDirectoryEntry&)>;
 
-  // Type-erased exclusive owner for the exact native-handle reservation held
-  // by a resumable authorized traversal. In production the owner is an
-  // OperationHandleBudget::Lease; keeping this generic leaves the native
-  // walker independent of Qt and makes releasing the reservation inseparable
-  // from destroying the session.
+  // Type-erased, exclusive owner of the handle reservation behind a resumable authorized traversal.
+  // In production it holds an OperationHandleBudget::Lease. Type erasure keeps the walker free of
+  // Qt, and destroying the session always releases the reservation.
   class AuthorizedHandleLease final
   {
   public:
@@ -266,8 +256,8 @@ public:
 
   struct AuthorizedWalkQuantum final
   {
-    // Both limits are required: a directory-count-only quantum still permits
-    // one huge flat directory to monopolize a single-reader device.
+    // Both limits are needed. With only a directory count, one huge flat directory could keep a
+    // single-reader device to itself.
     std::size_t maxEntries = 512U;
     std::size_t maxDirectories = 8U;
   };
@@ -321,9 +311,9 @@ public:
 
   using AuthorizedSessionResult = std::expected<AuthorizedSession, NativeDirectoryWalkError>;
 
-  // Opens a resumable identity-bound traversal. The session exclusively owns
-  // exactly AuthorizedTraversalHandleLeaseCount reservations until terminal
-  // completion/cancellation/failure and destruction.
+  // Starts a resumable traversal bound to the root's identity. The session alone owns
+  // AuthorizedTraversalHandleLeaseCount reservations until it completes, fails or is cancelled, and
+  // is then destroyed.
   [[nodiscard]] static AuthorizedSessionResult beginAuthorizedRoot(
     std::uintptr_t authorizedRootHandle,
     const std::filesystem::path& lexicalRoot,
@@ -337,9 +327,9 @@ public:
     const NativeDirectoryWalkOptions& options = {},
     const DescendCallback& shouldDescend = {});
 
-  // Windows production traversal. The borrowed root handle is duplicated at
-  // entry and every child directory is opened no-follow relative to a held
-  // parent handle before callbacks can race with a rename/replacement.
+  // Windows traversal for production. The borrowed root handle is duplicated on entry, and every
+  // child directory is opened no-follow relative to a held parent handle before callbacks can race
+  // with a rename or replacement.
   [[nodiscard]] static NativeDirectoryWalkResult walkAuthorizedRoot(
     std::uintptr_t authorizedRootHandle,
     const std::filesystem::path& lexicalRoot,

@@ -150,9 +150,8 @@ void AppController::loadScanCacheResetReviewState()
     return;
   }
 
-  // The marker is intentionally fail-closed.  A crash can leave the marker
-  // before or during cache replacement; malformed or unreadable state must
-  // never silently make a potentially moved cache actionable again.
+  // A crash can leave this marker before or during the cache replacement. If it is malformed or
+  // unreadable, still require the review, because the cache may have moved.
   if (!marker.open(QIODevice::ReadOnly))
   {
     m_scanCacheResetReviewRequired = true;
@@ -446,17 +445,16 @@ QString AppController::databaseStorageNotice() const
 
 void AppController::dismissDatabaseStorageNotice()
 {
-  // Bind the acknowledgement to this exact backup so a later activation that
-  // retains a different database is announced again.
+  // Dismiss the notice for this backup only. A later activation that keeps another database shows
+  // it again.
   m_databaseStorageNoticeDismissedBackupPath = m_inactiveDatabaseBackupPath;
   updateDatabaseStorageNotice();
 }
 
 void AppController::updateDatabaseStorageNotice()
 {
-  // Derived from the manifest-owned backup record instead of the transient
-  // cleanup line: maintenance may replace backgroundCleanupInfo at any time,
-  // while the manifest keeps the retained backup across restarts.
+  // Comes from the backup record in the manifest, which survives restarts. backgroundCleanupInfo
+  // can be replaced by maintenance at any time.
   const bool dismissed =
     !m_databaseStorageNoticeDismissedBackupPath.isEmpty()
     && storagePathsEqual(m_inactiveDatabaseBackupPath, m_databaseStorageNoticeDismissedBackupPath);
@@ -596,10 +594,9 @@ bool AppController::storageDiagnosticsLoading() const
 
 bool AppController::canRefreshStorageDiagnostics() const
 {
-  // Storage diagnostics open a database reader and can hold the WAL barrier
-  // long enough to starve scan admission.  Keep this operation strictly out
-  // of the scan/preparation/final-reload window; a request made there is
-  // retained and started once the scan has released its foreground boundary.
+  // Storage diagnostics open a reader and can hold the WAL barrier long enough to starve a scan.
+  // Keep them out of scanning, its preparation and the final reload. A request made then is kept
+  // and started after the scan.
   return !m_shuttingDown && !m_shutdownIrreversible && !m_controlledShutdownRequested
          && !m_databaseInitializing && !m_scanCacheResetDrainActive
          && !m_scanCacheResetReinitializationPending && !m_scanning && !m_scanFinishing
@@ -1042,20 +1039,17 @@ QString AppController::resetScanCacheBlockReason() const
   const QString common = storageMaintenanceCommonBlockReason();
   if (!common.isEmpty())
   {
-    // Candidate inspection is cancellable and is explicitly drained after the
-    // user accepts reset.  A real relocation/activation remains a hard
-    // blocker, so distinguish the candidate-only case from the combined
-    // storage-operation reason returned by the common gate.
+    // Candidate inspection can be cancelled and is drained once the user accepts the reset. A real
+    // relocation/activation still blocks. The common gate returns the same reason for both, so tell
+    // them apart here.
     if (m_databaseCandidateWatcher.isRunning() && !databaseStorageOperationInProgress()
         && common == QStringLiteral("Wait for the current database relocation to finish."))
     {
       return {};
     }
-    // Reset owns an exclusive drain workflow: active scan/verification,
-    // cancellable idle maintenance, and readers are asked to stop only after
-    // the user accepts the destructive confirmation.  Relocation, Trash
-    // recovery, initialization, and another exclusive operation remain hard
-    // blockers and keep their exact reason.
+    // Reset stops active scans, verification, idle maintenance and readers itself, but only after
+    // the user confirms. Relocation, Trash recovery, initialization and other exclusive operations
+    // still block with their own reason.
     if (
       common == QStringLiteral("Wait for the active scan or scan preparation to finish.")
       || common == QStringLiteral("Wait for cache verification to finish.")
@@ -1068,8 +1062,7 @@ QString AppController::resetScanCacheBlockReason() const
   }
   if (m_scanIndexResetRequired)
   {
-    // The required reset is itself the remediation action and remains
-    // available once all other work has reached a safe boundary.
+    // A required reset is the fix itself, so allow it once all other work is at a safe point.
     return {};
   }
   return {};
@@ -1320,10 +1313,8 @@ void AppController::onDatabaseStorageMetricsProbeFinished()
   }
   else if (!m_shuttingDown && !m_shutdownIrreversible)
   {
-    // A probe tied to an older database path or data epoch is not evidence
-    // about the current storage volume.  Clear the display immediately while
-    // the coalesced successor runs instead of leaving a plausible but stale
-    // free-space value visible.
+    // A probe for an older database path or data epoch says nothing about the current volume. Clear
+    // the display now instead of showing an old free-space value while the next probe runs.
     m_databaseStorageMetricsPath = currentPath;
     m_databaseFilesystem.clear();
     m_databaseFreeBytes = -1;
@@ -1461,9 +1452,8 @@ void AppController::beginScanCacheResetDrain()
   {
     m_scanCacheResetDrainActive = true;
 
-    // A reset creates a new logical database generation.  Advance the common
-    // epoch once so every result that carries it (including maintenance and
-    // foreground query results) becomes stale as soon as the user confirms.
+    // A reset starts a new database. Advance the shared epoch once so every result that carries it,
+    // maintenance and foreground queries included, is stale as soon as the user confirms.
     ++m_dataEpoch;
     invalidateGroupsSummary();
     ++m_selectedFilesLoadGeneration;
@@ -1599,10 +1589,9 @@ void AppController::maybeStartDeferredStorageDiagnostics()
     return;
   }
 
-  // The caller invokes this only after the terminal scan/reload boundary has
-  // published its idle state.  Start directly so a just-scheduled automatic
-  // maintenance slice cannot win the reader lease first and strand the
-  // user's deferred refresh.
+  // Called only after the scan and reload have gone idle. Start directly, or an automatic
+  // maintenance slice scheduled just now could take the reader lease first and leave the user's
+  // refresh waiting.
   const bool includeDetails = m_storageDiagnosticsPendingDetails;
   const qint64 retentionBeforeSessionId = m_storageDiagnosticsPendingRetentionBeforeId;
   m_storageDiagnosticsRefreshPending = false;
@@ -1718,9 +1707,8 @@ void AppController::onStorageDiagnosticsFinished()
     m_controlledShutdownRequested || m_shuttingDown || m_shutdownIrreversible;
   if (accepted && shutdownActive)
   {
-    // Shutdown owns the final reader drain.  Even a successful result that
-    // races the callback gate is no longer a valid user-facing snapshot, and
-    // must not make the shutdown poll think this reader has useful work left.
+    // Shutdown drains the readers itself. Even a successful result that arrives now is not for the
+    // user, and the shutdown poll must not think this reader still has work.
     m_storageDiagnosticsRefreshPending = false;
     m_storageDiagnosticsLoading = false;
     m_storageDiagnostics = dedup::MaintenanceService::StorageDiagnostics{};
@@ -1738,9 +1726,8 @@ void AppController::onStorageDiagnosticsFinished()
     || m_excludedWorkRepairWatcher.isRunning() || m_excludedWorkRepairCompletionPending;
   if (accepted && scanBusy)
   {
-    // A diagnostic that raced scan admission is not a valid foreground
-    // snapshot.  Retire it and let the normal terminal boundary restart the
-    // request after all scan readers have drained.
+    // A diagnostic that ran into a scan start isn't a valid snapshot. Drop it. The request is
+    // restarted after the scan's readers have finished.
     if (!m_storageDiagnosticsRefreshPending)
     {
       m_storageDiagnosticsPendingDetails = result.includeDetails;
@@ -2011,10 +1998,8 @@ void AppController::startStorageCompaction(
 
   invalidateStorageDiagnosticsForDatabaseTransition();
 
-  // Linearize the exclusive phase before detaching the writer.  The barrier
-  // rejects new application readers and gives existing readers their normal
-  // bounded cancellation/drain opportunity; a timeout leaves the database
-  // untouched and reports the exact safety boundary to the user.
+  // Block new readers before detaching the writer, and give existing ones the usual time to cancel
+  // or finish. On timeout the database is untouched and the user gets the reason.
   releaseDatabaseReadBarrierSession(m_databaseReadBarrierSession);
   m_databaseReadBarrierSession = std::make_shared<DatabaseReadBarrierSession>();
   if (m_databaseReadCoordinator)
@@ -2041,10 +2026,8 @@ void AppController::startStorageCompaction(
     }
   }
 
-  // The reader barrier can invoke cancellation callbacks while it drains.
-  // Re-check the independent Trash lifecycle immediately before changing the
-  // controller into the detached-writer state; a stale in-memory gate must
-  // never allow publication while a recovery or journaled move is active.
+  // Draining readers can run cancellation callbacks, so check the Trash state again right before
+  // detaching the writer. Publication is never allowed during a recovery or a journaled move.
   if (const QString trashBlockReason = storageMaintenanceTrashBlockReason();
       !trashBlockReason.isEmpty())
   {
@@ -2067,9 +2050,8 @@ void AppController::startStorageCompaction(
 
   const QString databasePath = m_database.databasePath();
   std::shared_ptr<DbWriteCoordinator> writeCoordinator = std::move(m_dbWriteCoordinator);
-  // The controller-owned connection must be closed before the worker can
-  // publish a replacement.  The writer is joined in that worker, so no
-  // SQLite handle is left running against the source while VACUUM INTO runs.
+  // Close the controller's connection before the worker publishes a replacement. The worker joins
+  // the writer, so no SQLite handle is open on the source while VACUUM INTO runs.
   m_database.close();
   const auto cancellationToken = m_storageMaintenanceCancelToken;
   const quint64 generation = m_storageMaintenanceGeneration;
@@ -2178,10 +2160,9 @@ void AppController::settleScanCacheResetAfterReinitialize()
     return;
   }
 
-  // Keep the barrier active until the normal initialization path has reopened
-  // the authoritative cache.  Releasing the session here also covers failed
-  // reinitialization: the reset worker has already stopped, and a future retry
-  // must not inherit a permanently closed reader admission gate.
+  // Keep the barrier until normal initialization has reopened the cache. Releasing the session here
+  // also covers a failed reinitialization: the reset worker has stopped, and a retry must not
+  // inherit a closed reader gate.
   m_scanCacheResetReinitializationPending = false;
   m_scanCacheResetDrainActive = false;
   releaseDatabaseReadBarrierSession(m_databaseReadBarrierSession);
@@ -2295,10 +2276,9 @@ void AppController::onStorageOptimizationFinished()
     return QString{};
   };
 
-  // A cache whose freelist is material is cheaper to rebuild atomically than
-  // to vacuum incrementally.  In that case
-  // the bounded writer stage remains useful (session GC/checkpoint telemetry),
-  // but full compaction is a separate, explicitly confirmed phase.
+  // With a large freelist, rebuilding the cache is cheaper than an incremental vacuum. The writer
+  // stage is still useful for session GC and checkpoint telemetry. Full compaction is a separate
+  // step the user confirms.
   if (result.success && !result.cancelled && !m_shuttingDown && result.result.compactionRecommended
       && !result.compactionAttempted)
   {
@@ -2502,10 +2482,8 @@ void AppController::validateDatabaseDirectoryUrl(const QUrl& folderUrl)
   m_candidateDatabasePath =
     directory.isEmpty() ? QString()
                         : QDir(directory).filePath(QStringLiteral("dedup_cache_safe.sqlite"));
-  // Reflect the cheap filesystem fact immediately while the helper performs
-  // the authoritative, identity-bound inspection and validation.  This also
-  // prevents a caller from observing the previous candidate during the small
-  // interval before the watcher starts running.
+  // Show whether the file exists right away while the helper does the real, identity-bound
+  // validation. Otherwise a caller could see the previous candidate before the watcher starts.
   m_candidateDatabaseExists = QFileInfo::exists(m_candidateDatabasePath);
   m_candidateDatabaseValid = false;
   m_candidateDatabaseRequiredBytes = 0;
@@ -2526,9 +2504,8 @@ void AppController::validateDatabaseDirectoryUrl(const QUrl& folderUrl)
   auto promise = std::make_shared<QPromise<DatabaseCandidateResult>>();
   promise->start();
   m_databaseCandidateWatcher.setFuture(promise->future());
-  // QFutureWatcher already delivers finished() on the GUI thread. A queued
-  // hop to qApp could never run while ~AppController blocked that thread in
-  // waitForFinished(), so the destructor hung forever.
+  // QFutureWatcher already delivers finished() on the GUI thread. A queued hop to qApp would hang
+  // ~AppController, which blocks that thread in waitForFinished().
   const auto deliverResult = [promise](DatabaseCandidateResult result) {
     promise->addResult(std::move(result));
     promise->finish();
@@ -2713,8 +2690,8 @@ void AppController::activateExistingDatabaseCandidate()
 
 void AppController::beginDatabaseStorageOperation(const DatabaseStorageAction action)
 {
-  // The action closes the decision dialog even when a preflight check rejects
-  // it. Never retain a hidden candidate that keeps background work paused.
+  // This action closes the dialog even when a preflight check rejects it. A leftover candidate
+  // would keep background work paused.
   auto dismissCandidateOnExit = qScopeGuard([this]() { dismissDatabaseCandidate(); });
   if (!canChangeDatabaseLocation())
   {
@@ -2797,8 +2774,8 @@ void AppController::beginDatabaseStorageOperation(const DatabaseStorageAction ac
   const bool sourceWasReady = m_databaseReady;
   const QString destinationPath = m_candidateDatabasePath;
   const auto destinationGuardIdentity = m_candidateDatabaseGuardIdentity;
-  // Preparing now owns the pause; the asynchronous operation owns immutable
-  // destination values, including the inspected compatibility-guard identity.
+  // From here Preparing keeps background work paused. The asynchronous operation has its own copies
+  // of the destination values, including the inspected guard identity.
   dismissDatabaseCandidate();
   dismissCandidateOnExit.dismiss();
   auto writer = std::exchange(m_dbWriteCoordinator, {});
@@ -3159,9 +3136,9 @@ void AppController::beginDatabaseStorageOperation(const DatabaseStorageAction ac
         const auto published = helper.run(request);
         if (!published.success)
         {
-          // Publication can fail after the write-through rename succeeded (for example while
-          // binding or revalidating the final file). Keep the CopyReady manifest so startup can
-          // deterministically distinguish and recover the temporary or published copy.
+          // Publication can fail after the rename has succeeded, for example while binding or
+          // revalidating the final file. Keep the CopyReady manifest so startup can tell the
+          // temporary copy from the published one and recover it.
           return fail(published.errorMessage);
         }
         location =
@@ -3385,8 +3362,8 @@ void AppController::confirmScanIndexReset()
     {
       return;
     }
-    // Keep the accepted reset request latched, but do not leave application
-    // readers and diagnostics permanently disabled after a pre-reset failure.
+    // Keep the accepted reset request, but don't leave readers and diagnostics disabled after a
+    // failure before the reset.
     m_scanCacheResetDrainActive = false;
     emit scanStartStateChanged();
     notifyDirectoryIssueActionsAllowedChanged();
@@ -3423,11 +3400,9 @@ void AppController::confirmScanIndexReset()
     return;
   }
   beginScanCacheResetDrain();
-  // A reader can appear after the user accepts the destructive confirmation
-  // (for example, the asynchronous storage-diagnostics snapshot).  Do not
-  // discard that confirmation because of this transient race.  The reset
-  // invalidates cancellable diagnostics below and the coordinator barrier is
-  // the authoritative bounded drain for every remaining reader.
+  // A reader can appear after the user confirms, for example the storage-diagnostics snapshot.
+  // Don't throw the confirmation away for that. The reset cancels diagnostics below, and the
+  // coordinator barrier drains every other reader within its time limit.
   if (m_scanning)
   {
     cancelScan();
@@ -3491,10 +3466,8 @@ void AppController::confirmScanIndexReset()
     return;
   }
 
-  // Establish the exclusive reader boundary before changing reset state or
-  // detaching the writer.  New application readers are rejected by the
-  // barrier, while existing readers receive the same bounded cancellation and
-  // drain opportunity used by full storage compaction.
+  // Take the reader barrier before changing reset state or detaching the writer. It rejects new
+  // readers and gives existing ones the same time to cancel and finish as full compaction does.
   std::shared_ptr<DatabaseReadBarrierSession> resetBarrierSession =
     m_databaseReadBarrierSession;
   if (!resetBarrierSession || !resetBarrierSession->barrier
@@ -3539,9 +3512,8 @@ void AppController::confirmScanIndexReset()
     return;
   }
 
-  // Persist the review intent before detaching the writer.  If the process
-  // crashes anywhere in the replacement window, the next startup remains
-  // blocked until the user has reviewed the active cache location.
+  // Save the review marker before detaching the writer. If the process crashes during the
+  // replacement, the next start stays blocked until the user has reviewed the cache location.
   m_scanCacheResetReviewWasRequired = m_scanCacheResetReviewRequired;
   QString reviewPersistenceError;
   if (!persistScanCacheResetReviewState(true, &reviewPersistenceError))
@@ -3558,13 +3530,10 @@ void AppController::confirmScanIndexReset()
     return;
   }
 
-  // Close the writer while ownership remains with the controller.  A bounded
-  // timeout leaves the original database and the still-joinable writer in
-  // place for the next retry; moving it into a future here would let its
-  // destructor perform an unbounded join on a background result teardown.
-  // Keep the reader barrier and drain active while retrying: the writer has
-  // received a stop request and must not be replaced by a new scan in the
-  // meantime.
+  // Close the writer while the controller still owns it. On timeout the original database and the
+  // writer stay in place for the next retry. Inside a future, the writer's destructor could block
+  // without a limit. The reader barrier and drain stay active while retrying, because the writer
+  // has been told to stop and no new scan may replace it.
   if (m_dbWriteCoordinator != nullptr
       && !m_dbWriteCoordinator->close(
         std::chrono::milliseconds(kScanCacheResetWriterCloseBudgetMs)))
@@ -3585,9 +3554,8 @@ void AppController::confirmScanIndexReset()
   setStatus(QStringLiteral("Clearing saved scan data. Your settings are kept..."));
 
   const QString databasePath = m_database.databasePath();
-  // close() above has joined the writer.  Release the now-stopped object on
-  // the controller thread before the database is detached; no future owns a
-  // writer whose destructor could unexpectedly block.
+  // close() above has joined the writer, so destroying it here on the controller thread can't
+  // block. Do it before the database is detached.
   m_dbWriteCoordinator.reset();
   m_database.close();
 
@@ -3610,8 +3578,8 @@ void AppController::declineScanIndexReset()
     return;
   }
   m_scanIndexResetDeclined = true;
-  // The cache predates the 1.0 baseline (or fails its layout contract), so
-  // nothing in it can be queried or recycled safely; it simply stays unused.
+  // The cache is older than the 1.0 baseline or fails its layout check. Nothing in it can be
+  // queried or recycled safely, so it stays unused.
   setStatus(
     QStringLiteral("Saved scan data is from an older version. Confirm the reset to scan again."));
 }
@@ -3640,10 +3608,8 @@ void AppController::onScanIndexResetFinished()
 {
   const ScanIndexResetResult result = m_scanIndexResetWatcher.result();
   m_scanIndexResetInProgress = false;
-  // An optional Cache Health reset is fail-safe: publication failure leaves
-  // the original, already-valid cache authoritative.  Do not turn that
-  // recoverable failure into a one-time schema-reset gate.  A reset that was
-  // already mandatory remains mandatory until a replacement succeeds.
+  // If an optional Cache Health reset fails to publish, the original cache is still valid, so don't
+  // force a schema reset. A reset that was already required stays required until one succeeds.
   if (result.success)
   {
     m_scanIndexResetRequired = false;
@@ -3671,9 +3637,8 @@ void AppController::onScanIndexResetFinished()
     {
       emit scanCacheResetReviewChanged();
     }
-    // The marker was written before detachment.  Refresh it after success as
-    // well so a direct/recovered completion path cannot publish an in-memory
-    // gate without a durable counterpart.
+    // The marker was written before detaching. Write it again after success, so a direct or
+    // recovered completion can't set the in-memory flag without a saved one.
     QString reviewPersistenceError;
     if (!persistScanCacheResetReviewState(true, &reviewPersistenceError))
     {
@@ -3688,10 +3653,8 @@ void AppController::onScanIndexResetFinished()
     QString reviewPersistenceError;
     if (m_scanCacheResetReviewWasRequired)
     {
-      // A failed retry must not turn a previously successful reset's
-      // location-review gate into an acknowledged state.  Re-persist the
-      // marker so an in-process retry and a crash recovery have the same
-      // fail-closed result.
+      // A failed retry must not count as acknowledging the review left by an earlier successful
+      // reset. Save the marker again so a retry and a crash recovery both stay blocked.
       if (!persistScanCacheResetReviewState(true, &reviewPersistenceError))
       {
         m_pendingScanIndexResetStatus.append(
@@ -3712,9 +3675,8 @@ void AppController::onScanIndexResetFinished()
       }
       else
       {
-        // A failed reset must remain fail-closed if its pre-reset marker
-        // cannot be cleared; the user can retry acknowledgement after
-        // storage recovers.
+        // If the marker from before the reset can't be cleared, keep the review required. The user
+        // can acknowledge again once storage works.
         m_scanCacheResetReviewRequired = true;
         m_pendingScanIndexResetStatus.append(
           QStringLiteral(" Location-review marker could not be cleared: %1")
@@ -3725,9 +3687,8 @@ void AppController::onScanIndexResetFinished()
   m_scanCacheResetReviewWasRequired = false;
   m_scanCacheResetRequested = false;
   emit scanIndexResetStateChanged();
-  // A successful reset stops at the location-review boundary.  The user
-  // explicitly acknowledges this durable gate before a subsequent scan; no
-  // scan is started here.
+  // No scan starts here. After a successful reset the user has to acknowledge the location review
+  // first.
   resetScanProgressState();
   m_databaseReady = false;
   startDatabaseInitialization();

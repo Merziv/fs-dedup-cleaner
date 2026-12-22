@@ -17,8 +17,8 @@ configure_file(
     "${_fs_dedup_generated_manifest}"
     @ONLY)
 
-# Migrate build trees configured before the manifest became generated. An
-# explicitly supplied custom manifest remains an intentional override.
+# Older build trees still have the template cached as the manifest, so switch them to the generated
+# one. A custom manifest given by the user is kept.
 set(_fs_dedup_manifest_template_normalized "${_fs_dedup_manifest_template}")
 cmake_path(NORMAL_PATH _fs_dedup_manifest_template_normalized)
 if(DEFINED FS_DEDUP_APPLICATION_MANIFEST)
@@ -99,9 +99,8 @@ function(fs_dedup_apply_msvc_hardening target)
 
   _fs_dedup_is_third_party_target("${target}" _is_third_party)
   if(_is_third_party)
-    # Third-party vendored libraries keep security hardening (/GS, /guard:cf,
-    # /CETCOMPAT, ASLR/DEP, and ASAN when enabled) without escalating upstream
-    # compiler warnings into build failures via /W4 or /WX.
+    # Vendored libraries get the security flags (/GS, /guard:cf, /CETCOMPAT, ASLR/DEP, and ASan when
+    # enabled) but no /W4 or /WX, so upstream warnings don't break the build.
     target_compile_options("${target}" PRIVATE
       /FS
       /GS
@@ -115,9 +114,7 @@ function(fs_dedup_apply_msvc_hardening target)
       /bigobj
       /permissive-
       /Zc:__cplusplus
-      # Serialize access to the shared MSVC program database when CMake builds
-      # the many test targets in parallel. Without /FS, full-CPU plain builds
-      # intermittently fail with C1041/C1090 despite every translation unit being valid.
+      # Parallel builds share one PDB. Without /FS they fail now and then with C1041/C1090.
       /FS
       /GS
       /sdl
@@ -131,8 +128,7 @@ function(fs_dedup_apply_msvc_hardening target)
     endif()
   endif()
 
-  # CFG and CET are intentionally disabled for the sanitizer preset. This avoids
-  # linker/runtime combinations that are unsupported by some v143 installations.
+  # Some v143 installations don't support CFG and CET together with ASan.
   if(NOT FS_DEDUP_ENABLE_ASAN)
     target_compile_options("${target}" PRIVATE /guard:cf)
     if(_is_linkable)
@@ -204,10 +200,9 @@ function(fs_dedup_apply_windows_manifest target)
   endif()
 
   if(CMAKE_GENERATOR MATCHES "Ninja")
-    # CMake's Ninja MSVC linker wrapper owns the final mt.exe merge. Passing
-    # /MANIFEST:EMBED directly leaves that wrapper with an empty manifest list
-    # and makes it invoke mt.exe without an input. A .manifest target source is
-    # the generator-supported way to populate that list.
+    # CMake's Ninja linker wrapper runs the final mt.exe merge. With /MANIFEST:EMBED its manifest
+    # list is empty and mt.exe gets no input. Adding the .manifest as a target source fills that
+    # list.
     target_sources("${target}" PRIVATE "${FS_DEDUP_APPLICATION_MANIFEST}")
   else()
     target_link_options("${target}" PRIVATE
@@ -218,9 +213,8 @@ function(fs_dedup_apply_windows_manifest target)
 endfunction()
 
 if(FS_DEDUP_ENABLE_ASAN)
-  # CMake's default MSVC Debug flags contain /RTC1, which is incompatible with
-  # AddressSanitizer. Shadow the cache values in this directory without rewriting
-  # the user's cache or changing non-Debug configurations.
+  # CMake's default MSVC Debug flags contain /RTC1, which doesn't work with AddressSanitizer.
+  # Override them for this directory only and leave the user's cache and other configurations alone.
   foreach(_language IN ITEMS C CXX)
     set(_flags_variable "CMAKE_${_language}_FLAGS_DEBUG")
     if(DEFINED ${_flags_variable})
@@ -269,9 +263,8 @@ function(_fs_dedup_apply_configured_release_engineering)
     endif()
   endforeach()
 
-  # These helpers are production binaries even in build trees whose
-  # cache predates their targets. Do not leave an old cached allowlist capable
-  # of silently omitting its embedded application manifest.
+  # An older build tree can have a cached list without these helpers, and they would silently lose
+  # their manifest.
   set(_manifest_targets ${FS_DEDUP_MANIFEST_TARGETS})
   if(TARGET fs_dedup_database_relocation_helper)
     list(APPEND _manifest_targets fs_dedup_database_relocation_helper)
@@ -293,6 +286,6 @@ function(_fs_dedup_apply_configured_release_engineering)
   endforeach()
 endfunction()
 
-# The module is injected immediately after project(). Defer attachment until the
-# top-level CMakeLists has declared all application and test targets.
+# This module runs right after project(), so wait until the top-level CMakeLists has declared all
+# targets.
 cmake_language(DEFER CALL _fs_dedup_apply_configured_release_engineering)

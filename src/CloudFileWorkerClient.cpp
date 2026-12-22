@@ -40,7 +40,7 @@ struct WorkerRegistry
 };
 WorkerRegistry& registry()
 {
-  // Destruction must never wait for provider-owned kernel I/O at application shutdown.
+  // Never destroyed, so exit does not wait for a provider's kernel I/O.
   static auto* value = new WorkerRegistry;
   return *value;
 }

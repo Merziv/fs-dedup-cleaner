@@ -207,9 +207,9 @@ bool pathUnderAnyScope(const QString& filePath, const QStringList& normalizedSco
   return lexicalPathUnderAnyScope(locator->lexical(), normalizedScopePrefixes);
 }
 
-// Same comparison as directoryUnderAnyScope for a path that was already
-// parsed: its lexical form is lowered and slash-terminated exactly like
-// normalizeScopePrefixForCompare would do after re-parsing it.
+// Same comparison as directoryUnderAnyScope for a path that is already parsed. Its lexical form is
+// lowercased and slash-terminated, just as normalizeScopePrefixForCompare would do after parsing it
+// again.
 bool lexicalDirectoryUnderAnyScope(
   const QString& normalizedDirectoryPath, const QStringList& normalizedScopePrefixes)
 {
@@ -304,8 +304,8 @@ bool directoryUnderAnyScope(
         value.stale = true;
         return value;
       }
-      // A completed historical snapshot belongs to the next journal-only
-      // successor. Do not attach new obligations to its immutable membership.
+      // A completed snapshot belongs to the next journal-only successor and its membership is
+      // fixed. Don't add new obligations to it.
       if (session.value(3).toInt() == static_cast<int>(dedup::DiscoverySessionState::Complete))
       {
         return value;
@@ -375,8 +375,8 @@ bool directoryUnderAnyScope(
       &ScanJournalBaseline::durableVolumeKey);
     if (baseline == baselines.cend() || baseline->schedulerScopeIndex < 0)
     {
-      // Native admission/volume recovery remains the foreground owner's job.
-      // An absent root proof is never evidence that the journal is empty.
+      // Recovering native admission or the volume is the foreground owner's job. A missing root
+      // proof never means that the journal is empty.
       return outcome;
     }
     auto native = executeScheduledUsn(scheduler, handleBudget,
@@ -424,9 +424,9 @@ bool directoryUnderAnyScope(
           &expectedVolume, &receipt.deferred);
         if (!receipt.witness)
         {
-          // Configuration can change while the native query is in flight.
-          // Classify that receipt from authoritative fields, not localized
-          // SQL/error text, so it follows the normal stale-ticket cancellation.
+          // The configuration can change while the native query is running. Detect that from the
+          // database fields and not from localized error text, so it follows the normal
+          // stale-ticket cancellation.
           QSqlQuery current(database);
           current.prepare(QStringLiteral(
             "SELECT generation,authorization_epoch,configuration_digest "
@@ -449,9 +449,9 @@ bool directoryUnderAnyScope(
     }
     if (reservation.deferred)
     {
-      // A same-generation fallback restart is legitimate concurrent work,
-      // not a scan failure. Its new traversal must drain before recapturing
-      // J1; never resurrect the endpoint sampled before that restart.
+      // A fallback restart in the same generation is normal concurrent work and doesn't fail the
+      // scan. Its new traversal must drain before J1 is captured again. Never reuse the endpoint
+      // sampled before that restart.
       return outcome;
     }
     if (!reservation.witness || !reservation.error.isEmpty())
@@ -613,9 +613,8 @@ void CandidateQueue::close(){
     return std::nullopt;
   }
 
-  // Do not advance an empty page from an old witness after the materializer
-  // has moved the live row.  In particular, this prevents an ABA volume or a
-  // newer materialization cursor from being mistaken for a proved no-op.
+  // Don't advance an empty page from an old witness after the materializer has moved the live row.
+  // Otherwise an ABA volume or a newer materialization cursor could be taken for a proven no-op.
   QSqlQuery liveWitness(database);
   if (!liveWitness.prepare(QStringLiteral(
         "SELECT witness.generation,witness.authorization_epoch,witness.configuration_digest,"
@@ -650,9 +649,9 @@ void CandidateQueue::close(){
       && liveWitness.value(4).toByteArray() == witness.journalId
       && liveWitness.value(5).toLongLong() == witness.fixedFenceUsn
       && liveWitness.value(6).toLongLong() == witness.initialCursorUsn
-      // The materializer may have advanced after this immutable snapshot was
-      // read.  That is ordinary progress, not an ABA identity failure.  The
-      // queue query below remains capped at the caller's witness cursor.
+      // The materializer may have moved on since this snapshot was read. That is normal progress
+      // and no ABA identity failure. The queue query below still stops at the caller's witness
+      // cursor.
       && liveWitness.value(7).toLongLong() >= witness.materializedCursorUsn
       && liveWitness.value(9).toByteArray() == witness.volumeSerial
       && liveWitness.value(10).toByteArray() == witness.journalId
@@ -1055,9 +1054,8 @@ void CandidateQueue::close(){
       if (replayState == RowReplayState::Deferred
           && (replay.resolved.changes.isEmpty() || row.usn == lastIncludedUsn))
       {
-        // A USN group is indivisible. If any member already has a validator,
-        // retain the whole page rather than falling back to a native read
-        // which would try to acquire that member a second time.
+        // A USN group can't be split. If any member already has a validator, keep the whole page.
+        // Falling back to a native read would try to acquire that member a second time.
         replay.deferred = true;
         replay.page.checkpoint.nextUsn = baseline.cursorUsn;
         replay.page.complete = false;
@@ -1121,9 +1119,9 @@ void CandidateQueue::close(){
     "FROM files "
     "JOIN file_directories AS dir ON dir.dir_id = files.dir_id "
     "WHERE files.volume_serial = ? AND files.physical_file_id = ? "
-    // SQLite does not infer these from bound identity parameters. Spell out
-    // the partial-index predicate or every resolved journal event can scan
-    // the full files table instead of its small physical-alias range.
+    // SQLite doesn't infer these from the bound identity parameters. Without the partial index's
+    // predicate spelled out, every resolved journal event can scan the full files table and not
+    // just its small physical-alias range.
     "AND files.volume_serial <> 0 AND length(files.physical_file_id) = 16 AND "
     "EXISTS (SELECT 1 FROM scan_runs WHERE scan_runs.id = files.last_seen_run "
     "AND scan_runs.finished_ms > 0) ORDER BY dir.dir_key, files.leaf_name, files.file_id");
@@ -1274,11 +1272,9 @@ void CandidateQueue::close(){
       }
     }
 
-    // The rename-from record is authoritative for the old locator when
-    // it can be resolved. Include it in scope relevance even when the
-    // physical-identity query returned no row (for example after a
-    // cache row was pruned) and even when another hard-link alias
-    // happened to sort first.
+    // Trust the rename-from record for the old path when it can be resolved. Include it in the
+    // scope check even when the physical-identity query returned no row (for example after a cache
+    // row was pruned) or another hard link sorted first.
     const bool renameFromInCurrentScope =
       pathIsInCurrentScope(renameFromPath, directoryChange);
     const bool oldLocatorInCurrentScope = indexedInCurrentScope || renameFromInCurrentScope;
@@ -1353,9 +1349,9 @@ void CandidateQueue::close(){
 
     if (resolvedPath.isEmpty() && !oldLocatorInCurrentScope)
     {
-      // A deleted file whose NTFS id no longer resolves and that has no cache
-      // row left nothing to retire (128-bit ids are never reused). Treating it
-      // as ambiguous restarted the whole scope for every vanished temp folder.
+      // If a deleted file's NTFS id no longer resolves and it has no cache row, there is nothing to
+      // remove (128-bit ids are never reused). Don't treat it as ambiguous, or every vanished temp
+      // folder restarts the whole scope.
       if (!directoryChange && indexedIdentityPaths.isEmpty() && !aggregate.renameFrom.has_value()
           && dedup::hasUsnChangeKind(change.kinds, dedup::UsnChangeKind::Delete))
       {
@@ -1415,8 +1411,8 @@ void CandidateQueue::close(){
     }
   }
 
-  // A cancellation or epoch mutation during the final parent resolution must
-  // not turn a partial resolution prefix into a publishable journal page.
+  // A cancel or epoch change during the last parent lookup leaves the page only partly resolved,
+  // and such a page must not be published.
   result.cancelled = cancellationRequested();
   return result;
 }
@@ -1507,9 +1503,9 @@ void CandidateQueue::close(){
     }
     if (!volume.next() || !volume.value(0).toBool())
     {
-      // Fallback/non-journal volumes are already covered by the ordinary
-      // traversal producer.  captureJournalPlanFences intentionally never
-      // creates a witness for them, so they must not hold this service open.
+      // The ordinary traversal already covers fallback and non-journal volumes.
+      // captureJournalPlanFences never creates a witness for them, so they must not hold this
+      // service open.
       continue;
     }
     volumeNeedsMaterialization[index] = true;
@@ -1596,9 +1592,9 @@ void CandidateQueue::close(){
   constexpr int kMaximumPagesPerService = 64;
   int committedPages = 0;
   qsizetype roundRobinStart = 0;
-  // A deferred page means "not now" (storage reserve or admission refused);
-  // re-submitting it in this loop hammered the writer until cancel. The
-  // actor retries the service call after its 500 ms pause instead.
+  // A deferred page means "not now" (storage reserve or admission refused). Submitting it again in
+  // this loop would hammer the writer until cancel. The actor retries the service call after its
+  // 500 ms pause.
   while (committedPages < kMaximumPagesPerService && !cancelled() && !deferredVolume)
   {
     bool attemptedPage = false;
@@ -1615,18 +1611,15 @@ void CandidateQueue::close(){
         continue;
       }
       auto& witness = *witnesses[index];
-      // A witness without an initial cursor (schema default -1) carries no
-      // immutable-cursor proof.  Do not reinterpret its moving interval as a
-      // new materialization job; the applied-cursor route stays authoritative.
+      // A witness without an initial cursor (schema default -1) has no proof of where it started.
+      // Don't treat its moving interval as a new materialization job. The applied cursor decides in
+      // that case.
       if (witness.initialCursorUsn < 0)
       {
         continue;
       }
       if (witness.materializedCursorUsn >= witness.fixedFenceUsn)
       {
-        // A witness without an initial cursor remains ineligible for the
-        // proof bit, but the applied-cursor closure can still proceed when
-        // its captured interval is already exhausted.
         const bool witnessComplete = witness.materializedCursorUsn == witness.fixedFenceUsn;
         allComplete = allComplete && witnessComplete;
         continue;
@@ -1823,11 +1816,10 @@ void CandidateQueue::close(){
               return committed;
             }
 
-            // Membership is the append-only plan ledger, not an active
-            // validation owner.  Only an active normal/spooled owner or an
-            // exact active journal event is a conflict here; terminal rows
-            // and ledger-only membership must still admit a fresh journal
-            // event through the durable admission API below.
+            // Membership is the plan's append-only ledger and doesn't mean a validator owns the
+            // file. Only an active normal or spooled owner, or this same journal event still
+            // active, is a conflict. Finished rows and ledger-only members must still let a new
+            // journal event in through the admission API below.
             QVector<dedup::JournalCandidateRecord> admissibleCandidates;
             QVector<QByteArray> admissibleEventKeys;
             admissibleCandidates.reserve(candidates.size());
@@ -1847,10 +1839,9 @@ void CandidateQueue::close(){
               }
               if (previous.has_value())
               {
-                // The lookup key is not the complete immutable USN proof.
-                // Never adopt persisted metadata for a different physical
-                // file/parent or authorization locator just because its
-                // source USN and canonical path collide.
+                // The lookup key doesn't cover the whole USN record. Never reuse saved metadata for
+                // a different file, parent or authorized path just because the source USN and
+                // canonical path match.
                 if (previous->volumeSerial != candidate.volumeSerial
                     || previous->fileId != candidate.fileId
                     || previous->parentVolumeSerial != candidate.parentVolumeSerial
@@ -1865,24 +1856,22 @@ void CandidateQueue::close(){
                 }
                 if (previous->state == dedup::JournalCandidateState::Leased)
                 {
-                  // The foreground journal lane currently owns this event.
-                  // Keep the page pending rather than advancing its witness
-                  // as an unowned conflict; the next materializer attempt can
-                  // observe the settled candidate and replay its descriptor.
+                  // The foreground journal lane owns this event right now. Keep the page pending so
+                  // its witness doesn't move past the event as an unowned conflict. The next
+                  // attempt can see the finished candidate and replay its descriptor.
                   committed.deferred = true;
                   return committed;
                 }
                 if (previous->state != dedup::JournalCandidateState::Pending)
                 {
-                  // Accepted/rejected rows are terminal historical owners.
-                  // Leave this descriptor without an OwnedValidation record so
-                  // the page remains explicitly unresolved instead of
-                  // pretending that a new validation lease exists.
+                  // Accepted and rejected rows are finished owners. Leave this descriptor without
+                  // an OwnedValidation record, so the page stays unresolved and doesn't claim a
+                  // validation lease that isn't there.
                   continue;
                 }
-                // Reopening a file can change incidental access timestamps.
-                // Reuse the durable event snapshot for idempotent admission;
-                // validation still reopens the current locator securely.
+                // Reopening a file can change its access time. Admit the saved event snapshot so
+                // repeating this gives the same result. Validation still reopens the current path
+                // securely.
                 candidate = *previous;
                 candidate.admissionScanRunId = 0;
                 candidate.operationId.clear();
@@ -1916,10 +1905,9 @@ void CandidateQueue::close(){
             }
             if (admission.admittedIds.size() != candidateEventKeys.size())
             {
-              // A short admission receipt is not a valid page result.  Do
-              // not let the missing IDs fall through as Conflict records and
-              // advance the materialization cursor; the outer transaction
-              // must roll back so the page can be retried safely.
+              // A receipt with missing ids is not a valid page result. The outer transaction must
+              // roll back so the page can be retried. Otherwise the missing ids would pass as
+              // Conflict records and advance the materialization cursor.
               committed.error = QStringLiteral(
                 "The journal candidate admission returned an incomplete ID set.");
               return committed;
@@ -1982,10 +1970,9 @@ void CandidateQueue::close(){
               }
               else
               {
-                // A previously queued event absent from today's native
-                // resolution is not proof of irrelevance. It may be an
-                // unresolved/replaced locator. Truly irrelevant raw events
-                // never enter this queue; retain every unknown obligation.
+                // A queued event that native resolution doesn't return today may still matter,
+                // because its path may be unresolved or replaced. Irrelevant raw events never enter
+                // this queue, so keep every unknown one.
                 record.disposition = dedup::JournalMaterializationDisposition::Conflict;
                 record.obligation = QStringLiteral(
                   "The journal event requires deferred validation or successor routing.");
@@ -2013,8 +2000,8 @@ void CandidateQueue::close(){
               writeDatabase, sessionId, &sessionError);
             if (!sessionError.isEmpty() || !session.has_value())
             {
-              // The page is committed; the caller keeps its previous count
-              // (qMax) when this read-back fails.
+              // The page is committed. If this read-back fails, the caller keeps its previous count
+              // (qMax).
               qCWarning(dedup::diagnostics::scan).noquote()
                 << QStringLiteral("Journal materializer committed-count read failed after commit: %1")
                      .arg(sessionError.isEmpty()

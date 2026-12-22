@@ -68,9 +68,8 @@ using app_controller_internal::classifyApplicationScanConfiguration;
 
 namespace {
 
-// The main strip may prefer the active discovery/validation state over a
-// writer wait, but only briefly after a durable discovery boundary moved.  A
-// heartbeat clears this marker; it is not a synthetic progress signal.
+// For this long after saved discovery progress, the main strip prefers the active
+// discovery/validation state over a writer wait. A heartbeat then clears the marker.
 constexpr qint64 kRecentScanDiscoveryMovementWindowMs = 2'000;
 
 void applyQtColorSchemeForThemeMode(const QString& normalizedMode)
@@ -139,11 +138,9 @@ ScanPlanSnapshot scanPlanSnapshot(const ScanProgress& progress) noexcept
 void mergeScanPlanSnapshot(ScanProgress& destination, const ScanPlanSnapshot& prior) noexcept
 {
   const auto enforceProcessedFloor = [&destination]() noexcept {
-    // A final membership fence may legitimately shrink a discovery lower
-    // bound, but it can never make the already processed prefix larger than
-    // the denominator delivered by the mailbox.  This is especially
-    // important when a newer plan-generation packet replaces an older final
-    // snapshot while the latest packet carries a larger processed count.
+    // The final membership fence can lower the discovered count, but the total can't drop below
+    // what is already processed. This matters when a packet from a newer plan generation replaces
+    // an older final snapshot and carries a larger processed count.
     if (destination.candidatePlanInvalidated)
     {
       destination.processedBaseline = 0;
@@ -160,11 +157,9 @@ void mergeScanPlanSnapshot(ScanProgress& destination, const ScanPlanSnapshot& pr
   const ScanPlanSnapshot current = scanPlanSnapshot(destination);
   if (destination.candidatePlanInvalidated)
   {
-    // Invalidation is a hard membership boundary, even when the durable
-    // session reuses its generation number.  A pending packet from before
-    // that boundary may still be coalesced with the marker; never merge its
-    // final denominator, discovered high-water, or ETA back into the
-    // replacement snapshot.
+    // Invalidation drops the old membership even when the session reuses its generation number. A
+    // packet from before it can still be merged with the marker, so don't carry over its final
+    // total, discovered count or ETA.
     destination.discoveredCandidates = current.discoveredCandidates;
     destination.plannedTotal = qMax<qint64>(
       current.plannedTotal, current.discoveredCandidates);
@@ -227,15 +222,14 @@ void mergeScanPlanSnapshot(ScanProgress& destination, const ScanPlanSnapshot& pr
   }
   destination.elapsedMs = qMax(current.elapsedMs, prior.elapsedMs);
   destination.plannedTotalFinal = current.plannedTotalFinal || prior.plannedTotalFinal;
-  // The latest packet owns the provisional marker; a final plan supersedes it.
   destination.plannedTotalProvisional =
     !destination.plannedTotalFinal && current.plannedTotalProvisional;
   destination.candidatePlanCountSessionWide = current.candidatePlanCountSessionWide
                                               || prior.candidatePlanCountSessionWide;
   destination.candidatePlanGeneration = qMax(
     current.candidatePlanGeneration, prior.candidatePlanGeneration);
-  // A same-generation baseline is fixed for this invocation. Later Head
-  // commits must not be added again when a Prepared packet replaces it.
+  // The baseline is fixed per generation for this run. Don't add later Head commits again when a
+  // Prepared packet replaces it.
   destination.processedBaseline = prior.processedBaselineKnown
                                     ? prior.processedBaseline : current.processedBaseline;
   destination.processedBaselineKnown = prior.processedBaselineKnown || current.processedBaselineKnown;
@@ -243,12 +237,10 @@ void mergeScanPlanSnapshot(ScanProgress& destination, const ScanPlanSnapshot& pr
     0, destination.plannedTotal - qMax<qint64>(0, destination.processed));
   enforceProcessedFloor();
 
-  // The denominator selection above also determines which ETA is meaningful.
-  // A Prepared/open packet may be newer than a final Head packet while still
-  // describing the same generation; in that case its empty/unstable ETA must
-  // not erase the final Head estimate.  When the current packet is final it
-  // wins, otherwise a final prior packet wins, and two open packets use the
-  // latest (current) estimate.
+  // The ETA has to come from the packet that supplied the total. A Prepared packet can be newer
+  // than the final Head packet of the same generation, and its empty ETA must not erase the final
+  // one. So the current packet wins if it is final, then a final prior packet, then the current
+  // one.
   const ScanPlanSnapshot& etaSource =
     current.plannedTotalFinal ? current
                               : prior.plannedTotalFinal ? prior : current;
@@ -271,10 +263,9 @@ bool createFutureSchemaGuard(
   const QString connectionName =
     QStringLiteral("storage_guard_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
 #ifdef Q_OS_WIN
-  // Keep the old database namespace fixed while the guard is created and
-  // published.  The final mutation is still performed through the retained
-  // temporary-file handle below; this lease closes the path-resolution gap
-  // around SQLite's creation and the durable flush.
+  // Hold the old database's folder while the guard is created and published. The final rename goes
+  // through the temporary file's handle below, and this lease covers path lookups while SQLite
+  // creates the file and it is flushed.
   auto guardParentLease = dedup::inspectPhysicalDirectoryForNamespaceLease(
     dedup::nativePath(QFileInfo(databasePath).absolutePath()));
   if (!guardParentLease)
@@ -372,10 +363,9 @@ bool createFutureSchemaGuard(
   inspectedTemporary->handle.reset();
   inspectedTemporary->ancestorHandles.clear();
   inspectedTemporary->ancestorIdentities.clear();
-  // The retained parent lease used for SQLite creation intentionally denies
-  // the ancestor share mode required by the mutation-handle API.  Release it
-  // immediately before acquiring the temporary's handle-relative publication
-  // lease; the expected identity is rechecked by that API and by the rename.
+  // The parent lease denies the share mode that the mutation-handle API needs on ancestors. Release
+  // it right before taking the temporary file's publication lease. That API and the rename both
+  // check the expected identity again.
   guardParentLease->handle.reset();
   guardParentLease->ancestorHandles.clear();
   guardParentLease->ancestorIdentities.clear();
@@ -410,9 +400,8 @@ bool createFutureSchemaGuard(
     }
     return false;
   }
-  // The mutation lease intentionally denies writers. Release it only after the
-  // handle-relative rename and destination proof have completed so SQLite can
-  // open the published guard for the final read-only validation below.
+  // The mutation lease blocks writers. Release it only after the rename and the destination check,
+  // so SQLite can open the published guard for the read-only validation below.
   renamedGuard->handle.reset();
   renamedGuard->ancestorHandles.clear();
   renamedGuard->ancestorIdentities.clear();
@@ -474,9 +463,8 @@ bool createFutureSchemaGuard(
   return guardValid;
 }
 
-// Directory-issue recovery budgets.  Startup keeps its pass short; the scan
-// start gate may spend longer because the user is already waiting to scan.
-// Unfinished passes continue on the next dispatch.
+// Time budgets for directory-issue recovery. Startup keeps it short. A scan start may take longer
+// because the user is already waiting. Unfinished passes continue on the next dispatch.
 constexpr qint64 kStartupDirectoryIssueRecoveryBudgetMs = 1'000;
 
 // GUI stall probe: tick well under the warning gap, so a reported gap overstates the real
@@ -570,7 +558,7 @@ void logDatabaseInitializationTiming(
   }
   catch (...)
   {
-    // Startup timing is advisory and must never affect initialization control flow.
+    // Timing is only informational, so errors here must not affect startup.
   }
 }
 
@@ -591,7 +579,7 @@ public:
     }
     catch (...)
     {
-      // Stage timing is advisory; a diagnostic probe or allocation must not alter startup flow.
+      // A failed probe or allocation must not affect startup.
     }
   }
 
@@ -609,7 +597,7 @@ public:
     }
     catch (...)
     {
-      // Diagnostics must never change startup cleanup or exception behavior.
+      // Errors in diagnostics must not change startup cleanup or exceptions.
     }
   }
 
@@ -996,8 +984,8 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
     +[](ScanProgress& pending, ScanProgress&& next) noexcept {
       if (pending.operationId != next.operationId || pending.dataEpoch != next.dataEpoch)
       {
-        // Operation ownership is not mergeable telemetry. The consumer still
-        // checks its active operation/epoch before accepting this replacement.
+        // A packet from another operation replaces the pending one outright. The consumer still
+        // checks the operation and epoch before using it.
         pending = std::move(next);
         if (pending.candidatePlanInvalidated
             || pending.uniqueChecked.dataEpoch != pending.dataEpoch
@@ -1008,10 +996,8 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
         }
         return;
       }
-      // A pause acknowledgement is a control boundary, not replaceable
-      // telemetry.  A later packet can carry a newer revision while the
-      // worker is still unwinding the paused slot; keep the acknowledgement
-      // marker so the controller can settle Pausing -> Paused.
+      // Don't lose a pause acknowledgement. A newer packet can arrive while the worker is still
+      // leaving the paused slot, and the controller needs the marker to go from Pausing to Paused.
       const bool pendingPauseAcknowledgement =
         isPauseAcknowledgementStage(pending.stage);
       const bool nextPauseAcknowledgement = isPauseAcknowledgementStage(next.stage);
@@ -1024,11 +1010,9 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
         nextHasVersionedBreakdown && next.directoriesSnapshotAuthoritative;
       const bool nextVersionedBreakdownRejected =
         nextHasVersionedBreakdown && !next.directoriesSnapshotAuthoritative;
-      // Revision zero marks a packet emitted before any committed durable
-      // breakdown exists.  A Head packet (or a packet that explicitly carries
-      // a durable directory snapshot) remains a valid unversioned candidate,
-      // but a Prepared packet without that marker is only an overlay when no
-      // committed breakdown exists yet.
+      // Revision zero means no breakdown had been committed yet. A Head packet, or one with a saved
+      // directory snapshot, can still supply an unversioned breakdown. A Prepared packet without
+      // that snapshot only counts while nothing is committed.
       const bool nextUnversionedBreakdownCandidate =
         !nextHasVersionedBreakdown
         && (next.directoriesSnapshotAuthoritative
@@ -1036,21 +1020,18 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
             || (nextPauseAcknowledgement && !nextHasEmptyBreakdown));
       const bool nextBreakdownCandidate =
         nextVersionedBreakdownCandidate || nextUnversionedBreakdownCandidate;
-      // Once a versioned snapshot is pending, an unknown/older/equal packet
-      // must not replace it merely because its telemetry revision is newer.
-      // In particular, a Prepared packet with revision zero is not an
-      // authoritative clear of the committed arrays.
+      // Once a versioned snapshot is pending, a packet with an unknown, older or equal revision
+      // can't replace it, even with newer telemetry. A Prepared packet with revision zero does not
+      // clear the committed arrays.
       const bool preserveVersionedBreakdown =
         nextVersionedBreakdownRejected
         || (pendingHasVersionedBreakdown
             && (!nextVersionedBreakdownCandidate
                 || next.durableBreakdownRevision <= pending.durableBreakdownRevision));
-      // Prepared packets and pause acknowledgements are control/rolling
-      // snapshots rather than a replacement for the last committed Head
-      // breakdown.  Pause packets currently default the issue-authority flag
-      // to true, so stage identity must remain independent from the issue
-      // aggregate semantics.  A later empty packet following an
-      // acknowledgement must not erase the context while the worker retires.
+      // Prepared packets and pause acknowledgements don't replace the last committed Head
+      // breakdown. Pause packets set the issue-authority flag to true by default, so check the
+      // stage separately. An empty packet after an acknowledgement must not clear the breakdown
+      // while the worker finishes.
       const bool preserveBreakdownForNext =
         preserveVersionedBreakdown
         || (nextIsPreparedTelemetry
@@ -1081,24 +1062,20 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
         if (pending.candidatePlanGeneration > 0
             && next.candidatePlanGeneration > pending.candidatePlanGeneration)
         {
-          // The generation field is a replacement boundary even if this
-          // packet does not yet advertise its session-wide count.
+          // A new generation replaces the plan even if this packet doesn't carry the session-wide
+          // count yet.
           return false;
         }
-        // A strictly newer session-wide generation is a replacement plan and
-        // must clear the old marker while it is coalesced.  Packets without a
-        // generation (unversioned/Prepared snapshots) remain eligible for the
-        // older boundary and therefore retain it.
+        // A newer session-wide generation is a new plan and clears the old marker. Packets without
+        // a generation (unversioned/Prepared) may still belong to the old one, so they keep it.
         return !next.candidatePlanCountSessionWide
                || !pending.candidatePlanCountSessionWide
                || next.candidatePlanGeneration <= 0
                || pending.candidatePlanGeneration <= 0
                || next.candidatePlanGeneration <= pending.candidatePlanGeneration;
       };
-      // Latest-only delivery may replace a processed packet with a discovery
-      // packet whose processed count is intentionally zero.  Preserve the
-      // operation-level plan while allowing the rest of the packet to remain
-      // latest-wins telemetry.
+      // A discovery packet with processed at zero can replace one that had a count. Keep the plan
+      // and take everything else from the latest packet.
       const ScanPlanSnapshot pendingPlan = scanPlanSnapshot(pending);
       const ScanUniqueCheckedSnapshot priorUniqueChecked = pending.uniqueChecked;
       ScanUniqueCheckedSnapshot mergedUniqueChecked = priorUniqueChecked;
@@ -1108,9 +1085,8 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
               || next.uniqueChecked.generation == next.candidatePlanGeneration)
           && next.uniqueChecked.dataEpoch == next.dataEpoch)
       {
-        // A Prepared packet can have older event telemetry and a newer
-        // committed receipt. Its receipt has its own revision and must not
-        // be discarded merely because the file-event high-water is lower.
+        // A Prepared packet can have older event telemetry but a newer committed receipt. The
+        // receipt has its own revision, so don't drop it because the file-event count is lower.
         (void)mergeScanUniqueCheckedSnapshot(mergedUniqueChecked, next.uniqueChecked);
       }
       const bool carryInvalidation = carryPendingPlanInvalidation();
@@ -1134,11 +1110,9 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
          nextPauseAcknowledgement,
          priorChecked,
          nextChecked]() noexcept {
-        // Progress from a Prepared slot is useful as a high-water mark only
-        // while it still belongs to the same operation and durable plan.  A
-        // cancellation/finalization or plan invalidation is a hard boundary:
-        // the latest packet must then be allowed to describe the replacement
-        // state without resurrecting discarded work.
+        // A Prepared slot's progress counts as a high-water mark only within the same operation and
+        // plan. After a cancellation, finalization or invalidation the latest packet describes the
+        // new state, and discarded work must not come back.
         if (pending.operationId != next.operationId
             || pending.dataEpoch != next.dataEpoch
             || pending.candidatePlanInvalidated
@@ -1234,9 +1208,8 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
         pending = std::move(next);
         if (!pending.rollingCommitMetricsAuthoritative)
         {
-          // A Prepared replacement is not a new completed Head commit. Keep
-          // the prior sample and its metric-specific authority available when
-          // the pending Head packet has not reached the controller yet.
+          // A Prepared packet is not a new Head commit. Keep the earlier commit sample and its
+          // authority flag in case the pending Head packet hasn't reached the controller yet.
           pending.rollingCommitMetricsAuthoritative = pendingCommitMetricsAuthoritative;
           pending.rollingCommitDurationMs = pendingCommitDurationMs;
           pending.rollingCommitOverlapMs = pendingCommitOverlapMs;
@@ -1258,9 +1231,8 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
           pending.directoriesPending = pendingDirectoriesPending;
           pending.directoriesSnapshotAuthoritative = true;
         }
-        // Latest-only delivery may replace a Head packet with a Prepared
-        // packet. Preserve the last committed aggregate when the replacement
-        // deliberately carries no authoritative issue snapshot.
+        // A Prepared packet can replace a Head packet without carrying issue counts. Keep the last
+        // committed ones.
         if (!pending.activeDirectoryIssuesAuthoritative
             && pendingActiveDirectoryIssuesAuthoritative
             && pendingActiveDirectoryIssues >= 0)
@@ -1268,9 +1240,8 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
           pending.activeDirectoryIssues = pendingActiveDirectoryIssues;
           pending.activeDirectoryIssuesAuthoritative = true;
         }
-        // A Prepared snapshot is not allowed to replace the last committed
-        // discovery breakdown.  Without this, the status strip alternates
-        // between its per-volume and compact layouts at every slot boundary.
+        // A Prepared snapshot can't replace the last committed discovery breakdown, or the status
+        // strip flips between its per-volume and compact layouts at every slot boundary.
         if (preserveBreakdownForNext
             && (pendingBreakdownHasSnapshot || !pendingScopeProgress.isEmpty()))
         {
@@ -1301,11 +1272,9 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
       }
       if (carryHigherCheckedProgress || carryNextHigherCheckedProgress)
       {
-        // Keep the highest accepted checked prefix while the latest packet
-        // still supplies phase, wait, and telemetry revision.  The mailbox
-        // epoch is already enforced by ProgressMailbox; the provenance and
-        // plan checks above prevent a Prepared packet from crossing an
-        // invalidation, cancellation, or finalization boundary.
+        // Keep the highest accepted checked count and take phase, wait and revision from the latest
+        // packet. ProgressMailbox has already checked the epoch, and the checks above keep a
+        // Prepared packet from crossing an invalidation, cancellation or finalization.
         pending.processed = static_cast<int>(carriedProcessed);
         pending.processedBaseline = carriedProcessedBaseline;
         pending.processedBaselineKnown = carriedProcessedBaselineKnown;
@@ -1356,12 +1325,9 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
     this,
     &AppController::onDatabaseInitializationFinished);
 
-  // canRequestScanStart is derived from controller state owned by several
-  // subsystems.  QML only reevaluates a derived Q_PROPERTY when its declared
-  // notifier fires, so forward every dependency change instead of relying on
-  // incidental scan-start phase transitions.  In particular, database
-  // initialization and scope persistence can make the action available while
-  // the coordinator remains Idle.
+  // canRequestScanStart depends on state from several subsystems, and QML only re-reads it when its
+  // own notifier fires. Forward every change. Database init and scope saving can enable the action
+  // while the coordinator stays Idle.
   const auto notifyScanStartAvailability = [this]() { emit scanStartStateChanged(); };
   connect(
     this,
@@ -1412,10 +1378,9 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
     notifyScanStartAvailability);
   connect(this, &AppController::shutdownStateChanged, this, notifyScanStartAvailability);
 
-  // cacheVerificationCanStart is derived from database, scope, scan, Trash,
-  // storage, and shutdown state.  Emit its declared notifier at every
-  // dependency boundary; otherwise QML can retain the false value evaluated
-  // during startup even after the database writer becomes ready.
+  // cacheVerificationCanStart depends on database, scope, scan, Trash, storage and shutdown state.
+  // Notify on each change, or QML keeps the false value from startup after the database writer is
+  // ready.
   const auto notifyCacheVerificationAvailability = [this]() {
     emit cacheVerificationChanged();
   };
@@ -1493,10 +1458,8 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
   });
   connect(this, &AppController::databaseStorageChanged, this, notifyStorageMaintenance);
   connect(this, &AppController::shutdownStateChanged, this, notifyStorageMaintenance);
-  // canRefreshStorageDiagnostics is derived from these lifecycle signals as
-  // well as its own reader state.  Keep its QML binding live when a scan,
-  // storage operation, initialization, or shutdown changes underneath an
-  // already-open Cache Health window.
+  // canRefreshStorageDiagnostics also depends on these signals. Without them an open Cache Health
+  // window misses changes from a scan, storage operation, initialization or shutdown.
   const auto notifyStorageDiagnosticsAvailability = [this]() {
     emit storageDiagnosticsChanged();
   };
@@ -1591,9 +1554,8 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
     &QFutureWatcher<PartialResultsRefreshResult>::finished,
     this,
     &AppController::onPartialResultsRefreshFinished);
-  // This timer owns UI and diagnostic cadence. Direct snapshot requests
-  // retain a one-second guard; timer callbacks bypass that second guard so
-  // a near-boundary wake cannot discard every other diagnostic heartbeat.
+  // This timer sets the pace for the UI and diagnostics. Direct snapshot requests have a one-second
+  // guard. Timer callbacks skip it, or a slightly early wake would drop every other heartbeat.
   m_scanPlateauHeartbeatTimer.setTimerType(Qt::PreciseTimer);
   m_scanPlateauHeartbeatTimer.setInterval(1000);
   connect(
@@ -1605,11 +1567,9 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
       {
         return;
       }
-      // Worker packets are intentionally coalesced at this boundary.  The
-      // worker can publish at a higher cadence, but counters and rate are
-      // presented at a calm, predictable one-second cadence.  The heartbeat
-      // also invalidates a stale wall-clock rate while a native operation or
-      // writer boundary is still in flight.
+      // Worker packets can come faster than this and are merged here, so counters and rate update
+      // once a second. The tick also drops a stale rate while a native call or a write is still
+      // running.
       if (m_scanLifecycleTimer.isValid())
       {
         const qint64 elapsedMs = qMax<qint64>(
@@ -1627,17 +1587,16 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
         clearRecentScanDiscoveryMovement();
       }
       flushScanProgressUi(true);
-      // Rebuild only the small status variants. This must remain read-only:
-      // a stalled native operation can still be executing on a worker thread.
+      // Read-only: a stalled native call may still be running on a worker thread. Only the small
+      // status variants are rebuilt.
       applyScanProgressBreakdown(m_lastScanScopeProgress, m_lastScanVolumeProgress);
       emit scanPlateauDiagnosticsChanged();
     });
-  // GUI-thread stall probe. A healthy event loop runs this tick every 250 ms; a gap above one
-  // second means the loop was blocked or starved, and one warning records how long along with
-  // GUI-thread CPU time so CPU-bound stalls are distinguishable from blocked/suspended gaps and
-  // debugger breaks are ignored. Qt emits a single timeout after an overrun, so one stall is one
-  // line. The first tick only arms the probe: time before the event loop starts (QML load) is
-  // startup, not a stall.
+  // GUI stall probe, ticking every 250 ms. A gap over one second means the event loop was blocked
+  // or starved and logs one warning with its length. The GUI-thread CPU time in the warning tells
+  // busy stalls from blocked or suspended ones, and debugger breaks are ignored. Qt sends one
+  // timeout after an overrun, so one stall is one line. The first tick only arms the probe, because
+  // time before the event loop (QML load) is startup.
   m_guiStallProbeTimer.setInterval(kGuiStallProbeIntervalMs);
   connect(&m_guiStallProbeTimer, &QTimer::timeout, this, [this]() {
     recordGuiStallProbeSample(awakeUptimeMs(), currentThreadCpuMs(), isDebuggerAttached());
@@ -1823,8 +1782,8 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
       const bool allowed = directoryIssueActionsAllowed();
       if (allowed != lastAllowed)
       {
-        // Availability also contributes to shutdown/storage diagnostics.
-        // Update before notifying to break that derived-signal cycle.
+        // Shutdown/storage diagnostics depend on this too. Update before notifying to break the
+        // signal cycle.
         lastAllowed = allowed;
         notifyDirectoryIssueActionsAllowedChanged();
       }
@@ -2050,11 +2009,10 @@ bool AppController::recoverPendingDatabaseRelocationAtStartup()
   m_databaseStorageCancellable = false;
   emit databaseStorageChanged();
 
-  // Cleanup is allowed only after the manifest's parent proof has been
-  // revalidated.  Copying-phase records do not yet contain a prepared-file
-  // identity, so bind the currently existing temporary object immediately
-  // before passing that identity to the handle-relative remover.  If either
-  // proof is unavailable, leave the manifest and file for explicit recovery.
+  // Clean up only after the manifest's parent directory has been verified again. Copying-phase
+  // records have no prepared-file identity yet, so take it from the temporary file right before
+  // removing it by handle. If either check fails, leave the manifest and file for explicit
+  // recovery.
   const auto removeUnpublishedTemporary = [](
     const dedup::DatabaseStorageLocation& current,
     const QString& operationId,
@@ -2138,8 +2096,8 @@ bool AppController::recoverPendingDatabaseRelocationAtStartup()
   const auto recoveredAction = [&]() {
     if (!pending.intentRecorded)
     {
-      // A pending record without a recorded intent never authorizes source
-      // cleanup; treat it as UseExisting so recovery never deletes the source.
+      // A pending record without an intent gives no permission to clean up the source. Treat it as
+      // UseExisting so recovery never deletes it.
       return DatabaseStorageAction::UseExisting;
     }
     switch (pending.intent)
@@ -2162,9 +2120,9 @@ bool AppController::recoverPendingDatabaseRelocationAtStartup()
     return dedup::DatabaseRelocationService::PrepareMode::ExistingDatabaseSnapshot;
   };
 
-  // Publishing and validating run the external helper for minutes on a large
-  // copy, so they continue on the storage watcher (Preparing stays the gate)
-  // and finish in onDatabaseStorageOperationFinished.
+  // Publishing and validating run the external helper for minutes on a large copy. They continue on
+  // the storage watcher, with Preparing as the gate, and finish in
+  // onDatabaseStorageOperationFinished.
   const auto activatePublishedDestination =
     [&](
       const std::optional<dedup::DatabaseRelocationHelperRequest>& publishRequest,
@@ -2303,8 +2261,8 @@ bool AppController::recoverPendingDatabaseRelocationAtStartup()
         pending.intentRecorded
         && pending.intent != dedup::DatabaseRelocationIntent::UseExisting)
       {
-        // The write-through rename completed before the phase record. The physical identity
-        // recorded for the prepared file proves whether this is that exact published object.
+        // The rename was done before the phase record was updated. The identity saved for the
+        // prepared file tells whether this is the published one.
         const auto publishedIdentity =
           dedup::DatabaseStorageManifest::capturePhysicalIdentity(
             pending.destinationDatabasePath, false);
@@ -2495,12 +2453,9 @@ AppController::~AppController()
   {
     m_excludedWorkRepairWatcher.waitForFinished();
   }
-  // A cancelled scan may have accepted its terminal partial-persistence
-  // continuation just before the scan future completes. Publish writer
-  // shutdown before waiting for any other watcher: those watchers can be
-  // queued behind that continuation and must be released rather than forming
-  // a shutdown wait cycle. Accepted terminal work is still drained by the
-  // coordinator before its SQLite connection closes.
+  // Stop the writer before waiting for any other watcher. A cancelled scan may have queued its
+  // final partial save just before finishing, and watchers waiting behind it would deadlock
+  // shutdown. The coordinator still finishes accepted work before it closes SQLite.
   if (m_dbWriteCoordinator != nullptr)
   {
     m_dbWriteCoordinator->requestStop();
@@ -2614,9 +2569,8 @@ void AppController::startDatabaseInitialization()
   m_databaseInitControl = initControl;
   const ScopeAuthorizationResolver scopeAuthorizationResolver = m_scopeAuthorizationResolver;
   const TrashCapabilityResolver trashCapabilityResolver = m_trashCapabilityResolver;
-  // The UI thread resolves and recovers storage before initialization starts. Pass that exact
-  // immutable selection into the worker so no background component can independently resolve a
-  // different manifest/database pair while startup is in flight.
+  // The UI thread picks and recovers the storage location before initialization. Give the worker
+  // that same path so nothing can resolve a different manifest/database pair during startup.
   const QString immutableDatabasePath = m_database.databasePath();
   const QString immutableProfileStatePath = m_profileStatePath;
   const QString initializationOperationId =
@@ -2702,11 +2656,9 @@ void AppController::startDatabaseInitialization()
         return cancelResult();
       }
 
-      // Profile configuration is authoritative and remains fixed in Local
-      // AppData while the content cache may be reset or relocated.  A newly
-      // created profile stays durably Uninitialized until startup explicitly
-      // initializes it, so a crash at this boundary is never mistaken for an
-      // intentionally configured profile.
+      // The profile lives in Local AppData and stays there when the cache is reset or moved. A new
+      // profile is saved as Uninitialized until startup initializes it, so a crash here isn't
+      // mistaken for a configured profile.
       dedup::ProfileStateStore profileState(immutableProfileStatePath);
       QString profileError;
       if (!profileState.open(&profileError))
@@ -2729,9 +2681,8 @@ void AppController::startDatabaseInitialization()
       }
       if (provenance->state == dedup::ProfileInitializationState::Uninitialized)
       {
-        // The cache never carries profile configuration, so an uninitialized
-        // profile always starts empty.  No cache rows are changed; the user
-        // must add scopes before starting another scan.
+        // The cache holds no profile settings, so an uninitialized profile starts empty. Cache rows
+        // are left alone. The user has to add scopes before the next scan.
         if (!profileState.initializeEmptyProfile(&profileError))
         {
           initResult.profileStateHealth = profileState.health();
@@ -2742,9 +2693,8 @@ void AppController::startDatabaseInitialization()
               : profileError;
           return initResult;
         }
-        // A cache that existed before this startup has lost its profile;
-        // tell the user why the configured locations are gone.  A cache
-        // created by this startup is a normal first launch.
+        // A cache from before this startup has lost its profile, so tell the user why the
+        // configured locations are gone. A cache created by this startup is a normal first launch.
         if (initResult.schemaUpgradeInfo.sourceSchemaVersion != 0)
         {
           initResult.profileRecoveryWarning = QStringLiteral(
@@ -2903,9 +2853,8 @@ void AppController::startDatabaseInitialization()
         }
       }
 
-      // Recycle-journal recovery is independent of the scan cache rows: the
-      // versioned trash journal stores and validates its own path keys and
-      // physical identities.
+      // Recycle-journal recovery doesn't need the cache rows. The journal stores and checks its own
+      // path keys and file identities.
       DatabaseInitializationStageTimer trashRecoveryStage(
         initializationOperationId,
         QStringLiteral("trash_recovery"),
@@ -2947,11 +2896,9 @@ void AppController::startDatabaseInitialization()
           enabledLocatorOnlyExcludedScopes.push_back(exclusion.path);
         }
       }
-      // Process-derived intrinsic exclusions are policy locators, not
-      // persisted physical roots.  Keep them in the durable configuration so
-      // discovery and journal replay skip the executable directory, but never
-      // hand them to ScopeAuthorization (which correctly rejects protected
-      // roots when they are presented as user-owned scopes).
+      // The executable's own folder is excluded as a path rule. Keep it in the saved configuration
+      // so discovery and journal replay skip it, but never pass it to ScopeAuthorization, which
+      // rejects protected roots given as user scopes.
       appendApplicationDirectoryProtection(
         initResult.enabledScopes, &enabledLocatorOnlyExcludedScopes);
       QVector<dedup::PersistedScope> persistedScopes;
@@ -3009,9 +2956,8 @@ void AppController::startDatabaseInitialization()
       }
       else if (!scopeAuthorization.allAuthorized())
       {
-        // A compatible injected resolver may return Completed without a
-        // usable snapshot. Treat every incomplete authority result as
-        // fail-closed, even when it did not provide quarantine diagnostics.
+        // An injected resolver may return Completed without a usable snapshot. Treat any incomplete
+        // result as failed, even without quarantine diagnostics.
         initResult.scopeAuthorizationHealthy = false;
         if (scopeAuthorization.quarantinedScopes.isEmpty())
         {
@@ -3168,9 +3114,8 @@ void AppController::startDatabaseInitialization()
           {
             initResult.excludedWorkRepairError = QString::fromUtf8(error.what());
           }
-          // Finish the SQL stage before probing native directories below.
-          // Otherwise a slow/offline safe-reopen probe is incorrectly charged
-          // to excluded-work SQL in startup diagnostics.
+          // End the SQL stage before probing directories below, or a slow or offline probe is
+          // counted as excluded-work SQL in the startup diagnostics.
           if (cancellationRequested())
           {
             excludedRepairStage.cancel();
@@ -3188,13 +3133,11 @@ void AppController::startDatabaseInitialization()
           {
             publishStartupStatus(QStringLiteral("Loading saved scan data..."));
           }
-          // Re-probe archived directory issues after the authoritative session
-          // is known, within a short startup budget.  Probes run on this thread
-          // (never the writer), are no-follow and anchored to identity-matched
-          // scope roots: issues for folders that no longer exist are dropped
-          // with their cached files, replaced folders are dropped and
-          // requeued, reachable ones are requeued, and anything unproven stays
-          // active.
+          // Probe archived directory issues again now that the session is known, within a short
+          // startup budget. Probes run on this thread, never on the writer. They don't follow links
+          // and start from scope roots with a matching identity. Folders that are gone are dropped
+          // with their cached files, replaced ones are dropped and requeued, reachable ones are
+          // requeued, and anything unproven stays active.
           if (initResult.excludedWorkRepairError.isEmpty())
           {
             DatabaseInitializationStageTimer safeReopenStage(
@@ -3290,8 +3233,8 @@ bool AppController::recoverSourceAfterActivationFailure(const QString& activatio
     emit databaseStorageChanged();
     settlePendingScanStartAfterDatabaseFailure(
       QStringLiteral("Database storage recovery failed: %1").arg(m_databaseStorageError));
-    // No replacement reopen will be scheduled after a terminal relocation
-    // recovery failure, so do not strand a reset barrier in the closed state.
+    // After a failed relocation recovery nothing will reopen the database, so release the reset
+    // barrier here.
     settleScanCacheResetAfterReinitialize();
     return true;
   };
@@ -3417,9 +3360,9 @@ void AppController::onDatabaseInitializationFinished()
   if (m_pendingDatabaseStorageActivation.has_value()
       && m_pendingDatabaseStorageActivation->action == DatabaseStorageAction::Fresh)
   {
-    // The new cache has no scan results. Initialization otherwise only skips
-    // the results reload, leaving the old cache's visible rows and totals alive.
-    // Fence already-queued callbacks before reusing the empty-results reset.
+    // The new cache has no scan results, and initialization would only skip the reload and leave
+    // the old rows and totals on screen. Bump the epoch first so callbacks already queued are
+    // ignored.
     ++m_dataEpoch;
     ++m_selectedFilesLoadGeneration;
     ++m_duplicateGroupsLoadGeneration;
@@ -3490,15 +3433,13 @@ void AppController::onDatabaseInitializationFinished()
   emit enabledScopesChanged();
   emit enabledExcludedScopesChanged();
   m_databaseReady = true;
-  // The preceding initialization signals are emitted while m_databaseReady is
-  // still false.  Notify once more at the actual readiness boundary so a QML
-  // button bound to scan or recovery availability cannot retain its startup value.
+  // The signals above fire while m_databaseReady is still false. Notify again now, or QML buttons
+  // keep their startup value.
   emit scanStartStateChanged();
   emit cacheVerificationChanged();
   emit trashRecoveryStateChanged();
-  // Recover the durable manual-verification record before automatic idle
-  // maintenance is admitted.  This converts abandoned worker states to
-  // Interrupted and restores the database-owned cursor/counters.
+  // Recover the saved manual verification before automatic idle maintenance starts. Abandoned runs
+  // become Interrupted and get their cursor and counters back from the database.
   recoverManualCacheVerificationRuns();
   if (m_pendingDatabaseStorageActivation.has_value())
   {
@@ -3562,12 +3503,11 @@ void AppController::onDatabaseInitializationFinished()
     }
     else if (!preserveRelocationManifest)
     {
-      // A completed activation that retained the previous database announces
-      // it again even if an earlier backup notice was dismissed; failed or
-      // cancelled activations never reach this point and keep the dismissal.
+      // A finished activation that kept the previous database shows the backup notice again, even
+      // if an earlier one was dismissed. Failed or cancelled ones never get here.
       m_databaseStorageNoticeDismissedBackupPath.clear();
-      // Immediate feedback only; the persistent Settings notice is derived
-      // from the manifest by refreshDatabaseStorageMetrics() below.
+      // Only immediate feedback. refreshDatabaseStorageMetrics() below derives the permanent
+      // Settings notice from the manifest.
       setBackgroundCleanupInfo(
         QStringLiteral("Previous database retained as an inactive backup at '%1'.")
           .arg(operation.sourceDatabasePath));
@@ -3621,10 +3561,8 @@ void AppController::onDatabaseInitializationFinished()
   ++m_partialResultsRefreshGeneration;
   setPartialResultsAvailable(initResult.hasPartialResults);
   m_excludedWorkRepairError = initResult.excludedWorkRepairError;
-  // Startup already performs one bounded directory-issue probe.  Treat that
-  // probe as the current operation's proof so the first scan can dispatch
-  // without an unnecessary asynchronous gate.  A subsequent scan consumes
-  // this proof and runs a fresh bounded probe before it dispatches.
+  // Startup already ran one directory-issue probe, which counts for the first scan so it can start
+  // without waiting. That scan uses it up, and later scans probe again.
   m_excludedWorkRepairReadySessionId = 0;
   m_excludedWorkRepairReadyDigest.clear();
   m_directoryIssueRecoveryReadySessionId = 0;
@@ -3640,8 +3578,8 @@ void AppController::onDatabaseInitializationFinished()
       m_excludedWorkRepairReadySessionId = m_directoryIssueSessionId;
       m_excludedWorkRepairReadyDigest =
         initResult.durableConfigurationStatus->session->configurationDigest;
-      // A startup pass that ran out of budget is not a proof: let the first
-      // scan dispatch continue it before scanning.
+      // A startup pass that ran out of time doesn't count. The first scan continues it before
+      // scanning.
       if (
         !initResult.directoryIssueRecovery.has_value()
         || !initResult.directoryIssueRecovery->moreRemaining)
@@ -3744,10 +3682,9 @@ void AppController::onDatabaseInitializationFinished()
     setStatus(std::exchange(m_pendingScanIndexResetStatus, QString()));
   }
 
-  // A full storage compaction closes and replaces the cache before asking the
-  // normal initialization path to reopen it.  Finish the exclusive operation
-  // only after that reopen succeeds so no scan, reader, or background cleanup
-  // can slip into the replacement window.
+  // Full compaction replaces the cache and then reopens it through normal initialization. End the
+  // exclusive operation only after the reopen has succeeded, so no scan, reader or cleanup gets in
+  // between.
   settleStorageMaintenanceAfterReinitialize(true);
   settleScanCacheResetAfterReinitialize();
 
@@ -3873,9 +3810,8 @@ void AppController::recordGuiStallProbeSample(
   {
     return;
   }
-  // A debugger break freezes the process with near-zero GUI-thread CPU time;
-  // do not log that paused gap as a UI stall. Real CPU-bound stalls under a
-  // debugger still report normally.
+  // At a debugger break the GUI thread uses almost no CPU, so don't log that gap as a stall. Stalls
+  // that burn CPU are still reported under a debugger.
   if (debuggerAttached && cpuMs >= 0 && cpuMs < kGuiStallDebuggerPauseCpuThresholdMs
       && cpuMs * 4 < gapMs)
   {
@@ -3987,10 +3923,9 @@ void AppController::setStatus(const QString& message)
   ++m_statusRevision;
   m_statusMessage = message;
   emit statusMessageChanged();
-  // A terminal wait detail is an owned presentation of the status revision
-  // that produced it.  Wake its binding when an unrelated status supersedes
-  // that revision; the raw detail remains available to controller diagnostics
-  // until the next scan boundary clears it.
+  // The wait detail belongs to the status revision that set it. When another status replaces that
+  // revision, update the binding. The raw detail is still there for diagnostics until the next scan
+  // clears it.
   if (terminalWaitDetailWasCurrent)
   {
     emit scanTerminationChanged();

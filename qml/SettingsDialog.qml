@@ -146,11 +146,9 @@ Dialog {
         recoveryReviewRequested = false
         root.controller.setDatabaseStorageMetricsVisible(true)
     }
-    // A Dialog can become visible through the popup stack before its
-    // opened signal is delivered while the window is being restored.
-    // Keep the storage probe lease tied to actual visibility as well, and
-    // synchronize the threshold control here (never a second time in onOpened,
-    // which fires after the enter transition and would wipe an early edit).
+    // When the window is being restored, the dialog can become visible before its opened signal
+    // arrives, so tie the storage probe lease to visibility too. Sync the threshold control only
+    // here. onOpened fires after the enter transition and would wipe an early edit.
     onVisibleChanged: {
         if (visible) {
             minimumFreeDiskSpaceControl.syncFromController()
@@ -271,10 +269,8 @@ Dialog {
         Layout.minimumWidth: 0
         clip: true
         contentWidth: width
-        // Keep a small breathing room between the last action row and the
-        // dialog footer.  The explicit child height also makes the
-        // Flickable's bounds agree with the layout after wrapped text or
-        // asynchronous storage information changes.
+        // Leaves a little space above the footer. The explicit child height keeps the Flickable's
+        // bounds right after wrapped text or late storage info changes the layout.
         contentHeight: settingsContent.activePageHeight + settingsBottomPadding
         property real settingsBottomPadding: FluentTheme.space16
         property real retainedContentY: 0

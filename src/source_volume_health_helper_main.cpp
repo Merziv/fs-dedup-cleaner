@@ -64,9 +64,8 @@ int main(int argc, char* argv[])
     return 2;
   }
 
-  // queryCached has a bounded WMI enumeration deadline.  The parent process
-  // independently enforces the same wall limit and owns the kill-on-close
-  // job, so an uncooperative COM call cannot keep the GUI alive indefinitely.
+  // queryCached has a deadline for the WMI enumeration. The parent process enforces the same limit
+  // and owns the kill-on-close job, so a stuck COM call cannot keep the GUI alive forever.
   response.probe = dedup::SourceVolumeHealthProbe::queryCached(
     request->locators,
     std::chrono::milliseconds(request->timeoutMs),

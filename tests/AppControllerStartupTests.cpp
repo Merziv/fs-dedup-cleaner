@@ -80,9 +80,8 @@
 
 namespace {
 
-// Scope configuration is owned by the profile store, never by the scan cache.
-// Controllers constructed without a profile override use the default
-// (isolated test-mode) profile, so fixtures seed scopes there.
+// Scopes live in the profile store, never in the scan cache. Controllers without a profile override
+// use the default (isolated test-mode) profile, so fixtures add scopes there.
 [[nodiscard]] bool reportScopeResult(const ScopeRepository::Result& result, QString* errorMessage)
 {
   if (!result && errorMessage != nullptr)
@@ -1056,10 +1055,8 @@ bool seedManualCacheValidationRun(
   qint64* runId,
   QString* errorMessage)
 {
-  // The zero-generation fixture represents the old prototype's exhausted
-  // scope. A current snapshot fixture starts with one pending row so the
-  // helper can prove that a successful metadata observation clears stale
-  // retry text.
+  // Generation zero stands for the old prototype's exhausted scope. A current snapshot starts with
+  // one pending row so the helper can show that a successful metadata check clears old retry text.
   const qint64 remaining = targetGeneration > 0 ? 1 : 0;
   return seedInterruptedManualVerificationRun(
     databasePath,
@@ -1918,11 +1915,9 @@ int runDestroyDuringBackgroundMaintenanceHelper()
       return 25;
     }
 
-    // Idle maintenance is automatic: while the post-scan result readers are
-    // still active it queues quietly and retries on its idle timer instead of
-    // dispatching at once.  Destroy the controller only once a maintenance
-    // worker is actually in flight.  Quit on the in-progress signal itself so
-    // a short slice cannot finish between two polls.
+    // Idle maintenance starts on its own. While the post-scan result readers are active it queues
+    // and retries on its idle timer. Destroy the controller only once a maintenance worker is
+    // running, and quit on the in-progress signal so a short slice cannot finish between two polls.
     QEventLoop maintenanceStarted;
     QTimer maintenanceDeadline;
     maintenanceDeadline.setSingleShot(true);
@@ -2008,7 +2003,7 @@ QString runShutdownHelperProcess(const QString& helperArgument)
 }
 
 // Runs the real in-process groups loader and records the phase timings of each load that reached
-// the cache ("step1=" marks a summary build, "adopt=" an adopted persisted summary).
+// the cache. "step1=" marks a summary build, "adopt=" an adopted saved summary.
 struct RecordedGroupsLoads final
 {
   QMutex mutex;
@@ -2098,9 +2093,9 @@ class AppControllerStartupTests : public QObject
 private:
   static int runFakeTrashOperationAndCountCompletionSounds(bool soundEnabled);
 
-  // Marks on a loaded group wait for foreground verification, which needs an
-  // active GUI this QCoreApplication fixture never has. Supply the successful
-  // verification boundary; the real reload and mark application then run.
+  // Marks on a loaded group wait for foreground verification, which needs an active GUI that this
+  // QCoreApplication fixture never has. Fake the successful verification. The real reload and mark
+  // application then run.
   [[nodiscard]] static bool completeForegroundVerification(
     AppController& controller, const QString& groupKey);
 
@@ -2631,9 +2626,8 @@ void AppControllerStartupTests::closeGuardCoversDurableWorkAndIgnoresHarmlessTas
     "Restartable background cache cleanup must not add exit-confirmation friction.");
   controller.m_backgroundCleanupInProgress = false;
 
-  // A normal controlled shutdown has its own structured status and must not
-  // be described as a scan-cache reset.  That wording is reserved for the
-  // reset drain/reopen barrier below.
+  // A normal shutdown has its own status. The scan-cache reset wording belongs only to the reset
+  // drain/reopen wait below.
   controller.m_controlledShutdownRequested = true;
   QVERIFY2(
     !controller.closeGuardReasons().join(u' ').contains(
@@ -2694,8 +2688,8 @@ void AppControllerStartupTests::controlledShutdownIsIdempotentAndSignalsReady()
 void AppControllerStartupTests::controlledShutdownCanBeCancelledBeforeIrreversibleClosure()
 {
   AppController controller;
-  // A scan flag without a worker is enough to hold the coordinator in its
-  // reversible waiting phase, while avoiding any filesystem or database work.
+  // A scan flag without a worker keeps the coordinator in its reversible waiting phase without any
+  // filesystem or database work.
   controller.m_scanning = true;
   controller.beginControlledShutdown();
 
@@ -2925,7 +2919,7 @@ void AppControllerStartupTests::controlledShutdownCancelsSelectedLocationQueries
   QVERIFY(indexCancellation->load(std::memory_order_acquire));
   QVERIFY(pageCancellation->load(std::memory_order_acquire));
 
-  // A cancelled index never clears its loading flag; cancelling the quit must.
+  // A cancelled index never clears its loading flag, so cancelling the quit has to.
   controller.m_selectedGroupKey = QStringLiteral("group");
   controller.m_selectedGroupLocationsLoading = true;
   controller.m_controlledShutdownRequested = true;
@@ -2953,9 +2947,8 @@ void AppControllerStartupTests::controlledShutdownDrainsAndRejectsLateStorageDia
     QStringLiteral("Storage diagnostics"), Qt::CaseInsensitive));
   QVERIFY(controller.m_storageDiagnosticsGeneration > 7);
 
-  // Deliver a result with the current generation while shutdown is still
-  // active.  It is structurally valid but must be discarded rather than
-  // republished after the shutdown ingress gate has closed.
+  // Deliver a current-generation result during shutdown. It is well formed but must be dropped,
+  // because shutdown no longer accepts results.
   const quint64 lateGeneration = controller.m_storageDiagnosticsGeneration;
   QPromise<AppController::StorageDiagnosticsLoadResult> promise;
   promise.start();
@@ -3003,8 +2996,8 @@ void AppControllerStartupTests::controlledShutdownTreatsAcceptedScanCacheResetDr
   QVERIFY(controller.shutdownBlockerDetails().join(QStringLiteral(" ")).contains(
     QStringLiteral("scan-cache reset"), Qt::CaseInsensitive));
 
-  // The reset is still before worker launch, so cancelling shutdown must not
-  // close the writer or release the accepted drain implicitly.
+  // The reset worker hasn't started yet, so cancelling shutdown must not close the writer or
+  // release the accepted drain.
   controller.cancelControlledShutdown();
   QVERIFY(!controller.m_shuttingDown);
   QVERIFY(controller.m_scanCacheResetDrainActive);
@@ -3055,8 +3048,8 @@ void AppControllerStartupTests::databaseCandidateValidationDistinguishesEmptyAnd
 {
   resetAppDataDirectoryOrFail();
 
-  // The controller activates the destination and retains its writer until
-  // destruction. Keep both directories alive until that connection closes.
+  // The controller activates the destination and keeps its writer until destruction, so both
+  // directories have to outlive that connection.
   QTemporaryDir emptyDestination;
   QTemporaryDir existingDestination;
   QVERIFY(emptyDestination.isValid());
@@ -3081,9 +3074,9 @@ void AppControllerStartupTests::databaseCandidateValidationDistinguishesEmptyAnd
   QVERIFY2(controller.candidateDatabaseValid(), qPrintable(controller.candidateDatabaseWarning()));
   QVERIFY(controller.candidateDatabaseRequiredBytes() > 0);
 
-  // Validation finishing must not reopen automatic database work while the
-  // user is deciding. Otherwise its readers can disable Start fresh between
-  // press and release. Dismissal releases this pause without losing queued work.
+  // Finishing validation must not restart automatic database work while the user is deciding. Its
+  // readers could disable Start fresh between press and release. Dismissing ends this pause without
+  // losing queued work.
   QTRY_VERIFY_WITH_TIMEOUT(controller.canChangeDatabaseLocation(), 10000);
   const quint64 cleanupGenerationBeforeDecision = controller.m_backgroundCleanupGeneration;
   for (int attempt = 0; attempt < 3; ++attempt)
@@ -3176,8 +3169,8 @@ void AppControllerStartupTests::databaseCandidateValidationDistinguishesEmptyAnd
   QCOMPARE(QDir::cleanPath(controller.databasePath()), QDir::cleanPath(existingCandidatePath));
   controller.dismissDatabaseCandidate();
 
-  // A normal migration leaves an exact compatibility guard at the canonical
-  // default. Restore default must treat only that guard as an empty target.
+  // A normal migration leaves a compatibility guard at the default location. Restore default may
+  // treat only that guard as an empty target.
   controller.returnDatabaseToDefault();
   QTRY_VERIFY_WITH_TIMEOUT(
     !controller.m_databaseCandidateWatcher.isRunning() && controller.candidateDatabaseValid(), 15000);
@@ -3206,8 +3199,7 @@ void AppControllerStartupTests::databaseCandidateValidationDistinguishesEmptyAnd
   QCOMPARE(guardBytes.size(), 4096);
 
   controller.returnDatabaseToDefault();
-  // Validation may still be queued when the watcher is idle; wait for the
-  // settled verdict instead of the first idle watcher observation.
+  // Validation may still be queued when the watcher is idle, so wait for the final verdict.
   QTRY_VERIFY2_WITH_TIMEOUT(
     !controller.m_databaseCandidateWatcher.isRunning() && controller.candidateDatabaseValid(),
     qPrintable(controller.candidateDatabaseWarning()), 15000);
@@ -3221,8 +3213,8 @@ void AppControllerStartupTests::databaseCandidateValidationDistinguishesEmptyAnd
   QVERIFY(dedup::DatabaseStorageManifest::validatePhysicalIdentity(
     originalDatabasePath, false, *guardIdentity).has_value());
 
-  // Replacing a previewed guard with either an invalid file or a real database
-  // must never grant overwrite authority to the previously selected candidate.
+  // Swapping a previewed guard for an invalid file or a real database must not give the earlier
+  // selection the right to overwrite it.
   const QString parkedGuardPath = QDir(emptyDestination.path()).filePath(QStringLiteral("fixture-guard"));
   for (const bool populatedReplacement : {false, true})
   {
@@ -3314,8 +3306,8 @@ void AppControllerStartupTests::freshScanCacheRelocationKeepsSeparateProfileConf
     QVERIFY(QFileInfo::exists(profilePath));
 
     controller.validateDatabaseDirectoryUrl(QUrl::fromLocalFile(destinationDirectory.path()));
-    // QFutureWatcher can briefly be non-running before the queued candidate
-    // result is published; wait for the controller's terminal warning too.
+    // QFutureWatcher can stop running before the queued candidate result is published, so wait for
+    // the controller's final warning too.
     QTRY_VERIFY_WITH_TIMEOUT(
       !controller.m_databaseCandidateWatcher.isRunning()
         && controller.candidateDatabaseWarning()
@@ -3324,9 +3316,8 @@ void AppControllerStartupTests::freshScanCacheRelocationKeepsSeparateProfileConf
     QVERIFY2(controller.candidateDatabaseValid(), qPrintable(controller.candidateDatabaseWarning()));
     QVERIFY(controller.candidateDatabaseFreshAllowed());
 
-    // The source cache can still have a populated page and selected-file
-    // details when Fresh is accepted. An empty destination must retire that
-    // presentation immediately, without requiring a later scan or page reload.
+    // The old cache can still have a filled page and selected-file details when Fresh is accepted.
+    // An empty destination must clear them at once, without waiting for a scan or page reload.
     const auto oldGroup = syntheticDuplicateGroup(QStringLiteral("pre-fresh-results"));
     dedup::DuplicateFile oldFile;
     oldFile.path = oldGroup.samplePath;
@@ -3763,8 +3754,8 @@ void AppControllerStartupTests::startupCopyReadyUseExistingRetainsSourceBackup()
       qPrintable(controller.databaseStorageNotice()));
     QVERIFY(controller.databaseStorageNotice().contains(controller.inactiveDatabaseBackupPath()));
 
-    // Later maintenance owns the transient cleanup line; the persistent
-    // storage notice must survive that overwrite.
+    // Later maintenance takes over the temporary cleanup line. The persistent storage notice must
+    // survive that.
     controller.setBackgroundCleanupInfo(
       QStringLiteral("Cache cleanup queued until foreground work finishes."));
     QVERIFY(!controller.backgroundCleanupInfo().contains(
@@ -3779,8 +3770,8 @@ void AppControllerStartupTests::startupCopyReadyUseExistingRetainsSourceBackup()
     controller.dismissDatabaseStorageNotice();
     QVERIFY(controller.databaseStorageNotice().isEmpty());
     QCOMPARE(noticeChanged.count(), 1);
-    // Re-reading the manifest must honour the session dismissal while the
-    // backup record itself remains.
+    // Re-reading the manifest must respect the session dismissal while the backup record itself
+    // stays.
     controller.refreshDatabaseStorageMetrics();
     QVERIFY(controller.databaseStorageNotice().isEmpty());
     QCOMPARE(
@@ -3793,7 +3784,7 @@ void AppControllerStartupTests::startupCopyReadyUseExistingRetainsSourceBackup()
   }
   QVERIFY(!recovered->pendingRelocation.has_value());
 
-  // The backup is manifest-owned, so a restart derives the notice again.
+  // The manifest owns the backup, so a restart shows the notice again.
   AppController restarted;
   restarted.startApplicationServices();
   QTRY_VERIFY_WITH_TIMEOUT(restarted.m_databaseReady, 10000);
@@ -3858,8 +3849,8 @@ void AppControllerStartupTests::startupRelocationRecoveryKeepsGuiThreadResponsiv
   QVERIFY(ticks.isValid());
   ticker.start();
   controller.startApplicationServices();
-  // Publish and validation run the helper on the storage watcher; database
-  // initialization waits for its finished slot instead of blocking startup.
+  // Publish and validation run the helper on the storage watcher. Database initialization waits for
+  // its finished slot, so startup isn't blocked.
   QVERIFY(controller.m_databaseStorageWatcher.isRunning());
   QVERIFY(!controller.m_databaseInitializing);
   QVERIFY(!controller.m_databaseReady);
@@ -3980,7 +3971,7 @@ void AppControllerStartupTests::controlledShutdownCancelsStartupRelocationRecove
     controller.databaseStorageError().contains(QStringLiteral("cancelled"), Qt::CaseInsensitive),
     qPrintable(controller.databaseStorageError()));
 
-  // The interrupted recovery stays durable for the next start.
+  // The interrupted recovery is still saved for the next start.
   const auto retained = dedup::DatabaseStorageManifest::resolve();
   if (!retained)
   {
@@ -4033,8 +4024,8 @@ void AppControllerStartupTests::confirmedLegacyV5ResetCompletesOnceWithoutPrompt
   QTRY_VERIFY_WITH_TIMEOUT(controller.scanIndexResetRequired(), 10000);
   QCOMPARE(controller.scanIndexSourceSchemaVersion(), 5);
   QVERIFY(controller.scanIndexCacheBytes() > 0);
-  // The incompatible cache stays unused (no review, no recycling) while new
-  // scans wait for explicit reset confirmation; the database itself is open.
+  // The incompatible cache stays unused (no review, no recycling) and new scans wait until the user
+  // confirms a reset. The database itself is open.
   QVERIFY(controller.m_databaseReady);
 
   const auto heldReader = std::make_shared<std::optional<DatabaseReadLease>>();
@@ -4072,8 +4063,7 @@ void AppControllerStartupTests::confirmedLegacyV5ResetCompletesOnceWithoutPrompt
     controller.scanStartBlockReason(),
     QStringLiteral("Turn on at least one scan location."));
 
-  // A successful reset must not retrigger the confirmation after the
-  // asynchronous database reopen finishes.
+  // A successful reset must not ask for confirmation again after the asynchronous reopen finishes.
   QTest::qWait(300);
   QVERIFY(controller.m_databaseReady);
   QVERIFY(!controller.scanIndexResetRequired());
@@ -4107,8 +4097,8 @@ void AppControllerStartupTests::confirmedLegacyV5ResetCompletesOnceWithoutPrompt
   database = QSqlDatabase();
   QSqlDatabase::removeDatabase(verifyConnection);
 
-  // Configuration lives only in the profile; nothing is imported from an
-  // incompatible cache, while its Recycle Bin journal is preserved above.
+  // Configuration lives only in the profile. Nothing is imported from an incompatible cache, but
+  // its Recycle Bin journal is preserved above.
   QVERIFY(controller.scopes().isEmpty());
   QVERIFY(controller.excludedScopes().isEmpty());
 }
@@ -4151,9 +4141,9 @@ void AppControllerStartupTests::resetScanCacheCancelsActiveScanBeforeResetBounda
   const std::shared_ptr<ScanControl> scanControl = controller.m_scanControl;
   QVERIFY(scanControl != nullptr);
 
-  // Reset is explicitly accepted here (the production confirmation dialog is
-  // outside the controller).  The controller must request cancellation and
-  // wait for the scan's durable completion before detaching the writer.
+  // Calling this accepts the reset (the confirmation dialog is outside the controller). The
+  // controller must request cancellation and wait until the scan's end is saved before it detaches
+  // the writer.
   controller.resetScanCache();
   QTRY_VERIFY_WITH_TIMEOUT(scanControl->cancellationRequested(), 10000);
   QVERIFY(controller.m_scanCacheResetRequested);
@@ -4211,9 +4201,8 @@ void AppControllerStartupTests::
   controller.m_backgroundCleanupWatcher.setFuture(maintenanceFuture);
   QVERIFY(controller.m_backgroundCleanupWatcher.isRunning());
 
-  // A real coordinator lease with a cancellation callback models an active
-  // result reader.  The reset barrier must invoke the callback and wait for
-  // the lease to be released before the replacement cache is opened.
+  // A real coordinator lease with a cancellation callback stands in for an active result reader.
+  // The reset must call the callback and wait for the lease before it opens the new cache.
   auto heldReader = std::make_shared<std::optional<DatabaseReadLease>>();
   auto readerCancellation = std::make_shared<std::atomic_bool>(false);
   auto readerLease = controller.m_databaseReadCoordinator->tryAcquire(
@@ -4340,10 +4329,9 @@ void AppControllerStartupTests::resetScanCacheDrainsDiagnosticsBeforeResetBounda
   QFuture<AppController::SourceVolumeHealthProbeControllerResult> sourceHealthFuture =
     sourceHealthPromise->future();
 
-  // Inject a diagnostics operation whose reader lease is cancellable but whose
-  // result future stays incomplete until the test explicitly releases it.  A
-  // reset must wait for both halves of this operation before opening the
-  // replacement database.
+  // Start a diagnostics operation whose reader lease can be cancelled but whose future stays
+  // incomplete until the test releases it. The reset must wait for both before opening the new
+  // database.
   controller.m_storageDiagnosticsCancelToken = cancellationToken;
   controller.m_storageDiagnosticsCancelGeneration = oldGeneration;
   controller.m_storageDiagnosticsLoading = true;
@@ -4417,9 +4405,8 @@ void AppControllerStartupTests::resetScanCacheDrainsDiagnosticsBeforeResetBounda
   QTRY_VERIFY_WITH_TIMEOUT(sourceHealthCancellation->load(std::memory_order_acquire), 10000);
   QVERIFY(!controller.scanIndexResetInProgress());
 
-  // The reader has been released, but its watcher is deliberately still
-  // pending.  The reset must poll completion instead of crossing the detach
-  // barrier on the lease signal alone.
+  // The reader is released, but its watcher is still pending. The reset must wait for that
+  // completion too and may not detach on the lease signal alone.
   QVERIFY(!diagnosticsFuture.isFinished());
   AppController::StorageDiagnosticsLoadResult cancelled;
   cancelled.generation = oldGeneration;
@@ -4770,8 +4757,8 @@ void AppControllerStartupTests::deferredScanSummaryClearsWhenVolumeSnapshotReset
   QVERIFY(controller.hasDeferredScanVolumes());
   QVERIFY(!controller.deferredScanSummary().isEmpty());
 
-  // An empty snapshot is a reset boundary, not an instruction to retain the
-  // previous volume's warning while the next scan/session is prepared.
+  // An empty snapshot means a reset. The previous volume's warning must not stay while the next
+  // scan or session is prepared.
   controller.applyScanProgressBreakdown({}, {});
   QVERIFY(!controller.hasDeferredScanVolumes());
   QCOMPARE(controller.deferredScanSummary(), QString());
@@ -4816,7 +4803,7 @@ void AppControllerStartupTests::sourceVolumeHealthWarningIsAsynchronousAndWarnOn
   const QVariantMap before = controller.scanVolumeProgress().constFirst().toMap();
   QCOMPARE(before.value(QStringLiteral("sourceHealth")).toString(), QStringLiteral("unknown"));
   QCOMPARE(before.value(QStringLiteral("state")).toString(), QStringLiteral("discovering"));
-  // Storage fields are probed off the GUI thread too; the row exists before they arrive.
+  // Storage fields are also probed off the GUI thread, so the row exists before they arrive.
   QCOMPARE(before.value(QStringLiteral("filesystem")).toString(), QString());
   QCOMPARE(before.value(QStringLiteral("totalBytes")).toLongLong(), qint64{0});
   QCOMPARE(before.value(QStringLiteral("sourceUnavailable")).toBool(), false);
@@ -4892,10 +4879,9 @@ void AppControllerStartupTests::sourceVolumeHealthDoesNotRestartDuringControlled
     probeEntered.tryAcquire(1, 3000),
     "The source-volume health probe did not start on the test resolver.");
 
-  // Simulate the controlled-shutdown request while a probe is still running,
-  // then deliver a late locator refresh.  The refresh must not be handed back
-  // to the worker, otherwise its finished callback would restart a second
-  // probe and keep the shutdown coordinator in its pending state.
+  // Request controlled shutdown while a probe is running, then deliver a late locator refresh. The
+  // refresh must not go back to the worker, or its finished callback would start a second probe and
+  // keep shutdown pending.
   controller.m_controlledShutdownRequested = true;
   controller.m_pendingSourceVolumeHealthLocators = {QStringLiteral("D:/")};
   controller.refreshSourceVolumeStatus({QStringLiteral("D:/")});
@@ -5143,8 +5129,8 @@ void AppControllerStartupTests::automaticVacuumCancellationAndBudgetKeepReclamat
   QVERIFY(bounded.freelistPagesAfter <= bounded.freelistPagesBefore);
   QVERIFY(bounded.reclaimedBytes >=
           (bounded.freelistPagesBefore - bounded.freelistPagesAfter) * bounded.pageSize);
-  // No hard timing expectation: an indivisible SQLite operation may exceed
-  // the cooperative budget. A yielded commit must retain its checkpoint debt.
+  // No strict timing check: a single SQLite operation can overrun the budget. A yielded commit has
+  // to keep its checkpoint debt.
   if (bounded.checkpointPending)
   {
     options.maximumElapsedMs = 0;
@@ -5490,8 +5476,8 @@ void AppControllerStartupTests::storageOptimizationReclaimsFreelistDespiteHeldSe
     }
     if (boundary == QStringLiteral("below-scan-reserve"))
     {
-      // Cleanup frees space, so a drive below the scan reserve but above the
-      // cleanup floor must still reclaim instead of deadlocking.
+      // Cleanup frees space, so it must still run below the scan reserve and above the cleanup
+      // floor, or we deadlock.
       writer->execute([](QSqlDatabase&) {
         dedup::DurableScanState::setStorageAvailableBytesForTesting(
           dedup::kCleanupFreeSpaceFloorBytes + 256LL * 1024LL * 1024LL);
@@ -5740,8 +5726,8 @@ void AppControllerStartupTests::groupScopeDiscoverySkipsOnlyProvenEmptyScopes()
     result.scopeDiscoveryComplete = false; // Discovery belongs to the first page only.
     result.memberScopes.clear();
   }
-  // One discovery page for initially empty scope 0, then one page for each
-  // member scope. Incomplete discovery must keep the original seven pages.
+  // One discovery page for the empty scope 0, then one page per member scope. With incomplete
+  // discovery it stays at the original seven pages.
   QCOMPARE(completedPages, discoveryComplete ? 3 : 7);
   const auto finished = controller.m_duplicateReconciliationCursors.value(group.key);
   QCOMPARE(finished.scopeIndex, 7);
@@ -5764,9 +5750,9 @@ void AppControllerStartupTests::groupScopeDiscoverySkipsOnlyProvenEmptyScopes()
 
 void AppControllerStartupTests::reconciliationAdmissionTimeoutKeepsMarks()
 {
-  // The page worker maps a never-admitted helper (TimedOut, helperProcessId 0)
-  // to a cancelled page. A headless fixture cannot run that helper, so this
-  // drives the cancelled background page it now produces.
+  // The page worker maps a helper that was never admitted (TimedOut, helperProcessId 0) to a
+  // cancelled page. This headless fixture cannot run that helper, so deliver the cancelled
+  // background page directly.
   AppController controller;
   controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
   controller.m_duplicateResultsVisible = false; // Own each completion in this headless fixture.
@@ -5805,7 +5791,7 @@ void AppControllerStartupTests::reconciliationAdmissionTimeoutKeepsMarks()
   QVERIFY(!controller.m_duplicateReconciliationCursors.value(group.key).blocked);
   QVERIFY(controller.m_duplicateReconciliationQueue.contains(group.key));
 
-  // The contrast: a genuine page failure blocks the group and drops its marks.
+  // The contrast: a real page failure blocks the group and drops its marks.
   result.cancelled = false;
   result.error = QStringLiteral("Injected verification failure.");
   deliver(result);
@@ -6386,9 +6372,9 @@ void AppControllerStartupTests::failedOptionalResetPreservesTheExistingScanGateS
   services.profileStatePath =
     QDir(profileDirectory.path()).filePath(QStringLiteral("profile.sqlite"));
   AppController controller(nullptr, services);
-  // Keep this focused on settlement logic. The production connection is
-  // queued from QFutureWatcher::finished; the test invokes the slot directly
-  // with an already-finished result and prevents an unrelated initialization.
+  // This test only covers how the result is handled. In production the slot is queued from
+  // QFutureWatcher::finished. Here it is called directly with a finished result, and an unrelated
+  // initialization is kept from starting.
   QObject::disconnect(&controller.m_scanIndexResetWatcher, nullptr, &controller, nullptr);
   controller.m_databaseInitializing = true;
 
@@ -6417,8 +6403,8 @@ void AppControllerStartupTests::failedOptionalResetPreservesTheExistingScanGateS
   QVERIFY(controller.scanIndexResetRequired());
   QVERIFY(!controller.scanCacheResetReviewRequired());
 
-  // A retry after a successful reset can occur before the user acknowledges
-  // the new cache location.  Its failure must preserve that durable gate.
+  // A retry can follow a successful reset before the user has acknowledged the new cache location.
+  // If it fails, that saved gate has to stay.
   QString markerError;
   QVERIFY2(
     controller.persistScanCacheResetReviewState(true, &markerError), qPrintable(markerError));
@@ -6458,8 +6444,8 @@ void AppControllerStartupTests::scanCacheResetReviewSurvivesRestartUntilAcknowle
     QVERIFY(!acknowledged.scanCacheResetReviewRequired());
   }
 
-  // A torn or manually corrupted marker must fail closed rather than
-  // silently allowing a scan against an unreviewed cache location.
+  // A torn or hand-edited marker must block scanning. Otherwise a scan could run against a cache
+  // location nobody reviewed.
   QFile marker(
     QDir(QFileInfo(profilePath).absolutePath())
       .filePath(
@@ -6487,9 +6473,8 @@ void AppControllerStartupTests::storageDiagnosticsRespectReaderBarrierAndRejectS
   QCOMPARE(controller.storageDiagnosticsUnavailableReason(), blockedReason);
   barrier.release();
 
-  // Simulate a completed worker from the previous cache generation arriving
-  // after reset/compaction invalidated the snapshot.  It must not republish
-  // stale metrics for the replacement cache.
+  // A worker from the previous cache generation finishes after a reset or compaction invalidated
+  // the snapshot. It must not publish old metrics for the new cache.
   const QString currentPath = controller.m_database.databasePath();
   controller.m_storageDiagnosticsGeneration = 12;
   controller.m_storageDiagnosticsDataEpoch = 9;
@@ -6593,10 +6578,9 @@ void AppControllerStartupTests::storageDiagnosticsDeferDuringScanAndExposeAvaila
     QStringLiteral("Storage diagnostics will refresh when scanning is complete."));
   QVERIFY(!controller.m_storageDiagnosticsWatcher.isRunning());
 
-  // Releasing the scan makes the operation admissible again, but the refresh
-  // remains an explicit deferred request until the terminal scan callback
-  // invokes maybeStartDeferredStorageDiagnostics().  This prevents a cache
-  // health window from taking a reader lease in the middle of scan teardown.
+  // Releasing the scan makes the operation possible again, but the refresh stays deferred until the
+  // scan's final callback calls maybeStartDeferredStorageDiagnostics(). Otherwise the cache health
+  // window could take a reader lease in the middle of scan teardown.
   controller.m_scanning = false;
   controller.m_scanStartRequestPending = true;
   QVERIFY(!controller.canRefreshStorageDiagnostics());
@@ -6631,8 +6615,8 @@ void AppControllerStartupTests::storageDiagnosticsDeferredLifecycleUsesOneReader
   QVERIFY(!controller.m_storageDiagnosticsWatcher.isRunning());
   QVERIFY(!controller.storageDiagnosticsAvailable());
 
-  // Simulate the terminal scan/reload boundary.  The deferred request must
-  // launch exactly once and release its reader lease before completion.
+  // The scan and its reload are over. The deferred request must launch once and release its reader
+  // lease before completion.
   controller.m_scanning = false;
   controller.m_scanFinishing = false;
   controller.m_scanResultsReloadPending = false;
@@ -6656,8 +6640,8 @@ void AppControllerStartupTests::storageDiagnosticsDeferredLifecycleUsesOneReader
     qPrintable(controller.storageDiagnosticsUnavailableReason()));
   QCOMPARE(controller.m_databaseReadCoordinator->activeReaderCount(), 0);
 
-  // A cancelled helper may finish after scan finalization.  Its stale result
-  // must not overwrite the deferred request or strand it without a retry.
+  // A cancelled helper may finish after the scan is finalized. Its stale result must not overwrite
+  // the deferred request or leave it without a retry.
   const QString databasePath = controller.m_database.databasePath();
   const quint64 staleGeneration = controller.m_storageDiagnosticsGeneration;
   controller.m_scanning = true;
@@ -6724,9 +6708,8 @@ void AppControllerStartupTests::applicationDirectoryIsHiddenProtectedScanWork()
   QVERIFY(controller.scopes().isEmpty());
   QVERIFY(controller.statusMessage().contains(QStringLiteral("protected"), Qt::CaseInsensitive));
 
-  // Select the volume root.  The build directory can itself be a repository
-  // junction, so an intermediate lexical parent is not directly authorizable;
-  // the volume root is the stable physical ancestor for this regression.
+  // Use the volume root. The build directory can itself be a repository junction, so a parent
+  // folder in between cannot be authorized directly. The volume root is a stable physical ancestor.
   const QString parentDirectory = QDir(applicationDirectory).rootPath();
   QVERIFY(!parentDirectory.isEmpty());
   QVERIFY(!containsPathEquivalent({applicationDirectory}, parentDirectory));
@@ -6777,9 +6760,8 @@ void AppControllerStartupTests::applicationDirectoryProtectionDoesNotBlockAncest
   QVERIFY(!applicationDirectory.isEmpty());
   QVERIFY(dedup::isIntrinsicProtectedRootFilesystemPath(dedup::nativePath(applicationDirectory)));
 
-  // The build tree may be mounted through a junction.  Use the volume root
-  // so authorization sees a stable physical ancestor of the application
-  // directory and the hidden exclusion is exercised at the worker boundary.
+  // The build tree may be mounted through a junction. The volume root is a stable physical ancestor
+  // of the application directory, so the hidden exclusion is tested at the worker boundary.
   const QString parentDirectory = QDir(applicationDirectory).rootPath();
   QVERIFY(!parentDirectory.isEmpty());
   QVERIFY(
@@ -6895,10 +6877,9 @@ void AppControllerStartupTests::notApplicableRepairAfterConfigurationChangeDispa
   controller.addScope(scopeDir.path());
   QVERIFY(containsPathEquivalent(controller.enabledScopes(), scopeDir.path()));
 
-  // Establish a durable session for the configuration without the physical
-  // exclusion.  Adding the exclusion below changes the digest, so repair
-  // correctly has no matching session and returns NotApplicable while the
-  // controller still exposes the old session id from RestartAffected.
+  // Save a session for the configuration without the physical exclusion. Adding the exclusion below
+  // changes the digest, so repair finds no matching session and returns NotApplicable while the
+  // controller still shows the old session id from RestartAffected.
   controller.startScan();
   QTRY_VERIFY_WITH_TIMEOUT(controller.scanning(), 15000);
   QTRY_VERIFY_WITH_TIMEOUT(!controller.scanning(), 60000);
@@ -6934,9 +6915,8 @@ void AppControllerStartupTests::notApplicableRepairAfterConfigurationChangeDispa
   QCOMPARE(dispatchCount->load(std::memory_order_acquire), 1);
   QVERIFY(controller.scanning());
 
-  // A zero-session NotApplicable result must not be interpreted as a stale
-  // proof against the old compatible-session id.  If it were, startScan()
-  // would repeatedly schedule repair and never reach this lease hook.
+  // NotApplicable with session 0 must not count as a stale proof for the old compatible session id.
+  // Otherwise startScan() would schedule repair over and over and never reach this lease hook.
   QTest::qWait(250);
   QCOMPARE(dispatchCount->load(std::memory_order_acquire), 1);
 
@@ -7325,8 +7305,8 @@ void AppControllerStartupTests::incompatibleCacheDoesNotDisableTrashJournalRecov
         "INSERT INTO files(dir_id, leaf_name, hash, size_bytes, media_type, last_seen_run) "
         "SELECT %1, printf('%06d.jpg', value), zeroblob(32), 1, 1, 1 FROM sequence")
         .arg(deferredDirId)));
-    // An incompatible (pre-1.0) cache must route to the confirmed reset
-    // without disabling Recycle Bin journal recovery.
+    // An incompatible (pre-1.0) cache must lead to the confirmed reset without disabling Recycle
+    // Bin journal recovery.
     QVERIFY(seed.exec(QStringLiteral("PRAGMA user_version = 9")));
   }
   database.close();
@@ -7605,8 +7585,8 @@ void AppControllerStartupTests::locationGroupingStateIsPerGroupAndSessionOnly()
     controller.m_selectedLocationBucketModel->rowAt(0).value(QStringLiteral("expanded")).toBool(),
     10000);
 
-  // A location index begun before global clearing must not resurrect its old
-  // counts when a file in another group (sharing the folder) is marked later.
+  // A location index started before a global clear must not bring back its old counts when a file
+  // in another group (sharing the folder) is marked later.
   QTRY_VERIFY_WITH_TIMEOUT(!controller.m_selectedLocationIndexCompletionPending, 10000);
   QTRY_VERIFY_WITH_TIMEOUT(controller.canEditTrashMarks(), 10000);
   const quint64 selectionGeneration = controller.m_selectedLocationGeneration;
@@ -7826,7 +7806,7 @@ void AppControllerStartupTests::includedScopeTogglePersistsKeepsGroupsAndPreserv
         completedStatus = controller.statusMessage();
       }
     });
-    // Establish the durable scan configuration before pausing either root.
+    // Save the scan configuration before pausing either root.
     QSignalSpy scanningSpy(&controller, &AppController::scanningChanged);
     controller.startScan();
     QTRY_VERIFY_WITH_TIMEOUT(controller.scanning() || scanningSpy.count() > 0, 10000);
@@ -8074,8 +8054,7 @@ void AppControllerStartupTests::inFlightCommittedGroupsBecomeVisibleDuringScanDi
   const auto releaseLease =
     qScopeGuard([&]() { releaseDirectoryLease.store(true, std::memory_order_release); });
 
-  // Publish the committed model before scan admission cancels and drains
-  // application readers.
+  // Publish the committed model before the scan start cancels and drains the application readers.
   resolverState->release.store(true, std::memory_order_release);
   QTRY_VERIFY_WITH_TIMEOUT(resolverState->returned.load(std::memory_order_acquire), 5000);
   // `returned` flips on the pool thread before the finished event reaches this thread.
@@ -8245,8 +8224,8 @@ void AppControllerStartupTests::lowWalActiveDatabaseReaderDefersScanDispatchUnti
   std::atomic_bool directoryLeaseEntered = false;
   std::atomic_bool releaseDirectoryLease = false;
   AppController::ServiceOverrides services;
-  // Scan admission ignores the current WAL size: the reader must still be quiesced
-  // before the scan writer is admitted because the first commits can grow that WAL rapidly.
+  // Scan admission ignores the current WAL size. The reader still has to stop before the scan
+  // writer is admitted, because the first commits can grow that WAL quickly.
   services.duplicateGroupsResolver =
     [&](const DuplicateQueryService::GroupsRequest& request) {
       readerEntered.store(true, std::memory_order_release);
@@ -8285,13 +8264,13 @@ void AppControllerStartupTests::lowWalActiveDatabaseReaderDefersScanDispatchUnti
   QTRY_VERIFY_WITH_TIMEOUT(controller.m_databaseReady, 10000);
   QVERIFY(containsPathEquivalent(controller.scopes(), scopeDir.path()));
 
-  // The resolver above is used for the startup load.  Wait until its reader
-  // has entered, then let scan start cancel it.  No writer/scan dispatch is
-  // allowed until the resolver releases its registered reader lease.
+  // The resolver above serves the startup load. Wait until its reader has entered, then let the
+  // scan start cancel it. No writer or scan may be dispatched until the resolver releases its
+  // reader lease.
   QVERIFY(controller.m_duplicateGroupsLoadWatcher.isRunning());
   QVERIFY(controller.m_duplicateGroupsLoadCancelToken);
-  // The startup request is intentionally held by the resolver; its cancel
-  // token is owned by the controller and will be set by startScan().
+  // The resolver holds the startup request. The controller owns its cancel token, and startScan()
+  // sets it.
   controller.startScan();
   QTRY_VERIFY_WITH_TIMEOUT(readerCancellationRequested.load(std::memory_order_acquire), 5000);
   QVERIFY(!readerClosed.load(std::memory_order_acquire));
@@ -8438,9 +8417,9 @@ void AppControllerStartupTests::excludedWorkRepairProofSurvivesReaderDrainBefore
            static_cast<int>(AppController::ScanStartPhase::WaitingForResults));
   QVERIFY(!controller.scanning());
 
-  // The repair result is authoritative, but cannot be consumed until the
-  // held reader lease is released.  A deferred retry must preserve this proof
-  // instead of starting another repair pass on every timer tick.
+  // The repair result is valid, but it cannot be used until the held reader lease is released. A
+  // deferred retry must keep this proof instead of starting another repair pass on every timer
+  // tick.
   const QByteArray repairProof = controller.m_excludedWorkRepairReadyDigest;
   const qsizetype phasesBeforeStaleProof = scanStartPhases.size();
   const qint64 staleSessionId = controller.m_directoryIssueSessionId > 0
@@ -8486,8 +8465,8 @@ void AppControllerStartupTests::thumbnailsRemainAvailableWhileScanning()
       .toString();
   };
 
-  // Committed results shown during an unpaused scan keep their previews; the
-  // preview helper is throttled rather than suppressed while scanning.
+  // Committed results shown during an unpaused scan keep their previews. The preview helper is only
+  // throttled while scanning.
   controller.m_scanning = true;
   controller.m_scanPaused = false;
   controller.m_duplicateGroupProvenance = AppController::DuplicateGroupProvenance::Committed;
@@ -8626,8 +8605,8 @@ void AppControllerStartupTests::savedCancellationRefreshesResultsInBackground()
       }
       QThread::msleep(1);
     }
-    // Ignore cancellation at the return boundary: the pre-save snapshot must
-    // be rejected by its generation, even if the underlying query succeeds.
+    // Ignore cancellation on return: the generation check has to reject the pre-save snapshot even
+    // if its query succeeds.
     DuplicateQueryService::GroupsResult loaded;
     loaded.groups = {obsolete};
     loaded.totalGroupCount = 1;
@@ -8694,8 +8673,8 @@ void AppControllerStartupTests::savedCancellationRefreshesResultsInBackground()
   {
     QTRY_VERIFY_WITH_TIMEOUT(controller.m_pendingDuplicateGroupsLoad.valid, 5000);
     QTRY_VERIFY_WITH_TIMEOUT(preSaveReader->cancellationObserved.load(std::memory_order_acquire), 5000);
-    // The post-save reload carries the new summary revision, so it is never
-    // request-equivalent to the pre-save reader; the generation proves order.
+    // The reload after the save carries the new summary revision, so it never matches the request
+    // of the reader from before the save. The generation proves the order.
     QVERIFY(
       controller.m_pendingDuplicateGroupsLoad.groupsSummaryRevision
       > controller.m_activeDuplicateGroupsLoadRequest.groupsSummaryRevision);
@@ -8816,8 +8795,8 @@ void AppControllerStartupTests::savedCancellationBackgroundRefreshIsPreemptedByN
       }
       QThread::msleep(1);
     }
-    // A real query may finish just after cancellation is requested.  Neither
-    // its success nor its failure owns the newer pending scan's lifecycle.
+    // A real query can finish just after cancellation is requested. Neither its success nor its
+    // failure may affect the newer pending scan.
     if (lateFailure)
     {
       loaded.error = dedup::OperationError{
@@ -8892,8 +8871,8 @@ void AppControllerStartupTests::savedCancellationBackgroundRefreshIsPreemptedByN
   controller.applyScanState(AppController::ScanPhase::Idle,
                             AppController::ScanKind::ResumeBaseline, false, 17, 29, 0, 0);
 
-  // A callback closing is not sufficient: the actual coordinator lease must
-  // also drain before the new scan gets a writer/directory lease.
+  // Closing the callback is not enough: the coordinator lease has to drain too before the new scan
+  // gets a writer or directory lease.
   auto readerLease = controller.m_databaseReadCoordinator->tryAcquire(
     DatabaseReadRegistration{
       .kind = DatabaseReadKind::Other,
@@ -8994,9 +8973,8 @@ void AppControllerStartupTests::partialPersistenceCallbackOrdering()
   const auto releaseGuard = qScopeGuard([&]() {
     resolverState->release.store(true, std::memory_order_release);
   });
-  // This regression owns the terminal reload ordering explicitly.  Keep the
-  // independent idle verifier from taking/releasing the selected-file reader
-  // between those deterministic callbacks.
+  // This test controls the order of the final reload. Keep the idle verifier from taking or
+  // releasing the selected-file reader between these callbacks.
   controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
   controller.startApplicationServices();
   QTRY_VERIFY_WITH_TIMEOUT(controller.statusMessage().startsWith(QStringLiteral("Ready.")), 10000);
@@ -9087,8 +9065,8 @@ void AppControllerStartupTests::partialPersistenceCallbackOrdering()
   QVERIFY(!controller.m_resultsReadyForTrash);
   QVERIFY(!controller.canEditTrashMarks());
   QVERIFY(!controller.canMoveMarkedToTrash());
-  // Safe persistence settles Cancel independently of a slow result query,
-  // without making the terminal operation counts flash back to 0 of 0.
+  // Saving progress is enough to finish Cancel, even with a slow result query, and the final counts
+  // must not flash back to 0 of 0.
   QCOMPARE(controller.m_scanProcessed, 2);
   QCOMPARE(controller.m_scanTotal, 2);
   QVERIFY(controller.partialResultsAvailable());
@@ -9193,9 +9171,9 @@ void AppControllerStartupTests::partialPersistenceUniqueReceiptUpdatesCancelledD
     QVERIFY(progressChanged.count() >= 1);
   }
 
-  // A committed writer receipt remains authoritative even when the following
-  // bounded lease-return/cleanup step reports an error.  The error is shown
-  // separately; it must not erase the durable count that was already merged.
+  // A committed writer receipt stays valid even when the lease return or cleanup after it reports
+  // an error. The error is shown separately and must not erase the saved count that was already
+  // merged.
   {
     AppController controller;
     configurePartialContext(controller);
@@ -9211,8 +9189,8 @@ void AppControllerStartupTests::partialPersistenceUniqueReceiptUpdatesCancelledD
     QVERIFY(!controller.statusMessage().contains(QStringLiteral("lease cleanup deferred")));
   }
 
-  // Conversely, a pre-commit failure has no receipt and must not manufacture
-  // a known count merely because the persistence lifecycle settled.
+  // A failure before the commit has no receipt, and finishing the save step must not invent a known
+  // count.
   {
     AppController controller;
     configurePartialContext(controller);
@@ -9225,8 +9203,8 @@ void AppControllerStartupTests::partialPersistenceUniqueReceiptUpdatesCancelledD
     QCOMPARE(controller.scanDisplayChecked(), qint64{0});
   }
 
-  // The callback envelope itself is owned by the partial operation.  A stale
-  // operation or callback epoch must not consume the live persistence gate.
+  // The partial operation owns this callback. A stale operation or callback epoch must not use up
+  // the live persistence gate.
   {
     AppController controller;
     configurePartialContext(controller);
@@ -9241,9 +9219,8 @@ void AppControllerStartupTests::partialPersistenceUniqueReceiptUpdatesCancelledD
     QVERIFY(!controller.scanDisplayCheckedKnown());
   }
 
-  // A correctly enveloped callback carrying an old snapshot epoch is still
-  // stale.  It may settle the persistence lifecycle, but it cannot restore a
-  // count into the current controller epoch.
+  // A callback for the right operation but with an old snapshot epoch is still stale. It may finish
+  // the persistence step but cannot put its count into the current controller epoch.
   {
     AppController controller;
     configurePartialContext(controller);
@@ -9254,8 +9231,8 @@ void AppControllerStartupTests::partialPersistenceUniqueReceiptUpdatesCancelledD
     QCOMPARE(controller.scanDisplayChecked(), qint64{0});
   }
 
-  // A late lower-revision receipt cannot roll back the committed high-water
-  // that was accepted before cancellation cleanup completed.
+  // A late receipt with a lower revision cannot roll back the committed high-water accepted before
+  // cancellation cleanup finished.
   {
     AppController controller;
     configurePartialContext(controller);
@@ -9347,9 +9324,8 @@ void AppControllerStartupTests::partialResultsStayActionableAcrossRestart()
     if (launch == 1)
     {
       controller.startScan();
-      // The startup groups snapshot may still own a reader lease.  Starting a
-      // scan is asynchronous in that case; wait for the accepted request to
-      // dispatch instead of asserting the pre-drain state synchronously.
+      // The startup groups snapshot may still hold a reader lease. Scan start is then asynchronous,
+      // so wait for the accepted request to dispatch.
       QTRY_VERIFY_WITH_TIMEOUT(controller.scanning(), 10000);
       QTRY_VERIFY_WITH_TIMEOUT(!controller.scanning(), 200000);
       QTRY_VERIFY_WITH_TIMEOUT(!controller.partialResultsAvailable(), 10000);
@@ -9407,8 +9383,8 @@ void AppControllerStartupTests::
     qPrintable(seed.lastError().text()));
   QVERIFY(manager.hasPartialResults());
 
-  // Without any partial marker the answer is false however many finished
-  // rows exist; the marker pre-check settles it before touching files.
+  // Without a partial marker the answer is false however many finished rows exist. The marker check
+  // decides it before touching files.
   QVERIFY2(
     seed.exec(QStringLiteral("UPDATE scan_runs SET is_partial = 0 WHERE id = 1")),
     qPrintable(seed.lastError().text()));
@@ -9503,8 +9479,8 @@ void AppControllerStartupTests::partialResultsFlagRefreshesWithGroupsReloadOffGu
   QTRY_VERIFY_WITH_TIMEOUT(!controller.m_scanWatcher.isRunning(), 5000);
   controller.onScanFinished();
 
-  // The scan end only arms the refresh; the terminal reload answers it off
-  // the GUI thread, so the flag cannot flip while that reader is held.
+  // The end of the scan only arms the refresh. The final reload answers it off the GUI thread, so
+  // the flag cannot flip while that reader is held.
   QVERIFY(controller.m_scanResultsReloadPending);
   QVERIFY(!controller.m_partialResultsRefreshPending);
   QVERIFY(!controller.partialResultsAvailable());
@@ -9893,10 +9869,9 @@ void AppControllerStartupTests::interruptedPartialResultsRecoverBeforeStartupLoa
     QVERIFY2(
       controller.statusMessage().startsWith(QStringLiteral("Partial results ready.")),
       qPrintable(controller.statusMessage()));
-    // Startup recovery is proven by the actionable partial rows below and by
-    // the persisted run-state assertions after controller destruction.
-    // Best-effort maintenance may legitimately replace the transient recovery
-    // banner before this thread observes it.
+    // The partial rows below and the saved run state checked after controller destruction prove
+    // startup recovery. Maintenance may replace the temporary recovery banner before this thread
+    // sees it.
 
     const QVariantMap group = controller.duplicateGroups().constFirst().toMap();
     QVERIFY(group.value(QStringLiteral("exactDuplicateVerified")).toBool());
@@ -10001,8 +9976,8 @@ void AppControllerStartupTests::cancelledThenDestroyedBeforePartialMergeRecovers
   const ScanControl::State cancellationState = controller->m_scanControl->state();
   if (cancellationState != ScanControl::State::CancelRequested)
   {
-    // Keep a failed timing assertion from stranding the scan worker inside
-    // the test seam during stack unwinding.
+    // Release the gate so a failed timing check can't strand the scan worker during stack
+    // unwinding.
     releasePublicationGate.store(true, std::memory_order_release);
     releasePartialMergeGate.store(true, std::memory_order_release);
   }
@@ -10048,10 +10023,9 @@ void AppControllerStartupTests::cancelledThenDestroyedBeforePartialMergeRecovers
   gateReleaser.join();
 
   QVERIFY(controllerShutdownObserved.load(std::memory_order_acquire));
-  // Under a saturated test pool, shutdown may publish the writer stop before
-  // this observation hook runs. The durable assertions below prove the only
-  // production contract that matters: no unfinished partial run survives and
-  // restart exposes the committed partial rows.
+  // On a busy test pool the writer stop can be published before this hook runs. The saved-state
+  // checks below are the ones that matter: no unfinished partial run is left, and a restart shows
+  // the committed partial rows.
   QVERIFY(writerStopObserved.load(std::memory_order_acquire));
   QVERIFY2(
     destructionElapsedMs < 2'000,
@@ -10065,15 +10039,13 @@ void AppControllerStartupTests::cancelledThenDestroyedBeforePartialMergeRecovers
   AppController restartedController(
     nullptr, [](const QString&) { return dedup::TrashCapability::RecycleBin; });
   restartedController.startApplicationServices();
-  // Startup maintenance can legitimately replace the transient "Ready."
-  // message before this thread observes it. Readiness is controller state,
-  // not localized status text.
+  // Startup maintenance can replace the temporary "Ready." message before this thread sees it, so
+  // check the controller state.
   QTRY_VERIFY_WITH_TIMEOUT(restartedController.m_databaseReady, 10000);
   QTRY_VERIFY_WITH_TIMEOUT(!restartedController.databaseInitializing(), 10000);
   QVERIFY(!restartedController.scanning());
-  // The process-owned writer was already inside the atomic cancellation
-  // batch when shutdown was requested. It must finish that batch before
-  // closing, so restart exposes only the resulting committed partial rows.
+  // The writer was already inside the atomic cancellation batch when shutdown was requested. It has
+  // to finish that batch before closing, so a restart shows only the committed partial rows.
   QVERIFY(restartedController.m_partialResultsAvailable);
   QTRY_COMPARE_WITH_TIMEOUT(restartedController.duplicateGroups().size(), 1, 10000);
   QCOMPARE(
@@ -10258,10 +10230,8 @@ void AppControllerStartupTests::groupSortReordersLoadedGroupsWithoutClearing()
   }
 
   QVector<QStringList> groups;
-  // The controller intentionally pages persisted results in bounded chunks so
-  // UI memory does not grow with every group in a multi-million-file index.
-  // Seed one row beyond the first page to exercise sort replacement without
-  // rebuilding an obsolete 200,000-item in-memory model.
+  // The controller pages saved results so UI memory does not grow with a multi-million-file index.
+  // Seed more than one page to test sort replacement.
   groups.reserve(401);
   for (int groupIndex = 0; groupIndex < 401; ++groupIndex)
   {
@@ -10298,9 +10268,8 @@ void AppControllerStartupTests::groupSortReordersLoadedGroupsWithoutClearing()
   controller.selectGroup(selectedKey);
   QTRY_COMPARE_WITH_TIMEOUT(controller.selectedFiles().size(), 4, 10000);
   const QString markedPath = controller.selectedFiles().constFirst().toMap().value(QStringLiteral("path")).toString();
-  // This fixture seeds cached rows without source files. Establish an existing
-  // mark directly: the subject is its retention across pages, not foreground
-  // physical verification required before a new user mark may be accepted.
+  // These cached rows have no source files. Set the mark directly, because the test is about
+  // keeping it across pages and a new user mark would need physical verification first.
   QVERIFY(controller.upsertMarkedForTrash(markedPath,
     controller.cachedFileSizeForMark(markedPath).value_or(0)));
   QCOMPARE(controller.markedForTrashCount(), 1);
@@ -10311,7 +10280,7 @@ void AppControllerStartupTests::groupSortReordersLoadedGroupsWithoutClearing()
   QVERIFY(controller.duplicateGroupsCanLoadPrevious());
   QCOMPARE(controller.duplicateGroupTotalCount(), qint64{401});
   QCOMPARE(controller.duplicateGroupPageStart(), 201);
-  // Retained selection is internal; only actual page members are visible.
+  // The kept selection is internal. Only members of the page are visible.
   QCOMPARE(controller.duplicateGroups().size(), 200);
   QVERIFY(controller.findGroupByKey(selectedKey) != nullptr);
   QCOMPARE(controller.selectedGroupKey(), selectedKey);
@@ -10381,8 +10350,8 @@ void AppControllerStartupTests::groupSortReordersLoadedGroupsWithoutClearing()
         sortMode == 6 ? qint64{4888} : qint64{1225});
     }
   }
-  // Lazy sort indexes for 2/6/7 are now present in the reused summary file;
-  // revisiting those sorts and applying copy-count filters must not rewrite it.
+  // The reused summary file now has the lazy sort indexes for 2/6/7. Going back to those sorts or
+  // applying copy-count filters must not rewrite it.
   summaryModified = QFileInfo(summaryPath).lastModified();
   for (const int sortMode : {2, 7})
   {
@@ -10438,9 +10407,9 @@ void AppControllerStartupTests::groupSortReordersLoadedGroupsWithoutClearing()
   waitForFilteredPage(0, 401, 200);
   QCOMPARE(controller.minimumDuplicateCopies(), 0);
 
-  // Off and explicit minimum 2 share the same immutable summary. A threshold
-  // change while a reader of that summary is in flight must neither cancel nor
-  // unlink it; the queued request is served once the reader finishes.
+  // Off and an explicit minimum of 2 share the same summary. Changing the threshold while a reader
+  // uses that summary must neither cancel nor unlink it. The queued request runs once the reader
+  // finishes.
   std::atomic_bool equivalentReaderEntered = false;
   std::atomic_bool holdEquivalentReader = true;
   std::atomic_bool releaseEquivalentReader = false;
@@ -10470,8 +10439,8 @@ void AppControllerStartupTests::groupSortReordersLoadedGroupsWithoutClearing()
   waitForFilteredPage(2, 401, 200);
   QVERIFY(!equivalentReaderCancelled.load(std::memory_order_acquire));
 
-  // A cancelled reader of that summary, here preempted the way scan admission does it,
-  // must not unlink it either.
+  // A cancelled reader of that summary must not unlink it either. Here it is preempted the way a
+  // scan start does it.
   std::atomic_bool preemptedReaderEntered = false;
   controller.m_duplicateGroupsResolver = [&](const DuplicateQueryService::GroupsRequest& request) {
     preemptedReaderEntered.store(true, std::memory_order_release);
@@ -10493,9 +10462,9 @@ void AppControllerStartupTests::groupSortReordersLoadedGroupsWithoutClearing()
   controller.m_duplicateGroupsResolver = ordinaryResolver;
   controller.m_duplicateGroupsResolverOverridden = false;
 
-  // Reconciliation removes the only row on page two from the filtered set.
-  // The cache still has 401 duplicate groups; the 200 matching groups must
-  // clamp back to page one without clearing another group's selection/mark.
+  // Reconciliation removes the only row on page two of the filtered set. The cache still has 401
+  // duplicate groups, and the 200 matching ones have to go back to page one without clearing
+  // another group's selection or mark.
   waitForFilteredPage(3, 201, 200);
   controller.loadMoreDuplicateGroups();
   QTRY_VERIFY_WITH_TIMEOUT(!controller.duplicateGroupsLoadingMore(), 30000);
@@ -10558,8 +10527,8 @@ void AppControllerStartupTests::minimumCopiesSupersedesInFlightDiscoveryAndProgr
     {
       firstEntered.store(true, std::memory_order_release);
       while (!releaseFirst.load(std::memory_order_acquire)) QThread::msleep(1);
-      // Deliberately ignore cancellation, as a helper can complete its snapshot
-      // before cancellation reaches it. This result belongs to minimum 2.
+      // Ignore cancellation on purpose: a helper can finish its snapshot before the cancel reaches
+      // it. This result belongs to minimum 2.
       result.groups = {syntheticDuplicateGroup(QStringLiteral("stale-discovery"), 6)};
       result.matchingGroupCount = 10;
     }
@@ -10617,9 +10586,9 @@ void AppControllerStartupTests::minimumCopiesSupersedesInFlightDiscoveryAndProgr
 
 void AppControllerStartupTests::pendingSummaryPatchKeysReloadBeforeHelperLimit()
 {
-  // Idle verification pages only queue summary patch keys. Past the helper's
-  // patch limit the summary would be retired for a full rebuild, so half that
-  // many keys trigger a page-preserving reload that applies and prunes them.
+  // Idle verification pages only queue summary patch keys. Past the helper's patch limit the
+  // summary would need a full rebuild, so at half that many keys a reload applies and prunes them
+  // without changing the page.
   const auto loads = std::make_shared<std::atomic_int>(0);
   const auto patchKeys = std::make_shared<std::atomic_int>(-1);
   const auto cancelLoads = std::make_shared<std::atomic_bool>(false);
@@ -10726,8 +10695,8 @@ void AppControllerStartupTests::pendingSummaryPatchKeysReloadBeforeHelperLimit()
   QVERIFY(controller.m_groupsSummaryPatchGroupRevisions.isEmpty());
   QCOMPARE(controller.statusMessage(), userStatus);
 
-  // A reload that could not prune (here cancelled) is not repeated until new keys arrive. A
-  // completed load without a valid summary retires the path instead
+  // A reload that could not prune (here it was cancelled) is not repeated until new keys arrive. A
+  // finished load without a valid summary drops the path instead
   // (groupsSummaryUnusablePathRetired).
   cancelLoads->store(true, std::memory_order_release);
   queuedKeys.clear();
@@ -11084,8 +11053,8 @@ void AppControllerStartupTests::groupsSummaryViewSwitchAdoptsPreviousView()
   const QString baseScopePath = controller.m_groupsSummaryPath;
   QVERIFY(QFileInfo::exists(baseScopePath));
 
-  // Switching MediaMode (Both -> Photos -> Videos -> Both) reuses the SAME unified summary
-  // file with a direct cache hit and zero extra summary files.
+  // Switching MediaMode (Both -> Photos -> Videos -> Both) hits the same summary file in the cache
+  // and creates no others.
   for (const auto& [mode, expectedCount] :
        {std::pair{dedup::MediaMode::Photos, 2},
         std::pair{dedup::MediaMode::Videos, 0},
@@ -11104,8 +11073,8 @@ void AppControllerStartupTests::groupsSummaryViewSwitchAdoptsPreviousView()
   }
   QCOMPARE(persistedGroupsSummaries().size(), 1);
 
-  // Scope-configuration changes still produce distinct view files, adopt a previous
-  // scope view when switching back, and prune down to at most two persisted files.
+  // Scope changes still create separate view files, switching back adopts the earlier one, and at
+  // most two saved files are kept.
   qsizetype loads = recorded->timings().size();
   controller.setExcludedScopeEnabled(exA, true);
   QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() > loads && settled(), 30000);
@@ -11354,8 +11323,8 @@ void AppControllerStartupTests::groupsSummaryFullInvalidationNeverUsesStaleBase(
   const quint64 currentRevision = controller.m_pendingDuplicateGroupsLoad.groupsSummaryRevision;
   QVERIFY(currentRevision > staleRevision);
 
-  // The late result never becomes the base; the current request neither patches nor adopts the
-  // stale file and shows the delete.
+  // The late result never becomes the base. The current request doesn't patch or adopt the stale
+  // file, so it shows the delete.
   recorded->release.store(true, std::memory_order_release);
   QTRY_VERIFY_WITH_TIMEOUT(recorded->timings().size() >= loadsBefore + 2 && settled(), 30000);
   QCOMPARE(controller.m_groupsSummaryPatchBaseRevision, currentRevision);
@@ -11365,9 +11334,9 @@ void AppControllerStartupTests::groupsSummaryFullInvalidationNeverUsesStaleBase(
   QCOMPARE(group(0).occurrences, 2);
   QCOMPARE(group(1).occurrences, 2);
 
-  // A sort change queues a load on the in-flight file; a full invalidation with no refresh after it
-  // (background cleanup, excluded-work repair) follows. The queued load must not read that file by
-  // the pre-invalidation key.
+  // A sort change queues a load on the file in use. Then comes a full invalidation with no refresh
+  // after it (background cleanup, excluded-work repair). The queued load must not read that file by
+  // the old key.
   const qsizetype queuedLoadsBefore = recorded->timings().size();
   holdNextLoad();
   controller.refreshGroupsFromDatabase(false);
@@ -11662,7 +11631,8 @@ void AppControllerStartupTests::retiredGroupsSummaryKeptUntilRemoved()
   QCOMPARE(controller.m_retiredGroupsSummaryPaths, QSet<QString>{stuck});
   QVERIFY(controller.m_retiredGroupsSummaryRemovalFailureLogged);
 
-  // The next cleanup point retries; success forgets the path and re-arms the one-time log.
+  // The next cleanup tries again. On success the path is forgotten and the one-time log is armed
+  // again.
   QVERIFY(QDir().rmdir(stuckJournal));
   controller.invalidateGroupsSummary();
   QVERIFY(controller.m_retiredGroupsSummaryPaths.isEmpty());
@@ -11718,9 +11688,8 @@ void AppControllerStartupTests::rapidSelectionDuringTerminalReloadSettlesOnLates
   controller.refreshGroupsFromDatabase();
   QTRY_VERIFY_WITH_TIMEOUT(resolverState->entered.load(std::memory_order_acquire), 5000);
 
-  // Selection is allowed while the terminal result reader is in flight.  The
-  // last user choice must win over A/B callbacks and must not be replaced by
-  // an intermediate empty selected-file model.
+  // Selecting is allowed while the final result reader is running. The user's last choice must win
+  // over the A/B callbacks and must not be replaced by an empty selected-file model in between.
   controller.selectGroup(QStringLiteral("group-a"));
   controller.selectGroup(QStringLiteral("group-b"));
   controller.selectGroup(QStringLiteral("group-c"));
@@ -11791,9 +11760,8 @@ void AppControllerStartupTests::selectedGroupDuringScanLoadsCommittedFilesWhenLi
   controller.rebuildGroupVariantsFromData();
   QVERIFY(controller.m_finalFilesByGroup.isEmpty());
 
-  // During an active scan the live snapshot is intentionally bounded and may
-  // not include this committed group.  Selecting it must still load the
-  // authoritative rows instead of leaving the pane at "0 of N" forever.
+  // During a scan the live snapshot is limited and may not include this committed group. Selecting
+  // it must still load the real rows instead of leaving the pane at "0 of N" forever.
   controller.m_scanning = true;
   controller.selectGroup(group.key);
   QCOMPARE(controller.selectedGroupKey(), group.key);
@@ -11841,9 +11809,8 @@ void AppControllerStartupTests::selectedGroupOutsideReloadedPageRemainsPinned()
   controller.refreshGroupsFromDatabase();
   QTRY_VERIFY_WITH_TIMEOUT(resolverState->entered.load(std::memory_order_acquire), 5000);
 
-  // This is the user interaction that races the terminal reload.  The group
-  // is not on the new first 200-row page; retain it internally while the
-  // authoritative visible page is replaced.
+  // The user selects while the final reload runs. The group is not on the new first 200-row page,
+  // so keep it internally while the visible page is replaced.
   controller.m_databaseReady = false;
   controller.selectGroup(selected.key);
   QCOMPARE(controller.selectedGroupKey(), selected.key);
@@ -11903,8 +11870,8 @@ void AppControllerStartupTests::authoritativeTooFewSelectedFilesClearsOnlyThatSe
   emit controller.selectedGroupChanged();
   QCOMPARE(controller.selectedGroupKey(), group.key);
 
-  // A page/model refresh that still contains the group is not authoritative
-  // evidence that the selection disappeared.
+  // A page or model refresh that still contains the group does not prove that the selection is
+  // gone.
   controller.rebuildGroupVariantsFromData();
   QCOMPARE(controller.selectedGroupKey(), group.key);
 
@@ -11912,9 +11879,8 @@ void AppControllerStartupTests::authoritativeTooFewSelectedFilesClearsOnlyThatSe
   QTRY_VERIFY_WITH_TIMEOUT(resolverCalls->load(std::memory_order_acquire) >= 1, 5000);
   QTRY_VERIFY_WITH_TIMEOUT(!controller.m_selectedFilesLoadWatcher.isRunning(), 5000);
 
-  // Only the authoritative selected-files result proving that fewer than two
-  // occurrences remain may clear this selection.  The stale completion must
-  // also leave no loading state behind.
+  // Only a selected-files result with fewer than two occurrences may clear this selection. The
+  // stale completion must also leave no loading state behind.
   QTRY_VERIFY_WITH_TIMEOUT(controller.selectedGroupKey().isEmpty(), 5000);
   QVERIFY(controller.selectedFiles().isEmpty());
   QVERIFY(controller.m_activeSelectedFilesLoadGroupKey.isEmpty());
@@ -11998,8 +11964,8 @@ void AppControllerStartupTests::zeroPublicationScanErrorPreservesCommittedModelW
   controller.m_scanControl = std::make_shared<ScanControl>(controller.m_dataEpoch);
   controller.m_scanLifecycleTimer.start();
 
-  // Any accidental reload would enter this held resolver.  A zero-publication
-  // failure must settle directly without crossing the terminal query gate.
+  // An accidental reload would enter this held resolver. A failure that published nothing must
+  // finish directly, without going through the terminal query gate.
   resolverState->terminalRequest.store(true, std::memory_order_release);
   resolverState->release.store(true, std::memory_order_release);
   resolverState->entered.store(false, std::memory_order_release);
@@ -12063,9 +12029,9 @@ void AppControllerStartupTests::zeroPublicationScanErrorQueuesOrdinaryRestoratio
   controller.m_scanControl = std::make_shared<ScanControl>(controller.m_dataEpoch);
   controller.m_scanLifecycleTimer.start();
 
-  // Hold the restoration reader.  The controller marks it as an ordinary
-  // page load after Finalizing has settled, so the terminal reload flag must
-  // remain false while this cancellable reader owns the database lease.
+  // Hold the restoration reader. The controller marks it as an ordinary page load once Finalizing
+  // is over, so the terminal reload flag must stay false while this cancellable reader holds the
+  // database lease.
   resolverState->terminalRequest.store(true, std::memory_order_release);
   resolverState->release.store(false, std::memory_order_release);
   resolverState->entered.store(false, std::memory_order_release);
@@ -12140,9 +12106,8 @@ void AppControllerStartupTests::zeroPublicationScanErrorIgnoresLateSameEpochRead
         }
         QThread::msleep(1);
       }
-      // A helper can finish a same-epoch SQLite snapshot successfully after
-      // the controller requested cancellation.  This row must be rejected as
-      // stale rather than re-enabling destructive actions.
+      // A helper can finish a same-epoch SQLite snapshot after the controller asked it to cancel.
+      // This row must be rejected as stale and must not re-enable destructive actions.
       result.groups = {stale};
       result.totalGroupCount = 1;
       firstReturned.store(true, std::memory_order_release);
@@ -12186,8 +12151,8 @@ void AppControllerStartupTests::zeroPublicationScanErrorIgnoresLateSameEpochRead
   controller.m_scanControl = std::make_shared<ScanControl>(controller.m_dataEpoch);
   controller.m_scanLifecycleTimer.start();
 
-  // A reader started during the scan (for example by a copies filter change) is still
-  // active when the scan fails with an empty visible model and restorable persisted results.
+  // A reader started during the scan (for example by a copies filter change) is still active when
+  // the scan fails, with an empty visible model and saved results to restore.
   QVERIFY(controller.m_activeDuplicateGroupsLoadRequest.valid);
   const quint64 firstLoadGeneration = controller.m_activeDuplicateGroupsLoadRequest.generation;
 
@@ -12214,9 +12179,8 @@ void AppControllerStartupTests::zeroPublicationScanErrorIgnoresLateSameEpochRead
   QTRY_VERIFY_WITH_TIMEOUT(firstReturned.load(std::memory_order_acquire), 5000);
   QTRY_VERIFY_WITH_TIMEOUT(secondEntered.load(std::memory_order_acquire), 5000);
   QTRY_VERIFY_WITH_TIMEOUT(!controller.m_duplicateGroupsLoadWatcher.isFinished(), 5000);
-  // The late same-epoch success is fenced by the generation bump.  The fresh
-  // post-failure reader is still held, so both the model and trash action must
-  // remain empty/non-actionable here.
+  // The generation bump rejects the late same-epoch success. The new reader after the failure is
+  // still held, so the model must stay empty and trash disabled here.
   QCOMPARE(controller.duplicateGroupCount(), 0);
   QVERIFY(!controller.m_resultsReadyForTrash);
   QVERIFY(controller.statusMessage().contains(QStringLiteral("same-epoch scan failure")));
@@ -12271,9 +12235,8 @@ void AppControllerStartupTests::pendingScanStartKeepsLateRestorationNonActionabl
     restorationEntered.store(true, std::memory_order_release);
     while (!restorationRelease.load(std::memory_order_acquire))
     {
-      // The ordinary restoration reader intentionally ignores cancellation:
-      // this models a SQLite helper that returns a same-epoch snapshot after
-      // scan admission asked it to drain.
+      // The restoration reader ignores cancellation on purpose, like a SQLite helper that returns a
+      // same-epoch snapshot after the scan start asked it to stop.
       QThread::msleep(1);
     }
     result.groups = {restored};
@@ -12313,8 +12276,8 @@ void AppControllerStartupTests::pendingScanStartKeepsLateRestorationNonActionabl
   QVERIFY(controller.canEditTrashMarks());
   QVERIFY(controller.canMoveMarkedToTrash());
 
-  // First settle a zero-publication failure.  Its ordinary restoration query
-  // is then held while a user-requested restart waits for reader drain.
+  // First finish a failure that published nothing. Then hold its restoration query while a restart
+  // requested by the user waits for readers to drain.
   holdRestoration.store(true, std::memory_order_release);
   controller.m_restorePersistedResultsAfterIncompleteScan = true;
   controller.m_scanning = true;
@@ -12339,8 +12302,8 @@ void AppControllerStartupTests::pendingScanStartKeepsLateRestorationNonActionabl
   QVERIFY(!controller.m_scanFinishing);
   QVERIFY(!controller.m_resultsReadyForTrash);
 
-  // Keep one independent reader lease active so the pending restart cannot
-  // dispatch between the late group result and the assertions below.
+  // Keep one other reader lease active so the pending restart cannot dispatch between the late
+  // group result and the checks below.
   auto readerLease = controller.m_databaseReadCoordinator->tryAcquire(
     DatabaseReadRegistration{
       .kind = DatabaseReadKind::Other,
@@ -12380,8 +12343,7 @@ void AppControllerStartupTests::pendingScanStartKeepsLateRestorationNonActionabl
   QVERIFY(controller.scanStartPhase() == static_cast<int>(AppController::ScanStartPhase::Idle)
           || controller.scanStartPhase() == static_cast<int>(AppController::ScanStartPhase::Blocked));
 
-  // A terminal hard rejection is retryable: once the request flags are
-  // settled, it must not strand otherwise eligible actions.
+  // After a hard rejection the user can retry, so the other actions have to come back.
   controller.m_resultsReadyForTrash = true;
   QVERIFY(controller.upsertMarkedForTrash(markedPath, 1));
   controller.m_scanStartRequestPending = false;
@@ -12761,10 +12723,9 @@ void AppControllerStartupTests::terminalReloadWithoutDispatchSettlesWithBothErro
   controller.m_scanControl = std::make_shared<ScanControl>(controller.m_dataEpoch);
   controller.m_scanLifecycleTimer.start();
 
-  // Force the terminal refresh helper to decline synchronously.  The
-  // previously committed model must stay visible but read-only, and the
-  // controller must not leave Finalizing/pending state without a watcher that
-  // could settle it later.
+  // Make the final refresh helper refuse synchronously. The committed model must stay visible but
+  // read-only, and the controller must not stay in Finalizing or pending without a watcher to
+  // finish it.
   controller.m_scanCacheResetDrainActive = true;
 
   ScanResult result;
@@ -12824,8 +12785,8 @@ void AppControllerStartupTests::terminalReloadSettlesStaleScanPreparationAfterSh
   controller.m_duplicateGroupProvenance = AppController::DuplicateGroupProvenance::Committed;
   controller.rebuildGroupVariantsFromData();
 
-  // After shutdown cancels a terminal reload, keeping the app open must not
-  // leave an obsolete scan-start phase once the result callback settles.
+  // When shutdown cancels a terminal reload and the app stays open, the old scan-start phase must
+  // be gone once the result callback has run.
   resolverState->terminalRequest.store(true, std::memory_order_release);
   resolverState->release.store(false, std::memory_order_release);
   controller.m_scanFinishing = true;
@@ -12854,9 +12815,8 @@ void AppControllerStartupTests::terminalReloadSettlesStaleScanPreparationAfterSh
   QVERIFY(!controller.m_scanStartPendingAfterCleanup);
   QVERIFY(!controller.statusMessage().contains(QStringLiteral("Scan preparation is in progress")));
 
-  // Retry is a normal page request after the terminal cancellation.  It must
-  // also settle a stale preparation phase when it successfully replaces the
-  // visible model, rather than making the UI show Preparing indefinitely.
+  // After the cancelled terminal load, retry is a normal page request. When it replaces the visible
+  // model it must also end the stale preparation phase, or the UI shows Preparing forever.
   resolverState->entered.store(false, std::memory_order_release);
   resolverState->returned.store(false, std::memory_order_release);
   controller.m_scanStartPhase = AppController::ScanStartPhase::WaitingForResults;
@@ -12889,9 +12849,8 @@ void AppControllerStartupTests::staleDuplicateGroupsCompletionAfterScanPreemptio
       QThread::msleep(1);
     }
 
-    // Deliberately return a successful result after cancellation was requested.
-    // This models a helper that finishes its in-flight query just after scan
-    // admission preempted the reader.
+    // Return a successful result after cancellation was requested, like a helper that finishes its
+    // query just after the scan start preempted the reader.
     DuplicateQueryService::GroupsResult result;
     result.groups = {retained};
     result.totalGroupCount = 1;
@@ -12981,10 +12940,9 @@ void AppControllerStartupTests::currentScanCancellationWithoutPreemptionMarkerDe
   controller.m_duplicateGroupProvenance = AppController::DuplicateGroupProvenance::Committed;
   controller.rebuildGroupVariantsFromData();
 
-  // A progressive refresh is the same request shape used when the user asks
-  // to load committed results while a scan is advancing.  Do not mark it as
-  // scan preemption: the writer can cancel the reader at its WAL boundary
-  // without the controller seeing that intent first.
+  // The same request as when the user loads committed results during a scan. Don't mark it as scan
+  // preemption: the writer can cancel the reader at its WAL boundary before the controller knows
+  // about it.
   controller.refreshGroupsFromDatabase(true, progressiveRefresh);
   QTRY_VERIFY_WITH_TIMEOUT(resolverState->entered.load(std::memory_order_acquire), 5000);
   QVERIFY(controller.m_activeDuplicateGroupsLoadRequest.valid);
@@ -13072,7 +13030,7 @@ void AppControllerStartupTests::currentDuplicateGroupsCompletionAfterScanMarkerK
     static_cast<int>(AppController::DuplicateGroupsLoadPhase::Failed),
     5000);
   QVERIFY(controller.duplicateGroupsLoadStatus().contains(QStringLiteral("current-epoch query failure")));
-  // The genuine error stays in the load status; the status line is plain.
+  // The real error stays in the load status. The status line is plain.
   QVERIFY2(controller.statusMessage().contains(QStringLiteral("Couldn't load")),
            qPrintable(controller.statusMessage()));
   QCOMPARE(controller.m_duplicateGroupsLoadGeneration, requestGeneration);
@@ -13098,8 +13056,8 @@ void AppControllerStartupTests::
       "Scan commit: no new validated file results. Current duplicate groups: 62047 "
       "(+36 versus the displayed total when the scan started)."));
 
-  // A later authoritative reload can reflect cache repair/cleanup without
-  // rewriting the transactionally attributed count as if the scan added rows.
+  // A later reload can reflect cache repair or cleanup, but must not rewrite the count from the
+  // transaction as if the scan had added rows.
   controller.m_duplicateGroupTotalCount = 62083;
   controller.refreshLastScanCommitSummary();
   QCOMPARE(
@@ -13156,8 +13114,8 @@ void AppControllerStartupTests::scanCommitSummaryWaitsForNewestQueuedAuthoritati
   controller.startDuplicateGroupsLoad(request);
   QTRY_VERIFY_WITH_TIMEOUT(firstEntered.load(std::memory_order_acquire), 5000);
 
-  // Model an authoritative request queued behind an older query. The older
-  // result must never seal the post-scan summary.
+  // The real reload is queued behind an older query, whose result must not close the post-scan
+  // summary.
   controller.m_pendingDuplicateGroupsLoad = request;
   releaseFirst.store(true, std::memory_order_release);
 
@@ -13203,23 +13161,21 @@ void AppControllerStartupTests::committedScanProgressRecordsGenerationWithoutGro
   };
 
   deliver(10, 1, 50'000);
-  // A committed generation does not admit an optional group reader while the
-  // scan is active.  The worker remains free to continue discovery/validation
-  // and the terminal reload shows the latest generation.
+  // A committed generation does not start an optional group reader while the scan is active. The
+  // worker keeps discovering and validating, and the final reload shows the latest generation.
   QTest::qWait(100);
   QCOMPARE(calls.load(std::memory_order_acquire), 0);
   QCOMPARE(controller.m_latestCommittedResultsGenerationObserved, quint64{1});
 
-  // Availability remains sticky after publication. Repeated packets for the
-  // same committed generation must neither start nor replace a reader during
-  // the active scan.
+  // Availability stays set after publication. Repeated packets for the same committed generation
+  // must neither start nor replace a reader during the scan.
   deliver(11, 1, 50'000);
   deliver(12, 1, 50'000);
   QCOMPARE(calls.load(std::memory_order_acquire), 0);
   QCOMPARE(controller.m_duplicateGroupsLoadGeneration, quint64{0});
   QVERIFY(!controller.m_pendingDuplicateGroupsLoad.valid);
 
-  // A genuinely newer publication is recorded, again without a reader beside the scan.
+  // A newer publication is recorded, again without a reader beside the scan.
   deliver(20, 2, 100'000);
   QCOMPARE(controller.m_latestCommittedResultsGenerationObserved, quint64{2});
   QCOMPARE(controller.m_duplicateGroupsLoadGeneration, quint64{0});
@@ -13283,16 +13239,15 @@ void AppControllerStartupTests::pauseStateWaitsForWorkerAcknowledgementAndResume
   QCOMPARE(controller.statusMessage(),
            QStringLiteral("Pausing..."));
 
-  // A second user toggle before the safe-point acknowledgement must cancel
-  // the pending pause instead of forcing the worker to stop and restart.
+  // A second toggle before the worker acknowledges the safe point must cancel the pending pause
+  // instead of stopping and restarting the worker.
   qint64 observedResumeAge = -1;
   QObject::connect(
     &controller,
     &AppController::scanPlateauDiagnosticsChanged,
     [&controller, &observedResumeAge]() {
-      // This is a direct synchronous observer of the notifier that QML uses
-      // for scanProgressSecondsSinceUpdate.  It must see the reset before
-      // scanPauseStateChanged is emitted below.
+      // Listens synchronously to the signal QML uses for scanProgressSecondsSinceUpdate. It must
+      // see the reset before scanPauseStateChanged is emitted below.
       observedResumeAge = controller.scanProgressSecondsSinceUpdate();
     });
   controller.m_lastScanProgressAtMs =
@@ -13362,9 +13317,8 @@ void AppControllerStartupTests::resumeScanResetsRateBaselineAfterLongPause()
     controller.scanValidationFilesPerSecond() == 0.0,
     "A resumed scan must not expose the pre-pause compatibility rate before fresh telemetry.");
 
-  // An accepted post-resume packet may still carry the worker's warm
-  // pre-pause rate/ETA.  The controller keeps both hidden until a fresh,
-  // exact-plan wall-clock window is qualified.
+  // A packet accepted after a resume may still carry the worker's rate and ETA from before the
+  // pause. The controller hides both until it has a fresh wall-clock window for an exact plan.
   ScanProgress staleResumePacket;
   staleResumePacket.processed = 1'000;
   staleResumePacket.total = 3'000;
@@ -13384,9 +13338,8 @@ void AppControllerStartupTests::resumeScanResetsRateBaselineAfterLongPause()
   QCOMPARE(controller.scanEstimatedRemainingMs(), qint64{-1});
   QVERIFY(!controller.scanEtaStable());
 
-  // Simulate three fresh four-second telemetry intervals.  Move the
-  // synthetic baseline behind the current clock so the controller measures a
-  // known 100 files/s stream without sleeping the test.
+  // Simulate three fresh four-second intervals. Moving the baseline back in time gives the
+  // controller a known 100 files/s without sleeping.
   const qint64 freshNowMs = QDateTime::currentMSecsSinceEpoch();
   controller.m_scanRateSamples[0].wallTimeMs = freshNowMs - 12'000;
   controller.recordScanRateSample(freshNowMs - 8'000, 1'400);
@@ -13420,8 +13373,8 @@ void AppControllerStartupTests::resumeScanResetsRateBaselineAfterLongPause()
     qPrintable(QStringLiteral("Expected fresh ETA near 8 seconds, got %1 ms.")
                  .arg(controller.scanEstimatedRemainingMs())));
 
-  // A genuine unpaused wall-clock gap still decays the controller rate; the
-  // resume reset must not turn ordinary no-progress time into a fixed value.
+  // A real gap without a pause still lowers the rate. The resume reset must not turn ordinary lack
+  // of progress into a fixed value.
   const qint64 decayNowMs = QDateTime::currentMSecsSinceEpoch();
   controller.m_scanRateSamples = {
     AppController::ScanRateSample{decayNowMs - 20'000, 0},
@@ -13453,9 +13406,8 @@ void AppControllerStartupTests::stalePauseAcknowledgementStillSettlesPausedState
   acknowledgement.total = 1'000;
   acknowledgement.phase = dedup::ScanPhase::BaselineDiscovery;
   acknowledgement.stage = QStringLiteral("Paused. Resume to continue.");
-  // The retiring slot can publish an older snapshot after a newer Head packet
-  // has already reached the controller.  This must not block the control
-  // acknowledgement or move the monotonic processed count backwards.
+  // The slot being retired can publish an older snapshot after a newer Head packet has arrived.
+  // That must not block the control acknowledgement or lower the processed count.
   acknowledgement.telemetryRevision = 19;
   controller.handleScanProgress(acknowledgement, controller.m_scanGeneration - 1);
   QCOMPARE(
@@ -13480,9 +13432,8 @@ void AppControllerStartupTests::pauseAcknowledgementSurvivesMailboxCoalescing()
 
   controller.pauseScan();
 
-  // Publish a Head snapshot immediately before the pause acknowledgement so
-  // the mailbox must retain its structured context while coalescing the
-  // control packet and the following retiring-slot telemetry.
+  // Publish a Head snapshot right before the pause acknowledgement. The mailbox has to keep its
+  // structured context while it merges the control packet and the telemetry from the retiring slot.
   ScanProgress head;
   head.processed = 99;
   head.total = 1'000;
@@ -13542,8 +13493,8 @@ void AppControllerStartupTests::pauseAcknowledgementSurvivesMailboxCoalescing()
 
 void AppControllerStartupTests::scanPauseWakeSitesHoldPauseMutex()
 {
-  // A waiter re-checks pauseRequested under pauseMutex and then parks. A wake
-  // site that stores and wakes without that mutex can land in between and be lost.
+  // A waiter checks pauseRequested again under pauseMutex and then parks. If the wake side stores
+  // and wakes without that mutex, the wake can land in between and get lost.
   const auto heldBackByPauseMutex =
     [](const bool pausedBefore,
        const std::function<void(const std::shared_ptr<ScanControl>&)>& wake) {
@@ -13742,9 +13693,8 @@ void AppControllerStartupTests::scanProgressMailboxCoalescingPreservesLatestTele
   QCOMPARE(controller.scanRollingCommitDurationMs(), qint64{42});
   QVERIFY(controller.scanRollingCommitMetricsValid());
   QCOMPARE(controller.scanRollingLastCompletedHeadSlotSequence(), quint64{18});
-  // A Prepared/validation packet may carry default directory counters.  It
-  // must not erase the last durable discovery snapshot in the mailbox or
-  // controller.
+  // A Prepared or validation packet may carry default directory counters. They must not erase the
+  // last saved discovery snapshot in the mailbox or controller.
   QCOMPARE(controller.directoriesCompleted(), qint64{42});
   QCOMPARE(controller.directoriesPending(), qint64{8});
   QCOMPARE(
@@ -13768,8 +13718,8 @@ void AppControllerStartupTests::scanProgressMailboxCoalescingPreservesLatestTele
       .toString(),
     QStringLiteral("C:/photos"));
 
-  // Once discovery really closes, an authoritative zero is meaningful and
-  // must still be accepted instead of being mistaken for a missing snapshot.
+  // Once discovery has closed, zero is a real count and must be accepted, not taken for a missing
+  // snapshot.
   ScanProgress closed = latest;
   closed.processed = 3;
   closed.total = 3;
@@ -13797,9 +13747,8 @@ void AppControllerStartupTests::scanProgressMailboxCoalescingPreservesPreparedHi
     return controller.m_scanProgressMailbox->beginEpoch(generation);
   };
 
-  // The normal race is a high-count Prepared packet followed by a newer,
-  // lower-count Head packet.  Keep the Head phase/wait/revision while
-  // retaining the compatible checked high-water mark.
+  // The usual race: a Prepared packet with a high count, then a newer Head packet with a lower one.
+  // Keep the Head phase, wait and revision, plus the compatible checked high-water mark.
   {
     AppController controller;
     QVERIFY(configure(controller, 180));
@@ -13849,9 +13798,9 @@ void AppControllerStartupTests::scanProgressMailboxCoalescingPreservesPreparedHi
       controller.scanWaitDetail(), QStringLiteral("Saving the ordered database boundary"));
   }
 
-  // A delayed Prepared packet can arrive after the newer Head packet.  It may
-  // contribute a compatible high-water count, but it must not replace the
-  // fresher Head phase, wait detail, or telemetry revision.
+  // A delayed Prepared packet can arrive after the newer Head packet. Its compatible high-water
+  // count may be used, but it must not replace the newer Head phase, wait detail or telemetry
+  // revision.
   {
     AppController controller;
     QVERIFY(configure(controller, 181));
@@ -13898,9 +13847,8 @@ void AppControllerStartupTests::scanProgressMailboxCoalescingPreservesPreparedHi
       controller.scanWaitDetail(), QStringLiteral("Saving the ordered database boundary"));
   }
 
-  // An unversioned legacy packet is older than a versioned Head packet.  It
-  // must not bypass the freshness guard by replacing the current control
-  // state, even when its local checked count is higher.
+  // A legacy packet without a version counts as older than a versioned Head packet. Even with a
+  // higher local checked count it must not replace the current control state.
   {
     AppController controller;
     QVERIFY(configure(controller, 182));
@@ -13946,8 +13894,8 @@ void AppControllerStartupTests::scanProgressMailboxCoalescingPreservesPreparedHi
 
 void AppControllerStartupTests::scanProgressMailboxCoalescingDoesNotCarryAcrossControlBoundaries()
 {
-  // A cancellation boundary retires the Prepared prefix.  The latest control
-  // packet must win even when it carries a lower local count.
+  // Cancellation drops the Prepared prefix. The latest control packet must win even with a lower
+  // local count.
   {
     AppController controller;
     controller.m_scanning = true;
@@ -13986,8 +13934,8 @@ void AppControllerStartupTests::scanProgressMailboxCoalescingDoesNotCarryAcrossC
       controller.scanPhase(), static_cast<int>(AppController::ScanPhase::Cancelling));
   }
 
-  // Returning is a typed Prepared-slot boundary even if the scan phase still
-  // describes ordinary hashing.  Do not resurrect the returned prefix.
+  // Returning ends the Prepared slot even if the scan phase still says ordinary hashing. Don't
+  // bring the returned prefix back.
   {
     AppController controller;
     controller.m_scanning = true;
@@ -14025,9 +13973,8 @@ void AppControllerStartupTests::scanProgressMailboxCoalescingDoesNotCarryAcrossC
       static_cast<int>(AppController::RollingSlotState::Returning));
   }
 
-  // A same-generation membership invalidation is also a hard boundary.  Its
-  // replacement packet resets the baseline rather than inheriting the
-  // superseded Prepared count.
+  // A membership invalidation within the same generation is a hard boundary too. Its replacement
+  // packet resets the baseline and doesn't inherit the old Prepared count.
   {
     AppController controller;
     controller.m_scanning = true;
@@ -14064,9 +14011,8 @@ void AppControllerStartupTests::scanProgressMailboxCoalescingDoesNotCarryAcrossC
     QVERIFY(controller.m_scanCandidatePlanInvalidated);
   }
 
-  // A delayed Prepared packet must not enlarge a closed plan.  Even though
-  // its local count is higher, the authoritative Head denominator remains the
-  // final membership fence and the packet is ignored for high-water merging.
+  // A delayed Prepared packet must not enlarge a closed plan. Its local count is higher, but the
+  // Head denominator is the final membership, so the packet is ignored for the high-water merge.
   {
     AppController controller;
     controller.m_scanning = true;
@@ -14142,10 +14088,9 @@ void AppControllerStartupTests::scanProgressDirectPreparedPacketPreservesBreakdo
   QCOMPARE(controller.scanScopeProgress().size(), 1);
   QCOMPARE(controller.scanVolumeProgress().size(), 1);
 
-  // Prepared rolling telemetry is deliberately non-authoritative for the
-  // operation-wide breakdown.  A direct controller delivery (without the
-  // mailbox's snapshot merge) must not erase the last committed Head context
-  // while the successor slot is being validated.
+  // Prepared telemetry does not set the operation-wide breakdown. When it reaches the controller
+  // directly, without the mailbox's snapshot merge, it must not erase the last committed Head
+  // context while the next slot is validated.
   ScanProgress prepared = head;
   prepared.processed = 11;
   prepared.phase = dedup::ScanPhase::BaselineDiscovery;
@@ -14166,9 +14111,8 @@ void AppControllerStartupTests::scanProgressDirectPreparedPacketPreservesBreakdo
   QCOMPARE(
     controller.scanPhase(), static_cast<int>(AppController::ScanPhase::BaselineHashing));
 
-  // A later authoritative Head snapshot, including an empty result, is
-  // allowed to replace the retained context once the operation proves it is
-  // current.  This prevents a stale scope from surviving the final boundary.
+  // A later Head snapshot, even an empty one, may replace the kept context once it is proven
+  // current. Otherwise a stale scope could survive the final boundary.
   ScanProgress closed = prepared;
   closed.processed = 12;
   closed.phase = dedup::ScanPhase::BaselineHashing;
@@ -14200,9 +14144,8 @@ void AppControllerStartupTests::rollingCommitTelemetryPreservesHeadAuthorityAndR
   QVERIFY(controller.scanRollingCommitMetricsValid());
   QCOMPARE(controller.scanRollingLastCompletedHeadSlotSequence(), quint64{18});
 
-  // A normal Head progress packet before the next completed commit has no new
-  // sample. It must not clear the historical sample merely because its local
-  // duration fields are still zero.
+  // A Head progress packet before the next finished commit has no new sample. Its zero duration
+  // fields must not clear the earlier sample.
   ScanProgress noSample = head;
   noSample.telemetryRevision = 2;
   noSample.rollingCommitMetricsValid = false;
@@ -14214,8 +14157,8 @@ void AppControllerStartupTests::rollingCommitTelemetryPreservesHeadAuthorityAndR
   QVERIFY(controller.scanRollingCommitMetricsValid());
   QCOMPARE(controller.scanRollingLastCompletedHeadSlotSequence(), quint64{18});
 
-  // The successor packet is intentionally non-authoritative. Its local
-  // fields are zero/default and must not hide the completed Head sample.
+  // The next packet is not authoritative, and its zero/default local fields must not hide the
+  // finished Head sample.
   ScanProgress prepared = head;
   prepared.telemetryRevision = 3;
   prepared.activeDirectoryIssuesAuthoritative = false;
@@ -14230,8 +14173,7 @@ void AppControllerStartupTests::rollingCommitTelemetryPreservesHeadAuthorityAndR
   QVERIFY(controller.scanRollingCommitMetricsValid());
   QCOMPARE(controller.scanRollingLastCompletedHeadSlotSequence(), quint64{18});
 
-  // An older authoritative Head sample is also stale by identity, even if it
-  // arrives after the Prepared packet.
+  // An older Head sample is stale by identity too, even if it arrives after the Prepared packet.
   ScanProgress stale = head;
   stale.telemetryRevision = 4;
   stale.rollingHeadSlotSequence = 17;
@@ -14242,8 +14184,8 @@ void AppControllerStartupTests::rollingCommitTelemetryPreservesHeadAuthorityAndR
   QCOMPARE(controller.scanRollingCommitDurationMs(), qint64{42});
   QCOMPARE(controller.scanRollingLastCompletedHeadSlotSequence(), quint64{18});
 
-  // A new operation starts with no completed Head commit and must clear the
-  // historical sample before a lower sequence from that operation arrives.
+  // A new operation starts without a finished Head commit. The old sample has to be cleared before
+  // that operation sends a lower sequence.
   controller.resetScanProgressState();
   QVERIFY(!controller.scanRollingCommitMetricsValid());
   QCOMPARE(controller.scanRollingCommitDurationMs(), qint64{0});
@@ -14258,8 +14200,8 @@ void AppControllerStartupTests::rollingCommitTelemetryPreservesHeadAuthorityAndR
   QCOMPARE(controller.scanRollingCommitDurationMs(), qint64{9});
   QCOMPARE(controller.scanRollingLastCompletedHeadSlotSequence(), quint64{1});
 
-  // A measured zero-millisecond commit is still a valid sample; validity is
-  // carried by the completed Head identity, not inferred from duration > 0.
+  // A commit measured at 0 ms is still a valid sample. The finished Head identity makes it valid,
+  // whatever the duration.
   ScanProgress zeroCommit = newHead;
   zeroCommit.telemetryRevision = 5;
   zeroCommit.rollingCommitDurationMs = 0;
@@ -14290,9 +14232,8 @@ void AppControllerStartupTests::scanDiagnosticHeartbeatBypassesSubsecondGuardAnd
   controller.m_scanGeneration = 1;
   controller.m_scanDiagnosticSnapshotTimer.start();
 
-  // This models the precise timer firing just before the one-second elapsed
-  // threshold.  A real heartbeat is authoritative for cadence; direct flush
-  // callers remain protected by the sub-second coalescing guard.
+  // The timer fires just before the one-second mark. A real heartbeat sets the cadence itself, and
+  // direct flush callers are still held back by the sub-second guard.
   controller.flushScanProgressUi();
   QCOMPARE(
     diagnosticEvents(logPath, QStringLiteral("scan_progress_snapshot")).size(), 0);
@@ -14304,8 +14245,8 @@ void AppControllerStartupTests::scanDiagnosticHeartbeatBypassesSubsecondGuardAnd
   QCOMPARE(
     diagnosticEvents(logPath, QStringLiteral("scan_progress_snapshot")).size(), 2);
 
-  // Lifecycle guards still apply to heartbeat calls: no operation means no
-  // snapshot, and a stopped scan must not create a terminal heartbeat event.
+  // Heartbeat calls still respect the scan lifecycle: no operation means no snapshot, and a stopped
+  // scan must not create a final heartbeat event.
   controller.m_activeScanOperationId.clear();
   controller.flushScanProgressUi(true);
   controller.m_activeScanOperationId = QStringLiteral("heartbeat-boundary");
@@ -14441,8 +14382,8 @@ void AppControllerStartupTests::uniqueCheckedSnapshotRejectsStaleIdentityAndPres
   QVERIFY(!mergeScanUniqueCheckedSnapshot(current, {12, 41, 3, 0, false, true, 6}));
   QVERIFY(current == first);
 
-  // A replacement generation can truthfully be unknown. Its partial legacy
-  // delta is not a historical count, and zero must not be advertised as known.
+  // The count of a replacement generation can really be unknown. Its partial legacy delta is not a
+  // historical count, and zero must not be reported as known.
   QVERIFY(mergeScanUniqueCheckedSnapshot(current, {12, 41, 4, 9, false, true, 1}));
   QVERIFY(!current.known);
   QCOMPARE(current.count, qint64{0});
@@ -14477,9 +14418,8 @@ void AppControllerStartupTests::uniqueCheckedProgressIsIndependentOfEventTelemet
   QVERIFY(controller.scanUniqueCheckedCountKnown());
   QCOMPARE(notifications.count(), 0);
 
-  // A receipt can arrive on a lower-count/stale Prepared telemetry packet.
-  // File-event throughput must retain its high-water while the independently
-  // versioned committed snapshot advances.
+  // A receipt can arrive on a stale Prepared packet with a lower count. File-event throughput has
+  // to keep its high-water while the separately versioned committed snapshot moves on.
   packet.processed = 20;
   packet.validatedCandidates = 20;
   packet.telemetryRevision = 5;
@@ -14567,9 +14507,8 @@ void AppControllerStartupTests::scanDisplayCheckedUsesUniqueSnapshotAndFreezesSe
   first.uniqueChecked.revision = 1;
   controller.handleScanProgress(first, controller.m_scanGeneration);
 
-  // The event counter remains available for throughput and compatibility,
-  // while the user-facing value is the unique committed plus provisional
-  // membership count.
+  // The event counter is still there for throughput and compatibility. The user sees unique
+  // committed plus provisional membership.
   QCOMPARE(controller.scanChecked(), qint64{700});
   QCOMPARE(controller.scanDisplayChecked(), qint64{42});
   QVERIFY(controller.scanDisplayCheckedKnown());
@@ -14579,9 +14518,9 @@ void AppControllerStartupTests::scanDisplayCheckedUsesUniqueSnapshotAndFreezesSe
   QCOMPARE(controller.scanPlannedTotal(), qint64{100});
   QCOMPARE(controller.progress(), 0.42);
 
-  // A repeated validation event must not inflate the frozen session-wide
-  // denominator. A provisional retraction is valid when its revision moves
-  // forward and the committed count stays at its high-water mark.
+  // Repeated validation events must not raise the frozen session-wide denominator. The provisional
+  // count may go down when its revision moves forward and the committed count stays at its
+  // high-water mark.
   ScanProgress later = first;
   later.processed = 900;
   later.total = 900;
@@ -14595,8 +14534,8 @@ void AppControllerStartupTests::scanDisplayCheckedUsesUniqueSnapshotAndFreezesSe
   QCOMPARE(controller.scanRemainingKnown(), qint64{66});
   QCOMPARE(controller.scanPlannedTotal(), qint64{100});
 
-  // Even an inconsistent snapshot cannot raise the exact denominator. The
-  // display is bounded by the already validated final plan.
+  // Even an inconsistent snapshot cannot raise the denominator. The display is capped by the
+  // validated final plan.
   controller.m_scanUniqueChecked.count = 90;
   controller.m_scanUniqueChecked.provisionalCount = 30;
   QCOMPARE(controller.scanDisplayChecked(), qint64{100});
@@ -14628,9 +14567,8 @@ void AppControllerStartupTests::scanDisplayCheckedHidesExactRemainingForUnknownL
   QCOMPARE(controller.scanChecked(), qint64{30});
   QCOMPARE(controller.scanDisplayChecked(), qint64{30});
   QVERIFY(!controller.scanDisplayCheckedKnown());
-  // The compatibility property may retain an event-based remainder, but the
-  // UI hides it until the unique snapshot is known and therefore never
-  // presents an exact ETA or "of N" checked claim.
+  // The compatibility property may keep an event-based remainder. The UI hides it until the unique
+  // snapshot is known, so it never shows an exact ETA or an "of N" checked count.
   QCOMPARE(controller.scanRemainingKnown(), qint64{70});
   QVERIFY(!controller.scanEtaStable());
   QCOMPARE(controller.scanPlannedTotal(), qint64{100});
@@ -14686,8 +14624,8 @@ void AppControllerStartupTests::cleanupStorageReserveAdmitsBelowScanReserve()
   constexpr qint64 floor = dedup::kCleanupFreeSpaceFloorBytes;
   static_assert(floor < dedup::kDatabaseFreeSpaceReserveBytes);
 
-  // Between the cleanup floor and the scan reserve: scanning is refused but
-  // cleanup, which frees space, proceeds and reports what it measured.
+  // Between the cleanup floor and the scan reserve scanning is refused, but cleanup frees space, so
+  // it runs and reports what it measured.
   dedup::DurableScanState::setStorageAvailableBytesForTesting(1024 * kMiB);
   QString error;
   QVERIFY(!dedup::DurableScanState::maintainStorageReserve(path, growth, nullptr, &error));
@@ -14698,8 +14636,8 @@ void AppControllerStartupTests::cleanupStorageReserveAdmitsBelowScanReserve()
            qPrintable(error));
   QCOMPARE(available, 1024 * kMiB);
 
-  // Exactly at floor + growth is admitted; one byte less is refused with the
-  // cleanup wording and a rounded-up shortfall.
+  // Floor + growth is admitted. One byte less is refused with the cleanup wording and a rounded-up
+  // shortfall.
   dedup::DurableScanState::setStorageAvailableBytesForTesting(floor + growth);
   QVERIFY(dedup::DurableScanState::maintainCleanupStorageReserve(path, growth));
   dedup::DurableScanState::setStorageAvailableBytesForTesting(floor + growth - 1);
@@ -14747,8 +14685,8 @@ void AppControllerStartupTests::
   QCOMPARE(required, 20 * kGiB);
   QVERIFY2(error.contains(QStringLiteral("10.00 GiB")), qPrintable(error));
 
-  // Cleanup frees space and remains admitted down to kCleanupFreeSpaceFloorBytes (512 MiB)
-  // even when the scan reserve is set far higher.
+  // Cleanup frees space, so it is admitted down to kCleanupFreeSpaceFloorBytes (512 MiB) even when
+  // the scan reserve is much higher.
   constexpr qint64 growth = 16 * kMiB;
   dedup::DurableScanState::setStorageAvailableBytesForTesting(1 * kGiB);
   qint64 available = 0;
@@ -15003,8 +14941,8 @@ void AppControllerStartupTests::provisionalPlannedTotalDrivesRemainingUntilPlanC
   QVERIFY(!controller.scanPlannedTotalFinal());
   QVERIFY(!controller.scanPlannedTotalProvisional());
 
-  // Only a traversal retry holds the plan open: the total is usable as an
-  // approximate denominator, but it is never reported as final.
+  // Only a traversal retry holds the plan open. The total works as an approximate denominator but
+  // is never reported as final.
   ScanProgress provisional = open;
   provisional.plannedTotalProvisional = true;
   provisional.telemetryRevision = 2;
@@ -15142,8 +15080,8 @@ void AppControllerStartupTests::uniqueCheckedCancellationKeepsCommittedReceipt()
   QCOMPARE(controller.scanUniqueCheckedCount(), expected);
   QVERIFY(controller.scanUniqueCheckedCountKnown());
   controller.resetScanProgressState();
-  // Resetting the transient phase after final result loading does not erase
-  // the committed count, just as it does not erase processed/plan counts.
+  // Resetting the temporary phase after the final results load does not erase the committed count,
+  // just like the processed and plan counts.
   QVERIFY(controller.scanUniqueCheckedCountKnown());
   QCOMPARE(controller.scanUniqueCheckedCount(), expected);
 }
@@ -15172,8 +15110,8 @@ void AppControllerStartupTests::scanProgressUiHeartbeatCoalescesPacketsAndRateDe
   second.telemetryRevision = 2;
   controller.handleScanProgress(second, controller.m_scanGeneration);
 
-  // The active heartbeat owns publication; two worker packets in the same
-  // interval must not produce two repaint notifications.
+  // The heartbeat does the publishing, so two worker packets in the same interval must not cause
+  // two repaints.
   QCOMPARE(countsChanged.count(), 0);
   QCOMPARE(telemetryChanged.count(), 0);
   QTRY_VERIFY_WITH_TIMEOUT(countsChanged.count() >= 1, 2'500);
@@ -15305,7 +15243,7 @@ void AppControllerStartupTests::metadataOccupancySeparatesFeederGapsAndResetsWit
   QCOMPARE(measured.value(QStringLiteral("utilizationPercent")).toDouble(), 50.0);
   QCOMPARE(measured.value(QStringLiteral("workAvailablePercent")).toDouble(), 20.0);
   QCOMPARE(measured.value(QStringLiteral("queued")).toULongLong(), 17ULL);
-  // Empty feeder time never increases either integral; availability decays.
+  // Time with an empty feeder never raises either integral, and availability decays.
   controller.recordMetadataUtilization(20'000, 4'000'000'000ULL, 8'000'000'000ULL,
                                       2'000'000'000ULL, 0, 0, 16);
   QCOMPARE(controller.scanMetadataUtilization().value(QStringLiteral("workAvailablePercent")).toDouble(), 10.0);
@@ -15340,8 +15278,8 @@ void AppControllerStartupTests::nativeReadProgressPreventsFalseStallWithoutInven
   QCOMPARE(controller.m_scanDiscoveredCandidates, qint64{300});
   QVERIFY(controller.m_scanRateSamples.isEmpty());
 
-  // An unchanged sample, reset counter, new operation, or changed epoch must
-  // not be mistaken for newly completed I/O in the current scan.
+  // An unchanged sample, a reset counter, a new operation or a changed epoch must not count as
+  // newly finished I/O in the current scan.
   controller.m_lastScanProgressAtMs = oldProgress;
   controller.recordNativeReadProgress(4'096);
   QCOMPARE(controller.m_lastScanProgressAtMs, oldProgress);
@@ -15503,9 +15441,9 @@ void AppControllerStartupTests::resumedScanBaselineSaturatesAndSurvivesTelemetry
   QCOMPARE(controller.scanChecked(), std::numeric_limits<qint64>::max());
   QCOMPARE(controller.scanRemainingKnown(), qint64{0});
   QCOMPARE(controller.scanProcessed(), 25);
-  // This reset settles live worker telemetry after terminal result loading;
-  // like the existing processed counter, keep the terminal checked summary.
-  // Dispatching a fresh operation resets both operation count and baseline.
+  // This reset clears live worker telemetry after the final results load. The final checked summary
+  // stays, like the processed counter. Starting a new operation resets both the count and the
+  // baseline.
   controller.resetScanProgressState();
   QCOMPARE(controller.scanChecked(), std::numeric_limits<qint64>::max());
   QVERIFY(controller.m_scanProcessedBaselineKnown);
@@ -15558,9 +15496,9 @@ void AppControllerStartupTests::terminalCancellationRetainsAcceptedDiscoveryHigh
   QCOMPARE(controller.m_scanDiscoveredCandidates, qint64{471'420});
   QCOMPARE(controller.m_scanPlannedTotal, qint64{471'420});
 
-  // The worker's terminal value represents only its last local take.  The
-  // controller must retain the larger same-generation plan already accepted
-  // through the progress channel when cancellation closes that take.
+  // The worker's final value covers only its last local take. When cancellation closes that take,
+  // the controller must keep the larger plan of the same generation that it already accepted from
+  // progress.
   ScanResult terminal;
   terminal.operationId = controller.m_activeScanOperationId;
   terminal.dataEpoch = controller.m_dataEpoch;
@@ -15586,9 +15524,8 @@ void AppControllerStartupTests::terminalCancellationRetainsAcceptedDiscoveryHigh
 
   QCOMPARE(controller.m_scanDiscoveredCandidates, qint64{471'420});
   QCOMPARE(controller.m_scanPlannedTotal, qint64{471'420});
-  // The accepted discovery lower bound is still open at cancellation.  The
-  // durable unique snapshot is useful for checked telemetry, but an open
-  // plan cannot claim an exact remaining count after the terminal take.
+  // Discovery is still open at cancellation. The saved unique snapshot is good for the checked
+  // count, but an open plan cannot give an exact remaining count.
   QCOMPARE(controller.m_scanRemainingKnown, qint64{-1});
   QVERIFY(!controller.m_scanPlannedTotalFinal);
 }
@@ -15601,10 +15538,9 @@ void AppControllerStartupTests::terminalCancellationRetainsAcceptedProcessedHigh
   controller.m_activeScanOperationId = QStringLiteral("terminal-processed-high-water");
   controller.m_scanControl = std::make_shared<ScanControl>();
 
-  // A Prepared rolling packet can report candidates that were already checked
-  // while the Head prefix is still the only terminal result available.  The
-  // user-visible checked counter must not rewind when cancellation retires
-  // that Prepared slot.
+  // A Prepared packet can report candidates as checked while the Head prefix is the only final
+  // result. The visible checked counter must not go back when cancellation drops that Prepared
+  // slot.
   ScanProgress live;
   live.processed = 122'615;
   live.total = 200'000;
@@ -15657,10 +15593,9 @@ void AppControllerStartupTests::terminalCancellationRetainsAcceptedFinalPlan()
   controller.m_activeScanOperationId = QStringLiteral("terminal-final-plan");
   controller.m_scanControl = std::make_shared<ScanControl>();
 
-  // Discovery can expose a larger lower bound before the durable membership
-  // fence closes.  The closed plan is authoritative even when its exact count
-  // is smaller after reconciliation; a later cancelled local take must not
-  // clear that exact latch.
+  // Discovery can show a larger lower bound before the saved membership closes. The closed plan
+  // wins even when its count is smaller after reconciliation, and a later cancelled local take must
+  // not clear it.
   ScanProgress live;
   live.processed = 12'288;
   live.total = 12'288;
@@ -15678,9 +15613,8 @@ void AppControllerStartupTests::terminalCancellationRetainsAcceptedFinalPlan()
   QCOMPARE(controller.m_scanPlannedTotal, qint64{420'000});
   QVERIFY(controller.m_scanPlannedTotalFinal);
 
-  // The worker's result is only the final local take and is open/non-final.
-  // Keep the accepted exact plan and its frozen denominator instead of
-  // reverting to the local 12,288-row compatibility total.
+  // The worker's result is only its last local take and is still open. Keep the accepted exact plan
+  // and its denominator instead of going back to the local total of 12,288 rows.
   ScanResult terminal;
   terminal.operationId = controller.m_activeScanOperationId;
   terminal.dataEpoch = controller.m_dataEpoch;
@@ -15719,10 +15653,9 @@ void AppControllerStartupTests::terminalExactPlanIgnoresLegacyBatchTotal()
   controller.m_activeScanOperationId = QStringLiteral("terminal-exact-plan");
   controller.m_scanControl = std::make_shared<ScanControl>();
 
-  // Keep an older operation snapshot in the controller so the terminal
-  // packet exercises the newer-generation boundary as well as the exact-plan
-  // rule.  Neither the old high-water nor the bounded legacy `total` field
-  // belongs in the replacement generation's denominator.
+  // Keep an older operation's snapshot in the controller so the final packet tests both the
+  // newer-generation boundary and the exact-plan rule. Neither the old high-water nor the legacy
+  // `total` field belongs in the new generation's denominator.
   ScanProgress oldGeneration;
   oldGeneration.processed = 128;
   oldGeneration.total = 128;
@@ -15769,8 +15702,8 @@ void AppControllerStartupTests::terminalCompletionPublishesAuthoritativeUniqueCh
 {
   QTest::addColumn<bool>("cancelled");
   QTest::addColumn<int>("expectedProcessed");
-  // A completed exact plan publishes the committed membership count; a
-  // cancelled one keeps the per-invocation event high-water unchanged.
+  // A completed exact plan shows the committed membership count. A cancelled one keeps this
+  // invocation's event high-water.
   QTest::newRow("completed") << false << 833;
   QTest::newRow("user-cancelled") << true << 832;
 }
@@ -15785,8 +15718,8 @@ void AppControllerStartupTests::terminalCompletionPublishesAuthoritativeUniqueCh
   controller.m_activeScanOperationId = QStringLiteral("terminal-unique-checked-completion");
   controller.m_scanControl = std::make_shared<ScanControl>();
 
-  // A successor traversal validated 832 candidates in this invocation while
-  // the generation-scoped membership ledger committed all 833 planned files.
+  // A successor traversal validated 832 candidates in this invocation, while the generation's
+  // membership ledger committed all 833 planned files.
   ScanResult terminal;
   terminal.operationId = controller.m_activeScanOperationId;
   terminal.dataEpoch = controller.m_dataEpoch;
@@ -15815,7 +15748,7 @@ void AppControllerStartupTests::terminalCompletionPublishesAuthoritativeUniqueCh
   controller.m_scanWatcher.setFuture(promise.future());
   controller.onScanFinished();
 
-  // The display count is authoritative in both outcomes.
+  // Both outcomes show the real count.
   QVERIFY(controller.scanDisplayCheckedKnown());
   QCOMPARE(controller.scanDisplayChecked(), qint64{833});
   QCOMPARE(controller.scanPlannedTotal(), qint64{833});
@@ -15850,9 +15783,8 @@ void AppControllerStartupTests::terminalPlanInvalidationDoesNotResurrectDiscover
   controller.handleScanProgress(live, controller.m_scanGeneration);
   QCOMPARE(controller.m_scanDiscoveredCandidates, qint64{471'420});
 
-  // Invalidation is the explicit boundary that retires the prior membership
-  // lower bound.  A cancelled terminal packet at that boundary must start
-  // from its replacement plan rather than revive the old high-water.
+  // Invalidation drops the earlier membership lower bound. A cancelled final packet at that point
+  // must start from its replacement plan and not bring back the old high-water.
   ScanResult terminal;
   terminal.operationId = controller.m_activeScanOperationId;
   terminal.dataEpoch = controller.m_dataEpoch;
@@ -15911,9 +15843,8 @@ void AppControllerStartupTests::sameGenerationPlanInvalidationBlocksLatePrepared
   QVERIFY(controller.m_scanPlannedTotalFinal);
   QCOMPARE(controller.m_scanEstimatedRemainingMs, qint64{5'000});
 
-  // The invalidation marker reuses generation 4 and retires the old exact
-  // fence.  The accepted processed prefix remains a safety floor, but the
-  // old 400-row denominator must not survive the boundary.
+  // The invalidation marker reuses generation 4 and drops the old exact plan. The accepted
+  // processed prefix stays as a floor, but the old 400-row denominator must be gone.
   ScanProgress invalidated = closed;
   invalidated.processed = 8;
   invalidated.total = 8;
@@ -15932,10 +15863,9 @@ void AppControllerStartupTests::sameGenerationPlanInvalidationBlocksLatePrepared
   QVERIFY(controller.m_scanCandidatePlanInvalidated);
   QCOMPARE(controller.m_scanEstimatedRemainingMs, qint64{-1});
 
-  // This is a late Prepared snapshot from the retired generation.  It has a
-  // newer telemetry revision and a larger local count, so revision ordering
-  // alone cannot reject it.  The sticky invalidation barrier must keep its
-  // old denominator and ETA out while allowing the checked prefix to move.
+  // A late Prepared snapshot from the dropped generation, with a newer telemetry revision and a
+  // larger local count, so revision order alone cannot reject it. The sticky invalidation barrier
+  // has to keep its old denominator and ETA out while the checked prefix may still move.
   ScanProgress latePrepared = closed;
   latePrepared.processed = 80;
   latePrepared.total = 80;
@@ -15956,8 +15886,8 @@ void AppControllerStartupTests::sameGenerationPlanInvalidationBlocksLatePrepared
   QVERIFY(!controller.m_scanEtaStable);
   QCOMPARE(controller.directoryIssueActiveCount(), qint64{9});
 
-  // A strictly newer durable generation is the replacement boundary.  It
-  // clears the barrier and may establish a new denominator independently.
+  // Only a strictly newer saved generation replaces the old one. It clears the barrier and may set
+  // a new denominator.
   ScanProgress replacement = latePrepared;
   replacement.processed = 4;
   replacement.total = 4;
@@ -15971,8 +15901,8 @@ void AppControllerStartupTests::sameGenerationPlanInvalidationBlocksLatePrepared
   setKnownUniqueCheckedSnapshot(replacement, 1, 5, 40, 4);
   controller.handleScanProgress(replacement, controller.m_scanGeneration);
   QCOMPARE(controller.m_scanCandidatePlanGeneration, 5);
-  // The new unique-membership plan is authoritative; obsolete validation
-  // events from the retired slot must not inflate its denominator.
+  // The new unique-membership plan decides the denominator. Old validation events from the retired
+  // slot must not raise it.
   QCOMPARE(controller.m_scanDiscoveredCandidates, qint64{40});
   QCOMPARE(controller.m_scanPlannedTotal, qint64{40});
   QVERIFY(!controller.m_scanCandidatePlanInvalidated);
@@ -16015,8 +15945,8 @@ void AppControllerStartupTests::mailboxPlanInvalidationSurvivesLatePreparedSnaps
   setKnownUniqueCheckedSnapshot(invalidated, 1, 4, 8, 2);
   QVERIFY(producer.publish(controller.m_scanGeneration, invalidated));
 
-  // The Prepared packet is latest-only and has no snapshot marker.  The
-  // coalescer must retain the invalidation bit across this replacement.
+  // The Prepared packet is latest-only and has no snapshot marker, so the coalescer has to carry
+  // the invalidation bit over to it.
   ScanProgress latePrepared = invalidated;
   latePrepared.processed = 80;
   latePrepared.total = 80;
@@ -16037,8 +15967,8 @@ void AppControllerStartupTests::mailboxPlanInvalidationSurvivesLatePreparedSnaps
   QCOMPARE(controller.m_scanEstimatedRemainingMs, qint64{-1});
   QVERIFY(controller.m_scanCandidatePlanInvalidated);
 
-  // A newer replacement generation must clear the coalesced boundary even
-  // when its first packet is a Prepared/no-snapshot packet.
+  // A newer replacement generation must clear the coalesced boundary even when its first packet is
+  // Prepared without a snapshot.
   ScanProgress replacement = latePrepared;
   replacement.candidatePlanGeneration = 5;
   replacement.candidatePlanInvalidated = false;
@@ -16101,8 +16031,8 @@ void AppControllerStartupTests::terminalRetiredPlanDoesNotResurrectFinalSnapshot
   const qint64 acceptedEta = controller.m_scanEstimatedRemainingMs;
   const bool acceptedEtaStable = controller.m_scanEtaStable;
 
-  // This marker retires generation 4 while an old rolling slot can still
-  // complete.  The replacement plan is intentionally open and has no ETA.
+  // This marker ends generation 4 while an old rolling slot can still finish. The replacement plan
+  // is open and has no ETA.
   ScanProgress invalidated = head;
   invalidated.processed = 8;
   invalidated.total = 8;
@@ -16121,9 +16051,9 @@ void AppControllerStartupTests::terminalRetiredPlanDoesNotResurrectFinalSnapshot
     QVERIFY(controller.m_scanCandidatePlanInvalidated);
   }
 
-  // The retired slot's terminal result looks newer by telemetry revision and
-  // even claims a final plan.  It must not restore the old denominator,
-  // baseline, ETA, or issue aggregate after the invalidation boundary.
+  // The retired slot's final result looks newer by telemetry revision and even claims a final plan.
+  // After the invalidation it must not bring back the old denominator, baseline, ETA or issue
+  // totals.
   ScanResult terminal;
   terminal.operationId = controller.m_activeScanOperationId;
   terminal.dataEpoch = controller.m_dataEpoch;
@@ -16166,9 +16096,8 @@ void AppControllerStartupTests::terminalRetiredPlanDoesNotResurrectFinalSnapshot
   QCOMPARE(controller.m_scanPlannedTotal, expectedPlan);
   QCOMPARE(controller.m_scanPlannedTotalFinal, retiredTerminalInvalidation);
   const qint64 expectedBaseline = retiredTerminalInvalidation ? 300 : 0;
-  // Retired terminal plans cannot publish an exact unique checked snapshot;
-  // keep the honest unknown state instead of deriving a remaining count from
-  // validation-event totals.
+  // Final plans from a retired generation cannot give an exact unique checked count. Stay at
+  // unknown instead of deriving a remaining count from validation events.
   QCOMPARE(controller.m_scanRemainingKnown, qint64{-1});
   QCOMPARE(controller.m_scanProcessedBaseline, expectedBaseline);
   QCOMPARE(controller.m_scanProcessedBaselineKnown, retiredTerminalInvalidation);
@@ -16204,10 +16133,8 @@ void AppControllerStartupTests::scanPlanGenerationSupersedesPriorFinalLatch()
   QCOMPARE(controller.m_scanCandidatePlanGeneration, 7);
 
   ScanProgress reopened = closed;
-  // The replacement packet represents a lower local prefix than the retired
-  // Head packet.  It must not inherit the old exact-plan ETA merely because
-  // its processed count is not current enough to apply to the operation-wide
-  // counter.
+  // The replacement packet has a lower local prefix than the retired Head packet. It must not
+  // inherit the old ETA just because its processed count is too old for the operation-wide counter.
   reopened.processed = 8;
   reopened.total = 8;
   reopened.discoveredCandidates = 100;
@@ -16261,8 +16188,8 @@ void AppControllerStartupTests::replacementPlanGenerationIsReportedAsRecheckPass
   controller.m_scanning = true;
   controller.m_scanGeneration = 185;
 
-  // A resumed session can start at any generation: the first one seen in an
-  // operation is the ordinary pass.
+  // A resumed session can start at any generation, so the first one seen in an operation is the
+  // ordinary pass.
   ScanProgress firstPass;
   firstPass.processed = 93'449;
   firstPass.total = 93'449;
@@ -16280,8 +16207,7 @@ void AppControllerStartupTests::replacementPlanGenerationIsReportedAsRecheckPass
   QCOMPARE(controller.scanDisplayChecked(), qint64{199'936});
   QVERIFY(!controller.property("scanRecheckPass").toBool());
 
-  // The worker restarted the scope under generation 8: the plan-scoped
-  // counter honestly restarts at zero.
+  // The worker restarted the scope under generation 8, so the plan's counter starts again at zero.
   ScanProgress recheck = firstPass;
   recheck.processed = 93'504;
   recheck.total = 93'504;
@@ -16309,8 +16235,8 @@ void AppControllerStartupTests::replacementPlanGenerationIsReportedAsRecheckPass
 void AppControllerStartupTests::
   recheckPassPersistsAcrossNewOperationsFromDurableFallbackAndScanProgress()
 {
-  // Durable FallbackTraversal state (after cancel, relaunch, or consistency prompt) is retained
-  // across idle contract refreshes and cleared on configuration changes or ordinary states.
+  // The saved FallbackTraversal state (after cancel, relaunch or consistency prompt) survives idle
+  // contract refreshes. Configuration changes and ordinary states clear it.
   AppController durableController;
   const QByteArray digest(32, '\x2a');
   dedup::DiscoveryConfigurationStatus fallbackStatus;
@@ -16328,8 +16254,8 @@ void AppControllerStartupTests::
   QVERIFY(!durableController.m_durableSessionFallbackTraversal);
   QVERIFY(durableController.m_durableSessionFallbackDigest.isEmpty());
 
-  // A new operation whose first ScanProgress carries a restarted volume (state == 1) is titled
-  // as a re-check even without a second generation inside the same operation.
+  // A new operation whose first ScanProgress carries a restarted volume (state == 1) is titled as a
+  // re-check, even without a second generation in the same operation.
   AppController volumeRestartController;
   volumeRestartController.m_scanning = true;
   volumeRestartController.m_scanGeneration = 186;
@@ -16440,9 +16366,8 @@ void AppControllerStartupTests::sameGenerationMailboxChoosesEtaWithWinningPlan()
   openPrepared.etaStable = true;
   openPrepared.telemetryRevision = 2;
 
-  // A later open Prepared snapshot from the same generation can carry a
-  // different estimate, but it must not replace the estimate attached to the
-  // winning final Head denominator.
+  // A later open Prepared snapshot of the same generation can carry a different estimate. It must
+  // not replace the one attached to the final Head denominator.
   AppController finalThenOpen;
   finalThenOpen.m_scanning = true;
   finalThenOpen.m_scanGeneration = 184;
@@ -16511,8 +16436,8 @@ void AppControllerStartupTests::scanPlanProgressIsMonotonicAndEtaSettlesTruthful
   QCOMPARE(controller.scanEstimatedRemainingMs(), qint64{11'500});
   QVERIFY(controller.scanEtaStable());
 
-  // A newer wait packet may suspend ETA, but it cannot shrink the discovered
-  // or exact plan counters that were already accepted.
+  // A newer wait packet may pause the ETA, but it cannot lower the accepted discovered or exact
+  // plan counts.
   ScanProgress waiting = closed;
   waiting.processed = 90;
   waiting.discoveredCandidates = 150;
@@ -16557,9 +16482,8 @@ void AppControllerStartupTests::discoveryOnlyProgressAdvancesPlanAfterProcessing
   QCOMPARE(controller.scanPlannedTotal(), qint64{128});
   QCOMPARE(controller.scanRemainingKnown(), qint64{96});
 
-  // Discovery is concurrent with validation and intentionally reports no
-  // processed files.  Its larger spool count must still reach the UI instead
-  // of being discarded by the processed-count guard.
+  // Discovery runs alongside validation and reports no processed files. Its larger spool count
+  // still has to get past the processed-count guard and reach the UI.
   ScanProgress discoveryOnly = processed;
   discoveryOnly.processed = 0;
   discoveryOnly.total = 256;
@@ -16581,11 +16505,10 @@ void AppControllerStartupTests::discoveryOnlyProgressAdvancesPlanAfterProcessing
   QVERIFY(!controller.scanPlannedTotalFinal());
   QVERIFY(!controller.scanEtaStable());
 
-  // A stale rolling packet can arrive after the discovery packet.  It may
-  // contribute an even newer known plan, but cannot replace processed work or
-  // mutable status with its older telemetry revision.  In particular, a
-  // stale slot carrying a larger local processed count must not reduce the
-  // remaining count for the current committed slot.
+  // A stale rolling packet can arrive after the discovery packet. It may bring an even newer known
+  // plan, but its older telemetry revision cannot replace processed work or the status. A larger
+  // local processed count from a stale slot must not lower the remaining count of the current
+  // committed slot.
   ScanProgress staleDiscovery = discoveryOnly;
   staleDiscovery.processed = 200;
   staleDiscovery.total = 200;
@@ -16642,9 +16565,8 @@ void AppControllerStartupTests::discoveryClosureLatchesExactPlanWithoutProcessed
   processed.telemetryRevision = 40;
   controller.handleScanProgress(processed, controller.m_scanGeneration);
 
-  // Discovery closes after the last processing packet.  The discovery-only
-  // packet is authoritative for plan closure but intentionally has no
-  // processed count of its own.
+  // Discovery closes after the last processing packet. This discovery-only packet closes the plan
+  // but has no processed count of its own.
   ScanProgress closure = processed;
   closure.processed = 0;
   closure.total = 0;
@@ -16664,8 +16586,8 @@ void AppControllerStartupTests::discoveryClosureLatchesExactPlanWithoutProcessed
   QCOMPARE(controller.scanRemainingKnown(), qint64{236});
   QVERIFY(controller.scanPlannedTotalFinal());
 
-  // A stale packet cannot claim closure, even if it reports a larger
-  // discovery maximum.  The already accepted final latch remains sticky.
+  // A stale packet cannot close the plan, even with a larger discovery maximum. The accepted final
+  // flag stays set.
   ScanProgress stale = closure;
   stale.discoveredCandidates = 400;
   stale.plannedTotal = 400;
@@ -16704,10 +16626,9 @@ void AppControllerStartupTests::authoritativeFinalPlanMayShrinkDiscoveryLowerBou
   QVERIFY(!controller.scanPlannedTotalFinal());
   QCOMPARE(controller.scanRemainingKnown(), qint64{268});
 
-  // The closed snapshot can be smaller than the open discovery lower bound:
-  // journal reconciliation may have removed candidates before the fence.
-  // Keep the discovered maximum for diagnostics, but use the authoritative
-  // final membership for the denominator and remaining count.
+  // The closed snapshot can be smaller than the open discovery count, because journal
+  // reconciliation may have removed candidates before the fence. Keep the discovered maximum for
+  // diagnostics, but use the final membership for the denominator and remaining count.
   ScanProgress closed = discovering;
   closed.processed = 64;
   closed.total = 64;
@@ -16779,8 +16700,8 @@ void AppControllerStartupTests::authoritativeFinalPlanCanBeEmptyAfterDiscovery()
   discovering.telemetryRevision = 1;
   controller.handleScanProgress(discovering, controller.m_scanGeneration);
 
-  // Zero is an explicit exact count, not an omitted legacy field.  This can
-  // happen when the journal fence removes every candidate before closure.
+  // Zero is a real count here, not a missing legacy field. It can happen when the journal fence
+  // removes every candidate before closure.
   ScanProgress closed = discovering;
   closed.plannedTotal = 0;
   closed.plannedTotalFinal = true;
@@ -16809,9 +16730,8 @@ void AppControllerStartupTests::liveDirectoryIssueCountFollowsAuthoritativeScanP
   controller.handleScanProgress(first, controller.m_scanGeneration);
   QCOMPARE(controller.directoryIssueActiveCount(), qint64{6});
 
-  // A Prepared rolling slot can finish after the Head packet while carrying
-  // an older local durable snapshot.  Its newer telemetry revision must not
-  // replace the committed Head aggregate.
+  // A Prepared slot can finish after the Head packet with an older local snapshot. Its newer
+  // telemetry revision must not replace the committed Head aggregate.
   ScanProgress prepared = first;
   prepared.processed = 15;
   prepared.telemetryRevision = 2;
@@ -16820,9 +16740,9 @@ void AppControllerStartupTests::liveDirectoryIssueCountFollowsAuthoritativeScanP
   controller.handleScanProgress(prepared, controller.m_scanGeneration);
   QCOMPARE(controller.directoryIssueActiveCount(), qint64{6});
 
-  // The aggregate arrives on the progress packet; opening the issue dialog
-  // is not part of the update path.  A stale worker packet must not replace
-  // the accepted count, even if it carries an older active-issue snapshot.
+  // The aggregate comes with the progress packet, so it updates without opening the issue dialog. A
+  // stale worker packet must not replace the accepted count, even with an older active-issue
+  // snapshot.
   ScanProgress stale = first;
   stale.processed = 11;
   stale.telemetryRevision = 1;
@@ -16929,8 +16849,8 @@ void AppControllerStartupTests::scanWorkerExceptionIsReportedAsFailedScanInstead
   AppController controller;
   controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
   controller.m_scanRequestConfiguratorForTesting = [&](ScanRequest& request) {
-    // Fires on the scan thread inside ScanWorker::run(); nothing between it
-    // and ScanCoordinator::start turns the exception into a ScanResult.
+    // Runs on the scan thread inside ScanWorker::run(). Nothing between it and
+    // ScanCoordinator::start turns the exception into a ScanResult.
     request.beforeReturnedPageBaselineGuardForTesting = [&](ScanResult&) {
       hookFired.store(true, std::memory_order_release);
       throw std::runtime_error("boom for test");
@@ -17006,8 +16926,8 @@ void AppControllerStartupTests::parkedScanReleasesItsGlobalPoolThread()
   const auto restoreMaxThreadCount =
     qScopeGuard([=]() { pool->setMaxThreadCount(savedMaxThreadCount); });
   pool->setMaxThreadCount(1);
-  // With one pool slot, this job can only run if the parked scan released its
-  // thread; the capture-free lambda stays valid if it runs after an early return.
+  // With one pool slot this job can only run if the parked scan gave its thread back. The lambda
+  // captures nothing, so it is safe even if it runs after an early return.
   QFuture<void> probe = QtConcurrent::run([]() {});
   // Generous: a startup helper child may hold the single slot for a few seconds.
   QTRY_VERIFY_WITH_TIMEOUT(probe.isFinished(), 10000);
@@ -17054,10 +16974,9 @@ void AppControllerStartupTests::partialCoverageTerminationIsReportedDistinctly()
     controller.scanTerminationReason(),
     static_cast<int>(dedup::ScanTerminationReason::PartialCoverage));
   QCOMPARE(controller.scanCancellationOrigin(), QStringLiteral("none"));
-  // This DB-free fixture cannot dispatch the authoritative results reload.  Its
-  // reload failure is a newer actionable status, so the terminal wait-detail
-  // action is intentionally superseded while the complete explanation remains
-  // in the status text above.  Successful owned reloads are covered separately.
+  // Without a database this fixture cannot start the results reload. That failure is a newer status
+  // the user can act on, so it replaces the terminal wait-detail action, and the full explanation
+  // stays in the status text above. Successful reloads are covered elsewhere.
   QVERIFY(controller.scanTerminalWaitDetail().isEmpty());
   controller.resetScanProgressState();
   QVERIFY(controller.scanTerminalWaitDetail().isEmpty());
@@ -17279,8 +17198,8 @@ void AppControllerStartupTests::scanDiagnosticSnapshotsCorrelatePathFreePerVolum
   controller.m_scanGeneration = 227;
   controller.m_dataEpoch = 17;
   controller.m_activeScanOperationId = QStringLiteral("volume-work-current");
-  // Keep elapsed-time assertions deterministic.  The accepted packet below
-  // supplies the durable elapsed value used for the breakdown sample.
+  // Keep the elapsed time deterministic. The packet below supplies the saved elapsed value for the
+  // breakdown sample.
   controller.m_scanLifecycleTimer.invalidate();
 
   const QVector<ScanVolumeProgress> acceptedVolumes{
@@ -17342,8 +17261,8 @@ void AppControllerStartupTests::scanDiagnosticSnapshotsCorrelatePathFreePerVolum
   authoritative.dataEpoch = controller.m_dataEpoch;
   controller.handleScanProgress(authoritative, controller.m_scanGeneration);
 
-  // A UI-only breakdown refresh may rewrite the presentation map, but must
-  // not replace the accepted durable sample used by diagnostics.
+  // A UI-only breakdown refresh may rewrite the display map but must not replace the saved sample
+  // used by diagnostics.
   QVector<ScanVolumeProgress> uiRerender = acceptedVolumes;
   uiRerender[0].filesPending = 999;
   uiRerender[0].schedulerDeviceSlot = 99;
@@ -17351,8 +17270,8 @@ void AppControllerStartupTests::scanDiagnosticSnapshotsCorrelatePathFreePerVolum
   controller.m_scanDiagnosticSnapshotTimer.invalidate();
   controller.flushScanProgressUi();
 
-  // A Prepared/non-authoritative packet may advance elapsed telemetry, but it
-  // must not make that packet's absent breakdown look like a fresh sample.
+  // A Prepared packet may advance the elapsed time, but its missing breakdown must not look like a
+  // fresh sample.
   ScanProgress prepared = authoritative;
   prepared.processed = 4;
   prepared.elapsedMs = 9'999;
@@ -17363,9 +17282,8 @@ void AppControllerStartupTests::scanDiagnosticSnapshotsCorrelatePathFreePerVolum
   controller.m_scanDiagnosticSnapshotTimer.invalidate();
   controller.handleScanProgress(prepared, controller.m_scanGeneration);
 
-  // A late packet from the old operation/epoch must be rejected before it can
-  // advance telemetry or restamp the retained breakdown.  The subsequent
-  // diagnostic heartbeat sees the changed identity and therefore clears the
+  // A late packet from the old operation or epoch must be rejected before it advances telemetry or
+  // restamps the kept breakdown. The next diagnostic heartbeat sees the new identity and clears the
   // stale sample from the path-free snapshot.
   controller.m_activeScanOperationId = QStringLiteral("volume-work-next");
   controller.m_dataEpoch = 18;
@@ -17525,9 +17443,8 @@ void AppControllerStartupTests::scanProgressDurableBreakdownRevisionIsIndependen
              .value(QStringLiteral("directoriesCompleted")).toLongLong(), qint64{12});
   QCOMPARE(controller.directoryIssueActiveCount(), qint64{4});
 
-  // A Prepared packet can have a newer worker telemetry revision while its
-  // issue aggregate remains local/non-authoritative.  Its newer durable
-  // breakdown must still reach the UI and refresh the diagnostic sample.
+  // A Prepared packet can have a newer worker telemetry revision while its issue totals are only
+  // local. Its newer saved breakdown must still reach the UI and refresh the diagnostic sample.
   ScanProgress prepared = head;
   prepared.processed = 11;
   prepared.elapsedMs = 200;
@@ -17552,8 +17469,8 @@ void AppControllerStartupTests::scanProgressDurableBreakdownRevisionIsIndependen
   QCOMPARE(controller.directoriesPending(), qint64{87});
   QCOMPARE(controller.directoryIssueActiveCount(), qint64{4});
 
-  // Replayed/cached data with the same durable revision is stale even when it
-  // carries a newer telemetry revision and different counters.
+  // Replayed or cached data with the same saved revision is stale even with a newer telemetry
+  // revision and different counters.
   ScanProgress repeated = prepared;
   repeated.processed = 12;
   repeated.elapsedMs = 300;
@@ -17575,8 +17492,8 @@ void AppControllerStartupTests::scanProgressDurableBreakdownRevisionIsIndependen
   QCOMPARE(controller.directoriesCompleted(), qint64{13});
   QCOMPARE(controller.directoriesPending(), qint64{87});
 
-  // An older durable revision cannot replace the current snapshot, even if
-  // it is delivered after a newer Prepared packet.
+  // An older saved revision cannot replace the current snapshot, even when it arrives after a newer
+  // Prepared packet.
   ScanProgress stale = prepared;
   stale.processed = 13;
   stale.elapsedMs = 400;
@@ -17596,8 +17513,8 @@ void AppControllerStartupTests::scanProgressDurableBreakdownRevisionIsIndependen
   QCOMPARE(controller.directoriesCompleted(), qint64{13});
   QCOMPARE(controller.directoriesPending(), qint64{87});
 
-  // Legacy workers have no breakdown revision.  Accept the first snapshot,
-  // but do not repeatedly restamp its age when the same cached arrays recur.
+  // Legacy workers have no breakdown revision. Accept the first snapshot, but don't restamp its age
+  // each time the same cached arrays come in.
   AppController legacyController;
   legacyController.m_scanning = true;
   legacyController.m_scanGeneration = 432;
@@ -17631,9 +17548,8 @@ void AppControllerStartupTests::scanProgressMailboxRejectsUnknownBreakdownAfterV
     return controller.m_scanProgressMailbox->beginEpoch(generation);
   };
 
-  // An unknown (legacy, revision-zero) Prepared packet must not overwrite
-  // either the arrays or the global directory counters while it is coalesced
-  // behind a versioned Head snapshot.
+  // A legacy Prepared packet (revision zero) must not overwrite the arrays or the global directory
+  // counters while it is coalesced behind a versioned Head snapshot.
   {
     AppController controller;
     QVERIFY(configure(controller, 601));
@@ -17688,8 +17604,8 @@ void AppControllerStartupTests::scanProgressMailboxRejectsUnknownBreakdownAfterV
                .value(QStringLiteral("directoriesCompleted")).toLongLong(), qint64{44});
   }
 
-  // A versioned Prepared snapshot is accepted only when it advertises the
-  // independent durable directory authority and advances the snapshot.
+  // A versioned Prepared snapshot is accepted only when it sets the separate directory authority
+  // flag and advances the snapshot.
   {
     AppController controller;
     QVERIFY(configure(controller, 602));
@@ -17789,9 +17705,8 @@ void AppControllerStartupTests::scanProgressRejectsEpochMismatchWithinGeneration
   const qint64 sampleFilesPendingBefore =
     controller.m_scanBreakdownSampleVolumes.constFirst().filesPending;
 
-  // The scan generation and operation are still current, but this packet was
-  // bound to the prior data epoch.  It must be rejected before any mutable
-  // counters, telemetry revision, or durable breakdown sample can move.
+  // Generation and operation are current, but the packet belongs to the previous data epoch. It
+  // must be rejected before any counter, telemetry revision or breakdown sample moves.
   ScanProgress wrongEpoch = accepted;
   wrongEpoch.processed = 9;
   wrongEpoch.total = 20;
@@ -17819,8 +17734,7 @@ void AppControllerStartupTests::scanProgressRejectsEpochMismatchWithinGeneration
     controller.m_scanBreakdownSampleVolumes.constFirst().filesPending,
     sampleFilesPendingBefore);
 
-  // Rebinding the same packet to the current epoch must make it admissible
-  // without requiring a new scan generation.
+  // The same packet with the current epoch must be accepted without a new scan generation.
   ScanProgress currentEpoch = wrongEpoch;
   currentEpoch.dataEpoch = controller.m_dataEpoch;
   currentEpoch.telemetryRevision = 3;
@@ -17837,8 +17751,8 @@ void AppControllerStartupTests::scanProgressRejectsEpochMismatchWithinGeneration
   QCOMPARE(controller.m_scanBreakdownSampleVolumes.size(), 1);
   QCOMPARE(controller.m_scanBreakdownSampleVolumes.constFirst().filesPending, qint64{11});
 
-  // Exercise the complementary provenance branch: an old operation with the
-  // current epoch is equally stale and cannot overwrite the accepted packet.
+  // The other way round: an old operation with the current epoch is just as stale and cannot
+  // overwrite the accepted packet.
   ScanProgress wrongOperation = currentEpoch;
   wrongOperation.operationId = QStringLiteral("epoch-guard-previous");
   wrongOperation.processed = 12;
@@ -17911,8 +17825,8 @@ void AppControllerStartupTests::scanDiagnosticsAreCurrentOnlyExactlyOnceAndRecor
   laterCurrentProgress.total = 20;
   controller.handleScanProgress(laterCurrentProgress, controller.m_scanGeneration);
 
-  // The live drive row and the probed file system exist only in memory; the
-  // terminal result below carries no volume rows.
+  // The live drive row and the probed file system exist only in memory. The final result below has
+  // no volume rows.
   controller.m_sourceVolumeStatusByRoot.insert(
     QStringLiteral("C:/"), QVariantMap{{QStringLiteral("filesystem"), QStringLiteral("exFAT")}});
   controller.applyScanProgressBreakdown(
@@ -17989,9 +17903,9 @@ void AppControllerStartupTests::scanDiagnosticsAreCurrentOnlyExactlyOnceAndRecor
   QCOMPARE(
     finishedEvents.constFirst().payload.value(QStringLiteral("cancellation_origin")).toString(),
     QStringLiteral("user"));
-  // The diagnostic mirrors the monotonic user-facing checked count.  The
-  // terminal worker result can be a smaller committed Head prefix when a
-  // Prepared slot is cancelled, so retain the raw terminal value separately.
+  // The diagnostic shows the same checked count as the UI, which never goes down. The worker's
+  // final result can be a smaller committed Head prefix when a Prepared slot is cancelled, so its
+  // raw value is kept separately.
   QCOMPARE(finishedEvents.constFirst().payload.value(QStringLiteral("processed")).toInt(), 20);
   QCOMPARE(
     finishedEvents.constFirst().payload.value(QStringLiteral("terminal_worker_processed")).toInt(),
@@ -18196,9 +18110,8 @@ void AppControllerStartupTests::backgroundMaintenanceCanRunAgainAfterCompletion(
   QSignalSpy cleanupProgressChanged(
     &controller, &AppController::backgroundCleanupInProgressChanged);
   controller.startBackgroundMaintenance();
-  // The finished pass's cache-health summary read may still be active; idle
-  // maintenance then queues quietly and starts on its idle timer instead of
-  // at once.  Require that the second slice starts and settles.
+  // The cache-health summary read of the finished pass may still be active. Idle maintenance then
+  // queues and starts on its idle timer, so wait until the second slice has started and finished.
   QTRY_VERIFY_WITH_TIMEOUT(cleanupProgressChanged.count() >= 1, 10000);
   QTRY_VERIFY_WITH_TIMEOUT(!controller.backgroundCleanupInProgress(), 10000);
   QVERIFY(cleanupInfoChanged.count() > 0);
@@ -18208,8 +18121,8 @@ void AppControllerStartupTests::backgroundMaintenanceCanRunAgainAfterCompletion(
 void AppControllerStartupTests::cacheHealthRejectedDispatchDoesNotStickVerificationState()
 {
   AppController controller;
-  // Simulate the dispatch race/failure after readiness was observed: the
-  // database flag is true, but no writer/database path is available.
+  // Dispatch fails after readiness was seen: the database flag is true, but there is no writer or
+  // database path.
   controller.m_databaseReady = true;
   controller.m_backgroundCleanupRequested = false;
 
@@ -18272,9 +18185,8 @@ void AppControllerStartupTests::cacheVerificationOldestPreferenceDefaultsAndPers
       QSettings().value(QStringLiteral("CacheVerification/PrioritizeOldest")).toBool(), false);
   }
 
-  // A new controller represents the next application session and must load
-  // the user's explicit canonical-order choice rather than restoring the
-  // default oldest-first setting.
+  // A new controller stands for the next application session. It must load the canonical order the
+  // user chose instead of the oldest-first default.
   {
     AppController controller;
     QCOMPARE(controller.cacheVerificationPrioritizeOldest(), false);
@@ -18402,8 +18314,8 @@ void AppControllerStartupTests::hashDuringDiscoveryPreferencePersistsLocksAndRea
   QVERIFY(deduplicate.has_value());
   QVERIFY(deduplicate->first);
   QCOMPARE(deduplicate->second, dedup::ScanSchedulingMode::Deduplicate);
-  // The request still carries the preference in Cleanup mode; the worker
-  // ignores it there so cleanup keeps its complete-cohort ordering.
+  // The request still carries the preference in Cleanup mode, but the worker ignores it there so
+  // cleanup keeps its complete-cohort order.
   const auto cleanup = runScanAndCaptureRequest(true);
   QVERIFY(cleanup.has_value());
   QVERIFY(cleanup->first);
@@ -18480,8 +18392,8 @@ int AppControllerStartupTests::runFakeTrashOperationAndCountCompletionSounds(
   {
     return -4;
   }
-  // The player runs synchronously in the completion handler; give any stray
-  // follow-up events a chance to (incorrectly) trigger a second sound.
+  // The sound plays synchronously in the completion handler. Give any stray follow-up events time
+  // to trigger a second one by mistake.
   QTest::qWait(100);
   return *sounds;
 }
@@ -18579,9 +18491,8 @@ void AppControllerStartupTests::
   QVERIFY(containsPathEquivalent(controller.scopes(), nestedScope));
   QVERIFY(!containsPathEquivalent(controller.enabledScopes(), nestedScope));
 
-  // This test calls the low-level reservation seam directly.  Let the
-  // scope-change group/summary readers settle first; the production entry
-  // point performs this same foreground-reader preemption before reserving.
+  // This test calls the low-level reservation directly, so wait for the group and summary readers
+  // of the scope change first. The production entry point preempts them itself before reserving.
   QTRY_VERIFY_WITH_TIMEOUT(
     !controller.m_duplicateGroupsLoadWatcher.isRunning()
       && !controller.m_duplicateGroupsLoadCompletionPending
@@ -18662,9 +18573,8 @@ void AppControllerStartupTests::manualCacheVerificationReservationFailureSettles
   QTRY_VERIFY_WITH_TIMEOUT(controller.cacheVerificationCanStart(), 10000);
   QTRY_VERIFY_WITH_TIMEOUT(!controller.m_cacheHealthSummaryWatcher.isRunning(), 10000);
 
-  // Target counting happens after the reservation transaction commits.  Make
-  // the indexed count fail in this isolated fixture so the test exercises the
-  // post-commit settlement path rather than the initial transaction rollback.
+  // Targets are counted after the reservation transaction commits. Make that indexed count fail so
+  // the test covers the handling after the commit instead of the initial rollback.
   const QString faultConnectionName =
     QStringLiteral("manual_reservation_fault_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
   QSqlDatabase faultDb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), faultConnectionName);
@@ -18750,8 +18660,8 @@ void AppControllerStartupTests::manualCacheVerificationPauseDuringAutomaticHando
   controller.m_backgroundCleanupWatcher.setFuture(automaticPromise.future());
   QVERIFY(controller.m_backgroundCleanupWatcher.isRunning());
 
-  // Pause while the old AutomaticSlice still owns the watcher.  The request
-  // must survive the handoff as a paused, unreserved ManualFull operation.
+  // Pause while the old AutomaticSlice still owns the watcher. The request has to come through the
+  // handoff as a paused, unreserved ManualFull operation.
   QVERIFY(controller.cacheVerificationCanPause());
   controller.pauseFullCacheVerification();
   QCOMPARE(
@@ -18777,8 +18687,8 @@ void AppControllerStartupTests::manualCacheVerificationPauseDuringAutomaticHando
   QVERIFY(controller.m_cacheVerificationRunId.isEmpty());
   QVERIFY(controller.cacheVerificationCanResume());
 
-  // Resume transitions to one preparation request.  A second click while the
-  // first request is preparing cannot enqueue another reservation.
+  // Resume starts one preparation request. A second click while it is preparing cannot queue
+  // another reservation.
   controller.m_shuttingDown = true;
   controller.resumeFullCacheVerification();
   QCOMPARE(
@@ -18804,10 +18714,9 @@ void AppControllerStartupTests::manualCacheVerificationPauseResumeCancelAndRecov
     databasePath = manager.databasePath();
   }
 
-  // Keep enough cache rows for a real manual run to cross multiple bounded
-  // helper slices.  The paths are intentionally absent: this exercises the
-  // secure metadata verifier and its resumable cursor without reading file
-  // contents or modifying the filesystem fixture.
+  // Enough cache rows for a manual run to need several helper slices. The paths don't exist on
+  // purpose: this tests the metadata verifier and its resumable cursor without reading file
+  // contents or changing the fixture.
   constexpr int cachedRowCount = 8192;
   QVector<QStringList> groups;
   groups.reserve(cachedRowCount);
@@ -18889,9 +18798,8 @@ void AppControllerStartupTests::manualCacheVerificationPauseResumeCancelAndRecov
       controller.cacheVerificationState()
           == static_cast<int>(AppController::CacheVerificationState::Running));
 
-    // Restart while a real helper slice is active. The old durable run must
-    // be terminally superseded before the controller clears its identity and
-    // reserves the replacement run.
+    // Restart while a helper slice is running. The old run must be superseded for good before the
+    // controller clears its identity and reserves the new one.
     const qint64 supersededRunId = controller.cacheVerificationRunId().toLongLong();
     QVERIFY(supersededRunId > 0);
     controller.restartFullCacheVerification();
@@ -18931,9 +18839,8 @@ void AppControllerStartupTests::manualCacheVerificationPauseResumeCancelAndRecov
       controller.cacheVerificationState()
           == static_cast<int>(AppController::CacheVerificationState::Running),
       15000);
-    // Cross the 256-row publication boundary before cancelling so the test
-    // exercises multiple atomic payload/checkpoint pairs, not only the first
-    // streamed helper quantum.
+    // Go past the 256-row publication boundary before cancelling, so the test covers several atomic
+    // payload/checkpoint pairs.
     QTRY_VERIFY_WITH_TIMEOUT(controller.cacheVerificationChecked() > 256, 15000);
 
     controller.cancelFullCacheVerification();
@@ -18956,10 +18863,9 @@ void AppControllerStartupTests::manualCacheVerificationPauseResumeCancelAndRecov
       10000);
     QVERIFY2(stateError.isEmpty(), qPrintable(stateError));
 
-    // A cancellation after at least one streamed helper payload must leave
-    // the durable scope checkpoint at the same prefix as the rows that were
-    // committed.  In particular, the resumable run must not report zero
-    // checked rows or an empty cursor after the UI has observed progress.
+    // After at least one streamed payload, a cancel must leave the saved scope checkpoint at the
+    // same prefix as the committed rows. The resumable run must not report zero checked rows or an
+    // empty cursor once the UI has shown progress.
     const QString checkpointConnection =
       QStringLiteral("manual_checkpoint_after_cancel_%1")
         .arg(QUuid::createUuid().toString(QUuid::Id128));
@@ -18983,10 +18889,9 @@ void AppControllerStartupTests::manualCacheVerificationPauseResumeCancelAndRecov
     if (durableRemaining > 0)
       QVERIFY(!durableCursor.isEmpty() || durableRowId > 0);
 
-    // Every missing row is removed in the same bounded publication
-    // transaction as its run-scope checkpoint. If a later payload had
-    // committed without advancing the checkpoint, the database row count
-    // would be ahead of the resumable checked count.
+    // Each missing row is removed in the same transaction as its run-scope checkpoint. If a later
+    // payload had committed without moving the checkpoint, the database row count would be ahead of
+    // the resumable checked count.
     QSqlQuery committedRows(checkpointDb);
     QVERIFY2(
       committedRows.exec(QStringLiteral("SELECT COUNT(*) FROM files")),
@@ -19000,18 +18905,17 @@ void AppControllerStartupTests::manualCacheVerificationPauseResumeCancelAndRecov
     QSqlDatabase::removeDatabase(checkpointConnection);
   }
 
-  // Scope progress is committed atomically with each verified page, while the
-  // top-level run summary is deliberately best-effort presentation state.  A
-  // crash can leave that summary stale; startup must rebuild it from the scope
-  // checkpoints instead of regressing the saved cursor and counters.
+  // Scope progress is committed atomically with each verified page, but the top-level run summary
+  // is best effort and only for display. A crash can leave it stale, so startup must rebuild it
+  // from the scope checkpoints and not move the saved cursor and counters back.
   QString staleSummaryError;
   QVERIFY2(
     overwriteCacheValidationRunSummaryForPath(
       databasePath, interruptedRunId, &staleSummaryError),
     qPrintable(staleSummaryError));
 
-  // Startup recovery must restore the same durable run and cursor, rather
-  // than creating a synthetic QSettings-only continuation.
+  // Startup recovery must restore the same saved run and cursor. It must not make up a continuation
+  // from QSettings alone.
   {
     AppController restarted;
     restarted.m_automaticBackgroundMaintenanceEnabledForTesting = false;
@@ -19028,9 +18932,8 @@ void AppControllerStartupTests::manualCacheVerificationPauseResumeCancelAndRecov
     QVERIFY(restarted.cacheVerificationChecked() >= checkedBeforeRestart);
     QVERIFY(restarted.cacheVerificationCanResume());
 
-    // Restart from beginning is a new durable run, not a reset of the
-    // recovered cursor.  Cancel its reservation immediately to keep this
-    // regression bounded while still exercising the replacement lifecycle.
+    // Restart from beginning makes a new saved run and does not reset the recovered cursor. Cancel
+    // its reservation at once to keep this test short.
     restarted.restartFullCacheVerification();
     QTRY_VERIFY_WITH_TIMEOUT(
       restarted.cacheVerificationState()
@@ -19115,9 +19018,8 @@ void AppControllerStartupTests::manualVerificationPreemptsAutomaticSliceBeforeRe
   controller.startFullCacheVerification();
   QVERIFY(automaticCancellation->load(std::memory_order_acquire));
 
-  // The automatic slice still owns the database boundary.  Manual run
-  // reservation must wait for its cancellation callback instead of creating
-  // a concurrent durable run.
+  // The automatic slice still owns the database. The manual reservation must wait for its
+  // cancellation callback and not create a second run alongside it.
   QTest::qWait(100);
   QVERIFY(controller.m_backgroundCleanupWatcher.isRunning());
   QString countError;
@@ -19194,8 +19096,8 @@ void AppControllerStartupTests::
   automaticPromise.addResult(automaticResult);
   automaticPromise.finish();
 
-  // The restart handoff must supersede the unreserved request and reserve one
-  // fresh durable ManualFull run, rather than settling as an ordinary cancel.
+  // The restart must replace the unreserved request and reserve one new ManualFull run. It must not
+  // end as an ordinary cancel.
   QTRY_VERIFY_WITH_TIMEOUT(controller.cacheVerificationRunId().toLongLong() > 0, 15000);
   QString countError;
   QTRY_COMPARE_WITH_TIMEOUT(
@@ -19343,8 +19245,8 @@ void AppControllerStartupTests::
   QTRY_VERIFY_WITH_TIMEOUT(controller.m_databaseReady, 10000);
   QTRY_VERIFY_WITH_TIMEOUT(!controller.m_backgroundCleanupWatcher.isRunning(), 10000);
 
-  // An AutomaticSlice still owns the maintenance watcher when the user asks
-  // for a full verification and then presses Scan before that slice settles.
+  // An AutomaticSlice still owns the maintenance watcher when the user asks for a full verification
+  // and then presses Scan before that slice finishes.
   auto automaticCancellation = std::make_shared<std::atomic_bool>(false);
   QPromise<AppController::BackgroundCleanupResult> automaticPromise;
   automaticPromise.start();
@@ -19374,8 +19276,8 @@ void AppControllerStartupTests::
   automaticPromise.addResult(result);
   automaticPromise.finish();
 
-  // The handoff parks the manual request as Paused; it must not also leave
-  // the accepted scan parked behind it.
+  // The handoff parks the manual request as Paused. The accepted scan must not stay parked behind
+  // it.
   QTRY_VERIFY_WITH_TIMEOUT(controller.scanning(), 10000);
   QVERIFY(!controller.m_scanStartPendingAfterCleanup);
   QTRY_VERIFY_WITH_TIMEOUT(directoryLeaseEntered.load(std::memory_order_acquire), 10000);
@@ -19470,8 +19372,8 @@ void AppControllerStartupTests::
     controller.cacheVerificationState(),
     static_cast<int>(AppController::CacheVerificationState::Preparing));
 
-  // Reproduce a foreground selection winning before the old automatic slice
-  // has delivered its completion callback.
+  // A foreground selection wins before the old automatic slice has delivered its completion
+  // callback.
   controller.m_manualCacheVerificationYieldForForeground = true;
   controller.m_manualCacheVerificationResumeAfterForeground = true;
   controller.setCacheVerificationState(AppController::CacheVerificationState::Pausing);
@@ -19491,8 +19393,8 @@ void AppControllerStartupTests::
   QVERIFY(controller.m_manualCacheVerificationResumeAfterForeground);
   QVERIFY(controller.cacheVerificationRunId().isEmpty());
 
-  // The foreground completion resumes the original preparation.  It must
-  // reserve a real run instead of dispatching a run-less ManualFull slice.
+  // The end of the foreground work resumes the preparation. It must reserve a real run and not
+  // dispatch a ManualFull slice without one.
   controller.resumeManualCacheVerificationAfterForeground();
   QTRY_VERIFY_WITH_TIMEOUT(controller.cacheVerificationRunId().toLongLong() > 0, 15000);
   QTRY_VERIFY_WITH_TIMEOUT(
@@ -19918,8 +19820,8 @@ void AppControllerStartupTests::
   QVERIFY(!controller.m_backgroundCleanupInProgress);
   QVERIFY(!controller.m_backgroundCleanupRequested);
 
-  // The same stale bit must not prevent the ordinary idle scheduler from
-  // admitting work once manual verification no longer owns the lane.
+  // The same stale flag must not keep the idle scheduler from starting work once manual
+  // verification no longer owns the lane.
   controller.m_manualCacheVerification = false;
   controller.m_backgroundCleanupInProgress = true;
   controller.m_backgroundCleanupRequested = true;
@@ -20038,9 +19940,8 @@ void AppControllerStartupTests::manualCacheVerificationResourceBlockRemainsResum
   result.termination =
     dedup::MaintenanceService::CacheVerificationTermination::PartialCoverageBlocked;
   result.resourceWaitReason = QStringLiteral("Database volume reserve is below the safe limit.");
-  // A helper can still report another page when the parent publication is
-  // refused at a WAL/storage boundary.  Resource pressure must win over the
-  // continuation hint and leave the durable run explicitly resumable.
+  // A helper can still report another page when the parent refuses to publish at a WAL or storage
+  // limit. The resource limit must win over that hint and leave the saved run resumable.
   result.moreRemaining = true;
   controller.completeManualCacheVerification(result);
 
@@ -20146,8 +20047,8 @@ void AppControllerStartupTests::manualVerificationZeroRemainingInterruptedScopeI
   QCOMPARE(normalized.constFirst().remainingCount, qint64{0});
   QVERIFY(normalized.constFirst().lastError.isEmpty());
 
-  // A continuation must observe the terminal zero-remainder boundary and
-  // must not reopen a lane or invoke the helper again.
+  // A second call must see that nothing is left and must not reopen a lane or call the helper
+  // again.
   const auto second = dedup::MaintenanceService::runManualVerificationSlice(makeRequest());
   QVERIFY2(second.slice.errorMessage.isEmpty(), qPrintable(second.slice.errorMessage));
   QCOMPARE(second.slice.checkedPaths, 0);
@@ -20376,12 +20277,10 @@ void AppControllerStartupTests::activeBackgroundMaintenanceDoesNotBlockScanStart
   QVERIFY(cleanupCancellation->load(std::memory_order_acquire));
   QVERIFY(controller.m_backgroundCleanupWatcher.isRunning());
 
-  // Completing the maintenance watcher releases the pending request.  The
-  // coordinator then re-enters the ordinary preflight and dispatches the
-  // scan; no second click is required.
-  // Reintroduce the routine text immediately before the old-epoch callback to
-  // exercise the handoff cleanup itself, rather than relying on the scan's
-  // later accepted-dispatch presentation reset.
+  // Finishing the maintenance watcher releases the pending request. The coordinator then runs the
+  // normal preflight and dispatches the scan without a second click. Set the routine text again
+  // right before the old-epoch callback, so this tests the handoff cleanup itself and not the later
+  // reset when the scan is dispatched.
   controller.m_backgroundCleanupInfo = QStringLiteral("Cache cleanup running in background...");
   controller.m_cacheHealthStatus = controller.m_backgroundCleanupInfo;
   AppController::BackgroundCleanupResult cleanupResult;
@@ -20435,9 +20334,8 @@ void AppControllerStartupTests::staleRoutineCleanupPresentationDoesNotSurviveSca
   controller.addScope(scopeDir.path());
   QVERIFY(containsPathEquivalent(controller.enabledScopes(), scopeDir.path()));
 
-  // Simulate a rejected/aborted cleanup handoff: the presentation says that a
-  // routine slice is running, but no watcher owns it.  Scan dispatch must not
-  // carry that implementation detail into Cache Health.
+  // A rejected or aborted cleanup handoff: the text says a routine slice is running, but no watcher
+  // owns it. Starting a scan must not carry that text into Cache Health.
   controller.m_backgroundCleanupInfo = QStringLiteral("Cache cleanup running in background...");
   controller.m_cacheHealthStatus = controller.m_backgroundCleanupInfo;
   controller.m_backgroundCleanupRequested = true;
@@ -20553,10 +20451,9 @@ void AppControllerStartupTests::
       result.removedPaths = removedPaths;
       result.moreRemaining = moreRemaining;
       result.resumeAfterPathKey = resumeAfterPathKey;
-      // Each automatic slice ends with its attached idle-storage page.  It ran
-      // and found nothing owed, so only the verification cadence is scheduled
-      // (backgroundMaintenanceRunsOwedStorageBetweenVerificationSlices covers
-      // the owed-storage branch).
+      // Each automatic slice ends with its idle-storage page. That page ran and found nothing owed,
+      // so only the verification timer is set.
+      // backgroundMaintenanceRunsOwedStorageBetweenVerificationSlices covers the other case.
       result.sessionGc.attempted = true;
       QPromise<AppController::BackgroundCleanupResult> promise;
       promise.start();
@@ -20600,10 +20497,9 @@ void AppControllerStartupTests::
 
 void AppControllerStartupTests::backgroundMaintenanceRunsOwedStorageBetweenVerificationSlices()
 {
-  // When a verification slice's attached storage page could not run (for
-  // example the WAL was busy), idle storage work is still owed.  It is picked
-  // up by a quick storage-only slice, while the next verification slice keeps
-  // its own cadence; once storage is settled the timer returns to that slice.
+  // When a slice's storage page could not run (for example because the WAL was busy), storage work
+  // is still owed. A quick storage-only slice picks it up while the next verification slice keeps
+  // its own schedule. Once storage is done, the timer goes back to that slice.
   AppController controller;
   controller.m_databaseReady = true;
   controller.m_scopes = {QStringLiteral("C:/synthetic")};
@@ -20698,10 +20594,9 @@ void AppControllerStartupTests::backgroundMaintenanceRunsOwedStorageBetweenVerif
 
 void AppControllerStartupTests::backgroundMaintenanceUnrelatedRemovalKeepsSelectedGroupVisible()
 {
-  // A verifier slice may remove a stale row from a different duplicate group.
-  // That maintenance result must not clear the selected group's files or
-  // start a full duplicate-group reload.  This is deliberately exercised at
-  // the controller boundary so it also covers the UI-visible model lifetime.
+  // A verifier slice may remove a stale row from another duplicate group. That must not clear the
+  // selected group's files or start a full group reload. Tested at the controller so it also covers
+  // how long the visible model lives.
   AppController controller;
   const dedup::DuplicateGroup selected = syntheticDuplicateGroup(QStringLiteral("selected"));
   dedup::DuplicateFile first;
@@ -20717,8 +20612,8 @@ void AppControllerStartupTests::backgroundMaintenanceUnrelatedRemovalKeepsSelect
   controller.m_duplicateGroupData = {selected};
   controller.m_selectedGroupKey = selected.key;
   controller.m_finalFilesByGroup.insert(selected.key, {first, second});
-  // Simulate a previous full-group bulk query.  An unrelated maintenance
-  // removal must preserve this action cache as well as the visible rows.
+  // An earlier full-group bulk query. Unrelated maintenance must keep this action cache as well as
+  // the visible rows.
   controller.m_fullFilesByGroup.insert(selected.key, {first, second});
   controller.m_groupPathsByKey.insert(selected.key, {first.path, second.path});
   controller.rebuildGroupVariantsFromData();
@@ -20736,9 +20631,7 @@ void AppControllerStartupTests::backgroundMaintenanceUnrelatedRemovalKeepsSelect
   result.moreRemaining = true;
   result.resumeAfterPathKey = QStringLiteral("unrelated-cursor");
   result.stalePathKeys = {QStringLiteral("C:/synthetic/unrelated/unavailable.jpg")};
-  // An empty affected-group set is authoritative: the stale row did not
-  // belong to the selected group.  Older implementations ignored this set
-  // and invalidated every selected-group cache after every removal.
+  // An empty affected-group set means the stale row was not in the selected group.
   result.affectedDuplicateGroupKeys.clear();
   promise.addResult(result);
   promise.finish();
@@ -20760,10 +20653,9 @@ void AppControllerStartupTests::backgroundMaintenanceUnrelatedRemovalKeepsSelect
 
 void AppControllerStartupTests::backgroundMaintenanceAffectedGroupRefreshKeepsOldFilesUntilReplacement()
 {
-  // When the selected group itself is affected, its existing rows remain
-  // visible and read-only while the targeted replacement query is running.
-  // The model must not flash empty, and an unrelated later slice must not
-  // cancel that replacement or restart the global page query.
+  // When the selected group itself is affected, its rows stay visible and read-only while the
+  // replacement query runs. The model must not flash empty, and a later unrelated slice must not
+  // cancel that query or restart the global page query.
   AppController controller;
   const dedup::DuplicateGroup selected = syntheticDuplicateGroup(QStringLiteral("selected-refresh"));
   dedup::DuplicateFile first;
@@ -20779,8 +20671,8 @@ void AppControllerStartupTests::backgroundMaintenanceAffectedGroupRefreshKeepsOl
   controller.m_duplicateGroupData = {selected};
   controller.m_selectedGroupKey = selected.key;
   controller.m_finalFilesByGroup.insert(selected.key, {first, second});
-  // The selected group is about to be revalidated.  Its old full-group action
-  // cache must not survive that boundary, although its visible rows do.
+  // The selected group is about to be checked again. Its old full-group action cache must be
+  // dropped, while the visible rows stay.
   controller.m_fullFilesByGroup.insert(selected.key, {first, second});
   controller.m_groupPathsByKey.insert(selected.key, {first.path, second.path});
   controller.rebuildGroupVariantsFromData();
@@ -20813,8 +20705,8 @@ void AppControllerStartupTests::backgroundMaintenanceAffectedGroupRefreshKeepsOl
   QVERIFY(!controller.m_groupPathsByKey.contains(selected.key));
   QVERIFY(controller.selectedGroupDetailsLoading() || !controller.selectedGroupDetailsError().isEmpty());
 
-  // A second slice for another group must not wipe the selected replacement
-  // model or re-enter the broad “Loading duplicate groups…” lifecycle.
+  // A second slice for another group must not wipe the selected group's new model or go back to
+  // “Loading duplicate groups…”.
   deliver({}, false);
   QCOMPARE(controller.selectedGroupKey(), selected.key);
   QCOMPARE(controller.selectedFiles().size(), 2);
@@ -21111,8 +21003,8 @@ void AppControllerStartupTests::maintenanceProtectedScopesPreserveMissingRows()
   QCOMPARE(cachedFileRowsForPath(databasePath, protectedPath, &countError), qint64{1});
   QVERIFY2(countError.isEmpty(), qPrintable(countError));
   countError.clear();
-  // Unconfigured rows are outside the verifier's authority. They remain
-  // cached until a configured scan/journal reconciliation proves them stale.
+  // The verifier has no say over rows outside the configured scopes. They stay cached until a
+  // configured scan or journal reconciliation proves them stale.
   QCOMPARE(cachedFileRowsForPath(databasePath, outsidePath, &countError), qint64{1});
   QVERIFY2(countError.isEmpty(), qPrintable(countError));
 
@@ -21217,8 +21109,8 @@ void AppControllerStartupTests::
   QCOMPARE(p1Nested->checkedPaths, qint64{5});
   QVERIFY(!p1Nested->moreRemaining && p1Nested->completed);
 
-  // Mirror AppController passing slice 1's scalar resumeAfterPathKey into slice 2;
-  // AutomaticSlice must resume each scope independently from cache_validation_sweeps.
+  // AppController passes slice 1's single resumeAfterPathKey into slice 2. AutomaticSlice must
+  // still resume each scope on its own from cache_validation_sweeps.
   request.resumeAfterPathKey = slice1.resumeAfterPathKey;
   request.context.operationId = QStringLiteral("multi-scope-slice-2");
   const auto slice2 = dedup::MaintenanceService::cleanupStaleCache(request);
@@ -21231,7 +21123,7 @@ void AppControllerStartupTests::
   const auto p2B = findProgress(slice2, keyB);
   const auto p2Nested = findProgress(slice2, keyNested);
   QVERIFY(p2A.has_value() && p2B.has_value() && p2Nested.has_value());
-  // Outer scopeA checks only its remaining 6 files (never double-checking nestedScope's 5).
+  // The outer scopeA checks only its remaining 6 files and never rechecks nestedScope's 5.
   QCOMPARE(p2A->checkedPaths, qint64{6});
   QVERIFY(!p2A->moreRemaining && p2A->completed);
   QCOMPARE(p2B->checkedPaths, qint64{6});
@@ -21521,12 +21413,11 @@ void AppControllerStartupTests::
     QVERIFY(res.moreRemaining);
     visitedScopeKeys.insert(res.sweepProgress.constFirst().scopePathKey);
   }
-  // Round-robin rotation ensures every scope gets a fair turn with zero starvation.
+  // Round-robin: every scope gets a turn.
   QCOMPARE(visitedScopeKeys.size(), 3);
 
-  // Even if a caller supplies wallTimeoutMs < maxElapsedMs + 1000, MaintenanceService clamps it
-  // safely above the cooperative budget. Use a fresh scope so prior 1 ms turns do not pre-advance
-  // its durable cursor.
+  // MaintenanceService raises a wallTimeoutMs below maxElapsedMs + 1000. Fresh scope, because the
+  // earlier 1 ms turns moved the saved cursor.
   request.configuredScopes = {wallScope};
   request.protectedScopes = {wallScope};
   request.maxElapsedMs = AppController::kBackgroundCleanupMaxSliceMs;
@@ -21644,8 +21535,8 @@ void AppControllerStartupTests::
   QCOMPARE(result.removedPaths, 0);
   QVERIFY(!result.moreRemaining);
 
-  // Deliver to AppController and confirm groups summary stays intact and completed-pass cooldown
-  // (5 minutes) is scheduled rather than a 3-second loop.
+  // The groups summary stays, and the finished pass schedules the 5 minute cooldown instead of the
+  // 3 second loop.
   AppController controller;
   controller.m_databaseReady = true;
   controller.m_scopes = {scopeDir};
@@ -21785,9 +21676,9 @@ void AppControllerStartupTests::
   QCOMPARE(storageProbeCalls.load(std::memory_order_acquire), 0);
   controller.m_databaseStorageMetricsTimer.stop();
 
-  // 6. Progress updates coalesce through the 80 ms m_backgroundCleanupProgressTimer without
-  //    duplicate unconditional cacheHealthChanged emissions, and quiet mid-pass completion skips
-  //    redundant RO cache-health summary reloads.
+  // 6. Progress updates share the 80 ms m_backgroundCleanupProgressTimer without extra
+  //   cacheHealthChanged signals. A quiet mid-pass completion doesn't reload the cache-health
+  //   summary.
   QPromise<AppController::BackgroundCleanupResult> runningPromise;
   runningPromise.start();
   const auto finishPromise = qScopeGuard([&]() {
@@ -21897,9 +21788,8 @@ void AppControllerStartupTests::mediaFiltersPreserveCompletedMarksAndCancelPendi
   QVERIFY(!photoKey.isEmpty());
   QVERIFY(!videoKey.isEmpty());
 
-  // Foreground verification requires an active GUI. This headless fixture
-  // supplies its successful boundary, then lets the real file reload and
-  // bulk-mark completion run as usual.
+  // Foreground verification needs an active GUI. This headless fixture reports success for it, then
+  // the real file reload and bulk mark run as usual.
   const auto completeVerification = [&](const QString& groupKey) {
     QCOMPARE(controller.m_pendingReconciledMarks.size(), 1);
     auto verified = controller.m_duplicateReconciliationCursors.find(groupKey);
@@ -21946,8 +21836,7 @@ void AppControllerStartupTests::mediaFiltersPreserveCompletedMarksAndCancelPendi
     const auto groupPaths = controller.m_groupPathsByKey;
     controller.setMediaMode(static_cast<int>(mode));
     QCOMPARE(controller.mediaMode(), static_cast<int>(mode));
-    // Check these caches before the asynchronous selected-file reload can
-    // reconstruct them, so accidental invalidation is observable.
+    // Check these caches before the async selected-file reload can rebuild them.
     QCOMPARE(controller.m_groupPathsByKey, groupPaths);
     QCOMPARE(controller.m_markedForTrash, expectedMarks);
     QTRY_VERIFY_WITH_TIMEOUT(!controller.m_duplicateGroupsLoadCompletionPending, 10000);
@@ -21982,9 +21871,8 @@ void AppControllerStartupTests::mediaFiltersPreserveCompletedMarksAndCancelPendi
   expectedBytes = controller.m_markedForTrashBytesByKey;
   expectedKeepers = controller.m_recommendedKeepPathByGroupKey;
 
-  // Queue a real file-mark intent, then change the filter before its
-  // foreground verification can run. The completed marks must survive,
-  // while this request to mark the last unmarked copy must be discarded.
+  // Queue a real file mark, then change the filter before its verification runs. Finished marks
+  // survive, but this request for the last unmarked copy is dropped.
   QString keeperPath;
   for (const QString& path : videoPaths)
     if (!controller.isPathMarkedForTrash(path)) keeperPath = path;
@@ -22078,7 +21966,7 @@ void AppControllerStartupTests::groupCheckmarkSurvivesSwitchingAwayAndBack()
   }
   QVERIFY(!photoKey.isEmpty() && !videoKey.isEmpty());
 
-  // Headless fixture: supply the foreground verification boundary, as in
+  // Headless: verification is supplied as in
   // mediaFiltersPreserveCompletedMarksAndCancelPendingMarks.
   const auto completeVerification = [&](const QString& groupKey) {
     QCOMPARE(controller.m_pendingReconciledMarks.size(), 1);
@@ -22316,8 +22204,8 @@ void AppControllerStartupTests::scanOnlyFilesExposeCapabilityAndRejectMarks()
   };
   QVERIFY(verifyCapabilities());
 
-  // Marks wait for foreground verification; the scan-only rejection is only
-  // reached when the verified marks are applied.
+  // Marks wait for foreground verification, so the scan-only rejection only shows up when they are
+  // applied.
   controller.setFileMarkedForTrash(mappedProxyPath, true);
   controller.setFileMarkedForTrash(uncProxyPath, true);
   QVERIFY(completeForegroundVerification(controller, groupKey));
@@ -22345,8 +22233,8 @@ void AppControllerStartupTests::scanOnlyFilesExposeCapabilityAndRejectMarks()
   controller.setFileSort(controller.fileSort() == 0 ? 1 : 0);
   QTRY_COMPARE_WITH_TIMEOUT(controller.markedForTrashCount(), 0, 5000);
   QTRY_COMPARE_WITH_TIMEOUT(controller.markedForTrashBytes(), qint64{0}, 5000);
-  // One emit, from the prune removing the mark: canMoveMarkedToTrash no longer
-  // re-probes marks itself, so the capability flip alone emits nothing.
+  // One emit, from the prune that removes the mark. canMoveMarkedToTrash doesn't re-probe marks, so
+  // the capability flip alone emits nothing.
   QTRY_COMPARE_WITH_TIMEOUT(canMoveMarkedChanged.count(), 1, 5000);
   QVERIFY(!controller.canMoveMarkedToTrash());
   bool localRenderedScanOnly = false;
@@ -22452,10 +22340,9 @@ void AppControllerStartupTests::eligibleLocalRecycleBinPathRemainsTrashableWithP
   QVERIFY(writeTestFile(firstPath, payload));
   QVERIFY(writeTestFile(secondPath, payload));
 
-  // This is the production capability path: the resolver reports the
-  // completed local Recycle Bin probe, while the explicit test-only bypass is
-  // disabled.  AppController must not globally turn the eligible result into
-  // Scan only merely because the shell move route is independently gated.
+  // Production capability path: the resolver reports a finished Recycle Bin probe and the test
+  // bypass is off. AppController must not turn that into Scan only just because the shell move
+  // route has its own gate.
   AppController::ServiceOverrides services;
   services.trashCapabilityResolver = [](const QString&) {
     return dedup::TrashCapability::RecycleBin;
@@ -22689,9 +22576,8 @@ void AppControllerStartupTests::trashMoveShowsWaitingStageUntilServiceReports()
 
 void AppControllerStartupTests::trashCapabilityMemoMatchesPerPathProbe()
 {
-  // Bulk display and Move preflight probe once per drive. Each path must still
-  // get the answer of its own probe. No seam counts native probes, so this pins
-  // the answers and the memo's shape.
+  // Bulk display and Move preflight probe once per drive, but each path must still get its own
+  // probe's answer. Native probes can't be counted, so check the answers and the memo's shape.
   AppController controller;
   const QStringList paths = {
     QStringLiteral("C:/synthetic-memo/name./copy.jpg"),
@@ -22705,8 +22591,8 @@ void AppControllerStartupTests::trashCapabilityMemoMatchesPerPathProbe()
     QCOMPARE(
       controller.trashCapabilityForPath(path, &memo), controller.trashCapabilityForPath(path));
   }
-  // Unparseable and UNC locators stay scan-only and never enter the memo; only a
-  // completed C: probe can.
+  // Unparseable and UNC locators stay scan-only and never enter the memo. Only a finished C: probe
+  // can.
   QCOMPARE(
     controller.trashCapabilityForPath(paths.at(3), &memo), dedup::TrashCapability::ScanOnly);
   QCOMPARE(
@@ -22954,9 +22840,8 @@ void AppControllerStartupTests::moveMarkedToTrashKeepsAtLeastOneDuplicateCopy()
 
   controller.moveMarkedToTrash();
   QTRY_VERIFY_WITH_TIMEOUT(!controller.trashOperationInProgress(), 200000);
-  // Finishing the Trash operation can immediately start an authoritative
-  // selected-group refresh.  That refresh may add one safe transient
-  // disable/enable edge; only the final actionability contract is exact.
+  // Finishing Trash can start a selected-group refresh right away, which may add one disable/enable
+  // pair. Only the final state is fixed.
   QTRY_VERIFY_WITH_TIMEOUT(canMoveMarkedChanged.count() >= 2, 5000);
   QTRY_VERIFY_WITH_TIMEOUT(controller.canMoveMarkedToTrash(), 10000);
 
@@ -22985,9 +22870,7 @@ void AppControllerStartupTests::moveMarkedToTrashRequiresCurrentUnmarkedPeer()
   QVERIFY(writeTestFile(keptPath, payload));
 
   AppController controller;
-  // Trash must observe the post-scan peer mutation itself; idle cache
-  // verification is tested independently and would otherwise race this
-  // strict survivor-preflight regression.
+  // Trash has to see the changed peer itself. Idle cache verification would race it.
   controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
   controller.startApplicationServices();
   QTRY_VERIFY_WITH_TIMEOUT(controller.statusMessage().startsWith(QStringLiteral("Ready.")), 10000);
@@ -23152,9 +23035,8 @@ void AppControllerStartupTests::moveMarkedToTrashMovesMarkedDuplicateAndKeepsPee
   QTRY_COMPARE_WITH_TIMEOUT(controller.selectedFiles().size(), 2, 10000);
   QTRY_VERIFY_WITH_TIMEOUT(controller.canEditTrashMarks(), 10000);
 
-  // Simulate an NTFS deferred last-access update committed after the scanner's
-  // hashing handle closed. Physical identity and content are unchanged, but
-  // the cached change-time snapshot is older than the live file.
+  // Simulate a deferred NTFS last-access update written after the scanner closed its hashing
+  // handle: same identity and content, but the cached change time is older than the file's.
   const QString connectionName =
     QStringLiteral("trash_metadata_drift_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
   {
@@ -23192,8 +23074,8 @@ void AppControllerStartupTests::moveMarkedToTrashMovesMarkedDuplicateAndKeepsPee
   controller.m_preserveStatusForTrashSelectedFilesReload = false;
   QTRY_VERIFY_WITH_TIMEOUT(!controller.trashOperationInProgress(), 30000);
   QTRY_VERIFY_WITH_TIMEOUT(controller.duplicateGroups().isEmpty(), 10000);
-  // The group list hides the pinned selection first, so wait for the
-  // authoritative removal itself; it must not replace the Recycle Bin result.
+  // The group list hides the pinned selection first, so wait for the real removal. It must not
+  // replace the Recycle Bin result.
   QTRY_VERIFY_WITH_TIMEOUT(controller.selectedGroupKey().isEmpty(), 10000);
 
   QVERIFY2(!QFileInfo::exists(markedPath), qPrintable(controller.statusMessage()));
@@ -23339,10 +23221,8 @@ void AppControllerStartupTests::moveMarkedToTrashVerifiesIndependentGroupsSepara
   }
 
   AppController controller;
-  // The test changes a surviving peer deliberately and then asks Trash to
-  // classify it.  Continuous idle cache verification is covered separately;
-  // allowing it to remove the changed cache row first makes this Trash
-  // isolation regression timing-dependent.
+  // The test changes a surviving peer and asks Trash to classify it. Idle cache verification could
+  // drop the changed row first.
   controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
   controller.startApplicationServices();
   QTRY_VERIFY_WITH_TIMEOUT(controller.statusMessage().startsWith(QStringLiteral("Ready.")), 10000);
@@ -23715,9 +23595,7 @@ void AppControllerStartupTests::selectedFilesCompletionPublishesReadyStatus()
     delayedLoads->releaseBulk.store(true, std::memory_order_release);
   });
   controller.startApplicationServices();
-  // Startup maintenance may legitimately replace the human-readable status
-  // after readiness. This test exercises the selected-files completion
-  // status, so synchronize on the controller's actual readiness gate.
+  // Startup maintenance can replace the status text after readiness, so wait on the readiness flag.
   QTRY_VERIFY_WITH_TIMEOUT(controller.m_databaseReady, 10000);
   controller.addScope(scopeDir.path());
   controller.startScan();
@@ -23813,9 +23691,7 @@ void AppControllerStartupTests::trashInvalidatesDelayedUiLoads()
   QTRY_COMPARE_WITH_TIMEOUT(controller.selectedFiles().size(), 2, 5000);
   QTRY_VERIFY_WITH_TIMEOUT(controller.canEditTrashMarks(), 5000);
 
-  // Visible selected files are validated before marking is enabled. Remove the
-  // bounded visible cache only to force this test's distinct full-group bulk
-  // query down the delayed resolver path.
+  // Drop the visible cache so the full-group bulk query takes the delayed resolver path.
   controller.m_finalFilesByGroup.remove(groupKey);
   controller.m_fullFilesByGroup.remove(groupKey);  controller.setGroupMarkedForTrash(groupKey, false);
   QTRY_VERIFY_WITH_TIMEOUT(delayedLoads->bulkEntered.load(std::memory_order_acquire), 5000);
@@ -23944,8 +23820,8 @@ void AppControllerStartupTests::
   AppController::ServiceOverrides services;
   services.duplicateFilesResolver = [resolver = delayedFilesResolver(delayedLoads)](
     const DuplicateQueryService::FilesRequest& request) {
-    // Verified bulk marking retains its verification operation id. Route that
-    // request through the same delayed provider boundary as ordinary marking.
+    // Verified bulk marking keeps its verification operation id. Send it through the same delayed
+    // resolver as ordinary marking.
     auto delayedRequest = request;
     if (delayedRequest.maxFiles == dedup::kDatabaseQueryHelperMaxBulkProbeFiles
         && delayedRequest.context.operationId.startsWith(QStringLiteral("keep-best-verification")))
@@ -23975,9 +23851,8 @@ void AppControllerStartupTests::
   controller.m_selectedGroupKey = selectedGroupKey;
 
   controller.setGroupMarkedForTrash(targetGroupKey, true);
-  // A mark first queues foreground verification. This headless fixture owns
-  // the successful verification boundary and then exercises the real delayed
-  // bulk loader, including its cancellation and stale-result fences below.
+  // A mark first queues foreground verification. This headless fixture supplies the success, then
+  // runs the real delayed bulk loader with its cancellation and stale-result checks.
   QCOMPARE(controller.m_pendingReconciledMarks.size(), 1);
   auto verified = controller.m_duplicateReconciliationCursors.find(targetGroupKey);
   QVERIFY(verified != controller.m_duplicateReconciliationCursors.end());
@@ -24107,10 +23982,9 @@ void AppControllerStartupTests::bulkMarkingUsesOverflowProbeForGroupsWithinSafeL
     static_cast<qint64>(kFileCount - 1) * kFileSize);
   QVERIFY(!controller.statusMessage().contains(QStringLiteral("invalid limit"), Qt::CaseInsensitive));
 
-  // Only 300 rows are visible in the selected-file pane, but a bulk action
-  // caches all 450 paths. Clearing the selected group must remove the hidden
-  // marks as well; otherwise the Recycle Bin action remains enabled for files
-  // the user can no longer see.
+  // The selected-file pane shows only 300 rows, but a bulk action caches all 450 paths. Clearing
+  // the group must remove the hidden marks too, or the Recycle Bin action stays enabled for files
+  // the user can't see.
   controller.m_selectedGroupKey = group.key;
   controller.clearMarkedForTrashInSelection();
   QCOMPARE(controller.markedForTrashCount(), 0);
@@ -24250,7 +24124,7 @@ void AppControllerStartupTests::openFileAndFolderDoNotWaitOnSaturatedGlobalThrea
   }
   QTRY_COMPARE_WITH_TIMEOUT(entered->load(std::memory_order_acquire), threadCount, 5000);
 
-  // Global pool is completely blocked; dedicated shell-open pool must still run promptly.
+  // The global pool is fully blocked. The shell-open pool must still run promptly.
   controller.openFile(filePath);
   controller.openContainingFolder(tempDir.path());
   QTRY_COMPARE_WITH_TIMEOUT(recorder->snapshot().size(), 2, 5000);
@@ -24559,9 +24433,9 @@ void AppControllerStartupTests::failedDatabaseInitializationSettlesPendingScanSt
   services.profileStatePath = profilePath;
   AppController controller(nullptr, std::move(services));
 
-  // The user can press Start before the asynchronous database bootstrap has
-  // completed.  The request must be settled if bootstrap fails; otherwise
-  // canRequestScanStart remains false forever with a stale pending generation.
+  // Start can be pressed before the async database bootstrap finishes. If bootstrap fails, the
+  // request has to be cleared or canRequestScanStart stays false forever with a stale pending
+  // generation.
   controller.startScan();
   QVERIFY(controller.m_scanStartRequestPending);
   QCOMPARE(
@@ -25350,10 +25224,8 @@ void AppControllerStartupTests::
     QVERIFY(scopeKey.has_value());
     QVERIFY(directoryKey.has_value());
 
-    // Keep the synthetic issue attached to a structurally valid durable
-    // session.  A bare hand-written session used to be sufficient for the
-    // preview path, but the scan worker now correctly requires the persisted
-    // configuration digest and scope/frontier rows before it can resume.
+    // Attach the synthetic issue to a valid saved session. The scan worker needs the saved
+    // configuration digest and scope/frontier rows to resume.
     const dedup::ScopeAuthorizationResult includedAuthorization =
       dedup::authorizePersistedScopes(
         QVector<dedup::PersistedScope>{
@@ -25620,9 +25492,8 @@ void AppControllerStartupTests::
   QVERIFY(reloaded.scopes().contains(lowerLocator->lexical(), Qt::CaseSensitive));
 
   reloaded.startScan();
-  // Reader quiescence is an asynchronous admission boundary.  Wait for the
-  // authoritative authorization rejection rather than observing the initial
-  // reader-drain status while the request is still pending.
+  // Readers drain asynchronously. Wait for the authorization rejection, because the drain status
+  // shows first while the request is pending.
   QTRY_VERIFY_WITH_TIMEOUT(
     reloaded.statusMessage().contains(
       QStringLiteral("differ only by letter case"), Qt::CaseInsensitive),
@@ -25642,8 +25513,8 @@ namespace {
 
 int runThemeModeGuiHelper(int argc, char** argv)
 {
-  // Use the native Windows QPA plugin (no window is created or shown) because
-  // Qt's offscreen platform theme does not implement QPlatformTheme::requestColorScheme.
+  // Native Windows QPA plugin (no window is created or shown): Qt's offscreen theme doesn't
+  // implement QPlatformTheme::requestColorScheme.
   QGuiApplication app(argc, argv);
   configureTestApplication();
 
@@ -25864,9 +25735,7 @@ void AppControllerStartupTests::scopeStorageInfoProbesValidRootAndHandlesMissing
   QCOMPARE(offlineEntry.value(QStringLiteral("totalBytes")).toLongLong(), qint64{0});
   QCOMPARE(offlineEntry.value(QStringLiteral("freeBytes")).toLongLong(), qint64{0});
 
-  // Mutate scopes mid-probe: start a probe with offlineScope present, then
-  // synchronously remove offlineScope before the event loop can deliver the
-  // stale probe result.
+  // Remove offlineScope mid-probe, before the event loop can deliver the now stale result.
   controller.refreshScopeStorageInfo();
   controller.removeScope(offlineScope);
   QTRY_VERIFY_WITH_TIMEOUT(
@@ -25879,8 +25748,8 @@ void AppControllerStartupTests::scopeStorageInfoProbesValidRootAndHandlesMissing
     controller.scopeStorageInfo().value(validRoot).toMap().value(QStringLiteral("valid")).toBool(),
     true);
 
-  // Trigger one more probe immediately before controller destruction to verify
-  // QPointer + generation guards survive teardown without crashing.
+  // One more probe right before the controller is destroyed, to check that the QPointer and
+  // generation guards survive teardown.
   controller.refreshScopeStorageInfo();
 }
 
@@ -26066,8 +25935,8 @@ void AppControllerStartupTests::samplePathSearchEscapesSqlLikeWildcardsLiterally
   QCOMPARE(controller.duplicateGroups().size(), 3);
   QCOMPARE(controller.matchingDuplicateGroupTotalCount(), qint64{3});
 
-  // Queries containing '\' ("\\" and "100\\%") must succeed without SQLite ESCAPE error
-  // and match 0 rows against canonical '/' paths.
+  // Queries with '\' ("\\" and "100\\%") must not trip SQLite's ESCAPE error, and they match 0 rows
+  // because stored paths use '/'.
   for (const QString& backslashQuery : {QStringLiteral("\\"), QStringLiteral("100\\%")})
   {
     before = recorded->timings().size();
@@ -26172,8 +26041,8 @@ void AppControllerStartupTests::directQueryFallbackAndNonRetainingScanClearReset
   QCOMPARE(controller.overviewMetrics().value(QStringLiteral("valid")).toBool(), true);
   QCOMPARE(controller.overviewMetrics().value(QStringLiteral("totalGroupCount")).toLongLong(), qint64{2});
 
-  // 1. A non-progressive authoritative load that falls back to directQuery() (overviewMetrics.valid == false)
-  // must clear stale overviewMetrics instead of leaving previous numbers marked valid.
+  // 1. A non-progressive authoritative load that falls back to directQuery() (overviewMetrics.valid
+  //   == false) must clear the old overviewMetrics.
   QSignalSpy overviewSpy(&controller, &AppController::overviewMetricsChanged);
   forceDirectFallback->store(true, std::memory_order_release);
   qsizetype before = recorded->timings().size();
@@ -26184,9 +26053,8 @@ void AppControllerStartupTests::directQueryFallbackAndNonRetainingScanClearReset
   QCOMPARE(controller.overviewMetrics().value(QStringLiteral("totalGroupCount")).toLongLong(), qint64{0});
   QVERIFY(overviewSpy.count() >= 1);
 
-  // 2. Restoring summary load repopulates valid overviewMetrics, and a non-retaining
-  // scan start reset (provenance == None -> clearContainer(m_duplicateGroupData, true))
-  // immediately clears stale overviewMetrics.
+  // 2. Reloading the summary fills overviewMetrics again. A scan start that keeps no groups
+  //   (provenance == None, so clearContainer(m_duplicateGroupData, true)) clears them at once.
   forceDirectFallback->store(false, std::memory_order_release);
   before = recorded->timings().size();
   controller.refreshGroupsFromDatabase(true);
@@ -26287,8 +26155,8 @@ void AppControllerStartupTests::bulkMarkReusesCapabilityMemoAndPrunesNonTrashabl
   dedup::DuplicateFile fileC = fileA;
   fileC.path = scanOnlyC;
 
-  // 1. Native classifier consults and populates a shared drive-level TrashCapabilityMemo
-  //    inside pruneNonTrashableMarks and groupMarkStateForKey without re-probing per path.
+  // 1. The native classifier fills a shared per-drive TrashCapabilityMemo in pruneNonTrashableMarks
+  //   and groupMarkStateForKey, so paths aren't probed one by one.
   {
     AppController nativeController;
     nativeController.m_automaticBackgroundMaintenanceEnabledForTesting = false;
@@ -26475,7 +26343,7 @@ void AppControllerStartupTests::destructorDrainsManualCacheVerificationRunWatche
         return AppController::ManualCacheVerificationRunOperationResult{};
       }));
     QTRY_VERIFY_WITH_TIMEOUT(workerEntered->load(std::memory_order_acquire), 5000);
-    // Use a background thread rather than QTimer because ~AppController() blocks in waitForFinished().
+    // A thread and not a QTimer, because ~AppController() blocks in waitForFinished().
     releaser = std::thread([allowFinish]() {
       std::this_thread::sleep_for(std::chrono::milliseconds(40));
       allowFinish->store(true, std::memory_order_release);
@@ -26642,9 +26510,8 @@ void AppControllerStartupTests::scanCacheResetDrainIdleWaitsForDuplicateReconcil
 
 void AppControllerStartupTests::manualCacheVerificationQuitWhileSliceFinishesPausesWithoutFailing()
 {
-  // 1. Direct completeManualCacheVerification() when controlled shutdown became
-  //    active just before a healthy slice finished (cancelled == false,
-  //    moreRemaining == true) must transition cleanly to Paused, never Failed.
+  // 1. Controlled shutdown starts just before a healthy slice finishes (cancelled == false,
+  //   moreRemaining == true). completeManualCacheVerification() must go to Paused, never Failed.
   {
     AppController controller;
     controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
@@ -26686,8 +26553,8 @@ void AppControllerStartupTests::manualCacheVerificationQuitWhileSliceFinishesPau
     QVERIFY(!controller.m_backgroundMaintenanceIdleTimer.isActive());
   }
 
-  // 2. Explicit user Pause arriving while a slice finishes cleanly without
-  //    observing cancel must also pause cleanly instead of dispatching another slice.
+  // 2. A user Pause while a slice finishes without seeing cancel must also pause and not dispatch
+  //   another slice.
   {
     AppController controller;
     controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
@@ -26720,9 +26587,9 @@ void AppControllerStartupTests::manualCacheVerificationQuitWhileSliceFinishesPau
     QVERIFY(controller.cacheVerificationCanResume());
   }
 
-  // 3. Full controlled shutdown flow: beginControlledShutdown() sets Pausing,
-  //    then onBackgroundStaleCleanupFinished() consumes a completed ManualFull
-  //    slice (cancelled == false, moreRemaining == true) and reaches Ready.
+  // 3. Full shutdown flow: beginControlledShutdown() sets Pausing, then
+  //   onBackgroundStaleCleanupFinished() takes a finished ManualFull slice (cancelled == false,
+  //   moreRemaining == true) and reaches Ready.
   {
     AppController controller;
     controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;

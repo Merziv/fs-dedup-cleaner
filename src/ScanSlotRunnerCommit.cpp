@@ -52,10 +52,9 @@ void logRollingSlotAdmissionDiagnostic(
   const QString& outcome,
   const QString& reason)
 {
-  // Keep resource-admission decisions inspectable without putting WAL,
-  // memory, or calibration details in the normal progress strip. The
-  // observed values are recorded alongside effective estimates so a fallback
-  // decision cannot be mistaken for a measured one.
+  // Log how admission was decided without putting WAL, memory or calibration details in the
+  // progress strip. Observed values are logged next to the effective estimates so a fallback
+  // doesn't look like a measurement.
   qCInfo(dedup::diagnostics::scan).noquote()
     << QStringLiteral(
          "{\"event\":\"rolling_slot_admission\",\"target_candidates\":%1,"
@@ -96,11 +95,9 @@ bool PipelineSlotRunner::preparedWorkOutstanding() const
   {
     return false;
   }
-  // A non-null operation-owned resource/future is detached only after the
-  // Prepared future, its exact lease proof, and any queued/retired successor
-  // cross the retirement boundary. Defer Head recovery conservatively while
-  // any such state remains visible; this avoids racing a final writer/stage
-  // cleanup when the producer snapshot has already lost its directory.
+  // These members are cleared only after the Prepared future, its lease proof and any queued or
+  // retired successor are done. Hold back Head recovery while any of them is set, or it could race
+  // a last writer/stage cleanup after the producer snapshot has already lost its directory.
   if (operationResources->preparedRunId > 0
       || operationResources->rollingPreparedFuture.valid()
       || operationResources->rollingPreparedReadinessWatchdog.valid()
@@ -131,10 +128,9 @@ bool PipelineSlotRunner::returnDurableLeases()
     request.beforeReturnOutstandingDurableLeasesForTesting;
     try
     {
-      // The independent reader cannot retain or advance a native cursor
-      // after its directory lease is returned to Pending. Stop and join it
-      // before the recovery transaction; previously submitted appends still
-      // precede that transaction in the single writer's FIFO.
+      // Stop and join the reader before the recovery transaction. It can't keep or advance a native
+      // cursor once its directory lease goes back to Pending. Appends submitted earlier still run
+      // first in the writer's FIFO.
       const auto continuationOwner = durableDiscoveryProducerOwner
         ? durableDiscoveryProducerOwner->continuationOwner()
         : nullptr;
@@ -143,10 +139,9 @@ bool PipelineSlotRunner::returnDurableLeases()
                              : localDurableDiscoveryContinuation;
       if (durableDiscoveryProducerOwner)
       {
-        // The service actor owns lease/native/filter/append/completion
-        // transitions. Join it before touching the continuation for
-        // terminal recovery; otherwise a held Head writer could race this
-        // lambda while it returns the same lease on the coordinator.
+        // The service actor owns the lease, native, filter, append and completion transitions. Join
+        // it before touching the continuation. Otherwise a held Head writer could race this lambda
+        // while it returns the same lease on the coordinator.
         durableDiscoveryProducerOwner->stopAndJoinServiceActor();
         durableDiscoveryProducerOwner->stopAndJoinNativeAdvanceActor();
         durableDiscoveryProducerOwner->stopAndJoinNativeAdmissionActor();
@@ -169,8 +164,8 @@ bool PipelineSlotRunner::returnDurableLeases()
             }).get();
       if (returned)
       {
-        // The return transaction follows the queued lease in writer FIFO.
-        // Its result must never be installed after that lease was reset.
+        // The return ran after the queued lease in the writer FIFO. That lease has been reset, so
+        // its result must not be installed.
         continuation.pendingDirectoryLease = {};
         continuation.pendingDirectoryLeaseSessionId = 0;
         continuation.pendingDirectoryLeasePrecedesCompletion = false;
@@ -189,12 +184,10 @@ bool PipelineSlotRunner::cleanupStagedRun()
 {
   const bool preparedStageCleanup =
     operationResources != nullptr && operationResources->deferRollingTailCommit;
-  // An empty current reservation must disappear before an explicit Cancel
-  // is reported complete.  Queue-only cleanup can be abandoned when the
-  // process-owned writer begins shutdown, leaving an is_partial=0 run with
-  // no stage rows behind.  First perform one tiny serialized conditional
-  // delete with a non-cancelled token.  Runs that still own staged rows retain
-  // the bounded asynchronous pump below.
+  // Delete an empty reservation before reporting Cancel as done. Queue-only cleanup can be dropped
+  // when the process-owned writer starts shutting down, which leaves an is_partial=0 run with no
+  // stage rows. So run one small conditional delete first, with a token that isn't cancelled. Runs
+  // that still have staged rows go through the async pump below.
   if (!preparedStageCleanup)
   {
     try
@@ -280,14 +273,11 @@ bool PipelineSlotRunner::cleanupStagedRun()
     }
   }
 
-  // Prepared cancellation owns a reserved partial run whose stage rows may
-  // span several bounded cleanup batches.  Do not hand that run to the
-  // fire-and-forget pump: terminal Prepared retirement immediately needs an
-  // exact proof that every stage row and the reservation were settled, and a
-  // competing pump can leave the outer cleanup observing the gap between
-  // two batches.  Submit one uncancellable writer transaction per batch so
-  // normal writer work can still interleave, but leave the run and role
-  // marker intact until the caller atomically returns its exact leases.
+  // A cancelled Prepared run may need several cleanup batches. Don't hand it to the fire-and-forget
+  // pump: retirement needs proof that all stage rows and the reservation are gone, and a competing
+  // pump could let it look between two batches. One uncancellable writer transaction per batch lets
+  // other writes in between. The run and its role marker stay until the caller returns the leases
+  // atomically.
   if (preparedStageCleanup)
   {
     while (true)
@@ -336,11 +326,9 @@ bool PipelineSlotRunner::cleanupStagedRun()
     }
   }
 
-  // Head/general cleanup remains bounded and recoverable. The pump owns only
-  // value state and runs transactions at the writer queue tail; a crash is
-  // still recovered by unfinished-run adoption on the next scan. Prepared
-  // cancellation took the synchronous bounded path above so terminal
-  // retirement cannot race this pump.
+  // The pump holds only values and runs its transactions at the tail of the writer queue. After a
+  // crash the next scan adopts the unfinished run. Prepared cancellation took the synchronous path
+  // above so that its retirement can't race this pump.
   StagedRunCleanupPump::start(
     writeCoordinator,
     runId,
@@ -529,11 +517,10 @@ bool PipelineSlotRunner::reapInFlightStageWrite(const QVector<StageRecord>* newe
   }
   catch (const DbWriteCoordinator::Cancelled&)
   {
-    // The caller may already have moved the next validated batch out of
-    // pending storage. Retain it before restoring the older in-flight
-    // batch, so newest pending rows still win on canonical-key overlap.
-    // Otherwise returning false here drops an entire validated batch while
-    // its durable candidate IDs can still enter cancellation persistence.
+    // The caller may have already moved the next validated batch out of pending storage. Put it
+    // back before the older in-flight batch so the newest rows win on the same canonical key.
+    // Returning false without this would lose the whole batch while its candidate IDs can still be
+    // saved by the cancellation path.
     if (newerRecords != nullptr)
     {
       restoreStageWriteRecords(*newerRecords, newerBudget);
@@ -556,8 +543,8 @@ bool PipelineSlotRunner::submitStageRecordBatch(QVector<StageRecord> recordsToSu
   {
     return true;
   }
-  // Exactly one writer batch may be active. When the second 256-row buffer
-  // fills, retire the first writer before handing off the second batch.
+  // Only one writer batch may be active. When the second 256-row buffer fills, finish the first
+  // write before handing over the next.
   if (inFlightStageWrite.has_value() && request.beforeStageWriteReapForTesting)
   {
     request.beforeStageWriteReapForTesting();
@@ -583,8 +570,8 @@ bool PipelineSlotRunner::submitStageRecordBatch(QVector<StageRecord> recordsToSu
        runId = this->runId,
        databasePath = request.databasePath,
        beforeStageWriteForTesting = this->beforeStageWriteForTesting](QSqlDatabase& writeDatabase) {
-        // A released caller future must not release the Prepared buffer
-        // reservation while this sole-writer callable still owns records.
+        // Keeps the Prepared buffer reservation alive while this writer callable still owns the
+        // records, even if the caller drops its future.
         static_cast<void>(bufferBudget);
         timings->writerQueueDelayMs.store(
           qMax<qint64>(0, QDateTime::currentMSecsSinceEpoch() - queuedAtMs),
@@ -683,11 +670,9 @@ bool PipelineSlotRunner::submitPendingStageWrite(const bool forceBoundary)
     return false;
   }
 
-  // Prepared may retain a bounded deque of immutable 256-row batches while
-  // Head owns the final transaction.  The optional shared budget accounts
-  // only this extra backlog; without it, preserve the historical one-batch
-  // fallback. No Prepared stage write can overtake Head in the single
-  // writer queue.
+  // While Head owns the final transaction, Prepared may keep a limited queue of immutable 256-row
+  // batches. The optional shared budget covers only this extra backlog. Without it, one batch may
+  // wait. Prepared stage writes can't overtake Head in the single writer queue.
   if (operationResources != nullptr && operationResources->deferRollingTailCommit
       && operationResources->rollingCommitGate)
   {
@@ -711,8 +696,8 @@ bool PipelineSlotRunner::submitPendingStageWrite(const bool forceBoundary)
       }
       QElapsedTimer producerWaitTimer;
       producerWaitTimer.start();
-      // ScanControl::publishCancellation sets its flag without notifying
-      // this gate, so bound the wait instead of relying on a wake-up.
+      // ScanControl::publishCancellation sets its flag without notifying this gate, so wait with a
+      // timeout.
       while (!gateReady())
       {
         operationResources->rollingCommitGate->condition.wait_for(
@@ -733,9 +718,8 @@ bool PipelineSlotRunner::submitPendingStageWrite(const bool forceBoundary)
     };
 
     const auto budget = preparedStageBudget();
-    // Include vector capacity and every retained string/hash buffer. The
-    // queued batch uses the same accounting function, so admission cannot
-    // approve a record-only estimate that later exceeds its permit.
+    // Count vector capacity and every string/hash buffer. The queued batch uses the same function,
+    // so it can't later exceed the permit it was admitted with.
     const qint64 pendingBytes = stageRecordsRetainedBytes(pendingStageRecords);
     const qint64 extraRowsInUse =
       preparedDeferredStageRows > std::numeric_limits<qint64>::max()
@@ -763,9 +747,8 @@ bool PipelineSlotRunner::submitPendingStageWrite(const bool forceBoundary)
         canParkPending = rowsFit && bytesFit;
         if (!canParkPending && extraRowsInUse == 0 && extraBytesInUse == 0)
         {
-          // An unexpectedly large path record must not turn optional
-          // capacity into a deadlock. Release the optional permit and use
-          // the bounded fallback for this slot.
+          // One oversized path record would deadlock on the optional budget. Give up the permit and
+          // use the one-batch fallback for this slot.
           operationResources->preparedStageBufferBudget.reset();
           canParkPending = true;
         }
@@ -788,10 +771,9 @@ bool PipelineSlotRunner::submitPendingStageWrite(const bool forceBoundary)
         return true;
       }
     }
-    // The gate flag is protected by its mutex. Do not inspect it here
-    // without locking; a non-forced partial buffer can always remain local
-    // while the producer continues, and the locked helper below handles
-    // every boundary that must wait.
+    // The gate flag needs its mutex, so don't read it here. A partial buffer that isn't forced can
+    // stay local while the producer continues, and the locked helper below handles every boundary
+    // that has to wait.
     if (!forceBoundary && !pendingFull)
     {
       return true;
@@ -882,8 +864,8 @@ bool PipelineSlotRunner::returnCurrentTakeFileLeases()
     request.beforeReturnCurrentTakeFileLeasesForTesting;
   const bool returningPreparedLeases = preparedRollingPass;
   const auto retainPrimaryLeaseReturnError = [&](const QString& cleanupError) {
-    // The returned ScanResult may have moved before scope guards run.
-    // Keep recovery intent independent of its moved-from error string.
+    // The returned ScanResult may be moved from before the scope guards run, so they can't rely on
+    // its error string.
     durableLeaseRecoveryRequested = true;
     if (result.errorMessage.isEmpty())
     {
@@ -991,12 +973,11 @@ bool PipelineSlotRunner::returnCurrentTakeCacheValidationLeases()
 ScanResult PipelineSlotRunner::commitCancelledRun()
 {
   result.cancelled = true;
-  // Prepared-slot work is intentionally never made actionable on Cancel.
-  // It may have validated records in its two local buffers, and its bounded
-  // stage prefix may already have crossed Head's gate. Keep its exact file
-  // leases while synchronously draining the partial run; the final atomic
-  // cleanup returns those leases together with the Prepared role marker so
-  // a concurrent Head cannot re-lease them in an intermediate state.
+  // Cancel never makes Prepared work actionable. The slot may hold validated records in its two
+  // local buffers, and some stage rows may already be past Head's gate. Keep its file leases while
+  // the partial run is drained synchronously. The last cleanup returns them together with the
+  // Prepared role marker in one transaction, so a concurrent Head can't lease them again halfway
+  // through.
   if (operationResources != nullptr && operationResources->deferRollingTailCommit)
   {
     const qsizetype preparedLeaseCount = durableLeasedJobIds.size();
@@ -1005,12 +986,10 @@ ScanResult PipelineSlotRunner::commitCancelledRun()
     result.waitDetail = QStringLiteral("Returning Prepared slot leases to the durable frontier.");
     clearAllBufferedStageRecords();
     static_cast<void>(reapInFlightStageWrite());
-    // Head and Prepared lease from the same durable session. Returning the
-    // whole session here races Head's ordered commit and can reset its jobs
-    // to Pending just before finishFileCandidates(). Keep this Prepared
-    // prefix leased while its stage rows are discarded; the final helper
-    // returns only these exact IDs in the same transaction that retires the
-    // reserved run and its role marker.
+    // Head and Prepared lease from the same session. Returning the whole session here would race
+    // Head's ordered commit and could reset its jobs to Pending just before finishFileCandidates().
+    // Keep this prefix leased while its stage rows are discarded. The final helper then returns
+    // only these IDs, in the transaction that removes the reserved run and its role marker.
     if (!cleanupStagedRun())
     {
       durableLeaseRecoveryRequested = true;
@@ -1094,21 +1073,18 @@ ScanResult PipelineSlotRunner::commitCancelledRun()
     {
       operationResources->rollingCommitGate->requestPreparedAbort();
     }
-    // A failed exact return or asynchronous run cleanup remains owned by
-    // the outer coordinator.  A locally returned slot may announce its
-    // boundary only after both exact cleanup proofs succeed; retirement
-    // remains the fallback owner for slots that finish returning later.
+    // If the lease return or the run cleanup failed, the outer coordinator still owns it. A slot
+    // that returned locally may announce its boundary only after both succeeded. Retirement handles
+    // slots that finish returning later.
     const bool localPreparedReturn =
       result.terminationReason == dedup::ScanTerminationReason::PreparedSlotTimeout
       && !sharedCancellationRequested() && authorizationEpochMatches();
     if (localPreparedReturn)
     {
-      // The helper used its cancellation-shaped cleanup path internally,
-      // but the returned slot result is not an operation cancellation.  Its
-      // validated prefix never crossed Head's publication gate, so these
-      // local work counters must not be merged into Head and then counted
-      // again when the durable frontier is replayed.  Keep plan/wait
-      // telemetry and the typed reason, but report only the durable prefix.
+      // This slot went through the cancellation cleanup, but the operation itself isn't cancelled.
+      // Its validated prefix never got past Head's publication gate, so merging these counters into
+      // Head would count the files again when the frontier is replayed. Keep the plan/wait
+      // telemetry and the typed reason, and report only the saved prefix.
       const bool preparedPublicationCrossed =
         result.committedResultsAvailable
         || result.committedResultsGeneration > 0
@@ -1152,18 +1128,16 @@ ScanResult PipelineSlotRunner::commitCancelledRun()
     }
     return result;
   }
-  // Cancellation may arrive while the writer owns the first batch and the
-  // scan thread is filling the second. Reaping releases or completes that
-  // task and restores any non-observed rows before partial persistence takes
-  // ownership. The single coordinator serializes a still-running idempotent
-  // stage upsert ahead of the persistence task.
+  // Cancel can arrive while the writer has the first batch and the scan thread is filling the
+  // second. Reaping releases or finishes that task and puts back any rows nobody observed before
+  // the partial save takes over. A stage upsert that is still running is idempotent and runs before
+  // the save task.
   static_cast<void>(reapInFlightStageWrite());
   if (!journalLeaseIds.isEmpty())
   {
-    // A journal page is one indivisible cache/lease/cursor boundary. Keep
-    // earlier committed pages, but never pass this page's stage rows to the
-    // generic partial merge. The exact journal guard discards them before
-    // returning its lease, including any in-flight writer prefix.
+    // A journal page is saved whole: cache rows, leases and cursor together. Earlier committed
+    // pages stay, but this page's stage rows can't go through the generic partial merge. The
+    // journal guard discards them, including any in-flight writes, before returning the lease.
     clearAllBufferedStageRecords();
     if (returnCurrentTakeFileLeases())
     {
@@ -1202,9 +1176,8 @@ ScanResult PipelineSlotRunner::commitCancelledRun()
     const bool deferSessionRecovery = preparedWorkOutstanding();
     if (deferSessionRecovery)
     {
-      // A completed Head can still be retiring a Prepared successor. Do not
-      // wait for or reset that shared session here; operation retirement will
-      // recover the explicit session after the successor's exact cleanup.
+      // A finished Head may still be retiring a Prepared successor. Don't wait for that shared
+      // session or reset it here. Operation retirement recovers it after the successor's cleanup.
       if (operationResources != nullptr)
       {
         operationResources->deferredDurableLeaseRecoverySessionId =
@@ -1251,8 +1224,8 @@ ScanResult PipelineSlotRunner::commitCancelledRun()
       }
       catch (const std::future_error&)
       {
-        // The pump guarantees one completion. A defensive promise failure
-        // must not suppress the caller-provided observation.
+        // The pump completes only once. If the promise still fails, the caller's callback below has
+        // to run anyway.
         logDatabaseWarningNoexcept(
           "Partial scan persistence completion promise rejected its terminal value; "
           "continuing external notification.");
@@ -1264,12 +1237,10 @@ ScanResult PipelineSlotRunner::commitCancelledRun()
     }
   };
 
-  // A bounded scan can cross several durable takes before cancellation is
-  // observed at the final publication fence.  Those takes may have staged
-  // rows under their own unfinished run ids.  Fold the rows belonging to
-  // this operation into the current cancellation run before starting the
-  // partial merge; otherwise the current run can be empty while earlier
-  // staged prefixes are later mistaken for disposable stale work.
+  // A scan can make several takes before it sees a cancellation at the final publication fence,
+  // each with staged rows under its own unfinished run id. Move this operation's rows into the
+  // current cancellation run before the partial merge. Otherwise the current run can be empty and
+  // the earlier rows later look like stale leftovers.
   if (firstRunIdThisTake > 0 && firstRunIdThisTake < runId && durableSession.sessionId > 0)
   {
     try
@@ -1288,12 +1259,9 @@ ScanResult PipelineSlotRunner::commitCancelledRun()
                 writeDatabase.rollback();
                 return error;
               };
-              // Each bounded take normally owns a distinct run id, while
-              // the path key remains unique within that run.  A cancellation
-              // at the final publication fence must fold those prefixes
-              // into one partial run; retain the newest staged row for each
-              // path first so the run-local uniqueness constraint is not
-              // violated by the rebinding below.
+              // Path keys are unique per run, and every take normally has its own run id. Keep only
+              // the newest staged row for each path before the takes are folded into one partial
+              // run, or the rebinding below breaks the uniqueness constraint.
               QSqlQuery deduplicate(writeDatabase);
               if (!deduplicate.prepare(QStringLiteral(
                     "DELETE FROM scan_stage_files "
@@ -1332,10 +1300,8 @@ ScanResult PipelineSlotRunner::commitCancelledRun()
                 return rollback(absorb.lastError().text());
               }
 
-              // The absorbed rows no longer belong to their old unfinished
-              // reservations. Remove only run records that have no staged
-              // or canonical rows left, preserving any run that already
-              // crossed a real publication boundary.
+              // The moved rows no longer belong to their old reservations. Delete only runs with no
+              // staged or canonical rows left, so any run that was really published stays.
               QSqlQuery removeEmptyRuns(writeDatabase);
               if (!removeEmptyRuns.prepare(QStringLiteral(
                     "DELETE FROM scan_runs WHERE id >= ? AND id < ? "
@@ -1379,10 +1345,9 @@ ScanResult PipelineSlotRunner::commitCancelledRun()
     }
   }
 
-  // A Prepared successor shares this discovery session with the cancelling
-  // Head.  The asynchronous partial pump must not reset the whole session
-  // while Prepared still owns its exact file prefix; operation retirement
-  // returns the remaining Head/directory leases after that prefix settles.
+  // A Prepared successor shares this session with the cancelling Head. The async partial pump must
+  // not reset the session while Prepared still owns its file leases. Operation retirement returns
+  // the remaining Head/directory leases after that.
   const bool deferSessionLeaseReturn = preparedWorkOutstanding();
   result.partialPersistenceScheduled = StagedRunCleanupPump::startPartial(
     writeCoordinator,
@@ -1401,10 +1366,9 @@ ScanResult PipelineSlotRunner::commitCancelledRun()
       {
         return ScanUniqueCheckedSnapshot{};
       }
-      // Cancellation already stopped new completions; its atomic saved
-      // prefix is the new durable base. Retract all provisional ownership
-      // before publishing the terminal receipt, including returned Prepared
-      // work, which can never be made actionable by this Head boundary.
+      // Cancellation already stopped new completions, so the prefix it saved is the new base. Take
+      // back all provisional ownership before publishing the final receipt. That includes returned
+      // Prepared work, which this Head can't make actionable anymore.
       summary->applyUniqueCheckedReceipt(
         receipt, session, epoch, generation, std::nullopt, {}, true);
       return summary->currentUniqueSnapshot();
@@ -1442,9 +1406,8 @@ ScanResult PipelineSlotRunner::commitCancelledRun()
 
   if (ownsWriteCoordinator)
   {
-    // Direct ScanWorker callers own no longer-lived writer. Wait here so
-    // destruction cannot cancel the queued persistence task. Production
-    // AppController supplies a process-owned writer and remains asynchronous.
+    // Direct ScanWorker callers have no longer-lived writer, so wait here or destruction would
+    // cancel the queued save. AppController passes a process-owned writer and stays asynchronous.
     static_cast<void>(ownedCompletionFuture.get());
   }
   return result;
@@ -1454,11 +1417,9 @@ ScanResult PipelineSlotRunner::commitCancelledOrRollback()
 {
   if (preparedSuccessorPending)
   {
-    // The current Head transaction already committed.  Returning this
-    // continuation is a successful hand-off, not a cancellation or
-    // rollback. Keep the foreground discovery owner active while Prepared
-    // is still validating; the operation wrapper will only wait at the
-    // next pass boundary after this bounded service opportunity.
+    // Head has already committed, so returning this continuation is a successful hand-off. Keep
+    // foreground discovery going while Prepared is still validating. The operation wrapper waits
+    // only at the next pass boundary after this.
     if (servicePreparedDiscoveryWhileWaiting
         && !servicePreparedDiscoveryWhileWaiting())
     {
@@ -1466,8 +1427,8 @@ ScanResult PipelineSlotRunner::commitCancelledOrRollback()
     }
     return result;
   }
-  // commitCancelledRun owns the final fail-closed arbitration: only a
-  // CancelRequested ScanControl with the unchanged epoch may persist.
+  // commitCancelledRun makes the final decision: it saves only for a ScanControl in CancelRequested
+  // with the epoch unchanged.
   return result.cancelled ? commitCancelledRun() : rollbackAndClose(result.errorMessage);
 }
 
@@ -1482,9 +1443,8 @@ void PipelineSlotRunner::beginCancellationMode()
     preparedAbortRequested() && !sharedCancellationRequested() && authorizationEpochMatches();
   if (localPreparedReturn)
   {
-    // The successor slot has its own bounded lifetime.  Returning it must
-    // stop only this helper's scheduler work; propagating the local timeout
-    // through the shared ScanControl would cancel the foreground Head too.
+    // The successor slot has its own time limit. Stop only this helper's scheduler work, because
+    // passing the timeout through the shared ScanControl would cancel the foreground Head too.
     result.terminationReason = dedup::ScanTerminationReason::PreparedSlotTimeout;
     result.waitReason = dedup::ScanWaitReason::None;
     result.cancellationStep = dedup::ScanCancellationStep::ReturningPrepared;
@@ -1509,9 +1469,9 @@ void PipelineSlotRunner::beginCancellationMode()
   cancelScheduledWork();
   resourceGovernor->notifyWaiters();
   operationHandleBudget->notifyWaiters();
-  // Keep queued hash futures observable. Clearing the pool can remove queued QtConcurrent work
-  // while inFlightHashTasks still waits on the associated futures during cancellation/shutdown.
-  // The queued tasks all observe the cancel token at entry and exit quickly without hashing.
+  // Don't clear the pool here. That can remove queued QtConcurrent work while inFlightHashTasks
+  // still waits on its futures. The queued tasks check the cancel token on entry and exit without
+  // hashing.
 }
 
 void PipelineSlotRunner::applyRollingAdaptiveTarget(const qint64 commitDurationMs, const qint64 slotStartedMs, const qint64 committedCandidates, const qint64 validatedCandidates, const qint64 reusedHashes, OperationResources* metricSource, const qint64 reservedSlotCandidates, const qint64 queueReadyCandidates)
@@ -1724,11 +1684,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
     cacheValidationRequeueAcceptedKeys;
   const QVector<QByteArray> rejectedCacheRequeueKeys =
     cacheValidationRequeueRejectedKeys;
-  // A replay successor with no leases, validation work, or publication rows
-  // has a real readiness boundary even though it has no native task that
-  // could set preparedValidationStarted. Signal this before the FIFO gate;
-  // the future still returns through that gate and settles normally after
-  // Head publishes its predecessor.
+  // A replay successor with no leases, validation work or rows to publish is ready even though no
+  // native task ever sets preparedValidationStarted. Signal it before the FIFO gate. The future
+  // still goes through that gate and finishes after Head publishes its predecessor.
   const bool hasPublicationWork =
     !acceptedIds.isEmpty()
     || !rejectedIds.isEmpty()
@@ -1750,11 +1708,10 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
   if (preparedRollingPass && operationResources != nullptr
       && operationResources->rollingCommitGate)
   {
-    // A fast Prepared prefix may finish while its predecessor still owns
-    // the sealed commit payload. Wait on the Prepared thread, never Head,
-    // until the operation grants the now-free second slot. Computing the
-    // tail's createNextRun argument before this boundary loses every other
-    // overlap opportunity when that argument observes the initial false.
+    // A fast Prepared slot may finish while its predecessor still owns the sealed commit. Wait
+    // here, on the Prepared thread and never on Head, until the operation grants the free second
+    // slot. Evaluating the tail's createNextRun any earlier can read the initial false and lose
+    // every other overlap.
     const auto gate = operationResources->rollingCommitGate;
     std::unique_lock lock(gate->mutex);
     QElapsedTimer successorWaitTimer;
@@ -1781,12 +1738,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
     {
       return false;
     }
-    // Head publishes the adaptive result only after its durable commit has
-    // completed.  Consume that one-shot immutable snapshot before sizing
-    // this Prepared slot's successor.  The gate lock must be released
-    // first: takeAdaptivePolicy() owns the same mutex and is deliberately
-    // usable without exposing the gate's synchronization internals to the
-    // slot worker.
+    // Head publishes the adaptive result after its commit. Take that one-shot snapshot before
+    // sizing this slot's successor. Unlock first: takeAdaptivePolicy() locks the same mutex.
     lock.unlock();
     if (const auto publication = gate->takeAdaptivePolicy())
     {
@@ -1811,11 +1764,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
       operationResources->rollingAdaptivePolicySourceSequence = qMax(
         operationResources->rollingAdaptivePolicySourceSequence,
         publication->sourceSequence);
-      // Candidate-size telemetry is collected before the Prepared slot
-      // reaches this gate.  Re-attach that slot-local sample after adopting
-      // the predecessor history; the predecessor cannot contain it, and
-      // value-based deduplication would incorrectly discard legitimate
-      // equal samples from different slots.
+      // Candidate sizes were sampled before the slot reached this gate. Add this slot's sample back
+      // after taking over the predecessor's history, which can't contain it. Deduplicating by value
+      // would drop equal samples from different slots.
       if (operationResources->rollingLastCandidateP95Bytes > 0)
       {
         operationResources->rollingCandidateBytesSamples.push_back(
@@ -1842,29 +1793,20 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
   rollingSuccessorReservedForLastCommit = false;
   const bool rollingSlotBoundary =
     !announceCommittedResults && result.kind != dedup::ScanKind::JournalDelta;
-  // Journal reconciliation is not a rolling slot, but its bounded page
-  // publication still performs a real SQLite write. Keep that path behind
-  // the same safe WAL admission/checkpoint and post-commit ceiling without
-  // changing rolling-slot state or telemetry.
+  // Journal pages aren't rolling slots but they still write to SQLite, so they get the same WAL
+  // admission, checkpoint and post-commit ceiling. Rolling-slot state and telemetry stay untouched.
   const bool journalPageBoundary = result.kind == dedup::ScanKind::JournalDelta;
-  // A rolling boundary with no accepted/rejected rows (and no cache
-  // requeue outcome) is only a scheduling/frontier boundary.  It must not
-  // reserve an empty Prepared run or create a successor in the Head
-  // transaction: doing so churns scan_runs while no durable work can be
-  // published, especially when discovery yields exclusion-only
-  // directories.
+  // With no accepted, rejected or requeued rows this is only a scheduling/frontier boundary. Don't
+  // reserve a Prepared run or create a successor for it. That would churn scan_runs with nothing to
+  // publish, especially when discovery yields only excluded directories.
   const qint64 sealedHeadFrontierRows =
     static_cast<qint64>(acceptedIds.size()) + static_cast<qint64>(rejectedIds.size());
-  // filesPending includes this sealed Head's still-leased rows. A cached
-  // snapshot that is already positive remains sufficient, but a cached
-  // negative is only a lower-bound observation: discovery may have
-  // published more rows since it was captured. Refresh that negative with
-  // the maintained active-volume counters and one indexed spool probe. The
-  // fresh proof excludes the sealed Head prefix and never scans directories
-  // or recounts the complete frontier. If the optional probe is unavailable,
-  // retain the cached result for this boundary; a cached negative safely
-  // defers Prepared while Head publication remains independent and a later
-  // boundary can retry the proof.
+  // filesPending still counts this sealed Head's leased rows. A positive cached count is good
+  // enough. A negative one may be out of date because discovery may have published more rows, so
+  // refresh it from the active-volume counters and one indexed spool probe. The probe leaves out
+  // the sealed Head rows and never scans directories or recounts the frontier. If it isn't
+  // available, keep the cached result: Prepared waits, Head publishes anyway and a later boundary
+  // retries.
   const bool successorAdmissionEligible =
     rollingSlotBoundary && createNextRun && hasPublicationWork
     && operationResources != nullptr
@@ -1909,10 +1851,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
     }
     catch (const DbWriteCoordinator::Cancelled&)
     {
-      // Head publication remains the authoritative cancellation boundary;
-      // do not turn an optional admission probe cancellation into a failed
-      // Head. Preserve the existing hint and let the normal cancellation
-      // boundary settle the operation.
+      // Cancelling this optional probe must not fail Head. Keep the old hint and let the normal
+      // cancellation path finish the operation.
     }
     catch (const std::exception& error)
     {
@@ -1930,25 +1870,21 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
   }
   else if (successorAdmissionEligible && durableFrontierDrained)
   {
-    // A drained hint without a fresh proof is not safe to use as a new
-    // negative admission result. Keep the durable drained state unchanged;
-    // the separate drained guard below still requires an actual positive
-    // proof before reopening successor admission.
+    // Without a fresh proof, the drained hint isn't enough to rule out more work. The saved drained
+    // state stays as it is, and the guard below still needs a positive proof before it admits a
+    // successor again.
     successorFrontierVisible = true;
   }
   if (freshSuccessorFrontierVisible.value_or(false))
   {
-    // A current proof of work beyond the Head invalidates only the stale
-    // drained hint; it does not alter any durable cursor or completion state.
+    // There is work beyond the Head, so only the drained hint was stale. Saved cursors and
+    // completion state don't change.
     durableFrontierDrained = false;
   }
   bool reserveRollingSuccessor =
     successorAdmissionEligible && !durableFrontierDrained && successorFrontierVisible;
-  // A Prepared slot may create one queued successor, but the handoff must
-  // be allocated and occupancy-checked before reserving its run or
-  // launching the worker future.  Otherwise an allocation failure (or an
-  // already occupied handoff) after std::async would leave a live future
-  // with no operation-owned wrapper from which to settle its leases.
+  // Allocate the handoff and check that it is free before reserving the run or starting the worker.
+  // If that failed after std::async, a live future would have no owner to return its leases.
   std::shared_ptr<OperationResources::RollingPreparedHandoff::QueuedSlot>
     preallocatedQueuedPreparedSlot;
   if (reserveRollingSuccessor && preparedRollingPass && operationResources != nullptr
@@ -1997,11 +1933,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
   }
   if (operationResources->rollingRetiredPrepared)
   {
-    // A successor that missed its readiness deadline may still be returning
-    // cooperatively.  Do not stall this Head's validation or publication to
-    // reap it, but never admit a second Prepared successor beside it.  A
-    // later boundary retries this non-blocking reap; the operation terminal
-    // guard remains the final blocking cleanup boundary.
+    // A successor that missed its readiness deadline may still be returning. Don't hold up this
+    // Head to reap it, but never admit a second Prepared next to it either. A later boundary tries
+    // again without blocking. Only the operation's final guard blocks.
     const std::optional<bool> retiredReaped = reapRetiredPrepared(false);
     if (retiredReaped.has_value() && !*retiredReaped)
     {
@@ -2101,9 +2035,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         }
         if (retainedBarrier != nullptr && activeBarrierRequest.has_value())
         {
-          // Head's writer-side admission can discover a pin after initial
-          // reservation. Keep app readers closed through the retried
-          // transaction, not merely until this checkpoint succeeds.
+          // Head's admission on the writer can find a pin after the initial reservation. Keep app
+          // readers closed until the retried transaction is done. A successful checkpoint alone
+          // isn't enough.
           *retainedBarrier = std::move(activeBarrierRequest);
           activeBarrierRequest.reset();
           return true;
@@ -2256,13 +2190,11 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         operationResources->rollingReservedTargetCandidates > 0
           ? operationResources->rollingReservedTargetCandidates
           : operationResources->rollingHeadReservedCandidates;
-      // Equal-slot projections must still cover the larger live Head when
-      // the optional Prepared target is reduced. Keep WAL, memory and the
-      // storage reserve on the same conservative two-slot target.
+      // Even when the Prepared target is reduced, the two-slot estimate has to cover the larger
+      // live Head. Use the same target for WAL, memory and the storage reserve.
       const qint64 effectiveAdmissionTarget = qMax(target, headReservedTarget);
-      // WAL can grow while the fallback target is being evaluated. Inspect
-      // it per target so a 4,096 -> 2,048 retry cannot inherit a stale
-      // pre-checkpoint size.
+      // The WAL can grow while the fallback is evaluated. Check its size per target so a 4,096 ->
+      // 2,048 retry doesn't use a size from before the checkpoint.
       const dedup::WalFileSizeResult wal =
         dedup::DurableScanState::inspectWalFileSize(request.databasePath);
       if (!wal.known)
@@ -2314,11 +2246,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         && result.errorMessage.isEmpty() && !result.cancelled
         && reservedRollingSuccessorTarget > 2'048)
     {
-      // Initial Head admission already falls back from 4,096 to 2,048 under
-      // hard resource pressure.  Apply the same bounded fallback to the
-      // optional Prepared slot; otherwise every 2,048-row Head repeatedly
-      // asks for an inadmissible 4,096-row successor and overlap remains at
-      // zero for the whole scan.
+      // Head admission falls back from 4,096 to 2,048 under hard resource pressure, so Prepared
+      // does the same. Otherwise every 2,048-row Head keeps asking for a 4,096-row successor that
+      // can't be admitted, and nothing overlaps for the whole scan.
       reservedRollingSuccessorTarget = ScanWorker::boundedRollingSlotTarget(
         2'048,
         qMax<qint64>(0, operationResources->rollingReservedTargetCandidates));
@@ -2335,10 +2265,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
     }
     if (!successorAdmissionAllowed && externalPinExhausted)
     {
-      // A successor reservation is optional. An external reader must not
-      // turn the already-valid Head commit into a failed scan; leave the
-      // successor empty and let the next foreground boundary retry after
-      // the reader barrier has had another chance to drain.
+      // The successor is optional, so an external reader must not fail a valid Head commit. Skip it
+      // and retry at the next foreground boundary, after the reader barrier has had another chance
+      // to drain.
       operationResources->rollingAdaptiveDecisionReason =
         QStringLiteral("external database reader pin; successor deferred");
     }
@@ -2355,10 +2284,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
           operationResources->rollingReservedTargetCandidates > 0
             ? operationResources->rollingReservedTargetCandidates
             : operationResources->rollingHeadReservedCandidates;
-        // The storage projection is for both live slots. A smaller
-        // Prepared fallback may only reduce the reserve when the already
-        // admitted Head is no larger; otherwise use the larger Head target
-        // so the two-slot estimate cannot be undercounted.
+        // The storage estimate covers both live slots. Use the larger target, or a smaller Prepared
+        // fallback would undercount the space an already admitted Head needs.
         const qint64 effectiveStorageTarget = qMax(target, headReservedTarget);
         if (request.rollingPreparedStorageReserveFailureForTesting)
         {
@@ -2399,11 +2326,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
           admission,
           QStringLiteral("rejected"),
           QStringLiteral("disk-reserve"));
-        // The current Head has already passed its own atomic admission. A
-        // Prepared successor is optional, but retry its storage reserve at
-        // the same durable 2,048-row floor before giving up. Re-evaluate
-        // WAL/memory first because a checkpoint or concurrent growth may
-        // have changed those inputs since the larger target was checked.
+        // Head has passed its own admission. Retry the optional successor's storage reserve at the
+        // 2,048-row floor before giving up. Check WAL and memory again first, since a checkpoint or
+        // other growth may have changed them since the larger target.
         const qint64 fallbackTarget = ScanWorker::boundedRollingSlotTarget(
           2'048,
           qMax<qint64>(0, operationResources->rollingReservedTargetCandidates));
@@ -2413,9 +2338,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
           reservedRollingSuccessorTarget = fallbackTarget;
           if (!fallbackAdmissionAllowed)
           {
-            // Preserve a typed cancellation or reader/WAL failure from the
-            // re-evaluation; do not overwrite it with the original disk
-            // reserve message below.
+            // Keep a cancellation or reader/WAL failure from the re-check. Don't replace it with
+            // the disk reserve message below.
             if (!result.errorMessage.isEmpty() || result.cancelled)
             {
               return false;
@@ -2482,10 +2406,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
   if (reserveRollingSuccessor && operationResources != nullptr
       && reservedRollingSuccessorTarget > dedup::kDiscoveryFileCommitBatchSize)
   {
-    // Admission is deliberately non-blocking.  A memory wait here would
-    // hold up Head readiness and can deadlock against the writer that must
-    // release the memory.  The existing two-256-row path remains the safe
-    // fallback when this optional backlog cannot be reserved.
+    // Don't block here. Waiting for memory would delay Head and can deadlock with the writer that
+    // has to free it. If this optional backlog can't be reserved, the two 256-row buffers still
+    // work.
     const qint64 maximumExtraRows = qMax<qint64>(
       0,
       reservedRollingSuccessorTarget - dedup::kDiscoveryFileCommitBatchSize);
@@ -2616,9 +2539,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
       result.errorMessage = QStringLiteral("The prepared rolling scan run is invalid.");
       return false;
     }
-    // Start the Prepared slot before Head enters its commit. It shares the
-    // verified operation session and scheduler, but holds stage writes at
-    // the gate so no successor data can overtake Head publication.
+    // Start Prepared before Head commits. It shares the verified session and the scheduler, but its
+    // stage writes wait at the gate so successor data can't overtake Head.
     if (!operationResources->rollingProgressSink)
     {
       operationResources->rollingProgressSink =
@@ -2675,10 +2597,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
     preparedResources->durableBreakdown = operationResources->durableBreakdown;
     preparedResources->candidatePlanFence = operationResources->candidatePlanFence;
     preparedResources->journalMaterializer = operationResources->journalMaterializer;
-    // The Prepared slot shares the Head slot's durable candidate-plan
-    // generation. Carry the latched pre-operation prefix across the slot
-    // hand-off; Prepared must never recapture its own post-Head snapshot as
-    // a second resume baseline.
+    // Prepared uses Head's candidate-plan generation, so pass on the baseline taken before the
+    // operation. If Prepared took its own after Head, there would be a second resume baseline.
     preparedResources->processedBaseline = operationResources->processedBaseline;
     preparedResources->processedBaselineGeneration =
       operationResources->processedBaselineGeneration;
@@ -2716,9 +2636,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
     preparedResources->rollingWalSampleCount = operationResources->rollingWalSampleCount;
     preparedResources->rollingWalBytesPerRowSamples =
       operationResources->rollingWalBytesPerRowSamples;
-    // This is a fresh slot-local observation.  Do not let a sample from the
-    // Head (or an earlier Prepared slot) be counted again when this slot is
-    // promoted.
+    // Start with an empty sample so one from Head or an earlier Prepared slot isn't counted twice
+    // when this slot is promoted.
     preparedResources->rollingLastCommittedWalBytesPerRow = 0;
     preparedResources->rollingLastCommittedWalSampleRepresentative = false;
     preparedResources->rollingObservedP95CandidateBytes =
@@ -2741,19 +2660,18 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
     preparedResources->rollingTelemetryBase->value = result;
     preparedResources->rollingCommitGate = std::make_shared<RollingSlotCommitGate>();
     preparedResources->rollingCommitGate->setPreparedQueueDeviceSlots(preparedQueueDeviceSlots);
-    // Keep one exact-return latch for the active Prepared resource and its
-    // parent. A retired resource retains its own shared latch until the
-    // reaper has durably returned it; no later successor may overwrite that
-    // proof while the retired slot still occupies the second slot.
+    // The active Prepared resource and its parent share one latch for the lease return. A retired
+    // resource keeps its own until the reaper has returned the leases. A later successor must not
+    // overwrite it while the retired slot still occupies the second slot.
     preparedResources->preparedLeaseRecovery =
       std::make_shared<PreparedLeaseRecoveryState>();
     if (!preparedRollingPass)
     {
       operationResources->preparedLeaseRecovery = preparedResources->preparedLeaseRecovery;
     }
-    // A Prepared slot may now admit its own successor. Retain this slot's
-    // exact-return proof until its publication/retirement; the successor's
-    // distinct proof travels with its queued resource to outer promotion.
+    // A Prepared slot can now admit its own successor. Keep this slot's return proof until it
+    // publishes or retires. The successor's own proof travels with its queued resource until the
+    // outer promotion.
     preparedResources->preparedStageBufferBudget = std::move(preparedStageBufferBudget);
     operationResources->rollingPreparedResources = preparedResources;
     if (request.observeRollingSlotTargetForTesting)
@@ -2762,9 +2680,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         preparedResources->rollingHeadSlotSequence,
         preparedResources->rollingReservedTargetCandidates);
     }
-    // `result` and the Head slot are sealed at this point. Capture that
-    // immutable snapshot for Prepared progress forwarding instead of
-    // reading foreground OperationResources from the helper thread.
+    // `result` and the Head slot are sealed here. Copy them for Prepared progress forwarding so the
+    // helper thread doesn't read the foreground OperationResources.
     const ScanResult preparedHeadBase = result;
     const auto preparedTelemetryBase = preparedResources->rollingTelemetryBase;
     const auto rollingProgressSink = preparedResources->rollingProgressSink;
@@ -2801,10 +2718,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         {
           return;
         }
-        // A queued successor has a valid local progress stream, but its
-        // base still belongs to the predecessor until that slot is
-        // promoted by the operation coordinator.  Do not leak stale
-        // cross-generation counts into the UI while it is queued.
+        // A queued successor reports progress, but its base still belongs to the predecessor until
+        // the coordinator promotes it. Hold those counts back from the UI while it is queued.
         if (preparedTelemetrySuppressed
             && preparedTelemetrySuppressed->load(std::memory_order_acquire))
         {
@@ -2820,8 +2735,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         ScanProgress mutatedChildProgress;
         if (preparedProgressMergeHook)
         {
-          // Keep the production path allocation-free.  The copy exists
-          // only for deterministic tests of a cross-generation callback.
+          // The copy is only for tests of a cross-generation callback. Production doesn't allocate
+          // here.
           mutatedChildProgress = childProgressInput;
           preparedProgressMergeHook(mutatedChildProgress);
           childProgressForMerge = &mutatedChildProgress;
@@ -2838,9 +2753,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
                    : left + right;
         };
         ScanProgress combined = childProgress;
-        // Prepared validation does not own discovery.  Prefer the sealed
-        // Head snapshot when it is available so a child packet cannot
-        // regress the live frontier to its default 0/0 values.
+        // Prepared doesn't own discovery. Use the sealed Head snapshot when there is one, so a
+        // child packet can't reset the live frontier to its default 0/0.
         if (preparedHeadBase.directoriesSnapshotAuthoritative
             && preparedHeadBase.durableBreakdownRevision >= childProgress.durableBreakdownRevision)
         {
@@ -2853,15 +2767,11 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         }
         combined.processed = addInt(preparedHeadBase.processed, childProgress.processed);
         combined.total = addInt(preparedHeadBase.total, childProgress.total);
-         // A Prepared slot runs against the same durable discovery session
-         // as its Head.  Once either side carries the session-wide candidate
-         // marker, its plan fields are absolute snapshots; adding the two
-         // values double-counts the same membership ledger (for example, a
-         // 12,000-file plan plus a 4,096-file Prepared prefix becomes the
-         // impossible 16,096 shown in the UI).  Keep local per-slot counts
-         // additive only until the durable session count is known, then
-         // merge the shared snapshot by maximum.  A closed plan is likewise
-         // sticky for the operation: Prepared progress cannot reopen it.
+         // Head and Prepared work on the same discovery session. Once either has the session-wide
+         // count, its plan fields are absolute, and adding them counts the same files twice (a
+         // 12,000-file plan plus a 4,096-file Prepared prefix would show as 16,096). Add per-slot
+         // counts only until the session count is known, then take the maximum. A closed plan stays
+         // closed for the operation, whatever Prepared reports.
         const bool sessionWidePlan =
           preparedHeadBase.candidatePlanCountSessionWide
           || childProgress.candidatePlanCountSessionWide;
@@ -2877,10 +2787,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         const bool childPlanIsNewer = childPlanGeneration > headPlanGeneration;
         combined.candidatePlanGeneration = qMax(
           headPlanGeneration, childPlanGeneration);
-        // The baseline is a durable prefix, not work performed by either
-        // slot. Prefer the newer plan generation when the two snapshots
-        // differ, otherwise retain the sealed Head baseline. Never add the
-        // Head and Prepared values: both describe the same session prefix.
+        // The baseline is the saved prefix, so neither slot did that work. Take the one from the
+        // newer plan generation, or the sealed Head's if both are the same. Never add them, because
+        // they describe the same files.
         if (distinctPlanGenerations)
         {
           if (childPlanIsNewer && childProgress.processedBaselineKnown)
@@ -2890,8 +2799,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
           }
           else if (childPlanIsNewer)
           {
-            // A newer open generation owns the snapshot; its missing
-            // baseline cannot be replaced by the retired Head generation.
+            // The newer open generation owns the snapshot. Don't fill a missing baseline from the
+            // old Head generation.
             combined.processedBaseline = 0;
             combined.processedBaselineKnown = false;
           }
@@ -2923,12 +2832,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         }
         if (distinctPlanGenerations)
         {
-          // A Prepared callback can cross a localized plan-generation
-          // restart. Those snapshots overlap, so they are alternatives,
-          // not disjoint Head/Prepared work that may be summed. The newer
-          // generation owns every plan field; in particular, an open
-          // replacement must not inherit an exact denominator from the
-          // retired Head generation.
+          // A localized plan restart can happen between the two snapshots. They overlap then, so
+          // don't add them. The newer generation supplies every plan field, and an open replacement
+          // must not inherit the old Head's exact total.
           combined.processed = qMax(preparedHeadBase.processed, childProgress.processed);
           combined.total = qMax(preparedHeadBase.total, childProgress.total);
         }
@@ -2961,10 +2867,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
               preparedHeadBase.discoveredCandidates, childProgress.discoveredCandidates);
             if (childProgress.plannedTotalFinal)
             {
-              // A newly closed membership fence is authoritative even when
-              // an earlier rolling packet carried a larger lower bound (for
-              // example after journal removals).  Do not reintroduce that
-              // historical lower bound while preserving the exact latch.
+              // A newly closed membership fence wins even if an earlier packet had a larger lower
+              // bound (journal removals can shrink the count). Don't bring the old number back
+              // while the total is marked exact.
               combined.plannedTotal = childProgress.plannedTotal;
             }
             else if (preparedHeadBase.plannedTotalFinal)
@@ -2989,12 +2894,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
           combined.plannedTotalFinal =
             preparedHeadBase.plannedTotalFinal && childProgress.plannedTotalFinal;
         }
-          // An open plan is a lower bound, so it must cover every candidate
-          // discovered so far.  Once the membership fence is closed,
-          // plannedTotal is the authoritative snapshot count; it may be
-          // smaller than the historical discovered lower bound after
-          // journal reconciliation removes candidates.  Do not re-inflate
-          // that exact total from discoveredCandidates.
+          // An open plan is a lower bound and has to cover every candidate found so far. After the
+          // fence closes, plannedTotal is the real count. It can be smaller, because journal
+          // reconciliation removes candidates, so don't raise it again from discoveredCandidates.
           if (!combined.plannedTotalFinal)
           {
             combined.plannedTotal = qMax<qint64>(
@@ -3070,20 +2972,15 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
            add64(preparedHeadBase.databaseWaitMs, childProgress.databaseWaitMs);
          combined.stageRowsCommitted =
            add64(preparedHeadBase.stageRowsCommitted, childProgress.stageRowsCommitted);
-         // The Prepared slot's durable snapshot can predate the Head commit
-         // that is currently being published.  Keep its aggregate out of the
-         // live issue-count stream; the outer callback will retain the last
-         // committed Head value instead of allowing a newer telemetry packet
-         // to regress the badge.
+         // Prepared's snapshot can be older than the Head commit being published. Leave its issue
+         // count out of the live stream. The outer callback keeps the last committed Head value, so
+         // the badge doesn't go back.
          combined.activeDirectoryIssues = -1;
          combined.activeDirectoryIssuesAuthoritative = false;
-        // Prepared telemetry describes the successor slot, so its local
-         // zero/default commit fields must never replace the last completed
-         // Head sample in the controller.  Once this Prepared slot has
-         // itself published, however, its valid newer sample is a real
-         // completed Head boundary and may be forwarded with its own
-         // identity.  The sequence check prevents a copied predecessor
-         // sample from being relabelled as the child.
+        // These commit fields describe the successor, so its zero/default values must not replace
+        // the last finished Head sample in the controller. Once this slot has published, its newer
+        // sample is a finished Head boundary and is forwarded under its own identity. The sequence
+        // check stops a copied predecessor sample from being labelled as the child's.
          const bool childCompletedHeadSample =
            childProgress.rollingCommitMetricsValid
            && childProgress.rollingLastCompletedHeadSlotSequence > preparedHeadSequence
@@ -3103,15 +3000,11 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
            combined.rollingCommitMetricsAuthoritative = false;
            combined.rollingCommitMetricsValid = false;
            combined.rollingLastCompletedHeadSlotSequence = 0;
-           // The child packet still starts as a copy of its local progress,
-           // which may carry that slot's own commit duration/overlap while
-           // retaining the predecessor Head sequence in the combined packet.
-           // Those values are not a completed Head sample.  Forwarding them
-           // under the predecessor sequence lets consumers mistake Prepared
-           // work for the first Head transaction (and can produce a false
-           // 100% overlap).  Keep the non-authoritative packet explicitly
-           // empty; the operation/controller retains the last authoritative
-           // Head sample until the next Head packet arrives.
+           // The child packet starts as a copy of local progress and can carry this slot's commit
+           // duration/overlap under the predecessor's Head sequence. Forwarding that would make
+           // Prepared work look like the first Head transaction, even with a false 100% overlap.
+           // Send these fields empty. The controller keeps the last real Head sample until the next
+           // Head packet.
            combined.rollingCommitDurationMs = 0;
            combined.rollingCommitOverlapMs = 0;
          }
@@ -3141,10 +3034,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         }
         if (childCompletedHeadSample)
         {
-          // Once the child has crossed its own durable boundary, keep the
-          // rest of the rolling labels in that same slot's coordinate
-          // system.  Mixing these with the predecessor snapshot makes a
-          // valid seq2 sample look like a still-committing seq1 packet.
+          // After the child's own commit, take the other rolling labels from the same slot. Mixed
+          // with the predecessor snapshot, a valid seq2 sample looks like a seq1 packet that is
+          // still committing.
           combined.waitReason = childProgress.waitReason;
           combined.waitDetail = childProgress.waitDetail;
           combined.rollingActiveCandidates = childProgress.rollingActiveCandidates;
@@ -3214,10 +3106,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         }
         const auto publicationGuard = qScopeGuard([
           preparedProgressPublicationFence]() { preparedProgressPublicationFence->finish(); });
-        // Recheck immediately before forwarding. A local Prepared return is
-        // linearized by closing its per-slot state; a shared pause is
-        // linearized by acknowledgePause() and waits for this admitted
-        // callback before emitting its acknowledgement.
+        // Check again right before forwarding. A local Prepared return closes its per-slot state. A
+        // shared pause goes through acknowledgePause(), which waits for this admitted callback
+        // before it acknowledges.
         if (
           (preparedGate
               && preparedGate->abortPrepared.load(std::memory_order_acquire))
@@ -3241,11 +3132,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
       };
     if (preparedRollingPass && operationResources->rollingPreparedHandoff)
     {
-      // Install the already-allocated wrapper before launching either
-      // asynchronous task.  The outer coordinator cannot consume it until
-      // this Prepared future settles, while this guard removes the
-      // reservation even if std::async fails before a worker exists.  The
-      // terminal owner must still delete that reserved empty run.
+      // Install the wrapper before starting either async task. The outer coordinator can't take it
+      // until this Prepared future is done, and the guard removes the reservation if std::async
+      // fails before a worker exists. The final owner still has to delete the reserved empty run.
       const auto handoff = operationResources->rollingPreparedHandoff;
       std::lock_guard lock(handoff->mutex);
       if (handoff->queued || !preallocatedQueuedPreparedSlot)
@@ -3302,14 +3191,12 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
     if (preparedRollingPass && preallocatedQueuedPreparedSlot)
     {
       preallocatedQueuedPreparedSlot->future = operationResources->rollingPreparedFuture;
-      // From this point the wrapper owns the future even if the watchdog
-      // launch below fails; terminal retirement can still abort and reap it.
+      // The wrapper owns the future now, even if the watchdog launch below fails. Retirement can
+      // still abort and reap it.
     }
-    // Monitor Prepared's bounded readiness deadline.  Head waits for this
-    // same short admission window below, so its writer request cannot jump
-    // ahead of the Prepared lease and first validation admission.  The
-    // watchdog still owns timeout cancellation and never touches Head's
-    // shared ScanControl.
+    // Watch Prepared's readiness deadline. Head waits for the same short window below, so its
+    // writer request can't get ahead of the Prepared lease and the first validation admission. The
+    // watchdog handles the timeout and never touches Head's shared ScanControl.
     const qint64 preparedReadinessTimeoutMs =
       request.rollingPreparedReadinessTimeoutMsOverrideForTesting > 0
         ? request.rollingPreparedReadinessTimeoutMsOverrideForTesting
@@ -3318,10 +3205,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
       std::launch::async,
       [gate = preparedResources->rollingCommitGate,
        scanControl = this->scanControl,
-       // When ScanControl is supplied it is the sole writable cancellation
-       // authority.  The operation context token serves callers that do
-       // not provide a control object, but a pre-cancelled
-       // context must not abort a fresh, control-owned scan's Prepared slot.
+       // With a ScanControl, only that can cancel. The context token is for callers without one. A
+       // token cancelled earlier must not abort the Prepared slot of a fresh scan that has a
+       // ScanControl.
        cancellationToken = scanControl == nullptr ? request.context.cancellationToken : nullptr,
        preparedReadinessTimeoutMs]() {
         std::unique_lock lock(gate->mutex);
@@ -3346,17 +3232,14 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
           && (!gate->preparedNoWorkReady || cancelled);
         if (shouldAbort)
         {
-          // Record the actual deadline while holding the gate. Head's
-          // wait can wake on abortPrepared after this watchdog wins the
-          // race; that remains a timeout, not an unrelated local return.
+          // Record the deadline while holding the gate. Head may wake up on abortPrepared after
+          // this watchdog wins the race, and that still counts as a timeout.
           if (!signalled && !cancelled)
           {
             gate->preparedReadinessTimedOut = true;
           }
-          // Do not invoke the slot stop callbacks while holding the gate
-          // mutex.  Cancellation walks scheduler callbacks synchronously;
-          // those callbacks may need to publish a completion that takes
-          // this same gate on its way out.
+          // Don't call the slot stop callbacks while holding the gate mutex. Cancellation runs
+          // scheduler callbacks synchronously, and they may need this gate to publish a completion.
           lock.unlock();
           gate->requestPreparedAbort();
           lock.lock();
@@ -3367,21 +3250,17 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
 
     if (preparedRollingPass && operationResources->rollingPreparedHandoff)
     {
-      // A Prepared slot is allowed to publish exactly one successor into
-      // the operation-owned handoff.  The outer coordinator consumes this
-      // value only after the current Prepared future has settled and its
-      // sequence has been promoted, so no child can recursively create a
-      // third unpublished slot.
+      // A Prepared slot may publish one successor into the handoff. The outer coordinator takes it
+      // only after this Prepared future is done and promoted, so a child can't start a third
+      // unpublished slot.
       const auto handoff = operationResources->rollingPreparedHandoff;
       std::lock_guard lock(handoff->mutex);
       if (handoff->queued != preallocatedQueuedPreparedSlot || !preallocatedQueuedPreparedSlot)
       {
-        // The occupancy/allocation proof is performed before the async
-        // future is launched.  Reaching this branch would mean that the
-        // operation handoff changed concurrently or the bounded preflight
-        // was bypassed; never overwrite the existing owner.  Request local
-        // abort and let the operation's already-owned future/retirement
-        // path settle this slot rather than returning with an orphan.
+        // Allocation and occupancy were checked before the future was started, so getting here
+        // means the handoff changed concurrently or the check was skipped. Never overwrite the
+        // current owner. Ask for a local abort and let the operation's own retirement path finish
+        // this slot.
         qCWarning(dedup::diagnostics::scan).noquote()
           << QStringLiteral(
                "Rolling Prepared successor handoff changed after preflight; aborting local successor.");
@@ -3401,11 +3280,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
     }
   }
 
-  // Admit the Prepared successor's durable lease and scheduler work before
-  // Head queues atomic publication, so Prepared does not wait behind Head
-  // on the sole SQLite writer. Bound the readiness wait; on timeout, retire
-  // the successor asynchronously and let Head create its normal successor
-  // in the commit transaction.
+  // Admit the successor's lease and scheduler work before Head queues its publication, so Prepared
+  // doesn't wait behind Head on the only SQLite writer. The wait has a time limit. On timeout the
+  // successor is retired asynchronously and Head creates its normal one in the commit transaction.
   if (reserveRollingSuccessor && operationResources != nullptr
       && operationResources->rollingPreparedResources
       && operationResources->rollingPreparedResources->rollingCommitGate)
@@ -3433,12 +3310,10 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
       }));
     const bool validationStarted = gate->preparedValidationStarted;
     const bool noWorkReady = gate->preparedNoWorkReady;
-    // The wait predicate also wakes when the Prepared worker has finished
-    // its bounded replay before admitting a validation task.  For an empty
-    // successor this is a normal local boundary rather than a timeout; a
-    // worker error is still carried by its future and remains authoritative
-    // at promotion.  Only a slot that is neither admitted nor finished is
-    // eligible for the retirement path below.
+    // The wait also wakes when the Prepared worker finishes its replay before admitting any
+    // validation. For an empty successor that is normal and doesn't count as a timeout. A worker
+    // error still travels in the future and is handled at promotion. Only a slot that is neither
+    // admitted nor finished is retired below.
     const bool workFinished = gate->preparedWorkFinished;
     const bool readinessSatisfied = validationStarted || noWorkReady || workFinished;
     const bool paused =
@@ -3459,10 +3334,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         && !paused && !cancelled && !locallyAborted
         && request.observeRollingSlotForTesting && operationResources != nullptr)
     {
-      // A Prepared worker can either finish before admitting validation or
-      // prove that an empty replay has no work before it reaches the FIFO
-      // predecessor gate.  Keep those boundaries distinct: the latter is
-      // readiness only, and the future still owns normal FIFO settlement.
+      // Prepared can finish before admitting validation, or find that an empty replay has no work
+      // before it reaches the FIFO gate. Report them separately. The second only means ready, and
+      // the future still finishes in FIFO order.
       request.observeRollingSlotForTesting(
         operationResources->rollingPreparedSlotSequence,
         noWorkReady ? QStringLiteral("prepared-no-work-ready")
@@ -3482,9 +3356,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
       if (cancelled)
       {
         result.cancelled = true;
-        // Preserve the non-blocking cancellation boundary even when the
-        // shared operation is stopping.  The outer retirement guard owns
-        // the returned future and any empty-run cleanup.
+        // Don't block on cancel, even when the whole operation is stopping. The outer retirement
+        // guard owns the returned future and any empty-run cleanup.
         static_cast<void>(retirePreparedAfterReadinessDeadline());
         rollingSuccessorReservedForLastCommit = false;
         return false;
@@ -3501,9 +3374,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
           "The Prepared rolling successor could not be retired before Head publication.");
         return false;
       }
-      // The retired slot remains represented by rollingRetiredPrepared and
-      // is reaped at a later boundary.  It is no longer an active successor
-      // for this commit, so let Head create the ordinary next run.
+      // The retired slot sits in rollingRetiredPrepared and is reaped at a later boundary. It is no
+      // longer this commit's successor, so Head creates the normal next run.
       reserveRollingSuccessor = false;
       rollingSuccessorReservedForLastCommit = false;
     }
@@ -3539,11 +3411,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
     }
     operationResources->rollingPreparedResources.reset();
     operationResources->rollingPreparedReservedCandidates = 0;
-    // The helper has returned its leases, but the foreground operation
-    // still owns this reserved run ID.  Preserve it so `run()` can delete
-    // the empty unfinished reservation after the helper's queued stage
-    // cleanup; otherwise cancellation/failure would leave a recoverable
-    // but unnecessary unfinished scan run behind.
+    // The helper returned its leases, but the operation still owns this run ID. Keep it so `run()`
+    // can delete the empty reservation after the queued stage cleanup. Otherwise a cancel or
+    // failure leaves an unfinished scan run behind.
     operationResources->rollingPreparedSlotState = QStringLiteral("returning");
   };
   struct ProgressiveCommitResult
@@ -3621,19 +3491,16 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         request.observeRollingSlotForTesting(
           operationResources->rollingHeadSlotSequence, QStringLiteral("commit-start"));
       }
-      // Empty rolling boundaries only advance the durable frontier; there
-      // is no publication work (and therefore no Head/Prepared overlap) to
-      // hold in the test hook.  Keep the hook tied to an actual bounded
-      // publication so synthetic writer-delay tests do not charge an
-      // artificial delay for bootstrap/terminal no-op boundaries.
+      // Empty boundaries only move the frontier, so there is no Head/Prepared overlap to hold. Run
+      // the hook only for real publications, or tests that delay the writer would also delay
+      // bootstrap and final no-op boundaries.
       if (request.beforeRollingSlotCommitForTesting && hasPublicationWork)
       {
         request.beforeRollingSlotCommitForTesting(operationResources->rollingHeadSlotSequence);
       }
     }
-    // Keep immutable identities with this Head transaction.  The operation
-    // resources advance to the next slot immediately after publication, so
-    // reading them later would bind the timing record to the successor.
+    // Copy the IDs now. The operation resources move to the next slot right after publication, and
+    // reading them later would tie the timing record to the successor.
     const qint64 timingRunId = runId;
     const qint64 timingHeadSlot =
       operationResources != nullptr ? operationResources->rollingHeadSlotSequence : 0;
@@ -3783,10 +3650,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
             bool commitMeasurementFinished = false;
             if (commitMeasurementGate)
             {
-              // The successor can already be waiting at its FIFO boundary,
-              // so a worker callback is not guaranteed during this commit.
-              // Seed every covered device before opening the measurement.
-              // Never acquire the scheduler mutex while holding the gate.
+              // The successor may already be waiting at its FIFO boundary, so no worker callback is
+              // guaranteed during this commit. Seed every covered device before the measurement
+              // starts. Never take the scheduler mutex while holding the gate.
               QVector<RollingSlotCommitGate::PreparedQueueDeviceObservation> queueObservations;
               queueObservations.reserve(preparedQueueDeviceSlots.size());
               for (const qsizetype deviceSlot : preparedQueueDeviceSlots)
@@ -3917,9 +3783,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
             {
               return rollback(frontierError);
             }
-            // Clearing the role belongs to the same transaction as the
-            // canonical merge and exact frontier settlement. A crash before
-            // COMMIT therefore retains the discard-only Prepared role.
+            // Clear the role in the same transaction as the canonical merge and the frontier
+            // update. After a crash before COMMIT the run then still has the discard-only Prepared
+            // role.
             if (!returnedPreparedIds.isEmpty() && !preparedStageOwner)
             {
               return rollback(QStringLiteral(
@@ -3932,9 +3798,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
               {
                 return rollback(QStringLiteral("Prepared publication changed its reserved-run identity."));
               }
-              // Leases on a runtime-deferred volume were neither accepted
-              // nor rejected. Return exactly those IDs here so the marker
-              // clear below observes no remaining Prepared lease.
+              // Leases on a volume deferred at runtime were neither accepted nor rejected. Return
+              // those IDs here so the marker clear below sees no Prepared lease left.
               if (!dedup::DurableScanState::returnLeasedFileJobs(
                     writeDatabase, sessionId, returnedPreparedIds, &frontierError, false))
               {
@@ -4067,9 +3932,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         {
           return attempt;
         }
-        // The writer returned before transaction(), so no rows, cursors or
-        // counters were published. Retry the same immutable payload only
-        // after the registered readers have drained, outside the writer.
+        // The writer returned before transaction(), so no rows, cursors or counters were published.
+        // Retry the same payload outside the writer, and only after the registered readers have
+        // drained.
         qCInfo(dedup::diagnostics::scan)
           << "Head WAL admission found a reader pin; draining before retry."
           << attempt.walCheckpointTarget << retryTimer.elapsed();
@@ -4112,10 +3977,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
     }
     ProgressiveCommitResult committed = std::move(*committedAttempt);
     const auto emitRollingCommitTiming = [&](const ProgressiveCommitResult& value) {
-      // Admission/WAL failures occur before SQLite transaction() and are
-      // already represented by the ordinary progressive-commit diagnostics.
-      // Keep this event a timing record for an actual begun transaction;
-      // failed transactions after that boundary remain explicit via success.
+      // Admission/WAL failures happen before transaction() and already show up in the
+      // progressive-commit diagnostics. Log timing only for a transaction that really started.
+      // Later failures show in the success field.
       if (!rollingSlotBoundary || !value.transactionStarted)
       {
         return;
@@ -4130,9 +3994,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
       telemetry.transactionEndUtcMs = value.transactionEndUtcMs;
       telemetry.transactionNs = qMax<qint64>(0, value.transactionNs);
       telemetry.preparedIdleNs = qBound<qint64>(0, value.preparedIdleNs, telemetry.transactionNs);
-      // The gate is stopped just after the transaction clock is sampled.
-      // Conservatively remove any cross-clock/lock tail from native work,
-      // never inflate overlap or report more measured work than the commit.
+      // The gate stops just after the transaction clock is read. Cut the extra tail off the native
+      // work so overlap is never inflated and never longer than the commit.
       telemetry.preparedOverlapNs = qBound<qint64>(
         0,
         value.preparedOverlapNs,
@@ -4162,11 +4025,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         telemetry.preparedFeederPhaseIdleNs[index] = phaseNs;
         remainingFeederEmptyNs -= phaseNs;
       }
-      // Duration conversion can truncate each independently accumulated
-      // phase by a fraction of the steady-clock tick.  Keep the serialized
-      // diagnostic a true partition even in that case; the remainder is
-      // unattributed work and therefore belongs to the conservative
-      // `other` bucket rather than disappearing from the total.
+      // Converting durations can cut a fraction of a clock tick off each phase. Put the remainder
+      // into `other` so the phases still add up to the total.
       if (remainingFeederEmptyNs > 0)
       {
         const std::size_t otherIndex = static_cast<std::size_t>(
@@ -4314,9 +4174,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         telemetry.preparedCohortExhaustionWitness);
       payload.insert(QStringLiteral("prepared_native_work"), preparedNativeWorkPayload);
       payload.insert(QStringLiteral("success"), telemetry.success);
-      // ScanCoordinator installs the operation scope on the scan thread;
-      // keep an explicit scope here as well so direct worker callers and
-      // future writer-thread moves retain the same binding.
+      // ScanCoordinator sets the operation scope on the scan thread. Set it here as well so direct
+      // worker callers, or this code moved to the writer thread, keep the binding.
       const dedup::diagnostics::OperationScope operation(telemetry.operationId);
       qCInfo(dedup::diagnostics::scan).noquote()
         << QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact));
@@ -4449,8 +4308,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
                               .arg(dedup::kMaximumWalBytesBeforePassiveCheckpoint);
       return false;
     }
-    // Capture the immutable reservation before the successor branch below
-    // updates OperationResources for the *next* slot.
+    // Read the reservation before the successor branch below updates OperationResources for the
+    // next slot.
     const qint64 evaluatedHeadReservedCandidates =
       operationResources != nullptr
         ? operationResources->rollingReservedTargetCandidates
@@ -4488,12 +4347,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         runId = committed.nextRunId;
       }
     }
-    // Publish the durable-result edge before any continuation progress is
-    // emitted.  Previously the rolling boundary emitted "continuing" while
-    // this flag still described the pre-commit state, then updated it only
-    // after waiting for Prepared.  AppController could therefore miss the
-    // only live notification for a committed prefix and refresh results only
-    // at terminal completion.
+    // Set this before any "continuing" progress goes out. Otherwise AppController can miss the only
+    // live notification for a committed prefix and refresh results only at the end.
     if (committed.committedRows > 0)
     {
       result.committedResultsAvailable = true;
@@ -4544,12 +4399,10 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         operationResources->rollingQueueReadyKnown
           ? operationResources->rollingQueueReadyCandidates
           : 0);
-      // The Prepared successor may already be validating while this Head
-      // commits.  Publish the completed policy only after the Head result
-      // has been evaluated, and before the successor's admission gate is
-      // released below.  The snapshot is one-shot and immutable; the
-      // Prepared worker consumes it at its own commit boundary, so no
-      // active child resource is retargeted in place.
+      // The successor may already be validating while this Head commits. Publish the policy after
+      // the Head result is evaluated and before the successor's admission gate opens below. It is a
+      // one-shot snapshot that the Prepared worker reads at its own commit boundary, so no active
+      // child is retargeted in place.
       if (reserveRollingSuccessor
           && operationResources->rollingPreparedResources
           && operationResources->rollingPreparedResources->rollingCommitGate)
@@ -4624,10 +4477,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
           && request.forcePreparedLocalReturnAfterHeadCommitForTesting(
             operationResources->rollingHeadSlotSequence, requestPreparedAbort))
       {
-        // This is deliberately test-only: production never waits for a
-        // Prepared future on Head's commit path.  The bounded wait gives
-        // the collector a deterministic completed timeout result while
-        // still failing closed if a fixture violates the future contract.
+        // For tests only. Production never waits for a Prepared future on Head's commit path. The
+        // wait has a time limit, gives the collector a completed timeout result every time and
+        // still fails if a fixture breaks the future contract.
         requestPreparedAbort();
         if (operationResources->rollingPreparedFuture.valid()
             && operationResources->rollingPreparedFuture.wait_for(
@@ -4638,12 +4490,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
           return false;
         }
       }
-      // Do not wait on the normal Prepared result from the Head's commit
-      // path.  The child crossed its lease/admission boundary before Head
-      // publication and is gated only for the durable commit edge, so
-      // returning this prefix and reaping at the next pass boundary
-      // preserves FIFO while allowing validation to continue through the
-      // event loop.
+      // Don't wait for the Prepared result here. The child was admitted before Head published and
+      // only its commit is gated. Returning now and reaping at the next pass boundary keeps FIFO
+      // order while validation continues through the event loop.
       const bool preparedReady =
         operationResources->rollingPreparedFuture.valid()
         && operationResources->rollingPreparedFuture.wait_for(std::chrono::milliseconds{0})
@@ -4654,10 +4503,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
         durableFrontierDrained = false;
         durableFrontierHandedToContinuation = true;
         result.durableFrontierMorePending = true;
-        // Head slot sequences and Prepared run ids are separate counters.
-        // Keep their continuation namespaces distinct so a resumed session,
-        // where run ids are offset from slot numbers, cannot mistake real
-        // committed progress for a repeated frontier token.
+        // Head slot sequences and Prepared run ids are separate counters. Keep their tokens apart:
+        // in a resumed session run ids are offset from slot numbers, and real progress could look
+        // like a repeated frontier token.
         result.durableFrontierContinuationToken =
           QByteArrayLiteral("rolling-head-prepared:")
           + QByteArray::number(operationResources->rollingHeadSlotSequence);
@@ -4682,10 +4530,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
             operationResources->rollingPreparedReservedCandidates;
           ScanResult& completed = *operationResources->completedPreparedResult;
           completed.cancelled = completed.cancelled || sharedCancellationRequested();
-          // A completed Prepared successor may contain the newest durable
-          // Head sample even though its progress packets are deliberately
-          // non-authoritative.  Copy it at the reap boundary, before the
-          // slot is promoted/reset, using the monotonic operation helper.
+          // A finished Prepared successor may hold the newest Head sample, which its progress
+          // packets leave out on purpose. Copy it here, before the slot is promoted or reset.
           operationResources->mergeCompletedCommitMetrics(*preparedResources);
           operationResources->rollingPreparedFuture = {};
           preparedReturning = completed.cancelled || !completed.errorMessage.isEmpty()
@@ -4709,12 +4555,10 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
                   + preparedResources->rollingValidatorIdleMs;
           if (!preparedReturning)
           {
-            // The Prepared worker evaluated its own committed slot before
-            // returning.  Re-evaluating the same metrics here consumes the
-            // adaptive sample twice and can leave the next reserved slot at
-            // the predecessor's target.  Adopt the completed immutable
-            // result instead; the worker-side gate has already propagated
-            // the predecessor policy before it sized its successor.
+            // The worker already evaluated its own commit. Doing it again would count the adaptive
+            // sample twice and could leave the next slot at the predecessor's target, so take the
+            // finished result. The gate passed on the predecessor's policy before the worker sized
+            // its successor.
             operationResources->adoptRollingAdaptivePolicy(*preparedResources);
           }
         }
@@ -4776,9 +4620,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
               queuedPreparedResources->rollingTelemetryBase->value =
                 ScanResult{};
             }
-            // The outer operation releases this queued successor after it
-            // installs the next bounded-take callback.  Do not expose a
-            // child packet through the previous take's cumulative wrapper.
+            // The outer operation releases this queued successor once the callback for the next
+            // take is installed. Until then a child packet would go through the previous take's
+            // cumulative wrapper.
             queuedPreparedResources->releaseSuccessorAdmission();
           }
         }
@@ -4794,8 +4638,7 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
     preparedDeferredReturnIds.clear();
     if (preparedRollingPass)
     {
-      // This publication boundary durably settled the exact Prepared
-      // prefix; no outer recovery proof should return it a second time.
+      // The Prepared prefix is saved now, so recovery must not return these IDs again.
       preparedLeaseRecoveryIds.clear();
     }
     for (const QByteArray& key : acceptedCacheRequeueKeys)
@@ -4815,10 +4658,9 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
       reserveRollingSuccessor && operationResources != nullptr
       && operationResources->completedPreparedResult.has_value())
     {
-      // The Prepared helper advanced the same durable frontier after this
-      // Head snapshot was copied.  Drop both cached views so terminal and
-      // continuation decisions observe the authoritative combined state
-      // instead of repeatedly redispatching the already-committed tail.
+      // Prepared moved the same frontier after this Head snapshot was taken. Drop both cached views
+      // so final and continuation decisions see the combined state and don't dispatch the committed
+      // tail again.
       cachedDurableProgress.reset();
       operationResources->durableProgressCache.reset();
       operationResources->durableProgressSessionId = 0;
@@ -4840,21 +4682,19 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
     {
       rowsSinceProgressiveCommit = 0;
       progressiveCommitTimer.restart();
-      // The durable generation is the refresh signal. Loading duplicate
-      // groups here would run the large query on the scan thread and stop
-      // candidate dispatch for tens of seconds on a multi-million-row
-      // index. AppController coalesces and reloads committed generations on
-      // its independent query path.
+      // The committed generation tells AppController to refresh. Loading duplicate groups here
+      // would run the big query on the scan thread and stop dispatch for tens of seconds on a
+      // multi-million-row index. AppController merges these signals and reloads on its own query
+      // path.
       emitProgress(
         QStringLiteral("Committed verified scan progress."),
         result.processed,
         result.total);
     }
-    // An already-finished Prepared result was reaped above without setting
-    // preparedSuccessorPending. It still needs the same foreground producer
-    // opportunity as a successor that finishes after the ready probe. Head's
-    // transaction and local publication bookkeeping are complete here; the
-    // bounded producer must never be run while that transaction is held.
+    // A Prepared result that was already finished was reaped above without setting
+    // preparedSuccessorPending. Give the foreground producer the same turn it gets with a slower
+    // successor. Head's transaction and bookkeeping are done here. Never run the producer while
+    // that transaction is open.
     if (reserveRollingSuccessor && operationResources != nullptr
         && operationResources->completedPreparedResult.has_value()
         && !completedPreparedDiscoveryServiced
@@ -4918,18 +4758,14 @@ void PipelineSlotRunner::settleAsSlowVolumeDeferred()
   result.waitReason = dedup::ScanWaitReason::SlowVolumeDeferred;
   result.waitDetail = QStringLiteral("A slow volume was deferred; healthy committed work is available.");
   result.baselineCoverageComplete = false;
-  // Table-swap publication hooks intentionally keep validated rows in the
-  // staging table until the final atomic publication boundary.  They are
-  // not yet visible in the canonical cache, so do not report them as
-  // committed merely because this bounded take advanced the durable
-  // discovery frontier.  Production progressive commits keep
-  // the existing visible-results signal.
+  // Table-swap hooks keep validated rows in staging until the final publication, so they aren't
+  // visible in the cache yet. Don't report them as committed just because this take moved the
+  // discovery frontier. Production commits signal visible results as usual.
   if (!journalLeaseIds.isEmpty())
   {
-    // An incomplete journal page cannot publish only its healthy prefix:
-    // the applied cursor belongs to every event in that page. The exact
-    // lease guard discards current staging and returns all page owners.
-    // Earlier committed pages remain available, but this page is not one.
+    // Don't publish just the healthy part of an incomplete journal page, because the cursor covers
+    // every event in it. The lease guard discards the staging and returns the page's leases.
+    // Earlier committed pages stay available.
     clearAllBufferedStageRecords();
     result.committedResultsAvailable = result.committedFileResults > 0;
   }
@@ -5003,10 +4839,9 @@ if (rollingResourceAdmissionRequired)
       : qint64{0};
   bool admissionCancelled = false;
   QString fatalAdmissionError;
-  // A WAL checkpoint can be blocked by an app-owned progressive result
-  // reader. Give the controller a chance to cancel/drain that reader before
-  // treating the condition as resource pressure. The retry window is
-  // bounded so a foreign SQLite connection cannot hold the scan forever.
+  // An app-owned reader of progressive results can block a WAL checkpoint. Let the controller
+  // cancel or drain it before treating this as resource pressure. The retry window is limited so a
+  // foreign SQLite connection can't hold the scan forever.
   const auto prepareWalWithReaderBarrier =
     [&](const qint64 target,
         const qint64 p95BytesPerRow,
@@ -5052,11 +4887,9 @@ if (rollingResourceAdmissionRequired)
       dedup::RollingWalPreparationResult preparation;
       if (forceReaderBarrier)
       {
-        // Storage-pressure relief performs an unconditional checkpoint,
-        // including when ordinary WAL admission would otherwise decide that
-        // no checkpoint is needed.  Reuse the same bounded reader-barrier
-        // contract in that case instead of turning the relief's PinnedReader
-        // result into an immediate partial-coverage stop.
+        // Storage-pressure relief always checkpoints, even when normal WAL admission wouldn't. Use
+        // the same reader barrier with its time limit, so a PinnedReader result doesn't end the
+        // scan with partial coverage right away.
         forceReaderBarrier = false;
         preparation.status = dedup::RollingWalPreparationStatus::PinnedReader;
         preparation.errorMessage = QStringLiteral(
@@ -5258,8 +5091,8 @@ if (rollingResourceAdmissionRequired)
       }
 
       ++attempt;
-      // Drained readers are normally ready on the next writer turn. A
-      // still-pinned/unknown barrier gets a fixed 500 ms retry cadence.
+      // Drained readers are normally ready on the next writer turn. A barrier that is still pinned
+      // or unknown retries every 500 ms.
       const qint64 waitMs = barrier.outcome == RollingReaderBarrierOutcome::Drained
                               ? qint64{1}
                               : qMin<qint64>(500, 10'000 - elapsedMs);
@@ -5470,11 +5303,9 @@ if (rollingResourceAdmissionRequired)
       largerTargetFailureReason = admissionFailureReason;
     }
   }
-  // The smallest supported slot is the durable pause boundary.  If its
-  // failure is specifically the 5 GiB disk reserve, make exactly one safe
-  // maintenance attempt before deciding that the reserve remains unsafe:
-  // checkpoint the WAL, retire at most one 4,096-row superseded-frontier
-  // page, then re-evaluate the same immutable 2,048-row reservation.
+  // 2,048 rows is the smallest slot, so the scan pauses here if it doesn't fit. If only the 5 GiB
+  // disk reserve is missing, try one cleanup first: checkpoint the WAL, remove at most one page of
+  // superseded frontier rows and check the same 2,048-row reservation again.
   if (!admitted && !externalPinExhausted && !admissionCancelled
       && fatalAdmissionError.isEmpty() && admittedTarget == 2'048
       && admissionFailureReason == QStringLiteral("disk-reserve admission"))
@@ -5511,11 +5342,9 @@ if (rollingResourceAdmissionRequired)
     {
       if (relief.status == dedup::RollingWalPreparationStatus::PinnedReader)
       {
-        // Relief checkpoints unconditionally, so they can encounter a
-        // pinned reader even when normal WAL admission did not need a
-        // checkpoint and therefore never ran its barrier callback.  Force
-        // one pass through that existing bounded callback, then retry the
-        // complete relief operation once the callback has drained readers.
+        // Relief always checkpoints, so it can hit a pinned reader even when normal admission
+        // needed no checkpoint and never ran its barrier callback. Run that callback once, then
+        // repeat the whole relief after the readers have drained.
         dedup::RollingSlotResourceAdmission barrierAdmission;
         QString barrierError;
         bool barrierPinExhausted = false;
@@ -5557,8 +5386,8 @@ if (rollingResourceAdmissionRequired)
         }
         if (admissionCancelled || !fatalAdmissionError.isEmpty())
         {
-          // The normal cancellation/fatal handling below owns the terminal
-          // result and keeps the already-durable frontier intact.
+          // The normal cancellation/fatal path below reports the result. The saved frontier stays
+          // intact.
         }
         else if (barrierReady && relief.status != dedup::RollingWalPreparationStatus::PinnedReader)
         {
@@ -5584,10 +5413,9 @@ if (rollingResourceAdmissionRequired)
       }
       else if (!relief.ready())
       {
-        // The current run has not leased this slot and all earlier Head
-        // commits are durable.  A failed checkpoint/vacuum is therefore a
-        // storage-pressure pause, not a reason to discard the resumable
-        // frontier or present a generic scan error.
+        // Nothing from this slot is leased yet and all earlier Head commits are saved. A failed
+        // checkpoint or vacuum is therefore a storage-pressure pause. Don't drop the resumable
+        // frontier or show a generic scan error.
         admissionError = relief.errorMessage.isEmpty()
                            ? QStringLiteral(
                                "Bounded storage-pressure cleanup could not complete safely.")
@@ -5691,9 +5519,8 @@ if (rollingResourceAdmissionRequired)
     operationResources->rollingAdaptivePolicy.trialBaselineRowsPerSecond = 0.0;
     if (admittedTarget == 2'048)
     {
-      // The smaller reservation is immutable for this slot only. Keep the
-      // normal floor as the next proposal so a transient hard-pressure
-      // boundary cannot make 2,048 sticky across later unreserved slots.
+      // The smaller reservation applies to this slot only. Propose the normal 4,096 next time, or
+      // one moment of hard pressure would keep later slots at 2,048.
       operationResources->rollingAdaptiveTargetCandidates = 4'096;
       operationResources->rollingAdaptivePolicy.nextSlotCandidates = 4'096;
       operationResources->rollingAdaptivePolicy.adaptiveState =
@@ -5752,9 +5579,8 @@ if (
   && !tableSwapPublicationRequiredForTesting && !currentRunAlreadyFinalized
   && !returnDeferredLeasesAtPreparedPublication)
 {
-  // Publish healthy results without admitting a successor before the
-  // deferred-volume marker and returned leases below are durable. An
-  // asynchronous Prepared handoff here would otherwise skip that boundary.
+  // Publish the healthy results without admitting a successor. An async Prepared handoff here would
+  // skip the deferred-volume marker and the returned leases, which are saved below.
   if (!commitProgressiveBatch(false, false))
   {
     return commitCancelledOrRollback();
@@ -5867,11 +5693,9 @@ else
   result.cancelled = true;
   return commitCancelledRun();
 }
-// A baseline tail is a progressive batch even when it did not reach the
-// 50,000-row/30-second refresh cadence. Publish it and advance its durable
-// file/directory frontier in the same transaction. Journal deltas retain
-// their tail for the journal-page transaction below, where row publication,
-// frontier advancement, and cursor movement share one commit.
+// The baseline tail is a progressive batch even below the 50,000-row/30-second cadence. Publish it
+// and advance its file/directory frontier in one transaction. Journal deltas keep their tail for
+// the journal-page transaction below, where rows, frontier and cursor commit together.
 if (tableSwapPublicationRequiredForTesting
     && (!flushStageWriteBatch() || !flushDurableFileStates()))
 {
@@ -5908,10 +5732,9 @@ if (!tableSwapPublicationRequiredForTesting && journalDeltaMode && !flushStageWr
 {
   return commitCancelledOrRollback();
 }
-// The successor was reserved and marked partial before Head's commit, but
-// remains empty until the Head gate opens;
-// a terminal/cancelled operation therefore deletes it synchronously from
-// ScanWorker::run rather than leaving an ambiguous empty run for recovery.
+// The successor was reserved and marked partial before Head's commit but stays empty until the Head
+// gate opens. If the operation ends or is cancelled, ScanWorker::run deletes it synchronously so
+// recovery doesn't find an ambiguous empty run.
 if (!tableSwapPublicationRequiredForTesting && !journalDeltaMode && operationResources != nullptr
     && operationResources->rollingSuccessorReservationEnabled.load(
       std::memory_order_acquire)
@@ -5928,29 +5751,24 @@ if (!tableSwapPublicationRequiredForTesting && !journalDeltaMode && operationRes
 }
 if (operationResources != nullptr && operationResources->deferRollingTailCommit)
 {
-  // Head has just released the ordered commit gate. This helper pass has
-  // made only its own bounded prefix durable; do not run a session-wide
-  // outstanding-work aggregate here. That query scans discovery state and
-  // was the last hidden barrier after Prepared validation, forcing Head to
-  // wait for a filesystem-sized probe before it could promote the slot.
-  // Foreground continuation owns the single authoritative terminal probe.
+  // This helper pass saved only its own prefix. Don't run a session-wide outstanding-work query
+  // here. It scans discovery state and would make Head wait before it can promote the slot. The
+  // foreground continuation runs the one final probe.
   result.durableFrontierMorePending = true;
   result.durableFrontierContinuationToken =
     QByteArrayLiteral("rolling-prepared-run:") + QByteArray::number(runId);
   if (!runtimeDeferredVolumeKeys.isEmpty())
   {
-    // The deferral and this slot's healthy prefix are durable. Report the
-    // typed outcome so the foreground reaper ends the operation exactly as
-    // it does for a Head deferral instead of continuing with slots that
-    // can never lease the deferred volume.
+    // The deferral and this slot's healthy prefix are saved. Report the typed reason so the
+    // foreground reaper ends the operation as it does for a Head deferral. Further slots could
+    // never lease the deferred volume.
     result.waitReason = dedup::ScanWaitReason::SlowVolumeDeferred;
     result.waitDetail =
       QStringLiteral("A slow volume was deferred; healthy committed work is available.");
     result.baselineCoverageComplete = false;
   }
-  // Prepared returns before the foreground content_complete stage. Publish
-  // its own bounded metrics so cache/feeder work can be correlated with
-  // the same successor that contributed the measured commit overlap.
+  // Prepared returns before the foreground content_complete stage, so log its own metrics here.
+  // Cache/feeder work can then be matched with the successor behind the measured commit overlap.
   logScanStage("prepared_complete");
   qCInfo(dedup::diagnostics::scan).noquote()
     << QStringLiteral("Prepared rolling slot %1 returned its durable replay prefix.")
@@ -5970,9 +5788,9 @@ if (operationResources != nullptr && operationResources->completedPreparedResult
     operationResources->rollingHeadSlotSequence = completedPreparedSequence;
     operationResources->rollingHeadSlotState = QStringLiteral("committed");
     operationResources->rollingHeadReservedCandidates = completedPreparedReservedCandidates;
-    // The fast reap may already have installed a different admitted
-    // successor. Folding the old result must not erase its run/cursor/lease
-    // identity, even if cancellation arrives before the next outer pass.
+    // The fast reap may already have installed another successor. Folding in the old result must
+    // not erase that one's run, cursor or lease identity, even if a cancel arrives before the next
+    // outer pass.
     if (!operationResources->rollingPreparedFuture.valid())
     {
       operationResources->rollingPreparedReservedCandidates = 0;
@@ -6024,18 +5842,16 @@ if (operationResources != nullptr && operationResources->completedPreparedResult
   {
     if (preparedReturning)
     {
-      // A failed/cancelled helper may still own an unfinished, now-empty
-      // reservation.  Keep its ID until `run()` serializes stage cleanup
-      // and deletes that reservation.  Successful continuations clear it
-      // below before the next foreground slot starts.
+      // A failed or cancelled helper may still own an unfinished, now empty reservation. Keep its
+      // ID until `run()` has cleaned up the stage rows and deleted it. Successful continuations
+      // clear it below before the next foreground slot.
       operationResources->rollingPreparedSlotState = QStringLiteral("returning");
     }
     else
     {
-      // Prepared was allocated by the operation-wide coordinator and has now
-      // published in FIFO order. Promote its sequence before the wrapper
-      // dispatches another Head; otherwise the old foreground sequence can
-      // be incremented into a duplicate of the just-committed slot.
+      // Prepared has published in FIFO order. Promote its sequence before the wrapper starts
+      // another Head, or the old foreground sequence could be incremented to the number of the slot
+      // just committed.
       promoteCompletedPrepared();
       durableFrontierHandedToContinuation = true;
     }
@@ -6043,17 +5859,15 @@ if (operationResources != nullptr && operationResources->completedPreparedResult
     return result;
   }
   promoteCompletedPrepared();
-  // No successor frontier was reported by Prepared. Continue on the
-  // foreground slot so only one thread owns reconciliation and final
-  // coverage publication. A second indexed terminal probe below guards
-  // against any future stale/malformed helper result.
+  // Prepared reported no more frontier work. Continue on the foreground slot so only one thread
+  // does reconciliation and the final coverage publication. A second indexed probe below catches a
+  // stale or malformed helper result.
   result = std::move(prepared);
   durableFrontierDrained = true;
 }
 
-// Verified results above have crossed their atomic frontier boundary. A
-// replacement discovered by either rolling slot needs a fresh Head after
-// all native/Prepared ownership drains; it is never terminal coverage.
+// The verified results above are saved. If either rolling slot found a replacement, it needs a
+// fresh Head once all native and Prepared work has drained. That is never final coverage.
 if (!preparedRollingPass && !tableSwapPublicationRequiredForTesting && !journalDeltaMode
     && !result.cancelled && operationResources != nullptr
     && operationResources->cloudRediscoveryRequested->load(std::memory_order_acquire))
@@ -6106,12 +5920,10 @@ if (!journalDeltaMode && durableFrontierDrained && !result.cancelled)
 observePhysicalIdentitySetUsage();
 logScanStage("content_complete");
 
-// A directory may fill the bounded active queue and retain a tail in the
-// private durable spool.  The pre-validation progress snapshot can still
-// look terminal because the active prefix exactly matches this take.  Check
-// only after its final atomic commit, when the spool state is authoritative:
-// returning a continuation here lets the next take promote that tail rather
-// than calling completeSession with durable work still pending.
+// A directory can fill the active queue and leave a tail in the private spool. The progress
+// snapshot from before validation can still look final because the active prefix matches this take.
+// Check after the last commit, when the spool state can be trusted. Returning a continuation lets
+// the next take promote the tail, so completeSession isn't called with work pending.
 if (!journalDeltaMode && durableFrontierDrained && !result.cancelled)
 {
   try
@@ -6151,14 +5963,10 @@ if (!journalDeltaMode && durableFrontierDrained && !result.cancelled)
   }
 }
 
-// This is the first point at which the foreground slot has an authoritative
-// terminal boundary: the indexed durable frontier and the private replay
-// spool have both been checked after the last atomic publication.  Keep the
-// observer here instead of deriving terminality from a Prepared prefix;
-// Prepared may have exhausted its current lease while discovery or a later
-// spool row still remains.  The callback is deliberately before the
-// coverage/reconciliation work below, so a late requeue is left for the next
-// generation rather than being consumed by this pass.
+// First point where the foreground slot knows it is done: the frontier and the private replay spool
+// were both checked after the last publication. Prepared can't tell, since it may have used up its
+// lease while discovery or a later spool row is still open. The callback runs before the
+// coverage/reconciliation work below, so a late requeue goes to the next generation.
 if (
   !preparedRollingPass && !rollingTerminalFinalizationPass && !journalDeltaMode
   && durableFrontierDrained && !result.cancelled && operationResources != nullptr
@@ -6176,25 +5984,18 @@ if (
          .arg(operationResources->rollingHeadSlotSequence);
 }
 
-// A terminal directory rejection is durable partial coverage, never a
-// successful empty frontier. A later continuation can legitimately drain
-// only already-enumerated files and therefore has no per-take directory
-// activity; consult the retained durable progress before journal
-// finalization so it returns partial results instead of attempting to mark
-// a session with rejected directories complete.
+// A rejected directory means partial coverage, even if the frontier is empty. A later continuation
+// may only drain files that were already listed and see no directory activity of its own, so check
+// the saved progress before journal finalization. It then returns partial results and doesn't try
+// to complete a session that has rejected directories.
 if (!journalDeltaMode && durableFrontierDrained)
 {
-  // File-batch commits update the cached file counters locally.  Directory
-  // completion is derived by the same transaction, however, so the cached
-  // directory counter may still describe the pre-commit parent state.  At
-  // this rare terminal boundary use one authoritative aggregate before
-  // deciding that a no-file frontier is partial/cancelled.
-  // A continuing take can still own committed-but-unreaped discovery
-  // envelopes. Refreshing the cache here would include those rows before
-  // their acknowledgements apply the same deltas, inflating the discovered
-  // high-water mark. It would also put a session-wide aggregate back on
-  // every bounded take's hot path. The indexed drained-frontier proof must
-  // therefore gate the query itself, not only its result below.
+  // File commits update the cached file counters locally, but directories are completed inside that
+  // same transaction, so the cached directory count may be out of date. Run one full aggregate here
+  // before deciding that a frontier without files is partial or cancelled. Query only with the
+  // indexed drained-frontier proof: a continuing take can have committed discovery envelopes that
+  // aren't reaped yet, and refreshing would count those rows now and again on acknowledgement. It
+  // would also put a session-wide aggregate into every take.
   const auto terminalProgress = durableProgress(true);
   if (!terminalProgress)
   {
@@ -6204,18 +6005,15 @@ if (!journalDeltaMode && durableFrontierDrained)
     }
     return result;
   }
-  // Completion may also finish ancestor directories in the same writer
-  // transaction. Publish the authoritative counts on clean completion,
-  // not only when a rejected directory makes coverage partial.
+  // Publish the full counts after a clean finish too. Completion may also have finished ancestor
+  // directories in the same writer transaction.
   applyDetailedDurableProgress(*terminalProgress);
   if (terminalProgress->directoriesPending == 0 && terminalProgress->filesPending == 0
       && terminalProgress->directoriesRejected > 0)
   {
-    // A rejected terminal directory is a durable coverage outcome, not a
-    // user cancellation.  The current run has already committed its
-    // candidate rows and there are no remaining file leases here, so keep
-    // those results actionable while reporting incomplete coverage. Do not
-    // cancel the shared ScanControl: a partial scan is not a user Cancel.
+    // A rejected directory at the end means incomplete coverage. The user didn't cancel, so don't
+    // cancel the shared ScanControl. This run's candidate rows are committed and no file leases are
+    // left, so its results stay actionable.
     result.cancelled = false;
     result.terminationReason = dedup::ScanTerminationReason::PartialCoverage;
     if (scanControl != nullptr)

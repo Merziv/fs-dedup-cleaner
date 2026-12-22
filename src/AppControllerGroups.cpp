@@ -33,18 +33,16 @@ using app_controller_internal::countPhraseForStatus;
 
 namespace {
 
-// Keep persisted-result loading bounded while allowing a useful amount of
-// scrolling before the user has to change pages. QML ListView delegates remain
-// viewport-lazy; this is the maximum number of group records held by the
-// controller for one page.
+// Maximum number of groups the controller holds for one page. Limits loading but leaves enough to
+// scroll before changing pages. ListView delegates are still created only for the viewport.
 constexpr int kMaxVisibleDuplicateGroups = 200;
 
 constexpr qsizetype kMaxGroupSearchQueryLength = 1024;
 
 constexpr int kDuplicateGroupQueryLookahead = 1;
 
-// Idle patch keys trigger a page-preserving reload at half the helper's patch limit, before
-// invalidateGroupsSummaryForGroups() would retire the summary for a multi-minute rebuild.
+// Reload at half the helper's patch limit. Past the limit invalidateGroupsSummaryForGroups() would
+// drop the summary and force a rebuild that takes minutes.
 constexpr qsizetype kGroupsSummaryPatchReloadKeys =
   dedup::kDatabaseQueryHelperMaxSummaryPatchGroups / 2;
 
@@ -129,8 +127,8 @@ std::optional<bool> queryPartialResultsFlagOffThread(
   {
     return std::nullopt;
   }
-  // Own lease, token and connection, all released before any groups reader takes
-  // its own: a barrier during this short read must not cancel that reader.
+  // Uses its own lease, token and connection and releases them before any groups reader takes its
+  // lease. A barrier during this short read must not cancel that reader.
   const auto readLease = acquireDatabaseQueryReadLease(
     readCoordinator,
     DatabaseReadKind::Other,
@@ -234,8 +232,8 @@ void AppController::setMinimumDuplicateCopies(const int minimumCopies)
   m_duplicateGroupsLoadingMore = false;
   ++m_duplicateGroupsLoadGeneration;
   m_pendingDuplicateGroupsLoad = DuplicateGroupsLoadRequest();
-  // refreshGroupsFromDatabase() below cancels the active load unless it reads the same summary.
-  // QML resets its saved scroll offset before the following model publication.
+  // refreshGroupsFromDatabase() below cancels the running load unless it reads the same summary.
+  // QML resets its saved scroll offset before the next model arrives.
   emit minimumDuplicateCopiesChanged();
   emit duplicateGroupPaginationChanged();
   rebuildGroupVariantsFromData();
@@ -416,14 +414,14 @@ void AppController::setMediaMode(int mode)
     return;
   }
 
-  // Preserve the unified Both group_summary cache across media-mode switches;
-  // media_type filters at query time instead of discarding or rebuilding it.
+  // Keep the shared Both group_summary when the media mode changes. media_type is filtered at query
+  // time, so it doesn't need a rebuild.
   if (!advanceDataEpoch(/*preserveGroupsSummary=*/true))
   {
     return;
   }
-  // Retain completed marks across view filters, but abandon marking work from
-  // the previous epoch before its results can add or remove marks.
+  // Keep finished marks across view filters, but drop marking work from the old epoch before its
+  // results can add or remove marks.
   cancelReconciledMarks();
   m_mediaMode = newMode;
   m_duplicateGroupPageOffset = 0;
@@ -485,8 +483,8 @@ void AppController::setGroupSort(int sortMode)
   emit groupSortChanged();
   if (m_sessionResultsAvailable && !m_scanning)
   {
-    // Sorting must be applied by SQLite before OFFSET/LIMIT. Preserve the selected group and
-    // marks while replacing only the fixed-size page.
+    // SQLite has to sort before OFFSET/LIMIT. Replace only the page and keep the selected group and
+    // marks.
     refreshGroupsFromDatabase(true);
     return;
   }
@@ -502,11 +500,9 @@ void AppController::markDuplicateGroupsLoadPreemptedByScan()
     return;
   }
 
-  // Keep the intent outside the request itself.  startDuplicateGroupsLoad()
-  // moves its local request into the worker and the controller clears its
-  // active copy as soon as the watcher completes, so a generation-scoped
-  // marker is the only reliable way to classify a cancellation that was
-  // requested by scan admission.
+  // Stored outside the request because startDuplicateGroupsLoad() moves the request into the worker
+  // and the active copy is cleared when the watcher completes. The generation tells later whether a
+  // scan start asked for this cancellation.
   m_duplicateGroupsLoadCancellationMarker.generation =
     m_activeDuplicateGroupsLoadRequest.generation;
   m_duplicateGroupsLoadCancellationMarker.reason =
@@ -576,9 +572,9 @@ void AppController::startDuplicateGroupsLoad(DuplicateGroupsLoadRequest request)
   {
     return;
   }
-  // A queued load may still point at a summary path that the previous load
-  // retired (direct-query fallback or unremovable leftovers). Re-point it to a
-  // fresh non-retired path before resolving its revision and patch state.
+  // A queued load may point at a summary path the previous load retired (direct-query fallback or
+  // files that couldn't be removed). Give it a fresh path before looking up its revision and patch
+  // state.
   if (!request.groupsSummaryPath.isEmpty()
       && m_retiredGroupsSummaryPaths.contains(request.groupsSummaryPath))
   {
@@ -600,17 +596,17 @@ void AppController::startDuplicateGroupsLoad(DuplicateGroupsLoadRequest request)
   if (!request.groupsSummaryPath.isEmpty()
       && request.groupsSummaryRevision < m_groupsSummaryInvalidatedRevision)
     request.groupsSummaryRevision = m_groupsSummaryRevision;
-  // Resolve the patch against the summary state at start time: a queued
-  // request may have waited for a load that already advanced the base.
+  // Work out the patch when the load starts. A queued request may have waited for a load that
+  // already moved the base.
   request.groupsSummaryPatchBaseRevision = 0;
   request.groupsSummaryPatchGroupKeys.clear();
   if (!request.groupsSummaryPath.isEmpty() && request.groupsSummaryPath == m_groupsSummaryPath
       && m_groupsSummaryPatchBaseRevision != 0
       && m_groupsSummaryPatchBaseRevision < request.groupsSummaryRevision)
   {
-    // Send every pending key, including ones changed again after this request
-    // was queued: an overwritten revision must not hide an earlier change, and
-    // recomputing a group from the current snapshot is idempotent.
+    // Send every pending key, including ones changed again after this request was queued. Otherwise
+    // a newer revision could hide an earlier change. Recomputing a group from the current snapshot
+    // twice does no harm.
     for (auto it = m_groupsSummaryPatchGroupRevisions.cbegin();
          it != m_groupsSummaryPatchGroupRevisions.cend(); ++it)
     {
@@ -768,8 +764,8 @@ void AppController::onPartialResultsRefreshFinished()
     }
     else if (!m_scanCacheResetDrainActive)
     {
-      // Read lease was denied (for example a scan barrier) or open failed; keep armed for a
-      // later groups load without spinning here.
+      // The read lease was denied (by a scan barrier, for example) or the open failed. Leave the
+      // flag set for a later groups load, without retrying here.
       m_partialResultsRefreshPending = true;
     }
   }
@@ -815,14 +811,12 @@ void AppController::settleScanResultsReloadWithoutDispatch(const QString& reason
 
 void AppController::refreshGroupsAfterUserCancellation()
 {
-  // Saving is complete. This is ordinary presentation work, so the next scan
-  // may cancel/drain its reader without reopening the cancellation boundary.
-  // Keep the terminal status revision distinct from the reader's revision:
-  // its success/error callback must not replace the cancellation diagnosis.
+  // Saving is done and this is an ordinary view reload, so the next scan may cancel it. Set the
+  // cancellation status again afterwards. That changes its revision, so the reader's callback can't
+  // replace it.
   const QString cancellationStatus = m_statusMessage;
-  // Force a new generation after the persistence boundary instead of reusing
-  // an equivalent reader whose snapshot may predate the saved rows. With the
-  // scan idle, committedGenerationChanged still creates an ordinary page load.
+  // Force a new generation. An equivalent reader may have a snapshot from before the rows were
+  // saved. With the scan idle, committedGenerationChanged still gives an ordinary page load.
   refreshGroupsFromDatabase(false, true);
   if (!cancellationStatus.isEmpty())
   {
@@ -847,9 +841,8 @@ void AppController::onDuplicateGroupsLoadFinished()
   removeRetiredGroupsSummaries();
   if (!result.errorMessage.isEmpty())
   {
-    // Only a failed load may have left a file that does not match its key.
-    // A cancelled load leaves either the previous summary or a file that the
-    // key check rejects, so the base revision stays valid.
+    // Only a failed load can leave a file that doesn't match its key. A cancelled one leaves the
+    // previous summary or a file the key check rejects, so the base revision is still valid.
     if (!DuplicateQueryService::removeGroupsSummary(completedRequest.groupsSummaryPath)
         && !completedRequest.groupsSummaryPath.isEmpty()
         && completedRequest.groupsSummaryPath == m_groupsSummaryPath)
@@ -881,8 +874,8 @@ void AppController::onDuplicateGroupsLoadFinished()
            && !completedRequest.groupsSummaryPath.isEmpty()
            && completedRequest.groupsSummaryPath == m_groupsSummaryPath)
   {
-    // Direct-query fallback (delete-pending file, surviving sidecar): never offer this name again.
-    // Any queued load still naming this path is re-pointed in startDuplicateGroupsLoad().
+    // The load fell back to a direct query (delete-pending file or leftover sidecar), so don't use
+    // this name again. startDuplicateGroupsLoad() gives queued loads a new path.
     m_retiredGroupsSummaryPaths.insert(m_groupsSummaryPath);
     m_groupsSummaryPath.clear();
     m_groupsSummaryPatchBaseRevision = 0;
@@ -907,21 +900,16 @@ void AppController::onDuplicateGroupsLoadFinished()
     && m_duplicateGroupsLoadCancellationMarker.generation == result.generation
     && m_duplicateGroupsLoadCancellationMarker.reason
          == DuplicateGroupsLoadCancellationReason::ScanPreemption;
-  // A scan-preemption marker records controller intent, not only the helper's
-  // eventual cancellation flag.  A reader can observe cancellation too late
-  // and still return a success/error result.  Preserve the normal current-
-  // epoch cancellation handoff, neutralize a stale completion regardless of
-  // its return flag, and keep a non-cancelled current-epoch result
-  // authoritative (including a genuine current-epoch error).
+  // The marker records that the controller asked for cancellation. The reader may notice too late
+  // and still return success or an error. A cancelled result of the current epoch is handled as
+  // usual, a stale one is ignored whatever it returned, and a current result that wasn't cancelled
+  // counts, errors included.
   const bool scanPreempted =
     scanPreemptionMarkerMatches && (result.cancelled || !currentEpochResult);
-  // A current-epoch reader can also be cancelled by the writer's WAL/reader
-  // boundary without the controller having recorded an explicit
-  // ScanPreemption marker.  While a scan is active, keep that cancellation a
-  // neutral, retryable handoff: the visible committed model remains useful
-  // and the user can load it again after the scan.  Restrict this to a
-  // current-epoch result so stale generations and genuine current errors keep
-  // their existing handling.
+  // The writer's WAL/reader barrier can also cancel a current reader without a ScanPreemption
+  // marker. During a scan treat that as neutral: the visible groups are still useful and the user
+  // can load again after the scan. Only for current-epoch results, so stale ones and real errors
+  // keep their own handling.
   const bool activeScanCancellation =
     result.cancelled && currentEpochResult && completedRequest.valid
     && completedRequest.generation == result.generation
@@ -1003,8 +991,8 @@ void AppController::onDuplicateGroupsLoadFinished()
           });
         if (!selectionOnPage)
         {
-          // Keep at most one fixed-size-page companion so file details and marks do not vanish
-          // merely because the user navigated to the adjacent page.
+          // Keep at most one extra group outside the page, so file details and marks don't vanish
+          // when the user goes to the adjacent page.
           m_duplicateGroupCompanionKey = pinnedSelection->key;
           result.groups.push_back(std::move(*pinnedSelection));
           QJsonObject fields;
@@ -1042,9 +1030,8 @@ void AppController::onDuplicateGroupsLoadFinished()
       m_duplicateGroupProvenance = m_partialResultsAvailable ? DuplicateGroupProvenance::Partial
                                                               : DuplicateGroupProvenance::Committed;
       rebuildGroupVariantsFromData();
-      // The visible page can remain byte-for-byte identical while progressive
-      // commits change the exact total. In that case the model emits no row
-      // notification, so explicitly wake bindings such as the header badge.
+      // The page can stay the same while commits change the total. The model then sends no row
+      // notification, so notify bindings like the header badge here.
       if (result.totalGroupCountKnown
           && (previousDuplicateGroupTotalCount != m_duplicateGroupTotalCount
               || previousMatchingCount != m_matchingDuplicateGroupTotalCount || !previousMatchingKnown))
@@ -1056,8 +1043,8 @@ void AppController::onDuplicateGroupsLoadFinished()
         && !m_partialPersistenceInProgress;
       const bool refreshSelectedLocations =
         completedRequest.progressiveResultsRefresh && !m_selectedGroupKey.isEmpty();
-      // The readiness branch below rebuilds again; the location request still needs this
-      // rebuild's selected-files load state first.
+      // The branch below rebuilds again, but the location request needs the selected-files load
+      // state from this rebuild first.
       if (!resultsReadyForTrash || refreshSelectedLocations)
       {
         rebuildSelectedFiles();
@@ -1070,9 +1057,8 @@ void AppController::onDuplicateGroupsLoadFinished()
       if (resultsReadyForTrash)
       {
         m_resultsReadyForTrash = true;
-        // A cached selection may have been rebuilt above while saved results
-        // were still gated. Rebuild once more after the atomic readiness flip
-        // so its canTrash/eligibility fields cannot remain stale and read-only.
+        // The cached selection may have been rebuilt while saved results were still locked. Rebuild
+        // once more now that they are ready, or canTrash/eligibility stays stale and read-only.
         rebuildSelectedFiles();
         if (!m_scanResultsReloadPending)
         {
@@ -1166,19 +1152,17 @@ void AppController::onDuplicateGroupsLoadFinished()
     appliedSuccessfulResult && !startedPendingLoad
     && (m_scanCommitSummaryPending || !m_lastScanCommitSummary.isEmpty()))
   {
-    // Seal a new scan summary only after the terminal request has drained any
-    // older/pending query. Later authoritative reloads (for example after
-    // maintenance repairs cache identities) update only the current-total
-    // portion while preserving the scan's transactionally attributed row count.
+    // Finish the scan summary only after all older or pending queries are done. Later reloads
+    // (after maintenance repairs, for example) change only the current total and keep the row count
+    // the scan committed.
     refreshLastScanCommitSummary();
     m_scanCommitSummaryPending = false;
   }
 
   if (m_scanResultsReloadPending && !startedPendingLoad)
   {
-    // This foreground reload is the terminal scan-finalization boundary.
-    // Best-effort stale-cache cleanup must not compete with it for the global
-    // worker pool or database I/O.
+    // This reload ends the scan's finalization. Stale-cache cleanup must not compete with it for
+    // the worker pool or database I/O.
     m_scanResultsReloadPending = false;
     const QString preservedTerminalStatus =
       std::exchange(m_scanResultsReloadCompletionStatus, QString());
@@ -1229,9 +1213,8 @@ void AppController::onDuplicateGroupsLoadFinished()
     !startedPendingLoad && m_pendingBackgroundMaintenance && !m_scanning && !m_scanFinishing
     && !m_partialPersistenceInProgress)
   {
-    // A maintenance slice that removed rows reloads the visible groups before
-    // continuing from its saved cursor. Resume after the idle window once
-    // that foreground query has released worker/database resources.
+    // A maintenance slice that removed rows reloads the visible groups before it continues from its
+    // saved cursor. Go on after the idle delay, now that the query is done.
     scheduleBackgroundMaintenance();
   }
 
@@ -1243,10 +1226,9 @@ void AppController::onDuplicateGroupsLoadFinished()
     }
     else if (scanPreempted || activeScanCancellation)
     {
-      // Scan admission or a later writer boundary cancelled this reader to
-      // keep its snapshot from pinning the WAL. Keep any current model and
-      // expose a neutral settled state; an automatic reload must wait until
-      // the scan has finished instead of flashing an error or empty pane.
+      // A scan start or a later write cancelled this reader so its snapshot wouldn't pin the WAL.
+      // Keep the current model and show a neutral state. Reloading waits until the scan has
+      // finished, so no error or empty pane flashes up.
       setDuplicateGroupsLoadState(
         DuplicateGroupsLoadPhase::Deferred,
         QStringLiteral("Results will appear after the scan."));
@@ -1255,8 +1237,8 @@ void AppController::onDuplicateGroupsLoadFinished()
       completedRequest.progressiveResultsRefresh
       || (result.cancelled && m_scanning && !m_scanFinishing))
     {
-      // Preserve the existing settlement for older progressive requests.
-      // Only a current request cancelled by the active scan gains Deferred.
+      // Progressive requests still go back to Idle. Only a current request cancelled by the active
+      // scan becomes Deferred.
       setDuplicateGroupsLoadState(DuplicateGroupsLoadPhase::Idle);
     }
     else
@@ -1279,14 +1261,10 @@ void AppController::onDuplicateGroupsLoadFinished()
     }
   }
 
-  // A terminal results reload can outlive a cancelled controlled-shutdown
-  // request.  The shutdown path intentionally clears the pending scan request
-  // before it asks the current scan/query to settle, while the user is still
-  // allowed to keep the application open.  In that case the old preparation
-  // phase (usually WaitingForResults) must not remain visible after the final
-  // group callback has settled: there is no request left that could make
-  // progress.  Keep an actual rejection visible, and never disturb a newer
-  // request or repair continuation.
+  // The final reload can outlive a controlled shutdown that the user cancelled. Shutdown clears the
+  // pending scan request, so an old preparation phase (usually WaitingForResults) would stay on
+  // screen with nothing left to finish it. Keep a real rejection visible, and leave newer requests
+  // and repair continuations alone.
   if (
     !startedPendingLoad && !m_scanStartRequestPending && !m_scanStartPendingAfterCleanup
     && !m_scanStartDeferredForDatabaseReader && !m_scanning && !m_scanFinishing
@@ -1409,9 +1387,9 @@ void AppController::invalidateGroupsSummaryForGroups(const QStringList& groupKey
   {
     return;
   }
-  // Rebuilding the summary scans every cached file (minutes on large caches).
-  // A small, exactly known change set is recomputed in place instead; the
-  // query helper verifies the base revision and otherwise rebuilds.
+  // Rebuilding the summary scans every cached file, which takes minutes on large caches. If only a
+  // few known groups changed, recompute those in place. The query helper checks the base revision
+  // and rebuilds if it doesn't match.
   qsizetype pendingGroups = m_groupsSummaryPatchGroupRevisions.size();
   for (const QString& key : groupKeys)
   {
@@ -1424,9 +1402,8 @@ void AppController::invalidateGroupsSummaryForGroups(const QStringList& groupKey
       && m_activeDuplicateGroupsLoadRequest.groupsSummaryRevision
            >= m_groupsSummaryInvalidatedRevision)
   {
-    // The summary is still being built for the in-flight revision. Treat that
-    // revision as the base; if the build fails, the file is removed and the
-    // next load rebuilds it, ignoring the patch.
+    // The summary for the running revision is still being built, so use that as the base. If the
+    // build fails, its file is removed and the next load rebuilds everything and ignores the patch.
     m_groupsSummaryPatchBaseRevision = m_activeDuplicateGroupsLoadRequest.groupsSummaryRevision;
   }
   if (m_groupsSummaryPath.isEmpty() || m_groupsSummaryPatchBaseRevision == 0
@@ -1447,10 +1424,10 @@ void AppController::invalidateGroupsSummaryForGroups(const QStringList& groupKey
 
 void AppController::reloadGroupsForPendingSummaryPatches()
 {
-  // A completed load prunes the keys it patched. Defer like the idle reconciliation reader:
-  // scans, trash, storage, relocation, resets, cache repairs, selection work, a queued Keep best
-  // and shutdown own the reader slot.
-  // A reload that did not prune its keys is not repeated until new keys arrive.
+  // A finished load removes the keys it patched. Scans, trash, storage, relocation, resets, cache
+  // repairs, selection work, a queued Keep best and shutdown have priority for the reader slot, as
+  // with idle reconciliation. If a reload didn't remove its keys, don't repeat it until new ones
+  // arrive.
   if (m_groupsSummaryPatchGroupRevisions.size() < kGroupsSummaryPatchReloadKeys
       || m_groupsSummaryRevision == m_groupsSummaryPatchReloadRevision
       || m_duplicateGroupsLoadCompletionPending || m_shuttingDown || m_controlledShutdownRequested
@@ -1469,8 +1446,8 @@ void AppController::reloadGroupsForPendingSummaryPatches()
   {
     return;
   }
-  // Background upkeep: keep the user's last status (for example a Recycle Bin result) and the
-  // settled banner. The restored status revision also keeps the completion from replacing it.
+  // Background upkeep, so keep the user's last status (a Recycle Bin result, for example) and the
+  // banner. Restoring the status also changes its revision, so the completion can't replace it.
   const QString status = m_statusMessage;
   const bool terminalWaitDetailOwned = !m_scanTerminalWaitDetail.isEmpty()
     && m_scanTerminalWaitDetailStatusRevision == m_statusRevision;
@@ -1489,8 +1466,8 @@ void AppController::refreshGroupsFromDatabase(
   const bool preservePageState, const bool committedGenerationChanged,
   const bool preserveMarks, const bool groupsSummaryAlreadyInvalidated)
 {
-  // An incompatible cache awaiting its confirmed reset has an unvalidated
-  // layout; group queries against it could fail or report wrong results.
+  // A cache waiting for its confirmed reset has an unchecked layout. Group queries could fail or
+  // return wrong results.
   if (m_scanCacheResetDrainActive || m_scanIndexResetRequired)
   {
     return;
@@ -1512,9 +1489,8 @@ void AppController::refreshGroupsFromDatabase(
   {
     if (!groupsSummaryAlreadyInvalidated || committedGenerationChanged)
       invalidateGroupsSummary();
-    // As with the unfiltered total, retain the last authoritative count for
-    // this threshold during progressive paging. Recounting on every commit
-    // would turn each bounded page refresh into a full aggregate scan.
+    // As with the unfiltered total, keep the last known count for this threshold during progressive
+    // paging. Recounting on every commit would make each page refresh a full scan.
     if (!progressiveResultsRefresh && m_matchingDuplicateGroupTotalCountKnown)
     {
       m_matchingDuplicateGroupTotalCountKnown = false;
@@ -1635,10 +1611,9 @@ void AppController::refreshGroupsFromDatabase(
 
   if (m_duplicateGroupsLoadCompletionPending)
   {
-    // A summary build can take minutes on a large cache. Let it finish when the
-    // next request reuses the same summary file (sort, page, or a patchable
-    // change); that request then reads or patches it instead of starting over.
-    // A build from before a full invalidation is stale even when the same file is chosen again.
+    // A summary build can take minutes on a large cache. Let it finish if the next request uses the
+    // same file (sort, page or a patchable change), which can then read or patch it. A build from
+    // before a full invalidation is stale even if the file is the same.
     const bool reusesActiveSummary =
       !request.groupsSummaryPath.isEmpty()
       && request.groupsSummaryPath == m_activeDuplicateGroupsLoadRequest.groupsSummaryPath
@@ -1756,9 +1731,8 @@ void AppController::rebuildGroupVariantsFromData()
     emit duplicateGroupsChanged();
   }
 
-  // A bounded page is not an authoritative inventory. The selected group may
-  // remain pinned just outside the current page and is cleared only after the
-  // selected-files query proves that fewer than two current occurrences remain.
+  // One page doesn't show every group. The selected group may be just outside it, and is cleared
+  // only when the selected-files query finds fewer than two current copies.
 }
 
 void AppController::refreshGroupVariantForKey(const QString& groupKey)
@@ -1828,15 +1802,14 @@ QVariantMap AppController::groupToVariant(const dedup::DuplicateGroup& group) co
   map.insert(QStringLiteral("newestHuman"), dedup::formatTimestamp(group.newestMs));
   map.insert(QStringLiteral("samplePath"), group.samplePath);
   map.insert(QStringLiteral("sampleName"), fileNameFromPath(group.samplePath));
-  // Previews stay available while a scan runs. The durable scanner opens files
-  // read-only with full sharing and validates each read with before/after
-  // snapshots, so a preview read cannot corrupt it; the preview helper runs at
-  // background priority during scans so it yields I/O to scan reads.
+  // Previews also work during a scan. The scanner opens files read-only with full sharing and
+  // checks each read with before/after snapshots, so a preview can't corrupt it. The preview helper
+  // runs at background priority then and lets scan reads go first.
   const QString sampleThumbnailId = thumbnailIdFromPath(group.samplePath);
   map.insert(QStringLiteral("sampleThumbnailId"), sampleThumbnailId);
   map.insert(QStringLiteral("groupMarkState"), m_groupMarkStateByKey.value(group.key, 0));
-  // Avoid per-group QFileInfo stat calls during large list rebuilds (cancel/scan snapshots).
-  // newestMs is already persisted metadata and is sufficient for cache versioning.
+  // Avoid a QFileInfo stat per group when rebuilding large lists. newestMs is already stored and is
+  // good enough as a cache version.
   const qint64 sampleThumbnailVersion = sampleThumbnailId.isEmpty() ? 0 : group.newestMs;
   map.insert(QStringLiteral("sampleThumbnailVersion"), sampleThumbnailVersion);
   map.insert(

@@ -149,10 +149,9 @@ public:
     switch (msg->message)
     {
       case WM_ERASEBKGND: {
-        // Qt Quick composites transparent Mica windows through DirectComposition
-        // over a GDI redirection bitmap (Qt does not create top-level windows with
-        // WS_EX_NOREDIRECTIONBITMAP). Keep that GDI surface zeroed (ARGB 0,0,0,0)
-        // so DWM Mica remains visible instead of an opaque white erase fill.
+        // Qt Quick draws transparent Mica windows through DirectComposition over a GDI redirection
+        // bitmap, because Qt does not create top-level windows with WS_EX_NOREDIRECTIONBITMAP. Keep
+        // that surface zeroed (ARGB 0,0,0,0), or an opaque white erase fill hides the Mica.
         if (m_owner->m_micaActive && !isSoftwareRenderingActive(window))
         {
           RECT clientRect{};
@@ -175,8 +174,8 @@ public:
         break;
       }
       case WM_SHOWWINDOW: {
-        // Showing a previously hidden HWND (e.g. restoring from the system tray)
-        // makes DWM allocate a fresh white-filled GDI redirection bitmap.
+        // Showing a hidden HWND again (for example from the tray) makes DWM allocate a new GDI
+        // redirection bitmap filled with white.
         if (msg->wParam != FALSE && m_owner->m_micaActive)
         {
           m_owner->scheduleClearMicaRedirectionSurface();
@@ -373,9 +372,9 @@ bool WindowChromeController::attach(QQuickWindow* window)
       m_wasExposed = false;
     }
   });
-  // sceneGraphInitialized is emitted on the render thread; queue back to the GUI
-  // thread so rendererInterface() can be inspected after scene-graph creation in
-  // case D3D11 initialization fell back to software rendering.
+  // sceneGraphInitialized comes from the render thread. Queue to the GUI thread to check
+  // rendererInterface() once the scene graph exists, in case D3D11 failed and Qt fell back to
+  // software rendering.
   connect(
     window,
     &QQuickWindow::sceneGraphInitialized,
@@ -478,9 +477,9 @@ void WindowChromeController::clearMicaRedirectionSurface()
 
   if (HDC const hdc = ::GetDC(hwnd); hdc != nullptr)
   {
-    // PatBlt(BLACKNESS) zeroes the GDI redirection bitmap (0x00000000 ARGB),
-    // making it transparent to DWM so Windows 11 Mica shows cleanly beneath
-    // Qt's DirectComposition surface in both Dark and Light themes.
+    // BLACKNESS zeroes the GDI redirection bitmap (0x00000000 ARGB). DWM then treats it as
+    // transparent, and Windows 11 Mica shows beneath Qt's DirectComposition surface in both the
+    // Dark and the Light theme.
     ::PatBlt(hdc, 0, 0, width, height, BLACKNESS);
     ::ReleaseDC(hwnd, hdc);
   }

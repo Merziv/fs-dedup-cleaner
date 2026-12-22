@@ -100,10 +100,9 @@ bool hardenDynamicLibrarySearch()
 
 bool setApplicationProcessPriorityNormal()
 {
-  // Keep the GUI process at the normal Windows priority class. The scheduler
-  // lowers only its own worker threads, and helper executables have separate
-  // entry points, so this does not silently inherit a lower class into the
-  // rest of the application or its helpers.
+  // Keep the GUI process at normal priority. The scheduler lowers only its own worker threads, and
+  // helpers have their own entry points, so neither the rest of the app nor the helpers inherit a
+  // lower class.
   const HANDLE process = ::GetCurrentProcess();
   if (::GetPriorityClass(process) == 0U)
   {

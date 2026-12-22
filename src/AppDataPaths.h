@@ -6,8 +6,8 @@
 
 namespace dedup {
 
-// Keep explicitly isolated test profiles inside the caller's workspace. Normal
-// application sessions always use the operating system's standard locations.
+// Isolated test profiles stay in the caller's workspace. Normal sessions always use the standard
+// system locations.
 inline QString appDataLocation(const QStandardPaths::StandardLocation location)
 {
   const QString testRoot = qEnvironmentVariable("FSDC_TEST_APPDATA_ROOT");

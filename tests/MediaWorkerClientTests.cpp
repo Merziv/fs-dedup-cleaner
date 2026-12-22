@@ -118,9 +118,8 @@ private slots:
     QVERIFY(source.write("not a media stream") > 0);
     source.close();
 
-    // This invalid MOV makes the primary decoder fail deterministically and
-    // exercises the bounded Shell fallback attempt without depending on an
-    // installed MOV/HEVC codec or user media file.
+    // This invalid MOV makes the primary decoder fail every time, so the Shell fallback is tried
+    // without an installed MOV/HEVC codec or a user media file.
     const dedup::MediaWorkerClient client;
     const auto result = client.decodeThumbnail(path, QSize(96, 96), dedup::MediaWorkerKind::Video);
     const QByteArray diagnostics = describeResult(result);

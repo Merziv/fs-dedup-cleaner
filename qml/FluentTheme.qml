@@ -2,9 +2,8 @@ pragma Singleton
 
 import QtQuick
 
-// Design tokens aligned with the WinUI 3 (Windows 11) theme resources.  The
-// FluentWinUI3 Quick Controls style draws the stock controls; these tokens keep
-// the app's own items (rows, panes, strips) consistent with it.
+// Design tokens matching the WinUI 3 (Windows 11) theme resources. The FluentWinUI3 style draws the
+// stock controls, and these keep the app's own rows, panes and strips consistent with it.
 QtObject {
     readonly property SystemPalette systemPalette: SystemPalette {
         colorGroup: SystemPalette.Active
@@ -20,8 +19,8 @@ QtObject {
                                        : !systemPalette.window.valid
                                          || systemWindowLuminance < 0.5
 
-    // Typography.  Resolve Segoe UI Variable on Windows 11 with Segoe UI fallback.
-    // strongFontFamily is kept for dialogs that still select the semibold face by family name.
+    // Segoe UI Variable on Windows 11, otherwise Segoe UI. strongFontFamily is for dialogs that
+    // still pick the semibold face by family name.
     readonly property string fontFamily: {
         const families = Qt.fontFamilies()
         if (families.indexOf("Segoe UI Variable Text") >= 0)
@@ -109,7 +108,7 @@ QtObject {
     readonly property color warningBackground: darkMode ? "#433519" : "#F8E5B5"
     readonly property color successBackground: darkMode ? "#393D1B" : "#CFEBD0"
 
-    // Semantic triage, media badge, and Mica surface tokens.
+    // Colours for triage pills, media badges and Mica surfaces.
     readonly property color keepPillBg: darkMode ? "#1E3A24" : "#CFEBD0"
     readonly property color keepPillText: darkMode ? "#6CCB5F" : "#0B5E0B"
     readonly property color removePillBg: darkMode ? "#442726" : "#F7D4D8"

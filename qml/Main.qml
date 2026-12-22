@@ -98,8 +98,8 @@ ApplicationWindow {
         root.controller.returnDatabaseToDefault()
     }
 
-    // Prefer authoritative snapshot-bound discovered/planned values; fall back
-    // to the basic counters for a controller that does not expose them.
+    // Use the snapshot's discovered/planned values when the controller has them, otherwise the
+    // basic counters.
     readonly property bool hasExtendedScanProgress:
         controller["scanPlannedTotal"] !== undefined
         || controller["scanDiscoveredCandidates"] !== undefined
@@ -139,18 +139,17 @@ ApplicationWindow {
         root.hasExtendedScanProgress
         ? Boolean(root.controllerValue("scanPlannedTotalFinal", false))
         : true
-    // Discovery has settled except for folders waiting on a traversal retry.
-    // The total is then a good estimate, so show it as "about" rather than
-    // leaving the remaining count and time left in a counting state.
+    // Discovery is done except for folders waiting for a retry. The total is a good estimate by
+    // then, so show it as "about" instead of leaving the remaining count and time in a counting
+    // state.
     readonly property bool scanPlannedTotalProvisional:
         !root.scanPlannedTotalFinal
         && Boolean(root.controllerValue("scanPlannedTotalProvisional", false))
     readonly property bool scanPlannedTotalUsable:
         root.scanPlannedTotalFinal || root.scanPlannedTotalProvisional
     readonly property real scanRemainingKnown: {
-        // A growing discovery maximum is not a complete plan. Keep the
-        // numeric value for controller telemetry, but do not present it as a
-        // trustworthy remaining count until discovery has closed.
+        // The maximum still grows while discovery runs. Keep the number for controller telemetry,
+        // but don't show a remaining count based on it.
         if (!root.scanPlannedTotalUsable)
             return -1
         if (root.hasExtendedScanProgress && !root.scanDisplayCheckedKnown)
@@ -181,9 +180,7 @@ ApplicationWindow {
                 || Number(controller.scanProgressSecondsSinceUpdate || 0) >= 15
                 || !isFinite(milliseconds) || milliseconds < 0)
             return ""
-        // Rounding 30 seconds to "about 1 min" is misleading.  Keep the
-        // sub-minute estimate explicit, then round only values that are at
-        // least one minute long.
+        // Don't round 30 seconds up to "about 1 min". Only values of a minute or more get rounded.
         if (milliseconds < 60000)
             return qsTr("less than a minute left")
         const totalMinutes = Math.max(1, Math.round(milliseconds / 60000))
@@ -196,9 +193,8 @@ ApplicationWindow {
                 : qsTr("about %1 h %2 min left").arg(hours).arg(minutes)
     }
 
-    // Short, plain progress line for the main strip.  When called with the
-    // inactive-telemetry flag (Scan Details / copied diagnostics) it keeps the
-    // complete historical format so support output does not change.
+    // Short progress line for the main strip. With the inactive-telemetry flag (Scan Details,
+    // copied diagnostics) it returns the full old format, so support output stays the same.
     function scanUserProgressSummary(includePausedTelemetry, includeInactiveTelemetry) {
         if (Boolean(includeInactiveTelemetry))
             return root.scanDiagnosticProgressSummary(includePausedTelemetry,
@@ -213,8 +209,8 @@ ApplicationWindow {
                 : qsTr("%1 files checked").arg(controller.formatCountForUi(checked))
         var parts = []
         if (root.hasExtendedScanProgress && !root.scanPlannedTotalUsable) {
-            // The total is still growing; show it so the user can judge how
-            // far along the scan is without presenting it as final.
+            // The total is still growing. Show it as a hint of how far the scan is, without calling
+            // it final.
             const found = root.scanDiscoveredCandidates
             if (checked <= 0 && found > 0) {
                 parts.push(found === 1
@@ -294,9 +290,8 @@ ApplicationWindow {
                            .arg(controller.formatCountForUi(root.scanPlannedTotal)))
             }
         }
-        // A paused scan keeps its last counters, but its rate and ETA are no
-        // longer current.  Keep those live-work hints out of the main strip;
-        // the Details view retains the diagnostic samples for inspection.
+        // A paused scan keeps its last counters, but the rate and ETA are out of date. Leave them
+        // off the main strip. Details still shows the samples.
         const eta = !liveTelemetry || (paused && !showPausedTelemetry)
                 ? "" : root.formatScanEta(root.scanEstimatedRemainingMs)
         if (eta.length > 0)
@@ -307,10 +302,9 @@ ApplicationWindow {
         return parts.join(qsTr(" · "))
     }
 
-    // Manual full verification is foreground work and must remain visible in
-    // the main strip even when the Cache health dialog is closed.  Automatic
-    // slices intentionally do not use this path; they remain a quiet
-    // background service unless the controller reports an actionable wait.
+    // A full verification started by the user shows in the main strip even with the Cache health
+    // dialog closed. Automatic slices stay quiet unless the controller reports a wait the user can
+    // act on.
     readonly property bool manualCacheVerificationActive: {
         const mode = Number(root.controllerValue("cacheVerificationMode", 0))
         const state = Number(root.controllerValue("cacheVerificationState", 0))
@@ -333,8 +327,8 @@ ApplicationWindow {
             parts.push(qsTr("%1 files checked")
                        .arg(controller.formatCountForUi(checked)))
         }
-        // Remaining count and current folder stay available in Check saved
-        // results; the main strip keeps one short progress line.
+        // The main strip keeps one short line. Remaining count and current folder are in Check
+        // saved results.
         const waitReason = String(root.controllerValue("cacheVerificationWaitReason", ""))
         if (waitReason.length > 0)
             parts.push(waitReason)
@@ -373,8 +367,8 @@ ApplicationWindow {
         if (explicit !== undefined && explicit !== null)
             return Boolean(explicit)
         const text = String(root.controllerValue("backgroundCleanupInfo", ""))
-        // Routine slice text is deliberately not promoted to the main strip.
-        // Errors and waits remain visible so a user can act on them.
+        // Routine slice text stays out of the main strip. Errors and waits show so the user can act
+        // on them.
         return /(error|failed|unavailable|waiting|retry|deferred|blocked)/i.test(text)
     }
 
@@ -421,10 +415,9 @@ ApplicationWindow {
     function volumeStorageWarning(volume) {
         if (!volume)
             return ""
-        // Source-volume health is exposed by AppController as
-        // sourceSpaceWarning/sourceWarning.  Keep the aliases used by older
-        // controller builds as well, but prefer the explicit space warning so
-        // a critically-full volume is not presented as a traversal issue.
+        // AppController reports source-volume health as sourceSpaceWarning/sourceWarning. Also
+        // accept the names older controllers used. The space warning comes first so a critically
+        // full volume isn't shown as a traversal issue.
         const explicit = volume.freeSpaceWarning || volume.storageWarning
                 || volume.lowSpaceReason || ""
         if (volume.sourceSpaceWarning === true)
@@ -450,9 +443,8 @@ ApplicationWindow {
         if (!volume)
             return { technicalDetails: "" }
 
-        // Per-volume validator telemetry is deliberately kept out of the
-        // operation strip.  It is advanced, copied diagnostic context for
-        // explaining a slow location or an adaptive limit trial.
+        // Per-volume validator telemetry stays out of the operation strip. It is for copied
+        // diagnostics, to explain a slow location or an adaptive limit trial.
         const hasTelemetryFields = volume.metadataValidationLimit !== undefined
                 || volume.metadataValidationBestLimit !== undefined
                 || volume.activeMetadataValidations !== undefined
@@ -463,9 +455,8 @@ ApplicationWindow {
         if (!hasTelemetryFields)
             return { technicalDetails: "" }
 
-        // Without an availability bit, infer availability from the validator fields.
-        // Production packets carry the bit; unavailable snapshots must not reuse
-        // stale active/trial values.
+        // Production packets carry an availability bit. Without one, infer it from the validator
+        // fields. An unavailable snapshot must not show old active/trial values.
         const telemetryAvailable = volume.metadataValidationTelemetryAvailable === undefined
                 ? true : Boolean(volume.metadataValidationTelemetryAvailable)
         if (!telemetryAvailable)
@@ -588,8 +579,8 @@ ApplicationWindow {
         return text
     }
 
-    // Keep the banner compact through Finalizing and Idle. The exact worker
-    // diagnosis is retained separately for the visible Details body and Copy.
+    // Short text for the banner, shown through Finalizing and Idle. The full worker diagnosis is
+    // kept separately for Details and Copy.
     readonly property string terminalScanFailureAction: !controller.scanning
         && Number(controller.scanTerminationReason || 0) === 9
         && Number(controller.shutdownPhase || 0) === 0
@@ -656,8 +647,8 @@ ApplicationWindow {
                 return qsTr("Paused")
             if (controller.scanning && controller.scanPauseState === 3)
                 return qsTr("Resuming")
-            // A later plan generation checks again the files this scan
-            // already counted; say so instead of looking like a restart.
+            // A later plan generation checks files this scan already counted. Say so, or it looks
+            // like a restart.
             if (Boolean(root.controllerValue("scanRecheckPass", false))
                     && (controller.scanPhase === 1 || controller.scanPhase === 2
                         || controller.scanPhase === 5))
@@ -695,10 +686,8 @@ ApplicationWindow {
             return qsTr("Last scan")
         return controller.statusMessage
     }
-    // Keep the full pipeline narrative for Scan Details and copied
-    // diagnostics only.  The normal OperationStrip uses operationDetail,
-    // which intentionally contains user-facing progress and actionable
-    // waits without slot, writer, reservation, or frontier terminology.
+    // The full pipeline story, for Scan Details and copied diagnostics only. The normal strip uses
+    // operationDetail, which leaves out slots, writers, reservations and frontiers.
     readonly property string operationFullDetail: {
         if (controller.scanIndexResetRequired || controller.scanIndexResetInProgress)
             return qsTr("%1 of scan-cache data will be removed. The separate profile configuration and Recycle Bin recovery records are preserved.")
@@ -730,8 +719,8 @@ ApplicationWindow {
                         .arg(controller.formatCountForUi(controller.changedFilesProcessed))
                         .arg(controller.formatCountForUi(controller.changedFilesPending))
             var workParts = []
-            // Details retain the terminal rate/ETA as history even after the
-            // worker has finished and a results reload is still settling.
+            // Details keep the final rate/ETA even after the worker has finished and the results
+            // are still reloading.
             workParts.push(root.scanUserProgressSummary(true, true))
             if (controller.scanValidatedCandidates > 0) {
                 var hashedCount = controller.scanContentHashedFiles
@@ -942,9 +931,8 @@ ApplicationWindow {
         return parts.join(qsTr(" · "))
     }
     readonly property string compactScanWaitSummary: {
-        // Once the worker has finished, the terminal duplicate-group reload
-        // may keep scanPhase non-idle for a while.  Its saved validator state
-        // is historical, not a live wait, so keep it out of the main strip.
+        // After the worker finishes, reloading the duplicate groups can keep scanPhase non-idle for
+        // a while. The saved validator state is old by then, so leave it out of the main strip.
         if (!controller.scanning)
             return ""
         const paused = Boolean(controller.scanPaused)
@@ -961,9 +949,8 @@ ApplicationWindow {
                 || headState === "validating" || headState === "checking"
                 || preparedState === "validating" || preparedState === "checking"
         const progressAge = Number(controller.scanProgressSecondsSinceUpdate || 0)
-        // A slot may still report its previous committing state while a
-        // newer typed blocker identifies why useful work cannot proceed.
-        // Preserve that actionable reason even after recent discovery.
+        // A slot can still report committing while a newer typed wait says what is really blocking.
+        // Show that reason even right after discovery moved.
         switch (waitReason) {
         case 3: return qsTr("Waiting for system resources")
         case 4: return qsTr("Waiting for the drive")
@@ -974,18 +961,14 @@ ApplicationWindow {
                 || controller.scanRollingHeadSlotStateCode === 5
                 || controller.scanRollingHeadSlotStateCode === 6
                 || headState === "commit queued" || headState === "committing"
-        // A durable discovery boundary is useful work even when the writer
-        // is briefly saving the preceding batch.  Keep the strip in its
-        // ordinary Scanning state until that movement has gone quiet; do not
-        // manufacture activity from an open plan or a heartbeat alone.  Keep
-        // other typed waits (filesystem/capacity/slow location) actionable.
+        // Discovery that has just moved is progress, even while the writer saves the previous
+        // batch. Stay in Scanning until it goes quiet. An open plan or a heartbeat alone doesn't
+        // count, and the other typed waits (filesystem/capacity/slow location) still show.
         if (Boolean(controller.scanDiscoveryRecentlyMoved) && writerActive)
             return ""
-        // A commit and the next validation slot are deliberately overlapped.
-        // Keep the normal strip focused on the work still moving; "Saving
-        // progress" is reserved for a writer boundary that is actually
-        // holding up the scan.  A validator that has gone quiet for the
-        // plateau threshold is handled by the explicit stall message below.
+        // Commits overlap with the next validation slot by design, so show the work that is moving.
+        // "Saving progress" is for a writer that really holds up the scan. Validators that go quiet
+        // for the plateau threshold get the stall message below.
         if (validatorsActive && progressAge < 15)
             return qsTr("Checking files")
 
@@ -1156,9 +1139,9 @@ ApplicationWindow {
                     ? qsTr("1 problem found")
                     : qsTr("%1 problems found")
                       .arg(controller.formatCountForUi(activeIssueCount))
-        // Typed waits and active validators already describe the state.  Do
-        // not replace them with a generic plateau alert, and never expose a
-        // stale rate/warning during the normal sub-15-second quiet interval.
+        // Typed waits and active validators already explain the state, so don't replace them with a
+        // generic plateau alert. Quiet gaps under 15 seconds are normal and must not show a stale
+        // rate or warning.
         const compactWaitSummary = root.compactScanWaitSummary
         if (compactWaitSummary.length > 0
                 && compactWaitSummary !== qsTr("No progress lately — see Details"))
@@ -1196,10 +1179,8 @@ ApplicationWindow {
                            : controller.formatCountForUi(root.scanRemainingKnown),
         etaLabel: root.formatScanEta(root.scanEstimatedRemainingMs),
         elapsedMs: root.scanElapsedMs,
-        // Hash and device rates are retained as diagnostic samples while a
-        // scan is pausing, paused, or resuming.  Keep that distinction in the
-        // structured details model so the dialog cannot present them as live
-        // throughput.
+        // While a scan is pausing, paused or resuming, the hash and device rates are old samples.
+        // Mark them so the dialog doesn't show them as live.
         ratesAreHistorical: root.scanOperationActive
                             && (Boolean(controller.scanPaused)
                                 || Number(controller.scanPauseState || 0) === 1
@@ -1255,10 +1236,8 @@ ApplicationWindow {
                                          "scanRollingPreparedCapacity",
                                          root.controllerValue(
                                              "scanRollingPreparedBufferCapacity", 0)),
-            // The adaptive target is the next reservation target.  The
-            // immutable sizes below are reported independently so a policy
-            // transition cannot make a currently running slot appear to have
-            // changed size.
+            // The adaptive target applies to the next reservation. The sizes below are fixed and
+            // reported separately, so a policy change doesn't seem to resize a running slot.
             headReservedCandidates: controller.scanRollingHeadReservedCandidates,
             preparedReservedCandidates: controller.scanRollingPreparedReservedCandidates,
             discoveredCandidates: root.scanDiscoveredCandidates,
@@ -1330,8 +1309,8 @@ ApplicationWindow {
         : retainedScanFailureText
 
     function retainScanFailure() {
-        // Read the controller's scanning state as well as the cached binding:
-        // starting a scan clears history before all status signals settle.
+        // Read scanning from the controller as well as the cached binding. Starting a scan clears
+        // the history before all status signals have arrived.
         if (!controller.scanning && terminalScanFailureAction.length > 0)
             retainedScanFailureText = terminalScanFailureAction
     }
@@ -1517,8 +1496,8 @@ ApplicationWindow {
         const msg = String(controller.statusMessage || "").trim()
         if (msg.length === 0)
             return false
-        // Routine idle, completion, and preference confirmations stay out of the
-        // top OperationStrip banner (the status pill / Review subtitle carry them).
+        // Routine idle, completion and preference messages stay out of the top banner. The status
+        // pill and Review subtitle show them.
         if (/^(Ready(\.|$)|Results ready\.|Saved results|Showing results from your last scan|Partial results ready|Scan completed\.|Cleanup mode:|Deduplicate mode:|Files will be checked while the scan is still finding them|The scan will find all files first, then check them|Done\.|Folder (added|removed|will )|Skipped folder removed|Files loaded\.|Marked |Unmarked |Saved scan data already uses)/i.test(msg))
             return false
         return /(fail|error|couldn't|can't|cannot|unable|blocked|wait|not enough|cancel|stopped|paused|attention|unavailable|needs checking|confirm|must stay|too large|protected|no longer|stopping|clearing|retrying|loading|checking|preparing|starting|resuming|initializing)/i.test(msg)
@@ -1830,8 +1809,8 @@ ApplicationWindow {
                                                      "cacheVerificationTotal", -1)) < 0)
                                    || (root.controller.scanPhase === 6
                                        && !root.scanPlannedTotalUsable)
-                                   // A closed membership fence is determinate even
-                                   // if the worker still reports its discovery phase.
+                                   // Once the membership fence is closed the total is known, even
+                                   // if the worker still reports discovery.
                                    || (root.controller.scanning
                                        && (!root.scanPlannedTotalUsable
                                            || (!root.hasExtendedScanProgress

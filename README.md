@@ -1,22 +1,24 @@
 # FS Dedup Cleaner
 
-Windows x64 desktop app for finding exact photo and video duplicates. It keeps
-an incremental SQLite index so rescans stay fast, lets you review groups with
-thumbnails and filters, and re-verifies selected files before moving them to the
-Recycle Bin.
+A Windows desktop app that finds exact copies of photos and videos and moves the
+ones you pick to the Recycle Bin.
 
-## Requirements
+Scan results are kept in a local SQLite file, so scanning the same folders again is
+faster. You go through the duplicate groups with thumbnails and filters. Every file
+you mark is checked again right before it is moved.
+
+## What you need
 
 - Windows 11 x64
-- Visual Studio 2022 (MSVC v143 x64 tools, Windows SDK, and C++ redistributables)
-- CMake 3.25 or newer
-- Qt 6.8 or newer MSVC x64 (tested with 6.11.0): Core, Gui, Qml, Quick,
-  QuickControls2 (with the FluentWinUI3 style), Sql, Concurrent, Multimedia,
-  Widgets, and Test, plus `windeployqt` and `qmllint`
+- Visual Studio 2022 with the v143 x64 tools, the Windows SDK and the C++ redistributables
+- CMake 3.25+
+- Qt 6.8+ for MSVC x64 (tested with 6.11.0) with Core, Gui, Qml, Quick, QuickControls2
+  and its FluentWinUI3 style, Sql, Concurrent, Multimedia, Widgets and Test. The build
+  also calls `windeployqt` and `qmllint`.
 
 ## Build
 
-Set the Qt installation prefix, then configure and build:
+Point `FS_DEDUP_QT_PREFIX` at your Qt folder:
 
 ```powershell
 $env:FS_DEDUP_QT_PREFIX = 'C:\Qt\6.11.0\msvc2022_64'
@@ -24,20 +26,23 @@ cmake --preset windows-x64-release
 cmake --build --preset windows-x64-release --parallel
 ```
 
-Run `build/windows-x64-release/Release/fs_dedup_cleaner.exe`. The build deploys
-the required runtime files alongside it; keep the helper executables and Qt
-plugins in the same directory.
+The app ends up in `build/windows-x64-release/Release/fs_dedup_cleaner.exe`. It needs
+the helper executables and Qt plugins next to it, so if you move it, move the whole
+folder.
 
-Use the `windows-x64-debug` preset for a Debug build. Tests are enabled by default:
+For a Debug build use the `windows-x64-debug` preset.
+
+## Tests
 
 ```powershell
 ctest --preset windows-x64-release --output-on-failure
 ```
 
-Optional cross-volume tests use `FSDC_TEST_SECOND_VOLUME_ROOT`; leave it unset
-unless you have a dedicated test directory on another volume. For manual testing,
-`--isolated-test-profile=<name>` keeps settings and cache state separate from your
-normal profile.
+A few tests need a second drive and are skipped unless `FSDC_TEST_SECOND_VOLUME_ROOT`
+points to a folder there. Use an empty folder made for this.
+
+To try the app without touching your own settings and cache, start it with
+`--isolated-test-profile=<name>`.
 
 ## Package
 
@@ -45,10 +50,10 @@ normal profile.
 cpack --preset windows-x64-release
 ```
 
-The unsigned portable ZIP and SHA-256 checksum are written to `out/packages`,
-bundling the installed MSVC, Windows SDK, and Qt runtime files.
+This puts a portable ZIP and its SHA-256 file in `out/packages`. The ZIP includes the
+MSVC, Windows SDK and Qt runtime files. It is not signed.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Qt and its runtime dependencies retain their own
-licenses; the application license does not replace their distribution requirements.
+MIT, see [LICENSE](LICENSE). Qt and the libraries it ships with have their own
+licenses, and those still apply when you distribute a build.

@@ -119,9 +119,8 @@ void logDatabaseWarningNoexcept(const char* const message) noexcept
   }
   catch (...)
   {
-    // Diagnostics must never turn a completed database operation into
-    // std::terminate. Retain a bounded, path-free accounting signal even when
-    // the configured Qt message sink itself fails.
+    // A failing diagnostic must not turn a finished database operation into std::terminate. This
+    // counter still records it, without any path, when the Qt message sink itself fails.
     static std::atomic_uint64_t suppressedDiagnosticCount{0};
     static_cast<void>(suppressedDiagnosticCount.fetch_add(1, std::memory_order_relaxed));
   }
@@ -266,10 +265,9 @@ void logDatabaseWarningNoexcept(const QString& message) noexcept
     for (const ResolvedStagedRecord& item : resolved)
     {
       const StagedFileRecord& record = *item.record;
-      // Qt distinguishes a null QByteArray from an allocated empty byte
-      // array when binding SQLite values.  Skipped/mutated candidates use an
-      // empty digest and may not have a physical identity, but the schema
-      // requires those sentinels to remain BLOBs rather than SQL NULL.
+      // Qt binds a null QByteArray as SQL NULL and an empty one as a BLOB. Skipped or changed
+      // candidates have an empty digest and may have no physical identity, but the schema needs
+      // BLOBs there.
       const QByteArray hashBlob =
         record.hash.isEmpty() ? QByteArrayLiteral("") : record.hash;
       const QByteArray physicalFileIdBlob =
@@ -532,10 +530,9 @@ void logDatabaseWarningNoexcept(const QString& message) noexcept
   verifyRunNs = phaseTimer.nsecsElapsed();
   phaseTimer.restart();
 
-  // Final publication temporarily removes expensive secondary indexes.  A
-  // cancelled run can therefore be recovered while the physical-identity
-  // index is absent.  Keep recovery correct in that state, but force the
-  // bounded lookup plan whenever the normal schema index is available.
+  // Final publication temporarily drops the expensive secondary indexes, so a cancelled run may be
+  // recovered while the physical-identity index is missing. Recovery has to work then too, but
+  // force the indexed lookup whenever the index exists.
   QSqlQuery filesIndexQuery(database);
   if (!filesIndexQuery.exec(QStringLiteral(
         "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='files' "
@@ -567,10 +564,9 @@ void logDatabaseWarningNoexcept(const QString& message) noexcept
       ? QStringLiteral(" INDEXED BY idx_files_physical_identity")
       : QString();
 
-  // Validate every staged locator in C++, but publish the validated row ids with
-  // set-based SQL. The previous row-at-a-time merge issued several indexed
-  // statements per file and could keep startup on "Initializing database" for
-  // hours after a large cancellation.
+  // Check every staged locator in C++ but publish the valid row ids with set-based SQL. Merging row
+  // by row runs several indexed statements per file and can keep startup on "Initializing database"
+  // for hours after a large cancellation.
   QSqlQuery createCandidates(database);
   if (
     !createCandidates.exec(
@@ -780,9 +776,9 @@ void logDatabaseWarningNoexcept(const QString& message) noexcept
   stageCandidatesNs = phaseTimer.nsecsElapsed();
   phaseTimer.restart();
 
-  // A row from a newer run always wins. Remove those candidates before
-  // replacing any older path, path-key, or physical-identity aliases.
-  // Skip both 4096-row probes when files contains no run newer than runId.
+  // A row from a newer run always wins. Remove those candidates before replacing any older path,
+  // path-key or physical-identity alias. Skip both 4096-row probes when `files` has no run newer
+  // than runId.
   QElapsedTimer conflictStatementTimer;
   conflictStatementTimer.start();
   QSqlQuery newerRunExistsQuery(database);
@@ -830,9 +826,8 @@ void logDatabaseWarningNoexcept(const QString& message) noexcept
         "JOIN files AS existing%1 "
         "ON existing.volume_serial = staged.volume_serial "
         "AND existing.physical_file_id = staged.physical_file_id "
-        // Match the partial-index predicate exactly. `IS NOT NULL` alone did
-        // not let SQLite select idx_files_physical_identity and turned this
-        // bounded candidate pass into a files-table scan per staged row.
+        // Repeat the partial index's predicate in full. With only `IS NOT NULL` SQLite doesn't pick
+        // idx_files_physical_identity and scans the files table for every staged row.
         "AND existing.volume_serial <> 0 AND length(existing.physical_file_id) = 16 "
         "WHERE staged.rowid = temp.partial_merge_candidates.rowid "
         "AND staged.last_seen_run = ? AND existing.last_seen_run > ?)")
@@ -955,8 +950,8 @@ void logDatabaseWarningNoexcept(const QString& message) noexcept
   materializeRefreshNs = conflictStatementTimer.nsecsElapsed();
   conflictStatementTimer.restart();
 
-  // Snapshot existing validation state when both path and physical identity are
-  // unchanged so deleting/reinserting non-refresh rows preserves history.
+  // Save the validation state when path and physical identity are unchanged, otherwise deleting and
+  // reinserting non-refresh rows loses the history.
   QSqlQuery preserveValidationState(database);
   if (!preserveValidationState.prepare(QStringLiteral(
         "INSERT INTO temp.partial_merge_validation_state("
@@ -1342,8 +1337,7 @@ void logDatabaseWarningNoexcept(const QString& message) noexcept
     hasRemainingStage ? StagedRunCleanupBatchState::More : StagedRunCleanupBatchState::Done;
   if (invalidStageRows > 0)
   {
-    // Logging performs serialized I/O. Emit one bounded warning for the
-    // publication payload, never one warning per rejected staged row.
+    // Logging is serialized I/O. Write one warning per publication, never one per rejected row.
     qCWarning(dedup::diagnostics::scan).noquote()
       << QStringLiteral("{\"event\":\"partial_stage_invalid_rows\",\"run_id\":%1,"
                         "\"invalid_rows\":%2}")
@@ -1509,14 +1503,11 @@ void logDatabaseWarningNoexcept(const QString& message) noexcept
   }
   else
   {
-    // A journal delete/rename is a cache tombstone, not a same-generation
-    // discovery-membership removal.  The membership is the append-only
-    // target for this fenced plan; dropping it here would lower the exact
-    // discovered total and make a later bounded page able to validate the
-    // same plan against a different denominator.  Cache deletion and its
-    // validation-artifact cleanup were already performed above.  Register
-    // only genuinely published locators (including rename destinations),
-    // leaving delete-only and rename-source membership rows intact.
+    // A journal delete or rename removes the cache row but keeps the plan membership. Membership is
+    // the append-only target of this fenced plan: removing it would lower the discovered total and
+    // let a later page validate the same plan against a different denominator.
+    // The cache row and its validation data were already deleted above. Register only published
+    // locators, including rename destinations, and leave delete-only and rename-source rows alone.
     if (!dedup::DurableScanState::registerDiscoveryCandidatePathKeys(
           writeDatabase, envelope.sessionId, envelope.upsertPathKeys, nullptr, &ledgerError))
     {
@@ -1609,17 +1600,15 @@ void logDatabaseWarningNoexcept(const QString& message) noexcept
     || !envelope.validation.rejectedJournalIds.isEmpty();
   if (!deltaResult.candidatePlanInvalidated)
   {
-    // A native journal page can validate locators without a normal frontier
-    // row or a materialized journal-candidate lease. Count only that page's
-    // proven membership, in this same publication transaction. Queue rows
-    // alone are not evidence of a checked file (many are ignored metadata).
+    // A native journal page can validate files without a frontier row or a journal-candidate lease.
+    // Count only the membership this page proved, in the same transaction. A queue row alone
+    // doesn't mean a file was checked, since many are ignored metadata.
     QSet<QByteArray> checkedKeys(
       envelope.upsertPathKeys.cbegin(), envelope.upsertPathKeys.cend());
     for (const QByteArray& pathKey : envelope.deletePathKeys)
     {
-      // A safely applied tombstone checks an existing plan member once.
-      // Historical cache rows outside this plan must not create membership
-      // merely because their locators were removed by the journal page.
+      // An applied tombstone counts an existing plan member as checked once. Old cache rows outside
+      // this plan must not become members just because the journal page removed their locators.
       QString lookupError;
       const std::optional<int> memberGeneration =
         dedup::DurableScanState::lookupCandidateMembershipPlanGeneration(
@@ -1762,8 +1751,8 @@ void logDatabaseWarningNoexcept(const QString& message) noexcept
     dedup::DurableScanState::inspectWalFileSize(envelope.databasePath);
   if (!wal.known)
   {
-    // The page is already durable; a failed post-commit size probe is only
-    // diagnostic and must not be reported as a failed commit.
+    // The page is already saved. A failed size probe after the commit is only worth a warning and
+    // must not be reported as a failed commit.
     qCWarning(dedup::diagnostics::scan).noquote()
       << QStringLiteral("Journal page WAL size probe failed after commit: %1")
            .arg(wal.errorMessage);
@@ -1819,11 +1808,10 @@ bool StagedRunCleanupPump::startPartial(
   {
     return false;
   }
-  // Persist recovery provenance before handing the cancellation result back
-  // to the scan thread.  The preceding staged-write callable can still own
-  // the writer when orderly shutdown begins.  This tiny idempotent marker
-  // guarantees that an interrupted terminal merge is recovered as partial
-  // progress on restart rather than stranded as an unfinished full run.
+  // Save the recovery marker before handing the cancellation back to the scan thread, because the
+  // previous staged write may still hold the writer when shutdown begins. With the marker, an
+  // interrupted final merge is recovered on restart as partial progress and isn't left as an
+  // unfinished full run. Writing it twice is harmless.
   try
   {
     const QString markerError = coordinator
@@ -2056,10 +2044,9 @@ void StagedRunCleanupPump::runBootstrap(QSqlDatabase& database){
     while (true)
     {
       const PartialMergeBatchResult merged =
-        // This terminal continuation owns the cancellation boundary.  Once
-        // accepted, orderly writer shutdown must not turn a valid partial
-        // prefix back into an unfinished run; crash recovery remains the
-        // fallback only for an actual process interruption.
+        // Cancellation ends with this task. Once it is accepted, a normal writer shutdown must not
+        // turn a valid partial prefix back into an unfinished run. Crash recovery is only for a
+        // process that was interrupted.
         mergePartialStagedRunAtomically(database, m_runId, m_batchSize, {}, false);
       if (!merged.errorMessage.isEmpty())
       {
@@ -2156,9 +2143,8 @@ void StagedRunCleanupPump::runBootstrap(QSqlDatabase& database){
     return;
   }
 
-  // Commit the recovery marker independently. If the final in-memory batch
-  // then fails, startup recovery can still merge every prefix that was
-  // staged before cancellation.
+  // Commit the recovery marker on its own. If the last in-memory batch then fails, startup recovery
+  // can still merge everything staged before the cancellation.
   const QString markerError = markStagedRunPartial(database, m_runId);
   if (!markerError.isEmpty())
   {
@@ -2176,9 +2162,9 @@ void StagedRunCleanupPump::runBootstrap(QSqlDatabase& database){
     completePartial(PartialScanPersistenceResult{0, writeError});
     return;
   }
-  // Continue inside the accepted writer task. This closes the bootstrap /
-  // finalization queue gap, including the zero-stage case, and keeps the
-  // partial marker plus visible merge under one writer lifetime.
+  // Continue in the same writer task. This closes the gap between bootstrap and finalization, also
+  // when nothing was staged, and keeps the partial marker and the visible merge in one writer
+  // lifetime.
   runBatch(database);
 }
 
@@ -2239,8 +2225,8 @@ void StagedRunCleanupPump::runBatch(QSqlDatabase& database){
   }
   if (!m_stopToken.stop_requested())
   {
-    // Requeue at the tail so scans, scope saves, and maintenance writes can
-    // run between bounded cleanup transactions.
+    // Requeue at the tail so scans, scope saves and maintenance writes can run between cleanup
+    // transactions.
     static_cast<void>(schedule());
   }
 }
@@ -2263,8 +2249,8 @@ void StagedRunCleanupPump::completePartial(const PartialScanPersistenceResult& r
   }
   catch (...)
   {
-    // Completion is an observation boundary. Persistence has already
-    // committed (or failed) and must not be unwound by UI callback code.
+    // The data is already committed (or failed) here. An exception from a UI callback must not undo
+    // that.
     logDatabaseWarningNoexcept(
       "Partial scan persistence completion callback threw; the committed result remains "
       "unchanged.");
@@ -2304,7 +2290,7 @@ void SuccessfulFilePrunePump::bind(const qint64 sessionId, const int generation)
   }
   catch (...)
   {
-    // Optional maintenance must never invalidate an already committed scan.
+    // Optional maintenance must not invalidate a scan that is already committed.
   }
 }
 
@@ -2322,8 +2308,8 @@ void SuccessfulFilePrunePump::completed(const qint64 sessionId, const QVector<qi
         continue;
       if (m_pendingSet.size() >= m_queueLimit)
       {
-        // One overflow flag coalesces any number of dropped notifications.
-        // No completed directory is permanently lost if the queue fills.
+        // One flag covers any number of dropped notifications, so a full queue loses no finished
+        // directory.
         m_resweepNeeded = true;
         m_sawOverflow = true;
         continue;
@@ -2408,8 +2394,8 @@ void SuccessfulFilePrunePump::runPage(QSqlDatabase& database){
       m_pending.pop_front();
       m_targetCursor = {};
     }
-    // Alternate startup/backlog sweeps with notifications so neither old
-    // work nor a continuous stream of newly completed folders can starve.
+    // Alternate startup/backlog sweeps with notifications so that neither old work nor a steady
+    // stream of newly finished folders can starve.
     const bool useSweep = m_sweepPending && (m_target == 0 || m_preferSweep);
     m_preferSweep = !useSweep;
     target = useSweep ? 0 : m_target;
@@ -2476,8 +2462,8 @@ void SuccessfulFilePrunePump::runPage(QSqlDatabase& database){
       }
     }
   }
-  // A blocked or failed page waits for a fresh committed completion signal.
-  // In particular, never spin on a pinned WAL or an invalid plan.
+  // After a blocked or failed page, wait for the next commit signal. Retrying right away would spin
+  // on a pinned WAL or an invalid plan.
   if (result && result->eligible && !result->blockedByWal)
     scheduleLocked();
 }
@@ -2492,9 +2478,8 @@ void invokeBeforePreparedLeaseCleanupForTesting(
   }
   try
   {
-    // This callback is deliberately outside the serialized writer task. A
-    // test may use an independent connection, but a faulty test hook must
-    // never escape operation retirement or skip the real cleanup attempt.
+    // Runs outside the serialized writer task so a test can use its own connection. A throwing hook
+    // must not escape or skip the real cleanup attempt.
     request.beforePreparedLeaseCleanupForTesting(runId);
   }
   catch (const std::exception& error)
@@ -2510,12 +2495,10 @@ void invokeBeforePreparedLeaseCleanupForTesting(
   }
 }
 
-// A Prepared slot that deferred a slow volume has already made the deferral,
-// its healthy prefix and its exact lease return durable. End the operation as
-// a Head deferral does: the deferred volume's pending jobs can only be resumed
-// by the explicit Retry slow scope action, so another foreground slot would
-// find nothing to lease and trip the no-progress guard. Returns true when the
-// completed result was converted into that terminal outcome.
+// A Prepared slot that deferred a slow volume has already saved the deferral, its healthy prefix
+// and the return of its leases. End the operation the way a Head deferral does: only the Retry slow
+// scope action can resume the deferred jobs, so another slot would find nothing to lease and trip
+// the no-progress guard. Returns true when the result was converted into that final outcome.
 [[nodiscard]] bool endOperationForPreparedSlowVolumeDeferral(ScanResult& prepared)
 {
   if (prepared.waitReason != dedup::ScanWaitReason::SlowVolumeDeferred)
@@ -2568,10 +2551,9 @@ void invokeBeforePreparedLeaseCleanupForTesting(
     return QString{};
   };
 
-  // A DELETE that matches no rows is not, by itself, proof that recovery is
-  // already complete: the run may still be an unfinished reservation which
-  // is protected by stage rows, or may have changed to a non-partial run.
-  // Treat only an absent or already-finished run as an idempotent success.
+  // A DELETE that matches no rows doesn't prove recovery is done. The run may still be an
+  // unfinished reservation protected by stage rows, or may no longer be partial. Only an absent or
+  // already finished run counts as success.
   const auto explainNoopRunDelete = [&](const qint64 runId) -> QString {
     QSqlQuery runState(writeDatabase);
     if (!runState.prepare(QStringLiteral(
@@ -2701,12 +2683,10 @@ void invokeBeforePreparedLeaseCleanupForTesting(
       "Prepared exact lease recovery contains duplicate or invalid file identifiers.");
   }
 
-  // A live Prepared recovery snapshot normally contains the still-leased
-  // subset of the marker's bounded exact prefix: earlier pages may already
-  // have been returned while the marker remains until staged-run cleanup
-  // completes.  Never allow a snapshot ID outside that marker subset to reset
-  // a Head/foreign lease.  Without a marker, rows are still constrained by
-  // the session/run proof and the exact-ID fallback probes below.
+  // The snapshot normally holds the part of the marker's prefix that is still leased. Earlier pages
+  // may already be returned, while the marker stays until staged-run cleanup finishes. An ID
+  // outside the marker must not reset a Head or foreign lease. Without a marker, the session/run
+  // proof and the exact-ID probes below still limit the rows.
   const auto validatePendingLeaseAgainstMarker = [&]() -> QString {
     QString markerError;
     const auto marker = dedup::DurableScanState::loadPreparedStageRunMarker(
@@ -2787,9 +2767,9 @@ void invokeBeforePreparedLeaseCleanupForTesting(
     return QString{};
   }
 
-  // The strict return was attempted in the caller-owned transaction.  Roll it
-  // back before the idempotent already-settled probe so an SQL failure cannot
-  // leak a half-applied lease update into the fallback transaction.
+  // The strict return ran in the caller's transaction. Roll it back before checking whether the
+  // leases were already returned, so an SQL failure can't leak a half-applied lease update into the
+  // fallback transaction.
   writeDatabase.rollback();
   if (!writeDatabase.transaction())
   {
@@ -2805,8 +2785,8 @@ void invokeBeforePreparedLeaseCleanupForTesting(
     return rollbackWith(fallbackMarkerProofError);
   }
 
-  // The recovery vector is bounded, while each statement stays at the same
-  // 256-ID parameter bound used by DurableScanState's file writer.
+  // The recovery vector has a size limit, and each statement binds at most 256 IDs, the same as
+  // DurableScanState's file writer.
   for (qsizetype offset = 0; offset < fileIds.size();
        offset += dedup::kDiscoveryFileCommitBatchSize)
   {
@@ -2847,8 +2827,8 @@ void invokeBeforePreparedLeaseCleanupForTesting(
       }
       if (state == 1)
       {
-        // The exact prefix is still leased. Keep both the recovery proof and
-        // its reserved run for a later serialized retry.
+        // The prefix is still leased. Keep the recovery proof and its reserved run for a later
+        // retry on the writer.
         return rollbackWith(QString{});
       }
     }

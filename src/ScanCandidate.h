@@ -49,12 +49,12 @@ struct DiscoveredCandidate
   bool identityValid = false;
   dedup::PhysicalFileIdentity parentIdentity;
   bool parentIdentityValid = false;
-  // Present only for replay-hydrated candidates. Copies made by bounded
-  // device/scope reshuffling share the same scheduler lease, which is
-  // atomically converted into candidate-validation task admission.
+  // Set only for candidates loaded by replay. Copies made while reshuffling devices and scopes
+  // share one scheduler lease, which is atomically turned into admission of the
+  // candidate-validation task.
   std::shared_ptr<dedup::WorkScheduler::DescriptorLease> replayDescriptorLease;
-  // A separate reservation follows the candidate through validation and is
-  // atomically converted into the eventual hash task plus native read buffer.
+  // A separate reservation that follows the candidate through validation and is atomically turned
+  // into its hash task and native read buffer.
   std::shared_ptr<dedup::WorkScheduler::DescriptorLease> replayHashHeadroomLease;
 };
 

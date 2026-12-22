@@ -58,10 +58,8 @@ struct CapturedQtMessage final
   QString text;
 };
 
-// The stream target is intentionally a small standalone executable, so it
-// cannot use QTest's message expectations.  Keep the equivalent capture
-// local to this test process and forward messages to the handler that was
-// installed by the caller.
+// The stream target is a small standalone executable, so it can't use QTest's message expectations.
+// This captures messages in the test process and forwards them to the handler the caller installed.
 class ScopedQtMessageCapture final
 {
 public:
@@ -127,8 +125,8 @@ private:
         }
         catch (...)
         {
-          // Logging must never turn a diagnostic assertion into a producer
-          // failure when the test process is under memory pressure.
+          // When the test process is under memory pressure, logging must never turn a diagnostic
+          // assertion into a producer failure.
         }
         previous = s_active->m_previous;
       }
@@ -418,8 +416,8 @@ struct DrainResult final
   bool terminalSeen = false;
   while (!terminalSeen && std::chrono::steady_clock::now() < deadline)
   {
-    // The terminal boundary is only consumed by the tryTake() that returns
-    // it; FinishedWithoutBatch diagnostics rely on this distinction.
+    // Only the tryTake() that returns the terminal boundary consumes it. FinishedWithoutBatch
+    // diagnostics rely on this.
     REQUIRE(!stream.terminalConsumed());
     if (auto batch = stream.tryTake())
     {
@@ -486,11 +484,9 @@ void slowNativeQuantumDiagnosticIsBoundedAndPathFree()
       beginSession(root, rootHandle, leaseReleases),
       [&]() {
         const int poll = cancellationPolls.fetch_add(1, std::memory_order_acq_rel) + 1;
-        // runProducer polls this observer twice before starting the native
-        // timer: once in its loop condition and once immediately before
-        // opening the quantum. Poll three is therefore the first observer
-        // call inside AuthorizedSession::advance, which keeps the induced
-        // delay inside the measured worker interval.
+        // runProducer polls this observer twice before starting the native timer: in its loop
+        // condition and right before opening the quantum. Poll three is the first one inside
+        // AuthorizedSession::advance, so the added delay falls within the measured worker interval.
         if (poll == 3)
         {
           delayInjected.store(true, std::memory_order_release);
@@ -518,10 +514,9 @@ void slowNativeQuantumDiagnosticIsBoundedAndPathFree()
 
   REQUIRE(delayInjected.load(std::memory_order_acquire));
   REQUIRE(cancellationPolls.load(std::memory_order_acquire) > 0);
-  // 513 entries force a yielded first quantum, so the existing notification
-  // seam proves that the diagnostic was emitted on the producer path before
-  // the stream moved to its next non-terminal advance.  The callback receives
-  // no path or other payload by construction.
+  // 513 entries force the first quantum to yield, so the notification hook shows that the
+  // diagnostic was emitted on the producer path before the next non-terminal advance. The callback
+  // gets no path or other payload.
   REQUIRE(nonTerminalAdvances.load(std::memory_order_acquire) > 0);
   REQUIRE(diagnosticSeenBeforeNonTerminalHook.load(std::memory_order_acquire));
 
@@ -614,9 +609,9 @@ void nonRecursiveAuthorizationOmitsNestedEntries()
       {},
       512U);
     const DrainResult drained = drainToTerminal(stream);
-    // DirectoryDiscoveryStream owns only this authorized root quantum.  It
-    // publishes the child directory as an item for a later lease, but must
-    // not recursively publish that child's file in the same stream.
+    // DirectoryDiscoveryStream owns only this authorized root quantum. It publishes the child
+    // directory as an item for a later lease and must not go on to publish that child's file in the
+    // same stream.
     REQUIRE(drained.entries == 2U);
     REQUIRE(drained.names.contains("root-entry.jpg"));
     REQUIRE(drained.names.contains("nested"));
@@ -645,8 +640,7 @@ void emptyRootKeepsTerminalBatchVisibleWithZeroEntries()
     REQUIRE(stream.bufferedEntries() == 0U);
     REQUIRE(waitUntil(
       [&]() { return stream.finished(); }, std::chrono::seconds{2}));
-    // finished() with a queued terminal is the state a consumer must never
-    // classify as FinishedWithoutBatch.
+    // A consumer must never classify finished() with a queued terminal as FinishedWithoutBatch.
     REQUIRE(!stream.terminalConsumed());
 
     const std::optional<dedup::DirectoryDiscoveryStream::Batch> terminal = stream.tryTake();
@@ -698,10 +692,9 @@ void byteBoundAccountsForLongNativePaths()
 void longTerminalErrorPathStillPublishesTypedTerminal()
 {
   TemporaryDirectory temporary;
-  // Use an extended-length root so this remains deterministic even when the
-  // process is running with the legacy MAX_PATH compatibility setting.  The
-  // forced directory-read failure below returns this whole path in the native
-  // error, which is intentionally much larger than the 2 KiB stream budget.
+  // An extended-length root keeps this deterministic when the process runs with the legacy MAX_PATH
+  // setting. The forced directory-read failure below returns this whole path in the native error,
+  // which is much larger than the 2 KiB stream budget on purpose.
   std::filesystem::path root = extendedPath(temporary.path() / "long-terminal-error-scope");
   createDirectory(root);
   for (std::size_t index = 0U; index < 16U; ++index)
@@ -770,9 +763,8 @@ void pauseFreezesProducerAndResumeCompletesExactSet()
     REQUIRE(waitUntil(
       [&]() { return stream.publishedEntries() >= 512U; }, std::chrono::seconds{5}));
     paused.store(true, std::memory_order_release);
-    // Free exactly one bounded batch after requesting pause.  A producer that
-    // is waiting for queue capacity must still poll the pause boundary before
-    // opening another native quantum.
+    // Free one batch after requesting pause. A producer waiting for queue capacity must still poll
+    // the pause before it opens another native quantum.
     const std::optional<dedup::DirectoryDiscoveryStream::Batch> firstBatch = stream.tryTake();
     REQUIRE(firstBatch.has_value());
     REQUIRE(!firstBatch->advance.terminal());
@@ -817,10 +809,9 @@ void pauseArrivingDuringNativeEntryDrainsQuantumWithoutDeadlock()
   ScopedHandle rootHandle = openDirectoryHandle(root);
   REQUIRE(rootHandle.valid());
 
-  // The first two pause polls happen before the native quantum starts.  Arm
-  // the pause on the first onEntry poll so the producer is tested while
-  // AuthorizedSession::advance is still executing, rather than only at the
-  // inter-quantum boundary covered by pauseFreezesProducer... above.
+  // The first two pause polls happen before the native quantum starts. Arm the pause on the first
+  // onEntry poll so it hits while AuthorizedSession::advance is running. pauseFreezesProducer...
+  // above covers the boundary between quanta.
   std::atomic_int pausePolls = 0;
   std::atomic_bool pauseTriggered = false;
   std::atomic_bool releasePause = false;
@@ -844,10 +835,9 @@ void pauseArrivingDuringNativeEntryDrainsQuantumWithoutDeadlock()
       [&]() { return pauseTriggered.load(std::memory_order_acquire); },
       std::chrono::seconds{5}));
 
-    // A pause observed from onEntry must let the current bounded native
-    // quantum publish its replayable prefix and then stop.  The old blocking
-    // waitForPause implementation remained inside onEntry here, so this
-    // assertion timed out with zero published entries until Resume arrived.
+    // A pause seen from onEntry must let the current native quantum publish its replayable prefix
+    // and then stop. If it blocked inside onEntry, this would time out with zero published entries
+    // until Resume.
     REQUIRE(waitUntil(
       [&]() { return stream.publishedEntries() > 0U; }, std::chrono::seconds{2}));
     const std::size_t publishedWhilePaused = stream.publishedEntries();
@@ -886,9 +876,8 @@ void operationPauseRetainsDeliveredEntryUntilResume()
         if (pausePolls.fetch_add(1, std::memory_order_acq_rel) >= 2
             && pauseArmed.exchange(false, std::memory_order_acq_rel))
         {
-          // As in the callback-pause regression, poll three occurs after
-          // delivering an entry. The operation gate must retain that entry
-          // rather than publish it after its pause acknowledgement.
+          // As in the callback-pause test, poll three comes after an entry was delivered. The
+          // operation gate must hold that entry and not publish it after acknowledging the pause.
           pauseGate->store(true, std::memory_order_release);
           pauseTriggered.store(true, std::memory_order_release);
           return true;
@@ -929,9 +918,9 @@ void operationPauseUnderBytePressurePreservesCurrentEntry()
     dedup::DirectoryDiscoveryStream stream(
       beginSession(root, rootHandle, leaseReleases), {}, {},
       512U, 8'192U, {}, pauseGate, activity);
-    // With no consumer and a small byte budget the producer must park inside
-    // onEntry after publishing its earlier prefix, not at the entry-count
-    // quantum limit. That current native entry still needs delivery.
+    // With no consumer and a small byte budget, the producer must park inside onEntry after
+    // publishing its earlier prefix, before it reaches the entry-count quantum limit. The current
+    // native entry still needs delivery.
     REQUIRE(waitUntil([&]() {
       return stream.publishedEntries() > 0U
         && activity->load(std::memory_order_acquire) == 1;
@@ -978,8 +967,8 @@ void operationPauseWaitsForNativeBoundaryAndRetainsPrefix()
       dedup::DirectoryDiscoveryStream stream(
         beginSession(root, rootHandle, leaseReleases),
         [&]() {
-          // The first two cancellation polls precede advance(); the third
-          // is inside its native quantum, as in the diagnostic regression.
+          // The first two cancellation polls come before advance(). The third is inside its native
+          // quantum, as in the diagnostic test.
           if (cancellationPolls.fetch_add(1, std::memory_order_acq_rel) == 2)
           {
             nativeObserverEntered.store(true, std::memory_order_release);
@@ -991,8 +980,8 @@ void operationPauseWaitsForNativeBoundaryAndRetainsPrefix()
           return false;
         },
         {}, 512U, std::size_t{8U} * 1024U * 1024U, {}, pauseGate, activity);
-      // Release the held callback before stream destruction on every failed
-      // assertion; otherwise a regression would strand a worker in this test.
+      // Release the held callback before the stream is destroyed on every failed assertion, or a
+      // regression would strand a worker in this test.
       const auto releaseOnExit = qScopeGuard([&]() {
         releaseNativeObserver.store(true, std::memory_order_release);
         pauseGate->store(false, std::memory_order_release);
@@ -1058,10 +1047,9 @@ void cancellationDrainsOnceAndReleasesAuthorizedLease()
     REQUIRE(waitUntil(
       [&]() { return stream.publishedEntries() == 512U; }, std::chrono::seconds{5}));
     REQUIRE(stream.bufferedEntries() == 512U);
-    // Stop while the bounded queue is full. The producer must publish a
-    // deferred cancellation marker without waiting for a consumer, release
-    // its authorized session, and become finished before the queue is
-    // drained.
+    // Stop while the queue is full. The producer must publish a deferred cancellation marker
+    // without waiting for a consumer, release its authorized session, and finish before the queue
+    // is drained.
     stream.requestStop();
     REQUIRE(waitUntil([&]() { return stream.finished(); }, std::chrono::seconds{2}));
     REQUIRE(leaseReleases.load(std::memory_order_acquire) == 1);
@@ -1113,8 +1101,8 @@ void externalCancellationWhileQueueFullStopsAndDrains()
       [&]() { return stream.publishedEntries() == 512U; }, std::chrono::seconds{5}));
     REQUIRE(stream.bufferedEntries() == 512U);
 
-    // Do not call requestStop(): this exercises the coordinator-owned
-    // cancellation callback while the producer is blocked by a full queue.
+    // Do not call requestStop(): this tests the coordinator's cancellation callback while a full
+    // queue blocks the producer.
     cancelled.store(true, std::memory_order_release);
     REQUIRE(waitUntil(
       [&]() { return cancellationObserved.load(std::memory_order_acquire); },
@@ -1162,9 +1150,9 @@ void producerFailureWhileQueueFullPublishesDeferredFailedTerminal()
       512U,
       std::size_t{8U} * 1024U * 1024U,
       [&]() {
-        // The first non-terminal quantum fills this one-batch queue. Throw
-        // only after that publication so the failed terminal publication is
-        // forced to take the deferred scalar path when cancellation races it.
+        // The first non-terminal quantum fills this one-batch queue. Throw only after that, so the
+        // failed terminal publication has to take the deferred scalar path when cancellation races
+        // it.
         failureHookEntered.store(true, std::memory_order_release);
         throw std::runtime_error("forced producer failure");
       });
@@ -1280,8 +1268,8 @@ void destructionWithFullQueueReleasesAuthorizedLease()
     REQUIRE(waitUntil(
       [&]() { return stream.publishedEntries() == 4'096U; }, std::chrono::seconds{5}));
     REQUIRE(!stream.finished());
-    // The destructor must wake a producer blocked by a full bounded queue and
-    // join it before the authorized session/lease goes out of scope.
+    // The destructor must wake a producer blocked by a full queue and join it before the authorized
+    // session/lease goes out of scope.
     stream.requestStop();
   }
   REQUIRE(leaseReleases.load(std::memory_order_acquire) == 1);
@@ -1361,8 +1349,8 @@ void destructionWithFullQueueReleasesAuthorizedLease()
 
 #endif
 
-// The test executable itself supplies a disposable child process. It never
-// opens the anchor or source paths: only the inherited policy mapping and pipe.
+// The test executable is also the disposable child process. It never opens the anchor or source
+// paths, only the inherited policy mapping and pipe.
 int runCloudFixture(const QStringList& arguments)
 {
 #ifdef _WIN32
@@ -1482,8 +1470,8 @@ void cloudWorkerIsolationAndPolicyBoundaries()
   REQUIRE(result.status == dedup::CloudFileStatus::ConfirmedIdentityChange);
   REQUIRE(result.invalidatesExpectedIdentity());
 
-  // Both confirmed outcomes must survive the streamed terminal boundary so
-  // discovery can request fresh coverage instead of retrying the old identity.
+  // Both confirmed outcomes must survive the streamed terminal boundary so discovery asks for fresh
+  // coverage and does not retry the old identity.
   for (const bool missing : {true, false})
   {
     request.attemptToken = missing ? QStringLiteral("fixture-missing") : QStringLiteral("fixture-replaced");
@@ -1516,8 +1504,8 @@ void cloudWorkerIsolationAndPolicyBoundaries()
     REQUIRE(terminals == 1);
   }
 
-  // Invalid media requests fail before checking the deliberately missing helper,
-  // proving that no source/content request can reach the process boundary.
+  // Invalid media requests fail before the missing helper is checked, so no source/content request
+  // can reach the process boundary.
   options.helperPath = QString::fromStdWString((temporary.path() / "absent-worker.exe").wstring());
   dedup::CloudFileWorkerClient neverLaunched(options);
   request.operation = dedup::CloudFileOperation::HydrateAndHashMedia;

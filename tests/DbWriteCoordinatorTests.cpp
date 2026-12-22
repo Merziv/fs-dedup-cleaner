@@ -319,9 +319,8 @@ void DbWriteCoordinatorTests::slowHealthyInitializationIsNotRejectedByElapsedTim
   QTemporaryDir directory;
   QVERIFY2(directory.isValid(), "Failed to create the temporary database directory");
 
-  // This deliberately exceeds the former production readiness deadline. The
-  // hook runs before SQLite is opened, so the fixture is deterministic and
-  // does not need a multi-gigabyte database or WAL to reproduce slow startup.
+  // Longer than the old production readiness deadline. The hook runs before SQLite is opened, so a
+  // slow startup can be reproduced without a multi-gigabyte database or WAL.
   constexpr auto kSlowInitialization = 5250ms;
   const auto started = std::chrono::steady_clock::now();
   DbWriteCoordinator coordinator(
@@ -375,8 +374,8 @@ void DbWriteCoordinatorTests::writerConnectionConfiguresBoundedWalAutocheckpoint
     return query.value(0).toInt();
   };
 
-  // 1. Default 4 KiB page database receives 16384 pages (64 MiB), matching the
-  // writer page cache and staying well below the 448 MiB WAL warning threshold.
+  // 1. A default 4 KiB page database gets 16384 pages (64 MiB), the same as the writer page cache
+  //   and well below the 448 MiB WAL warning threshold.
   const QString defaultPath = directory.filePath(QStringLiteral("wal_autocheckpoint_4k.sqlite"));
   {
     DbWriteCoordinator coordinator(defaultPath);
@@ -391,9 +390,8 @@ void DbWriteCoordinatorTests::writerConnectionConfiguresBoundedWalAutocheckpoint
     QCOMPARE(pragmas.first, 4096);
     QCOMPARE(pragmas.second, 16384);
 
-    // 3. Write > 6 MiB across 3 commits (exceeding SQLite's old 4 MiB default
-    // but below 64 MiB) and confirm a concurrent read-only connection sees all
-    // committed rows immediately.
+    // 3. Write > 6 MiB across 3 commits (over SQLite's old 4 MiB default, below 64 MiB). A
+    //   concurrent read-only connection must see all committed rows right away.
     const QString writeError = coordinator.execute([](QSqlDatabase& database) {
       QSqlQuery query(database);
       if (!query.exec(QStringLiteral(
@@ -456,8 +454,7 @@ void DbWriteCoordinatorTests::writerConnectionConfiguresBoundedWalAutocheckpoint
     QVERIFY2(coordinator.close(2s), "Default writer did not stop cleanly");
   }
 
-  // 2. A database with a larger page size scales pages down so the byte target
-  // stays bounded at <= 64 MiB.
+  // 2. A larger page size scales the page count down so the byte target stays <= 64 MiB.
   const QString largePagePath = directory.filePath(QStringLiteral("wal_autocheckpoint_16k.sqlite"));
   {
     const QString seedConnection =
@@ -595,11 +592,10 @@ void DbWriteCoordinatorTests::rejectsWriterWhenWalModeCannotBeNegotiated()
 
 void DbWriteCoordinatorTests::nonBaselineSchemaWriterPreservesCacheContent()
 {
-  // A non-baseline cache is routed to the confirmed clean reset; the writer
-  // may open it (Recycle Bin journal recovery still needs it) but must not
-  // rewrite its version or content before the user confirms. Every cache this
-  // application wrote is already WAL, so the writer's journal_mode=WAL request
-  // is a no-op for real caches and is deliberately not asserted here.
+  // A non-baseline cache goes to the confirmed clean reset. The writer may open it (Recycle Bin
+  // journal recovery still needs it) but must not rewrite its version or content before the user
+  // confirms. Every cache this app wrote is already WAL, so the writer's journal_mode=WAL request
+  // is a no-op for real caches and is not asserted here.
   QTemporaryDir directory;
   QVERIFY2(directory.isValid(), "Failed to create the temporary database directory");
   const QString databasePath = directory.filePath(QStringLiteral("non-baseline.sqlite"));
@@ -1188,8 +1184,8 @@ void DbWriteCoordinatorTests::runningReleasePolicyReleasesCallerAndStillJoins()
   QVERIFY2(failure.isEmpty(), qPrintable(failure));
   QCOMPARE(callbackCalls->load(std::memory_order_acquire), 1);
 
-  // Repeated shutdown cancellation is idempotent: it neither double-completes
-  // the promise nor detaches the still-running callable.
+  // A repeated shutdown cancellation changes nothing: the promise is not completed twice and the
+  // running callable is not detached.
   coordinator.requestStop();
   QVERIFY2(
     !coordinator.close(50ms),

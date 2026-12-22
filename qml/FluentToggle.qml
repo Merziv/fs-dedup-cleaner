@@ -1,9 +1,8 @@
 import QtQuick
 import QtQuick.Controls
 
-// The style's (FluentWinUI3) switch with an explicit accessible name, a
-// user-only toggle signal, and Return/Enter support.  The visible "On"/"Off"
-// label is optional because rows and headers already name the setting.
+// The FluentWinUI3 switch with an accessible name, a signal for user toggles only, and Return/Enter
+// support. The "On"/"Off" label is optional because rows and headers already name the setting.
 Switch {
     id: control
 

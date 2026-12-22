@@ -26,8 +26,8 @@ enum class CloudFileStatus : std::uint8_t
   InvalidRequest,
   AuthorizationFailed,
   WorkerUnavailable,
-  // Only emitted after a no-follow rooted observation and a fresh root proof.
-  // Provider errors and an unbound scope never establish either outcome.
+  // These two are sent only after a no-follow lookup under the root and a fresh root proof.
+  // Provider errors and an unbound scope never prove either one.
   ConfirmedMissing,
   ConfirmedIdentityChange,
 };
@@ -62,8 +62,8 @@ struct CloudFileWorkerResult final
   int height = 0;
   QString error;
   bool helperQuarantined = false;
-  // Native timestamps from the same post-hydration content snapshot. Older
-  // or injected helpers may omit them; callers then retain existing metadata.
+  // Native timestamps from the same post-hydration snapshot. Older or injected helpers may omit
+  // them, and callers then keep the existing metadata.
   bool hasTimestamps = false;
   qint64 createdMs = 0;
   qint64 modifiedMs = 0;

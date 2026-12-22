@@ -96,11 +96,9 @@ bool estimateStorageDiagnosticsRowCountWithoutScan(
     return false;
   }
 
-  // A rowid table's right-most row can be located through the table b-tree
-  // without walking every row.  This is only an estimate (deletions can leave
-  // gaps), but it keeps the fallback bounded for application tables whose
-  // exact count is not already part of the diagnostics snapshot.  WITHOUT
-  // ROWID and virtual tables fail closed and are omitted from the estimate.
+  // The last rowid is found without walking the table. It is only an estimate, because deletions
+  // leave gaps. Used for tables whose exact count is not in the diagnostics snapshot. WITHOUT ROWID
+  // and virtual tables are left out.
   QSqlQuery lastRow(database);
   const QString sql = QStringLiteral("SELECT rowid FROM main.%1 ORDER BY rowid DESC LIMIT 1")
                         .arg(quoteStorageDiagnosticsIdentifier(table));
@@ -304,12 +302,9 @@ bool collectStorageDiagnosticsFallback(
     qint64 rowCount = -1;
     if (schemaObject.type == QStringLiteral("table"))
     {
-      // The six session/frontier/canonical counts above are already part of the
-      // diagnostics snapshot.  Never add an unbounded COUNT(*) scan for an
-      // unknown table merely to populate an optional object estimate: on a
-      // multi-gigabyte cache that would make Copy diagnostics unexpectedly
-      // compete with scanning.  For an ordinary rowid table, the fallback
-      // uses only its right-most row as a bounded estimate instead.
+      // Reuse the six counts above and never run COUNT(*) on other tables for an optional estimate.
+      // On a cache of several gigabytes that would make Copy diagnostics compete with scanning.
+      // Ordinary rowid tables use their last rowid as the estimate.
       bool exactRowCount = false;
       rowCount = rowCountForTable(schemaObject.name, &exactRowCount);
       if (rowCount < 0)
@@ -582,8 +577,8 @@ DatabaseManager::StorageDiagnostics DatabaseManager::inspectStorageAtPath(
         *value = query.value(0).toLongLong();
         return true;
       };
-      // Read user_version separately: keeping the required metrics explicit
-      // avoids treating an optional table/count query as a failed snapshot.
+      // Read user_version on its own, so a failing optional table or count query does not look like
+      // a failed snapshot.
       qint64 schemaVersion = 0;
       const bool schemaVersionAvailable =
         scalar(QStringLiteral("PRAGMA user_version"), &schemaVersion);
@@ -821,11 +816,9 @@ DatabaseManager::DirectoryIssuePage DatabaseManager::loadDirectoryIssuePageFromD
   const QString searchText = request.searchText.trimmed();
   const bool hasCursor = request.beforeLastSeenMs > 0 && request.beforeId > 0;
 
-  // Keep the page query bounded at the SQL boundary.  The previous
-  // implementation streamed the complete issue archive and applied every
-  // filter in C++, which made a small page request scan an unbounded history
-  // and could hold a WAL reader during shutdown.  Build the same predicates
-  // for the count and page queries, then fetch only one page plus a sentinel.
+  // Filter and page in SQL, so a small request does not scan the whole issue history or hold a WAL
+  // reader during shutdown. The count and page queries share these predicates, and the page fetches
+  // one extra row.
   struct IssueQuerySpec final
   {
     QStringList predicates;
@@ -1131,10 +1124,9 @@ DatabaseManager::DirectoryIssueCounts DatabaseManager::countDirectoryIssuesFromD
   }
   result.activeCount = qMax<qint64>(0, activeQuery.value(0).toLongLong());
 
-  // The active badge is refreshed frequently, including during a scan.  Do
-  // not make every such refresh walk the entire historical issue archive and
-  // evaluate the intrinsic-root policy expression for every row.  The dialog
-  // page path requests the exact history total when it is visible.
+  // The badge refreshes often, also during a scan. Skip the history total here: it walks the whole
+  // archive and evaluates the intrinsic-root policy for every row. The dialog asks for it when
+  // visible.
   if (!includeHistory)
   {
     return result;
@@ -1359,8 +1351,8 @@ qint64 DatabaseManager::countActiveDirectoryIssueDescendantsFromDatabase(
   while (query.next())
   {
     const QString locator = query.value(0).toString();
-    // Keep a policy check after the SQL filter as a defense-in-depth measure
-    // for non-canonical spellings and future policy revisions.
+    // Second check for non-canonical spellings the SQL filter can miss, and for later policy
+    // changes.
     if (dedup::isIntrinsicProtectedRootPath(locator.toStdWString()))
     {
       continue;
@@ -1461,11 +1453,9 @@ bool DatabaseManager::clearDirectoryIssueHistoryFromDatabase(
     return false;
   };
 
-  // Cancellation is checked before every bounded SQL unit.  When this
-  // function owns the transaction, fail() rolls the complete clear back so a
-  // user never observes a partially-cleared issue archive.  When a caller
-  // owns the transaction, returning false leaves the caller's transaction in
-  // charge of the rollback decision, as with other DatabaseManager helpers.
+  // Check for cancellation before every SQL step. If this function owns the transaction, fail()
+  // rolls the whole clear back. Otherwise returning false leaves the rollback to the caller, as in
+  // the other DatabaseManager helpers.
   if (cancellationRequested())
   {
     return fail(cancellationMessage);
@@ -1482,10 +1472,8 @@ bool DatabaseManager::clearDirectoryIssueHistoryFromDatabase(
     return false;
   }
 
-  // Do not issue one unbounded DELETE over the archive.  Apart from making a
-  // large history clear monopolize the writer, that would leave no safe point
-  // at which a cancellation request could be honoured.  Select and delete a
-  // bounded row-id prefix in the same transaction instead.
+  // Delete in batches by row id within the same transaction. One big DELETE on a long history would
+  // hold the writer and leave no point to cancel.
   const auto deleteRowsMatching = [&](const QString& predicate, const QVariantList& values) {
     while (true)
     {
@@ -1576,10 +1564,9 @@ bool DatabaseManager::clearDirectoryIssueHistoryFromDatabase(
   {
     if (!enabledExcludedScopes.isEmpty())
     {
-      // Walk the surviving current-session rows by id.  Keyset pagination is
-      // important here: deleting excluded rows must not cause OFFSET-based
-      // pages to skip the next row, while non-excluded rows must not make the
-      // first batch repeat forever.
+      // Page through the current session's rows by id. With OFFSET, deleting excluded rows would
+      // skip the next ones. Always reading the first batch would repeat forever when nothing in it
+      // is excluded.
       qint64 lastExaminedId = 0;
       while (true)
       {
@@ -1649,10 +1636,9 @@ bool DatabaseManager::clearDirectoryIssueHistoryFromDatabase(
           deleteExcluded.finish();
         }
 
-        // If all rows in the page were non-excluded, lastExaminedId still
-        // advanced and the next iteration will terminate cleanly with an
-        // empty page.  Do not use QSqlQuery::size() here: SQLite drivers are
-        // allowed to report -1 for a forward-only result.
+        // lastExaminedId advances even when nothing was excluded, so the loop ends on an empty
+        // page. Do not use QSqlQuery::size(): SQLite drivers may return -1 for a forward-only
+        // result.
       }
     }
   }
