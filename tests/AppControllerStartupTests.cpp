@@ -13,6 +13,7 @@
 #include "PathUtils.h"
 #include "ProfileStateStore.h"
 #include "ScanCoordinator.h"
+#include "ScanStateTestSupport.h"
 #include "ScopeRepository.h"
 #include "TrashJournal.h"
 #include "WorkScheduler.h"
@@ -5324,9 +5325,9 @@ void AppControllerStartupTests::storageOptimizationDrainsCompletedCurrentDespite
       if (!query.exec(statement))
         return query.lastError().text();
     QString membershipError;
-    if (!dedup::DurableScanState::upsertCandidateMembershipKeys(
+    if (!test_support::upsertCandidateMembershipKeys(
           database, 2, 2, {QByteArray::fromHex("01"), QByteArray::fromHex("02"), QByteArray::fromHex("03")},
-          nullptr, &membershipError, 2, false))
+          nullptr, &membershipError, 2))
       return membershipError;
     return QString{};
   });
@@ -5420,9 +5421,8 @@ void AppControllerStartupTests::storageOptimizationReclaimsFreelistDespiteHeldSe
       if (!query.exec(sql))
         return query.lastError().text();
     QString membershipError;
-    if (!dedup::DurableScanState::upsertCandidateMembershipKeys(
-          database, 2, 2, {QByteArray::fromHex("01")}, nullptr, &membershipError, std::nullopt,
-          false))
+    if (!test_support::upsertCandidateMembershipKeys(
+          database, 2, 2, {QByteArray::fromHex("01")}, nullptr, &membershipError, std::nullopt))
       return membershipError;
     return QString{};
   });
@@ -5629,8 +5629,8 @@ void AppControllerStartupTests::automaticVerificationRespectsAttachedStorageCool
       if (!query.exec(statement))
         return query.lastError().text();
     QString membershipError;
-    if (!dedup::DurableScanState::upsertCandidateMembershipKeys(
-          database, 1, 1, {QByteArray::fromHex("01")}, nullptr, &membershipError, 1, false))
+    if (!test_support::upsertCandidateMembershipKeys(
+          database, 1, 1, {QByteArray::fromHex("01")}, nullptr, &membershipError, 1))
       return membershipError;
     return QString{};
   });
@@ -26572,6 +26572,27 @@ void AppControllerStartupTests::requestScanStartDefersForAllSqliteReadersAndResu
   QVERIFY(cancelToken->load(std::memory_order_acquire));
   QVERIFY(!controller.scanning());
   QVERIFY(!controller.m_scanWatcher.isRunning());
+
+  // Each finishing reader calls the resume directly. Those calls must share one
+  // 50 ms retry timer; one chain per call would poll many times faster.
+  for (int index = 0; index < 8; ++index)
+  {
+    controller.resumeDeferredScanStartAfterDatabaseReader();
+    QTest::qWait(5);
+  }
+  int retries = 0;
+  QElapsedTimer retryWindow;
+  retryWindow.start();
+  while (retryWindow.elapsed() < 400)
+  {
+    cancelToken->store(false, std::memory_order_release);
+    QTest::qWait(1);
+    if (cancelToken->load(std::memory_order_acquire))
+    {
+      ++retries;
+    }
+  }
+  QVERIFY2(retries <= 12, qPrintable(QStringLiteral("retries=%1").arg(retries)));
 
   AppController::DirectoryIssueCountLoadResult result;
   result.cancelled = true;

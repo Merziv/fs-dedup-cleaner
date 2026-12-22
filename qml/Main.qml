@@ -656,10 +656,6 @@ ApplicationWindow {
                 return qsTr("Paused")
             if (controller.scanning && controller.scanPauseState === 3)
                 return qsTr("Resuming")
-            // Compatibility fallback for a controller from before the typed
-            // pause-state property was introduced.
-            if (controller.scanning && controller.scanPaused)
-                return qsTr("Paused")
             // A later plan generation checks again the files this scan
             // already counted; say so instead of looking like a restart.
             if (Boolean(root.controllerValue("scanRecheckPass", false))

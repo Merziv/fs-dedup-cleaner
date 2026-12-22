@@ -1672,12 +1672,8 @@ void PipelineSlotRunner::applyRollingAdaptiveTarget(const qint64 commitDurationM
     {
       std::lock_guard lock(operationResources->rollingCoordinator->mutex);
       const qint64 nowMs = qMax<qint64>(1, slotNowMs);
-      // The first rolling publication used to start the rate clock at the
-      // same timestamp as its commit and then divide by a one-millisecond
-      // floor.  A normal 4,096-row commit could therefore be presented as
-      // millions of files per second for the first telemetry packet.  Rate
-      // this operation from its monotonic origin and withhold the value
-      // until a meaningful one-second interval has elapsed.
+      // Rate from the operation's monotonic origin, and only after one second:
+      // a rate measured from the first commit shows millions of files per second.
       if (operationResources->rollingCoordinator->committedRateStartMs < 0)
       {
         operationResources->rollingCoordinator->committedRateStartMs = 0;
@@ -6218,10 +6214,8 @@ if (!journalDeltaMode && durableFrontierDrained)
     // A rejected terminal directory is a durable coverage outcome, not a
     // user cancellation.  The current run has already committed its
     // candidate rows and there are no remaining file leases here, so keep
-    // those results actionable while reporting incomplete coverage.  Do
-    // not touch the shared ScanControl: doing so used to make a genuine
-    // partial scan look like an unsolicited Cancel and discarded the
-    // foreground operation's cancellation provenance.
+    // those results actionable while reporting incomplete coverage. Do not
+    // cancel the shared ScanControl: a partial scan is not a user Cancel.
     result.cancelled = false;
     result.terminationReason = dedup::ScanTerminationReason::PartialCoverage;
     if (scanControl != nullptr)

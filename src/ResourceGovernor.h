@@ -249,15 +249,11 @@ public:
     reserveWork(const WorkRequest& request, const std::atomic_bool* cancelToken);
   [[nodiscard]] AcquireResult tryReserveWork(const WorkRequest& request);
 
-  void setLimits(Limits limits);
   [[nodiscard]] Limits limits() const;
 
   [[nodiscard]] bool registerVolume(const VolumeInfo& volume);
   [[nodiscard]] bool
     setVolumeReaderLimit(const QString& normalizedVolumeKey, std::uint32_t readerLimit);
-  [[nodiscard]] bool setReaderLimitForPath(const QString& path, std::uint32_t readerLimit);
-  [[nodiscard]] bool clearVolumeReaderLimit(const QString& normalizedVolumeKey);
-  [[nodiscard]] std::uint32_t readerLimitForPath(const QString& path) const;
   [[nodiscard]] ReadSampleResult
     recordReadSample(const QString& normalizedVolumeKey, const NativeReadSample& sample) noexcept;
   void recordReadFailure(const QString& normalizedVolumeKey) noexcept;

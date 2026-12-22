@@ -1427,91 +1427,6 @@ void PipelineSlotRunner::publishLocalActiveCandidateEstimate()
   }
 }
 
-bool PipelineSlotRunner::refreshActiveCandidateEstimate()
-{
-struct ActiveCandidateEstimateSnapshot final
-{
-  std::optional<dedup::DiscoveryActiveCandidateCounts> active;
-  QString error;
-};
-  try
-  {
-    const auto response =
-      writeCoordinator
-        ->submitCancellable(
-          [sessionId = durableSession.sessionId](QSqlDatabase& writeDatabase) {
-            ActiveCandidateEstimateSnapshot snapshot;
-            snapshot.active = dedup::DurableScanState::activeCandidateCounts(
-              writeDatabase, sessionId, &snapshot.error);
-            if (!snapshot.active.has_value())
-            {
-              return snapshot;
-            }
-            // The active counter is the only admission estimate needed here.
-            // Counting promotable spool rows used to run a bounded-looking
-            // COUNT over the durable spool with a correlated active-row
-            // probe. On a large retained spool that probe could scan many
-            // rows before returning, blocking the single writer and
-            // preventing discovery/validation from starting. Spool
-            // promotion is already bounded and performed atomically by the
-            // next leaseFileCandidates() call, so do not speculate about it
-            // on this hot path.
-            return snapshot;
-          },
-          scanStopToken,
-          DbWriteCoordinator::RunningCancellationPolicy::WaitForCompletion)
-        .get();
-    if (!response.error.isEmpty() || !response.active.has_value())
-    {
-      result.errorMessage = response.error.isEmpty()
-                              ? QStringLiteral(
-                                  "Active durable candidate count could not be loaded.")
-                              : response.error;
-      return false;
-    }
-    activeCandidateEstimate = *response.active;
-    if (operationResources != nullptr)
-    {
-      const qint64 activeReady = qMin<qint64>(
-        8'192, qMax<qint64>(0, activeCandidateEstimate->total()));
-      operationResources->rollingQueueReadyCandidates = activeReady;
-      operationResources->rollingQueueReadyKnown = true;
-      if (request.rollingQueueReadyCandidatesOverrideForTesting)
-      {
-        const qint64 overrideValue =
-          request.rollingQueueReadyCandidatesOverrideForTesting();
-        operationResources->rollingQueueReadyKnown = overrideValue >= 0;
-        operationResources->rollingQueueReadyCandidates =
-          overrideValue >= 0 ? qMin<qint64>(
-            overrideValue, dedup::kMaximumPendingDiscoveryFiles) : 0;
-      }
-    }
-    return true;
-  }
-  catch (const DbWriteCoordinator::Cancelled&)
-  {
-    result.cancelled = true;
-    return false;
-  }
-  catch (const std::exception& error)
-  {
-    // A writer task can fail after a directory lease has already been
-    // acquired.  Keep this failure on the operation's cleanup path instead
-    // of allowing the future exception to bypass the lease-return guard.
-    durableLeaseRecoveryRequested = true;
-    result.errorMessage = QStringLiteral(
-                            "Active durable candidate count failed: %1")
-                            .arg(QString::fromUtf8(error.what()));
-    return false;
-  }
-  catch (...)
-  {
-    durableLeaseRecoveryRequested = true;
-    result.errorMessage = QStringLiteral("Active durable candidate count failed.");
-    return false;
-  }
-}
-
 void PipelineSlotRunner::applyLocalDurableDelta(const int scopeOrdinal, const qint64 completedDirectories, const qint64 pendingDirectories, const qint64 rejectedDirectories, const qint64 pendingFiles, const qint64 discoveredCandidatesAfterCommit, const quint64 appendSequence)
 {
   if (operationResources)
@@ -1909,112 +1824,6 @@ bool PipelineSlotRunner::tryCloseCandidatePlan(const bool revalidatedFallbackTra
     result.errorMessage = QString::fromUtf8(error.what());
     return false;
   }
-}
-
-bool PipelineSlotRunner::rejectDurableDirectory(const dedup::DiscoveryDirectory& directory, const QString& reason, const dedup::DirectoryIssueFailureDetails* details)
-{
-  const std::optional<dedup::DirectoryIssueFailureDetails> detailsCopy =
-    details != nullptr
-      ? std::optional<dedup::DirectoryIssueFailureDetails>(*details)
-      : std::optional<dedup::DirectoryIssueFailureDetails>{};
-  try
-  {
-    const QString rejectionError =
-      discoveryWriterContext->reject(directory, reason, detailsCopy).get();
-    if (!rejectionError.isEmpty())
-    {
-      result.errorMessage = rejectionError;
-      return false;
-    }
-    result.skippedDirectories =
-      qMin(std::numeric_limits<int>::max(), result.skippedDirectories + 1);
-    durableDirectoriesPending = qMax<qint64>(0, durableDirectoriesPending - 1);
-    applyLocalDurableDelta(directory.scopeOrdinal, 0, -1, 1, 0);
-    return true;
-  }
-  catch (const DbWriteCoordinator::Cancelled&)
-  {
-    result.cancelled = true;
-    return false;
-  }
-}
-
-bool PipelineSlotRunner::retireIntrinsicDirectory(const dedup::DiscoveryDirectory& directory)
-{
-    try
-    {
-      const QString retirementError =
-        discoveryWriterContext->retireIntrinsic(directory).get();
-      if (!retirementError.isEmpty())
-      {
-        result.errorMessage = retirementError;
-        return false;
-      }
-      result.skippedDirectories =
-        qMin(std::numeric_limits<int>::max(), result.skippedDirectories + 1);
-      durableDirectoriesPending = qMax<qint64>(0, durableDirectoriesPending - 1);
-      applyLocalDurableDelta(directory.scopeOrdinal, 0, -1, 1, 0);
-      return true;
-    }
-    catch (const DbWriteCoordinator::Cancelled&)
-    {
-      result.cancelled = true;
-      return false;
-    }
-}
-
-bool PipelineSlotRunner::requeueReplacedDurableDirectory(const dedup::DiscoveryDirectory& directory, const QByteArray& observedFileId)
-{
-    try
-    {
-      const QString requeueError =
-        discoveryWriterContext->requeueReplaced(directory, observedFileId).get();
-      if (!requeueError.isEmpty())
-      {
-        result.errorMessage = requeueError;
-        return false;
-      }
-      return true;
-    }
-    catch (const DbWriteCoordinator::Cancelled&)
-    {
-      result.cancelled = true;
-      return false;
-    }
-}
-
-bool PipelineSlotRunner::retireVanishedDurableDirectory(const dedup::DiscoveryDirectory& directory, const dedup::DirectoryIssueFailureDetails& details)
-{
-    try
-    {
-      const QString retirementError =
-        discoveryWriterContext->retireVanished(directory, details).get();
-      if (!retirementError.isEmpty())
-      {
-        result.errorMessage = retirementError;
-        return false;
-      }
-      durableDirectoriesPending = qMax<qint64>(0, durableDirectoriesPending - 1);
-      applyLocalDurableDelta(directory.scopeOrdinal, 0, -1, 0, 0);
-      return true;
-    }
-    catch (const DbWriteCoordinator::Cancelled&)
-    {
-      result.cancelled = true;
-      return false;
-    }
-}
-
-bool PipelineSlotRunner::publishProducerEvent(DurableDiscoveryProducer::EventPayload payload)
-{
-  if (durableDiscoveryProducerOwner->publish(std::move(payload)))
-  {
-    return true;
-  }
-  durableLeaseRecoveryRequested = true;
-  result.errorMessage = QStringLiteral(
-    "The durable discovery producer event mailbox could not accept a bounded event.");
-  return false;
 }
 
 bool PipelineSlotRunner::drainProducerEvents()
@@ -7611,7 +7420,7 @@ const int maxQueuedDiscoveredCandidates = static_cast<int>(qMin<std::size_t>(
   return std::nullopt;
 }
 
-std::optional<ScanResult> PipelineSlotRunner::drainLegacyDiscoveryQueueAndBarrier()
+std::optional<ScanResult> PipelineSlotRunner::drainDiscoveryQueueAndBarrier()
 {
   preparedCacheSnapshotAvailable = static_cast<bool>(preparedCacheSnapshotPermit);
 if (preparedCacheSnapshotAvailable)

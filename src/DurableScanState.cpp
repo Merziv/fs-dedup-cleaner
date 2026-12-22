@@ -24,20 +24,13 @@ using namespace durable_scan_internal;
 
 namespace {
 
-// A non-journal volume in state=1 is normally an abandoned consistency pass
-// and must be rebuilt from its authorized roots.  A deliberate idle location
-// restart also leaves that marker behind, however, after atomically replacing
-// the selected scope with a clean pending root.  Keep recovery fail-closed by
-// classifying a volume as interrupted only when its durable frontier proves
-// that work was admitted, or when the expected clean frontier is incomplete.
+// A non-journal volume in state=1 is an abandoned consistency pass, or an idle
+// location restart that left a clean pending root. It counts as interrupted unless
+// every enabled included scope on the volume has exactly its current-generation
+// root and no lease, child, file/spool row or admission count.
 //
-// This is deliberately evaluated once before recovery mutations. The
-// aliases are supplied only by this file's
-// fixed query strings; they are not user-controlled SQL.  A fresh pending
-// root is exempt only when *all* enabled included scopes on the volume have
-// the exact current-generation root identity.  Any lease, child, file/spool
-// row, admission count, stale-generation row, malformed root, or missing root
-// keeps the historical crash-recovery/rebase behavior.
+// Evaluate once, before recovery mutates anything. The aliases come only from
+// this file's fixed query strings; they are not user-controlled SQL.
 QString interruptedNonJournalVolumePredicate(
   const QString& sessionAlias, const QString& volumeAlias)
 {
@@ -264,10 +257,9 @@ bool updateCandidatePlanAfterPathDelta(
   QSqlDatabase& database,
   const qint64 sessionId,
   const qint64 added,
-  const qint64 removed,
   QString* errorMessage)
 {
-  if (added == 0 && removed == 0)
+  if (added == 0)
   {
     return true;
   }
@@ -275,26 +267,17 @@ bool updateCandidatePlanAfterPathDelta(
   if (!update.prepare(QStringLiteral(
         "UPDATE scan_discovery_sessions SET "
         "discovered_candidates = CASE "
-        "WHEN ? > 0 AND discovered_candidates > 9223372036854775807 - ? "
+        "WHEN discovered_candidates > 9223372036854775807 - ? "
         "THEN 9223372036854775807 "
-        "WHEN ? > 0 THEN discovered_candidates + ? "
-        "WHEN ? > discovered_candidates THEN 0 "
-        "ELSE discovered_candidates - ? END, "
+        "ELSE discovered_candidates + ? END, "
         "candidate_plan_state = 0, updated_ms=? WHERE id=? AND state<>6")))
   {
     return fail(update, errorMessage);
   }
-  // Bind both the branch selectors and the arithmetic operands explicitly;
-  // using a single signed delta would make qint64 underflow possible when a
-  // stale journal tombstone is replayed.
   update.bindValue(0, added);
   update.bindValue(1, added);
-  update.bindValue(2, added);
-  update.bindValue(3, added);
-  update.bindValue(4, removed);
-  update.bindValue(5, removed);
-  update.bindValue(6, nowMs());
-  update.bindValue(7, sessionId);
+  update.bindValue(2, nowMs());
+  update.bindValue(3, sessionId);
   if (!update.exec() || update.numRowsAffected() != 1)
   {
     return fail(
@@ -302,229 +285,6 @@ bool updateCandidatePlanAfterPathDelta(
         ? QStringLiteral("The discovery candidate session disappeared while applying a path delta.")
         : update.lastError().text(),
       errorMessage);
-  }
-  return true;
-}
-
-bool removeDiscoveryCandidatePathKeysInTransaction(
-  QSqlDatabase& database,
-  const qint64 sessionId,
-  const QVector<QByteArray>& pathKeys,
-  qint64* removedCount,
-  QString* errorMessage)
-{
-  if (removedCount != nullptr)
-  {
-    *removedCount = 0;
-  }
-  if (sessionId <= 0)
-  {
-    return fail(QStringLiteral("The discovery candidate session is invalid."), errorMessage);
-  }
-  if (pathKeys.size() > kMaximumCandidateMembershipCheckKeys)
-  {
-    return fail(QStringLiteral("The candidate membership removal page is too large."), errorMessage);
-  }
-  // Candidate-plan closure is a snapshot fence.  A journal tombstone for a
-  // key already in the closed generation must not mutate that snapshot in
-  // place: the caller has to roll the change into a new discovery generation
-  // first.  Unknown keys are intentionally a no-op so replaying a tombstone
-  // after a generation transition remains idempotent.
-  QSqlQuery planState(database);
-  if (!planState.prepare(QStringLiteral(
-        "SELECT candidate_plan_state,generation FROM scan_discovery_sessions "
-        "WHERE id=? AND state<>6")))
-  {
-    return fail(planState, errorMessage);
-  }
-  planState.bindValue(0, sessionId);
-  if (!planState.exec() || !planState.next())
-  {
-    return fail(
-      planState.lastError().text().isEmpty()
-        ? QStringLiteral("The discovery candidate session is unavailable.")
-        : planState.lastError().text(),
-      errorMessage);
-  }
-  const bool planWasClosed =
-    planState.value(0).toInt() == static_cast<int>(DiscoveryCandidatePlanState::Closed);
-  const int planGeneration = planState.value(1).toInt();
-  planState.finish();
-  if (planGeneration <= 0)
-  {
-    return fail(QStringLiteral("The discovery candidate generation is invalid."), errorMessage);
-  }
-  QSet<QByteArray> uniqueKeys;
-  uniqueKeys.reserve(pathKeys.size());
-  MembershipPrefixCache prefixCache;
-  if (planWasClosed)
-  {
-    // Check the whole tombstone batch before issuing a DELETE.  This keeps a
-    // mixed known/unknown batch atomic even when the caller owns an outer
-    // journal transaction: a known current-generation key rejects the batch,
-    // while a batch containing only historical/unknown keys is a no-op.
-    QSqlQuery membership(database);
-    if (!membership.prepare(QStringLiteral(
-          "SELECT 1 FROM scan_discovery_candidate_membership "
-          "WHERE session_id=? AND prefix_id=? AND leaf_hash=? AND plan_generation=? LIMIT 1")))
-    {
-      return fail(membership, errorMessage);
-    }
-    for (const QByteArray& key : pathKeys)
-    {
-      if (key.isEmpty())
-      {
-        return fail(QStringLiteral("A journal tombstone has an empty path key."), errorMessage);
-      }
-      if (uniqueKeys.contains(key))
-      {
-        continue;
-      }
-      uniqueKeys.insert(key);
-      const CompactMembershipKeyParts parts =
-        DurableScanState::compactMembershipKeyParts(key);
-      const std::optional<qint64> prefixId =
-        lookupMembershipPrefixId(database, sessionId, parts.dirKey, prefixCache, errorMessage);
-      if (!prefixId.has_value())
-      {
-        return false;
-      }
-      if (*prefixId <= 0)
-      {
-        continue;
-      }
-      membership.bindValue(0, sessionId);
-      membership.bindValue(1, *prefixId);
-      membership.bindValue(2, parts.leafHash);
-      membership.bindValue(3, planGeneration);
-      if (!membership.exec())
-      {
-        return fail(membership, errorMessage);
-      }
-      if (membership.next())
-      {
-        membership.finish();
-        return fail(
-          QStringLiteral("The closed discovery candidate plan cannot remove paths."),
-          errorMessage);
-      }
-      if (membership.lastError().isValid())
-      {
-        const QString queryError = membership.lastError().text();
-        membership.finish();
-        return fail(queryError, errorMessage);
-      }
-      membership.finish();
-    }
-    return true;
-  }
-  QSqlQuery remove(database);
-  if (!remove.prepare(QStringLiteral(
-        "DELETE FROM scan_discovery_candidate_membership "
-        "WHERE session_id=? AND prefix_id=? AND leaf_hash=? AND plan_generation=("
-        "SELECT generation FROM scan_discovery_sessions WHERE id=?)")))
-  {
-    return fail(remove, errorMessage);
-  }
-  QSqlQuery checked(database);
-  if (!checked.prepare(QStringLiteral(
-        "SELECT checked_generation FROM scan_discovery_candidate_membership "
-        "WHERE session_id=? AND prefix_id=? AND leaf_hash=? AND plan_generation=? LIMIT 1")))
-  {
-    return fail(checked, errorMessage);
-  }
-  qint64 removed = 0;
-  qint64 removedChecked = 0;
-  for (const QByteArray& key : pathKeys)
-  {
-    if (key.isEmpty())
-    {
-      return fail(QStringLiteral("A journal tombstone has an empty path key."), errorMessage);
-    }
-    if (uniqueKeys.contains(key))
-    {
-      continue;
-    }
-    uniqueKeys.insert(key);
-    const CompactMembershipKeyParts parts =
-      DurableScanState::compactMembershipKeyParts(key);
-    const std::optional<qint64> prefixId =
-      lookupMembershipPrefixId(database, sessionId, parts.dirKey, prefixCache, errorMessage);
-    if (!prefixId.has_value())
-    {
-      return false;
-    }
-    if (*prefixId <= 0)
-    {
-      continue;
-    }
-    checked.bindValue(0, sessionId);
-    checked.bindValue(1, *prefixId);
-    checked.bindValue(2, parts.leafHash);
-    checked.bindValue(3, planGeneration);
-    if (!checked.exec())
-    {
-      return fail(checked, errorMessage);
-    }
-    const bool wasChecked = checked.next()
-                            && checked.value(0).toInt() == planGeneration;
-    if (checked.lastError().isValid())
-    {
-      return fail(checked, errorMessage);
-    }
-    checked.finish();
-    remove.bindValue(0, sessionId);
-    remove.bindValue(1, *prefixId);
-    remove.bindValue(2, parts.leafHash);
-    remove.bindValue(3, sessionId);
-    if (!remove.exec())
-    {
-      return fail(remove, errorMessage);
-    }
-    if (remove.numRowsAffected() == 1)
-    {
-      ++removed;
-      if (wasChecked)
-      {
-        ++removedChecked;
-      }
-    }
-    remove.finish();
-  }
-  if (!updateCandidatePlanAfterPathDelta(database, sessionId, 0, removed, errorMessage))
-  {
-    return false;
-  }
-  if (removedChecked > 0)
-  {
-    QSqlQuery updateChecked(database);
-    if (!updateChecked.prepare(QStringLiteral(
-          "UPDATE scan_discovery_sessions SET unique_checked_count=CASE "
-          "WHEN unique_checked_count_valid=1 AND unique_checked_count>? "
-          "THEN unique_checked_count-? "
-          "WHEN unique_checked_count_valid=1 THEN 0 "
-          "ELSE unique_checked_count END, updated_ms=? "
-          "WHERE id=? AND generation=? AND state<>6")))
-    {
-      return fail(updateChecked, errorMessage);
-    }
-    updateChecked.bindValue(0, removedChecked);
-    updateChecked.bindValue(1, removedChecked);
-    updateChecked.bindValue(2, nowMs());
-    updateChecked.bindValue(3, sessionId);
-    updateChecked.bindValue(4, planGeneration);
-    if (!updateChecked.exec() || updateChecked.numRowsAffected() != 1)
-    {
-      return fail(
-        updateChecked.lastError().text().isEmpty()
-          ? QStringLiteral("The unique checked counter could not be adjusted.")
-          : updateChecked.lastError().text(),
-        errorMessage);
-    }
-  }
-  if (removedCount != nullptr)
-  {
-    *removedCount = removed;
   }
   return true;
 }
@@ -2308,7 +2068,7 @@ bool registerDiscoveryCandidatePathKeysInTransaction(
       QStringLiteral("The closed discovery candidate plan cannot admit new paths."),
       errorMessage);
   }
-  if (!updateCandidatePlanAfterPathDelta(database, sessionId, inserted, 0, errorMessage))
+  if (!updateCandidatePlanAfterPathDelta(database, sessionId, inserted, errorMessage))
   {
     return false;
   }
@@ -3314,12 +3074,9 @@ bool DurableScanState::recoverInterruptedWork(QSqlDatabase& database, QString* e
       query.numRowsAffected(),
       admissionResetTimer.nsecsElapsed());
   }
-  // Lease cleanup used to scan the complete frontier and files tables even
-  // when only one session had abandoned work.  Keep the same recovery
-  // semantics, including retired sessions, but find abandoned leases through
-  // the existing (session_id,state,id) indexes and probe their children through
-  // parent/directory-leading indexes. Without those explicit child indexes,
-  // SQLite can scan a million-row session before applying an empty lease set.
+  // Find abandoned leases (retired sessions included) through the
+  // (session_id,state,id) indexes and their children through INDEXED BY: without
+  // it SQLite can scan a million-row session before applying an empty lease set.
   // Foreign keys guarantee that discovery rows belong to these session ids.
   QSqlQuery deleteLeasedChildDirectories(database);
   QSqlQuery deleteLeasedFiles(database);
@@ -3629,69 +3386,6 @@ std::optional<int> DurableScanState::lookupCandidateMembershipPlanGeneration(
   return 0;
 }
 
-bool DurableScanState::upsertCandidateMembershipKeys(
-  QSqlDatabase& database,
-  const qint64 sessionId,
-  const int planGeneration,
-  const QVector<QByteArray>& pathKeys,
-  qint64* changedCount,
-  QString* errorMessage,
-  const std::optional<int> checkedGeneration,
-  const bool manageTransaction)
-{
-  if (changedCount != nullptr)
-  {
-    *changedCount = 0;
-  }
-  if (
-    sessionId <= 0 || planGeneration < 0
-    || (checkedGeneration.has_value() && *checkedGeneration < 0))
-  {
-    return fail(
-      QStringLiteral("The candidate membership upsert parameters are invalid."), errorMessage);
-  }
-  QSet<QByteArray> uniqueKeys;
-  uniqueKeys.reserve(pathKeys.size());
-  for (const QByteArray& pathKey : pathKeys)
-  {
-    if (pathKey.isEmpty())
-    {
-      return fail(QStringLiteral("A candidate membership key is empty."), errorMessage);
-    }
-    uniqueKeys.insert(pathKey);
-  }
-  if (uniqueKeys.isEmpty())
-  {
-    return true;
-  }
-  QVector<QByteArray> orderedKeys = uniqueKeys.values().toVector();
-  std::ranges::sort(orderedKeys);
-  if (manageTransaction && !database.transaction())
-  {
-    return fail(database.lastError().text(), errorMessage);
-  }
-  qint64 changed = 0;
-  if (!upsertDiscoveryCandidateMembershipKeys(
-        database, sessionId, planGeneration, orderedKeys, &changed, errorMessage,
-        checkedGeneration))
-  {
-    if (manageTransaction)
-    {
-      database.rollback();
-    }
-    return false;
-  }
-  if (manageTransaction && !database.commit())
-  {
-    return rollback(database, database.lastError().text(), errorMessage);
-  }
-  if (changedCount != nullptr)
-  {
-    *changedCount = changed;
-  }
-  return true;
-}
-
 bool DurableScanState::registerDiscoveryCandidatePathKeys(
   QSqlDatabase& database,
   const qint64 sessionId,
@@ -3703,17 +3397,6 @@ bool DurableScanState::registerDiscoveryCandidatePathKeys(
   // staged upserts, and the ledger update commit or roll back together.
   return registerDiscoveryCandidatePathKeysInTransaction(
     database, sessionId, pathKeys, insertedCount, errorMessage);
-}
-
-bool DurableScanState::removeDiscoveryCandidatePathKeys(
-  QSqlDatabase& database,
-  const qint64 sessionId,
-  const QVector<QByteArray>& pathKeys,
-  qint64* removedCount,
-  QString* errorMessage)
-{
-  return removeDiscoveryCandidatePathKeysInTransaction(
-    database, sessionId, pathKeys, removedCount, errorMessage);
 }
 
 bool DurableScanState::invalidateDiscoveryCandidatePlan(

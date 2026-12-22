@@ -2727,9 +2727,9 @@ std::optional<GcCursorRepairPage> repairLateGcCursorPage(
     if (candidate.id != currentSessionId && candidate.phase >= 0 && candidate.phase <= 10
         && (candidate.state == 5 || candidate.state == 6))
     {
-      // Older startup backfills could recreate completion work after phase 0
-      // had drained it. Rewind only retired sessions; the normal eligibility
-      // checks still run before any queue or frontier row is deleted.
+      // Completion work can exist again after phase 0 drained it. Rewind only
+      // retired sessions; the normal eligibility checks still run before any
+      // queue or frontier row is deleted.
       bool completionRows = false;
       bool childRows = false;
       bool counterRows = false;
@@ -5230,8 +5230,8 @@ std::optional<DiscoveryProgress> DurableScanState::closeCandidatePlanIfDiscovery
   // It can never close in this plan generation, so return before the
   // completed-file COUNT below: every waiting validator polls this function
   // and the COUNT made each poll scan all finished rows of the session.
-  // shortcut: the stored lower bound is no longer raised to the finished-row
-  // count on this path (completeSession still does it once), upgrade when
+  // shortcut: this path does not raise the stored lower bound to the
+  // finished-row count (completeSession does it once), upgrade when
   // progress needs a tighter running lower bound for an invalid plan.
   if (!countValid)
   {

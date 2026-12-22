@@ -852,39 +852,6 @@ BudgetedInspectionResult openRecoveryFileForReadBudgeted(
   return BudgetedInspectedFile{std::move(exactLease), std::move(*opened)};
 }
 
-BudgetedInspectionResult openPhysicalFileForMutationBudgeted(
-  const QString& locator,
-  const dedup::PhysicalFileIdentity& expectedIdentity,
-  dedup::OperationHandleBudget& handleBudget,
-  bool* handleBudgetExceeded,
-  const std::function<void()>& peakHandleObserver = {})
-{
-  const std::optional<qsizetype> reservation = absoluteOpenHandleReservation(locator);
-  dedup::OperationHandleBudget::AcquireResult admission;
-  if (reservation)
-  {
-    admission = handleBudget.tryAcquire(*reservation);
-  }
-  if (!reservation || !admission)
-  {
-    if (handleBudgetExceeded != nullptr) *handleBudgetExceeded = true;
-    return std::unexpected(
-      handleAdmissionError(locator, dedup::FileIdentityOperation::OpenForMutation).error());
-  }
-  dedup::OperationHandleBudget::Lease exactLease = std::move(admission.lease);
-  dedup::FileInspectionResult opened =
-    dedup::openPhysicalFileForMutation(dedup::nativePath(locator), expectedIdentity);
-  if (!opened) return std::unexpected(std::move(opened.error()));
-  if (peakHandleObserver) peakHandleObserver();
-  if (dedup::nativeHandleCount(*opened) != *reservation)
-  {
-    if (handleBudgetExceeded != nullptr) *handleBudgetExceeded = true;
-    return std::unexpected(
-      handleAdmissionError(locator, dedup::FileIdentityOperation::OpenForMutation).error());
-  }
-  return BudgetedInspectedFile{std::move(exactLease), std::move(*opened)};
-}
-
 BudgetedInspectionResult openPhysicalDirectoryBudgeted(
   const QString& locator,
   dedup::OperationHandleBudget& handleBudget,

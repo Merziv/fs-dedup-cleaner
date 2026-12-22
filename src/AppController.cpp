@@ -1934,6 +1934,13 @@ AppController::AppController(QObject* parent, ServiceOverrides services)
     updateDatabaseStorageMetricsTimer();
   });
 
+  m_deferredScanReaderRetryTimer.setSingleShot(true);
+  connect(
+    &m_deferredScanReaderRetryTimer,
+    &QTimer::timeout,
+    this,
+    &AppController::resumeDeferredScanStartAfterDatabaseReader);
+
   m_backgroundMaintenanceIdleTimer.setSingleShot(true);
   m_backgroundMaintenanceIdleTimer.setInterval(kBackgroundMaintenanceIdleDelayMs);
   connect(

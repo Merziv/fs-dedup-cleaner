@@ -17,8 +17,8 @@ namespace dedup {
 
 // Schema version 2 normalizes file directory paths into `file_directories`,
 // folds cache validation state onto `files`/`scan_publish_files`, and drops
-// derived oldest/newest touch columns. Caches with unsupported versions are
-// handled via migration (where supported) or explicit clean reset.
+// derived oldest/newest touch columns. A cache with any other version needs a
+// confirmed clean reset.
 inline constexpr int kCurrentDatabaseSchemaVersion = 2;
 
 struct SchemaMaintenanceStatus
@@ -27,25 +27,9 @@ struct SchemaMaintenanceStatus
   int sourceSchemaVersion = 0;
 };
 
-// The cache deliberately keeps a small, explicit index contract.  Every
-// entry below is exercised by a production-shaped EXPLAIN QUERY PLAN gate in
-// the schema tests.  Keeping the SQL shape beside the index name makes an
-// index change reviewable: a replacement must still prepare and use the same
-// bounded access path.
-struct ProductionQueryIndexManifestEntry final
-{
-  QString queryName;
-  QString indexName;
-  QString explainSql;
-  // A full publication swaps the table objects, so SQLite naturally moves
-  // the equivalent staging index family onto `files`.  Production SQL
-  // resolves this paired name at runtime; the manifest keeps both names so
-  // schema/EXPLAIN gates can validate either published orientation.
-  QString alternateIndexName;
-};
-
-[[nodiscard]] const QVector<ProductionQueryIndexManifestEntry>&
-  productionQueryIndexManifest();
+// Finds a cached file whose scan run no longer exists. Startup runs it; the
+// schema tests check that it stays an index seek.
+[[nodiscard]] QString missingRunPreflightSql();
 
 #ifdef FS_DEDUP_TESTING_STORAGE_RESERVE
 // A narrow observer used by schema tests to distinguish the cheap startup
@@ -113,11 +97,6 @@ bool ensureDatabaseSchema(
   const QString& dirPath,
   const QByteArray& dirKey,
   qint64* dirId,
-  QString* errorMessage = nullptr);
-
-[[nodiscard]] std::optional<qint64> lookupFileDirectoryId(
-  const QSqlDatabase& db,
-  const QByteArray& dirKey,
   QString* errorMessage = nullptr);
 
 // Convenience helper for tests/maintenance: splits a canonical file path,

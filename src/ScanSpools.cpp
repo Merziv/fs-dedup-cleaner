@@ -65,17 +65,14 @@
 #include <cerrno>
 #include <csignal>
 
-#ifdef Q_OS_WIN
-#include <qt_windows.h>
-
-#include <winternl.h>
-#elif defined(Q_OS_UNIX)
-#include <cerrno>
-#include <csignal>
-#endif
-
 namespace scan_internal {
 namespace {
+
+bool isDiskFull(const QSqlError& error)
+{
+  return error.nativeErrorCode() == QStringLiteral("13")  // SQLITE_FULL
+         || error.text().contains(QStringLiteral("database or disk is full"), Qt::CaseInsensitive);
+}
 
 constexpr auto kEligibilitySpoolPrefix = "fsdc-scan-eligibility";
 constexpr auto kIdentitySpoolPrefix = "fsdc-scan-identities";
@@ -1926,9 +1923,7 @@ bool CleanupScheduleIndex::appendCompleted(
   if (!insert.exec() || insert.numRowsAffected() != 1)
   {
     const QSqlError insertError = insert.lastError();
-    if (insertError.nativeErrorCode() == QStringLiteral("13")
-        || insertError.text().contains(
-             QStringLiteral("database or disk is full"), Qt::CaseInsensitive))
+    if (isDiskFull(insertError))
     {
       m_capacityLimitExceeded = true;
     }
@@ -1962,9 +1957,7 @@ bool CleanupScheduleIndex::checkpoint(QString* errorMessage)
   if (!m_database.commit())
   {
     const QSqlError commitError = m_database.lastError();
-    if (commitError.nativeErrorCode() == QStringLiteral("13")
-        || commitError.text().contains(
-             QStringLiteral("database or disk is full"), Qt::CaseInsensitive))
+    if (isDiskFull(commitError))
     {
       m_capacityLimitExceeded = true;
     }
@@ -2022,9 +2015,7 @@ bool CleanupScheduleIndex::appendSyntheticRowsForTesting(
     if (!m_insertRankable.exec() || m_insertRankable.numRowsAffected() != 1)
     {
       const QSqlError insertError = m_insertRankable.lastError();
-      if (insertError.nativeErrorCode() == QStringLiteral("13")
-          || insertError.text().contains(
-               QStringLiteral("database or disk is full"), Qt::CaseInsensitive))
+      if (isDiskFull(insertError))
       {
         m_capacityLimitExceeded = true;
       }
@@ -2082,9 +2073,7 @@ bool CleanupScheduleIndex::seal(
   if (!m_database.commit())
   {
     const QSqlError commitError = m_database.lastError();
-    if (commitError.nativeErrorCode() == QStringLiteral("13")
-        || commitError.text().contains(
-             QStringLiteral("database or disk is full"), Qt::CaseInsensitive))
+    if (isDiskFull(commitError))
     {
       m_capacityLimitExceeded = true;
     }
@@ -2442,9 +2431,7 @@ bool CleanupScheduleIndex::seal(
       if (!insertRanked.exec() || insertRanked.numRowsAffected() != 1)
       {
         const QSqlError insertError = insertRanked.lastError();
-        if (insertError.nativeErrorCode() == QStringLiteral("13")
-            || insertError.text().contains(
-                 QStringLiteral("database or disk is full"), Qt::CaseInsensitive))
+        if (isDiskFull(insertError))
         {
           m_capacityLimitExceeded = true;
         }
@@ -3857,22 +3844,11 @@ bool PhysicalIdentitySpoolSet::open(
     ") STRICT, WITHOUT ROWID");
   if (!createTable.exec(strictTableSql))
   {
-    // SQLite before 3.37 has no STRICT tables. The explicit storage-class
-    // constraint remains mandatory on that compatibility path.
-    const QString compatibleTableSql = QStringLiteral(
-      "CREATE TABLE seen_physical_identity ("
-      "identity BLOB NOT NULL PRIMARY KEY "
-      "CHECK(typeof(identity) = 'blob' AND length(identity) = 24), "
-      "canonical_sequence INTEGER NOT NULL DEFAULT -1 CHECK(canonical_sequence >= -1)"
-      ") WITHOUT ROWID");
-    if (!createTable.exec(compatibleTableSql))
-    {
-      setError(
-        errorMessage,
-        QStringLiteral("Cannot create the exact physical-identity spool: %1")
-          .arg(createTable.lastError().text()));
-      return false;
-    }
+    setError(
+      errorMessage,
+      QStringLiteral("Cannot create the exact physical-identity spool: %1")
+        .arg(createTable.lastError().text()));
+    return false;
   }
 
   const auto verifyPragma =

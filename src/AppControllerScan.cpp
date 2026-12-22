@@ -1657,63 +1657,8 @@ void AppController::requestScanStart(const bool requestedRestart)
     if (m_duplicateGroupsLoadCancelToken)
     {
       markDuplicateGroupsLoadPreemptedByScan();
-      m_duplicateGroupsLoadCancelToken->store(true, std::memory_order_release);
     }
-    if (m_partialResultsRefreshCancelToken)
-    {
-      m_partialResultsRefreshCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_cacheHealthSummaryCancelToken)
-    {
-      m_cacheHealthSummaryCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_storageDiagnosticsCancelToken)
-    {
-      m_storageDiagnosticsCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_selectedFilesLoadCancelToken)
-    {
-      m_selectedFilesLoadCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_selectedLocationIndexCancelToken)
-    {
-      m_selectedLocationIndexCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_selectedLocationPageCancelToken)
-    {
-      m_selectedLocationPageCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_excludedScopePruneCancelToken)
-    {
-      m_excludedScopePruneCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_bulkMarkCancelToken)
-    {
-      m_bulkMarkCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_duplicateReconciliationCancelToken)
-    {
-      m_duplicateReconciliationCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_directoryIssuesLoadCancelToken)
-    {
-      m_directoryIssuesLoadCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_directoryIssueCountCancelToken)
-    {
-      m_directoryIssueCountCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_directoryIssueExclusionPreviewCancelToken)
-    {
-      m_directoryIssueExclusionPreviewCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_databaseReadCoordinator)
-    {
-      // Callbacks only request cooperative cancellation; they do not wait on
-      // SQLite from the UI thread.  The lease count is checked again by the
-      // deferred continuation before admitting the writer.
-      static_cast<void>(m_databaseReadCoordinator->cancelActiveReaders());
-    }
+    cancelDatabaseReaders();
     if (m_pendingDuplicateGroupsLoad.valid
         && m_pendingDuplicateGroupsLoad.progressiveResultsRefresh)
     {
@@ -1723,14 +1668,8 @@ void AppController::requestScanStart(const bool requestedRestart)
     setScanStartState(
       ScanStartPhase::WaitingForResults,
       QStringLiteral("Waiting for current database readers to finish closing."));
-    if (!m_scanStartDeferredForDatabaseReader)
-    {
-      m_scanStartDeferredForDatabaseReader = true;
-      QTimer::singleShot(
-        kDeferredScanReaderRetryMs,
-        this,
-        &AppController::resumeDeferredScanStartAfterDatabaseReader);
-    }
+    m_scanStartDeferredForDatabaseReader = true;
+    scheduleDeferredScanReaderRetry();
     return;
   }
   m_scanStartDeferredForDatabaseReader = false;
@@ -4610,6 +4549,45 @@ void AppController::noteCommittedResultsProgress(const ScanProgress& progressPac
   m_latestCommittedResultsGenerationObserved = progressPacket.committedResultsGeneration;
 }
 
+void AppController::cancelDatabaseReaders()
+{
+  for (const auto& token :
+       {m_duplicateGroupsLoadCancelToken,
+        m_partialResultsRefreshCancelToken,
+        m_cacheHealthSummaryCancelToken,
+        m_storageDiagnosticsCancelToken,
+        m_selectedFilesLoadCancelToken,
+        m_selectedLocationIndexCancelToken,
+        m_selectedLocationPageCancelToken,
+        m_excludedScopePruneCancelToken,
+        m_bulkMarkCancelToken,
+        m_duplicateReconciliationCancelToken,
+        m_directoryIssuesLoadCancelToken,
+        m_directoryIssueCountCancelToken,
+        m_directoryIssueExclusionPreviewCancelToken})
+  {
+    if (token)
+    {
+      token->store(true, std::memory_order_release);
+    }
+  }
+  if (m_databaseReadCoordinator)
+  {
+    // Requests cooperative cancellation only; never waits on SQLite here.
+    static_cast<void>(m_databaseReadCoordinator->cancelActiveReaders());
+  }
+}
+
+void AppController::scheduleDeferredScanReaderRetry()
+{
+  // A pending retry keeps its deadline: restarting it on every finished reader
+  // could postpone the scan forever.
+  if (!m_deferredScanReaderRetryTimer.isActive())
+  {
+    m_deferredScanReaderRetryTimer.start(kDeferredScanReaderRetryMs);
+  }
+}
+
 void AppController::resumeDeferredScanStartAfterDatabaseReader()
 {
   if (!m_scanStartDeferredForDatabaseReader)
@@ -4627,66 +4605,8 @@ void AppController::resumeDeferredScanStartAfterDatabaseReader()
   }
   if (!databaseReadersIdle())
   {
-    if (m_duplicateGroupsLoadCancelToken)
-    {
-      m_duplicateGroupsLoadCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_partialResultsRefreshCancelToken)
-    {
-      m_partialResultsRefreshCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_cacheHealthSummaryCancelToken)
-    {
-      m_cacheHealthSummaryCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_storageDiagnosticsCancelToken)
-    {
-      m_storageDiagnosticsCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_selectedFilesLoadCancelToken)
-    {
-      m_selectedFilesLoadCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_selectedLocationIndexCancelToken)
-    {
-      m_selectedLocationIndexCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_selectedLocationPageCancelToken)
-    {
-      m_selectedLocationPageCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_excludedScopePruneCancelToken)
-    {
-      m_excludedScopePruneCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_bulkMarkCancelToken)
-    {
-      m_bulkMarkCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_duplicateReconciliationCancelToken)
-    {
-      m_duplicateReconciliationCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_directoryIssuesLoadCancelToken)
-    {
-      m_directoryIssuesLoadCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_directoryIssueCountCancelToken)
-    {
-      m_directoryIssueCountCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_directoryIssueExclusionPreviewCancelToken)
-    {
-      m_directoryIssueExclusionPreviewCancelToken->store(true, std::memory_order_release);
-    }
-    if (m_databaseReadCoordinator)
-    {
-      static_cast<void>(m_databaseReadCoordinator->cancelActiveReaders());
-    }
-    QTimer::singleShot(
-      kDeferredScanReaderRetryMs,
-      this,
-      &AppController::resumeDeferredScanStartAfterDatabaseReader);
+    cancelDatabaseReaders();
+    scheduleDeferredScanReaderRetry();
     return;
   }
 

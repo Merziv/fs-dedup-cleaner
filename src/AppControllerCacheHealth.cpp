@@ -2942,12 +2942,9 @@ void AppController::onBackgroundStaleCleanupFinished()
           && !m_manualCacheVerificationYieldForForeground
           && !m_manualCacheVerificationResumeAfterForeground))
     {
-      // Verify-all can be requested while an AutomaticSlice still owns the
-      // maintenance watcher.  If Pause arrives before that slice settles,
-      // the handoff itself is the safe boundary: do not clear the request and
-      // fall through to reservation/dispatch, which used to report a false
-      // state-change failure.  Keep the unreserved request attached to the
-      // controller so Resume can start preparation exactly once.
+      // Pause arrived while an AutomaticSlice still owned the maintenance
+      // watcher. This handoff is the safe boundary: do not dispatch, and keep the
+      // unreserved request so Resume starts preparation exactly once.
       m_manualCacheVerificationPauseRequested = false;
       m_manualCacheVerificationCancelRequested = false;
       m_manualCacheVerificationYieldForForeground = false;

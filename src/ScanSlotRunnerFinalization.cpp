@@ -430,7 +430,7 @@ void PipelineSlotRunner::executePhases()
   [[maybe_unused]] const auto scopeJoinGuard = qScopeGuard([this]() {
     onScopeJoinExit();
   });
-  if (auto early = drainLegacyDiscoveryQueueAndBarrier())
+  if (auto early = drainDiscoveryQueueAndBarrier())
   {
     result = std::move(*early);
     return;
@@ -469,21 +469,11 @@ void PipelineSlotRunner::onDurableLeaseReturnExit()
   {
     return;
   }
-  // A Prepared successor shares the discovery session with its Head, but
-  // never owns directory leases.  Its local timeout/cancellation result
-  // can carry a non-none termination reason; recovering the whole session
-  // here would nevertheless reset a live Head directory lease to Pending
-  // while its bounded enumeration append is still queued.  The Prepared
-  // path returns its explicitly leased file ids through its own bounded
-  // cancellation/retirement path, whereas only the foreground Head may
-  // perform session-wide directory lease recovery.
-  // A successful pass that has drained its directory completion boundary
-  // must leave the durable frontier untouched. Returning all leases just
-  // because this local pass no longer has an in-memory continuation
-  // reopens the directory that was already published and causes the next
-  // pass to validate the same candidates a second time. Lease recovery
-  // is only needed for an abnormal exit; normal non-terminal passes keep
-  // their durable state for the next bounded take.
+  // Only the foreground Head recovers session-wide directory leases. A Prepared
+  // successor owns none: recovering here would reset a live Head lease to Pending
+  // while its enumeration append is queued. It returns its file ids itself.
+  // Recover only after an abnormal exit: after a normal pass it would reopen a
+  // published directory and validate the same candidates twice.
   if (!preparedRollingPass
       && (durableLeaseRecoveryRequested || result.cancelled || !result.errorMessage.isEmpty()
           || result.terminationReason != dedup::ScanTerminationReason::None))

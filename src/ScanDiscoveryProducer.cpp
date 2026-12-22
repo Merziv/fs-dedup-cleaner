@@ -2163,8 +2163,7 @@ DurableDiscoveryProducer::NativeAdvanceResult DurableDiscoveryProducer::advanceN
   // Observe the finished flag exactly once.  FinishedWithoutBatch is only
   // valid when that observation precedes the final empty tryTake().
   // Re-reading finished() after an empty take is a TOCTOU race: the
-  // producer can publish its terminal batch and finalize between the two
-  // reads, which used to fail a healthy scan with a terminal batch queued.
+  // producer can publish its terminal batch and finalize between the two reads.
   const bool finishedObserved =
     !nativeBatch.has_value() && continuation.walker->finished();
   if (finishedObserved)
@@ -3551,7 +3550,6 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
   serviceTimer.start();
   int directoriesServiced = 0;
   bool progressed = false;
-  bool completedNativeBatch = false;
   bool waitingForDetachedCompletion = false;
 
   const auto fail = [&](const QString& message) {
@@ -3723,7 +3721,6 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
       }
       if (advancePoll.status == NativeAdvanceStatus::Batch)
       {
-        completedNativeBatch = true;
         progressed = true;
       }
     }
@@ -4219,11 +4216,8 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
                 true, &successorLeaseError, &successorLeaseCancelled))
           {
             // The writer can reject this speculative successor with a
-            // cancellation after the service-loop entry check.  Passing a
-            // null cancellation output here used to turn that expected
-            // shutdown path into ServiceStatus::Failed with an empty
-            // message, which surfaced as a spurious durable-service error
-            // instead of a clean cancelled scan.
+            // cancellation after the service-loop entry check. That is a clean
+            // cancelled scan, not a durable-service failure.
             if (successorLeaseCancelled || serviceCancelled(inputs))
             {
               cancel();

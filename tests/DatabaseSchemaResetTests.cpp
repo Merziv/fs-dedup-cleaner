@@ -1,8 +1,10 @@
 #include "DatabaseManager.h"
 #include "DatabaseSchema.h"
 #include "DatabaseStorageLocation.h"
+#include "FileIdentityQt.h"
 #include "IntrinsicPathPolicy.h"
 #include "PathUtils.h"
+#include "ProductionQueryIndexManifest.h"
 #include "TrashJournal.h"
 
 #include <QtCore/QCryptographicHash>
@@ -955,7 +957,7 @@ int resultsRevisionTriggerCount(QSqlDatabase& database)
       "WHERE type='trigger' AND instr(lower(sql),'results_revision')>0"));
 }
 
-// Leaves the cache an older build would have written: the v1 baseline without the objects.
+// Leaves a current cache without the results-revision objects.
 bool dropResultsRevisionObjects(QSqlDatabase& database, QString* errorMessage)
 {
   for (const auto& trigger : expectedResultsRevisionTriggers())
@@ -1378,6 +1380,67 @@ QStringList summaryContents(const QString& summaryPath)
   return contents;
 }
 
+std::optional<DatabaseManager::CacheValidationFileState>
+loadCacheValidationFileState(
+  const QSqlDatabase& db, const QByteArray& pathKey, QString* errorMessage)
+{
+  if (errorMessage != nullptr)
+  {
+    errorMessage->clear();
+  }
+  if (!db.isOpen() || pathKey.isEmpty())
+  {
+    if (errorMessage != nullptr)
+    {
+      *errorMessage = !db.isOpen() ? QStringLiteral("SQLite database is not open.")
+                                   : QStringLiteral("Cache validation path key is empty.");
+    }
+    return std::nullopt;
+  }
+  const auto splitKey = dedup::splitBinaryPathKey(pathKey);
+  if (!splitKey)
+  {
+    return std::nullopt;
+  }
+  QSqlQuery query(db);
+  if (!query.prepare(QStringLiteral(
+        "SELECT files.file_id,files.volume_serial,files.first_indexed_ms,"
+        "files.last_attempt_ms,files.last_successful_ms,files.last_manual_run_id "
+        "FROM file_directories AS dir "
+        "JOIN files AS files ON files.dir_id=dir.dir_id "
+        "WHERE dir.dir_key=? AND files.leaf_name=? LIMIT 1")))
+  {
+    if (errorMessage != nullptr)
+    {
+      *errorMessage = query.lastError().text();
+    }
+    return std::nullopt;
+  }
+  query.bindValue(0, splitKey->dirKey);
+  query.bindValue(1, splitKey->leafName);
+  if (!query.exec())
+  {
+    if (errorMessage != nullptr)
+    {
+      *errorMessage = query.lastError().text();
+    }
+    return std::nullopt;
+  }
+  if (!query.next())
+  {
+    return std::nullopt;
+  }
+  DatabaseManager::CacheValidationFileState state;
+  state.fileId = query.value(0).toLongLong();
+  state.pathKey = pathKey;
+  state.volumeSerial = dedup::unsignedIdentityValueFromSqlInteger(query.value(1).toLongLong());
+  state.firstIndexedMs = query.value(2).toLongLong();
+  state.lastAttemptMs = query.value(3).toLongLong();
+  state.lastSuccessfulMs = query.value(4).toLongLong();
+  state.lastManualRunId = query.value(5).toLongLong();
+  return state;
+}
+
 }  // namespace
 
 class DatabaseSchemaResetTests final : public QObject
@@ -1449,7 +1512,7 @@ private slots:
   void interruptedResetRecoveryCoversEveryReplacementBoundary();
   void interruptedResetNeverDeletesOnlyInvalidDatabase();
   void resultsRevisionObjectsCreatedForFreshDatabase();
-  void resultsRevisionObjectsAddedToExistingV1WithoutReset();
+  void resultsRevisionObjectsAddedToExistingCacheWithoutReset();
   void resultsRevisionEnsureIsIdempotentAndWritesNothing();
   void resultsRevisionRepairRotatesLineage_data();
   void resultsRevisionRepairRotatesLineage();
@@ -1462,9 +1525,7 @@ private slots:
   void groupsSummaryMatchesDirectAggregate();
   void groupsSummaryKeySharesRowSnapshot();
   void groupsSummaryCancelLeavesNoSummary();
-  void legacyV1CacheWithRetiredIndexesUpgradesInBothOrientations();
-  void schemaV1MigratesAtomicallyToV2InAllVariants();
-  void schemaV1MigrationRollsBackAtomicallyOnFailureAndCancellation();
+  void retiredIndexesAreDroppedInBothOrientations();
   void initializeEmptyDatabaseSchemaCreatesIntrinsicProtectedPruneState();
   void loadCacheValidationScopeSummariesReadsFindingDetailFallback();
   void applyCacheValidationPreservesCompleteStateOnTransientOfflineAndAdvancesLastStartedOnNewPass();
@@ -2365,8 +2426,8 @@ void DatabaseSchemaResetTests::productionQueryP95StaysWithinTenPercentOfV8Fixtur
     kRowCount);
 
   const auto v9QueryFor = [&](const QString& name) -> QString {
-    for (const dedup::ProductionQueryIndexManifestEntry& entry :
-         dedup::productionQueryIndexManifest())
+    for (const test_support::ProductionQueryIndexManifestEntry& entry :
+         test_support::productionQueryIndexManifest())
     {
       if (entry.queryName == name)
       {
@@ -2722,8 +2783,8 @@ void DatabaseSchemaResetTests::startupMissingRunPreflightSeeksDistinctRuns()
   // The manifest entry carries the exact statement startup executes.
   const QString prefix = QStringLiteral("EXPLAIN QUERY PLAN ");
   QString explainSql;
-  for (const dedup::ProductionQueryIndexManifestEntry& entry :
-       dedup::productionQueryIndexManifest())
+  for (const test_support::ProductionQueryIndexManifestEntry& entry :
+       test_support::productionQueryIndexManifest())
   {
     if (entry.queryName == QStringLiteral("startup_missing_run_preflight"))
     {
@@ -2879,8 +2940,8 @@ void DatabaseSchemaResetTests::schemaV9EnablesIncrementalVacuumAndDropsUnusedVal
   // prepared through SQLite's planner and must still use its named index on a
   // fresh v9 database. This is a schema-level gate so an index can only be
   // retired together with a reviewed replacement.
-  for (const dedup::ProductionQueryIndexManifestEntry& entry :
-       dedup::productionQueryIndexManifest())
+  for (const test_support::ProductionQueryIndexManifestEntry& entry :
+       test_support::productionQueryIndexManifest())
   {
     QSqlQuery index(database.database);
     QVERIFY2(index.prepare(QStringLiteral(
@@ -3027,6 +3088,7 @@ void DatabaseSchemaResetTests::nonBaselineSchemaVersionsRequireConfirmedReset()
       QSqlQuery query(db);
       QVERIFY(query.exec(QStringLiteral("CREATE TABLE files(x INTEGER)")));
       QVERIFY(query.exec(QStringLiteral("PRAGMA user_version = %1").arg(version)));
+      const QByteArray before = fileHash(db.databaseName());
       int source = -1;
       QString error;
       QVERIFY2(dedup::databaseSchemaRequiresCleanReset(db, &source, &error), qPrintable(error));
@@ -3037,6 +3099,7 @@ void DatabaseSchemaResetTests::nonBaselineSchemaVersionsRequireConfirmedReset()
       // Nothing may be mutated before the user confirms the reset.
       QVERIFY(query.exec(QStringLiteral("PRAGMA user_version")) && query.next());
       QCOMPARE(query.value(0).toInt(), version);
+      QCOMPARE(fileHash(db.databaseName()), before);
       db.close();
     }
     QSqlDatabase::removeDatabase(connection);
@@ -4029,6 +4092,14 @@ void DatabaseSchemaResetTests::invalidCacheCleanupUsesPartialIndexAndRemainsBoun
     scalarInt(database.database, QStringLiteral("SELECT COUNT(*) FROM files WHERE ") + invalidWhere),
     5);
 
+  const std::atomic_bool cancelled{true};
+  QCOMPARE(
+    DatabaseManager::deleteInvalidCacheRowsFromDatabase(database.database, 3, &error, &cancelled),
+    0);
+  QCOMPARE(
+    scalarInt(database.database, QStringLiteral("SELECT COUNT(*) FROM files WHERE ") + invalidWhere),
+    5);
+
   error.clear();
   QCOMPARE(
     DatabaseManager::deleteInvalidCacheRowsFromDatabase(database.database, 3, &error), 3);
@@ -4757,9 +4828,9 @@ void DatabaseSchemaResetTests::cacheValidationRunExcludesHandledRowsAndCountsRem
       database.database, applied, &error, nullptr),
     qPrintable(error));
 
-  const auto firstState = DatabaseManager::loadCacheValidationFileStateFromDatabase(
+  const auto firstState = loadCacheValidationFileState(
     database.database, *firstKey, &error);
-  const auto secondState = DatabaseManager::loadCacheValidationFileStateFromDatabase(
+  const auto secondState = loadCacheValidationFileState(
     database.database, *secondKey, &error);
   QVERIFY(firstState.has_value());
   QVERIFY(secondState.has_value());
@@ -4786,23 +4857,24 @@ void DatabaseSchemaResetTests::cacheValidationRunExcludesHandledRowsAndCountsRem
   QVERIFY2(unresolvedRemaining.complete, qPrintable(unresolvedRemaining.errorMessage));
   QCOMPARE(unresolvedRemaining.count, qint64{0});
 
-  DatabaseManager::CacheValidationPageRequest verifiedPage;
-  verifiedPage.runId = 77;
-  verifiedPage.lane = DatabaseManager::CacheValidationOrderingLane::Timestamped;
-  verifiedPage.timestampLane = DatabaseManager::CacheValidationTimestampLane::SuccessfullyVerified;
-  verifiedPage.volumeSerial = 7;
-  verifiedPage.maxRows = 4;
-  const auto verifiedPageResult = DatabaseManager::loadCacheValidationPageFromDatabase(
-    database.database, verifiedPage);
-  QVERIFY2(verifiedPageResult.errorMessage.isEmpty(), qPrintable(verifiedPageResult.errorMessage));
-  QVERIFY(verifiedPageResult.rows.isEmpty());
-
-  DatabaseManager::CacheValidationPageRequest unresolvedPage = verifiedPage;
-  unresolvedPage.timestampLane = DatabaseManager::CacheValidationTimestampLane::NeverSuccessfullyVerified;
-  const auto unresolvedPageResult = DatabaseManager::loadCacheValidationPageFromDatabase(
-    database.database, unresolvedPage);
-  QVERIFY2(unresolvedPageResult.errorMessage.isEmpty(), qPrintable(unresolvedPageResult.errorMessage));
-  QVERIFY(unresolvedPageResult.rows.isEmpty());
+  const auto remainingRows = [&](const DatabaseManager::CacheCleanupOptions& options) {
+    const auto page = DatabaseManager::verifyStaleCacheRowsFromDatabase(
+      database.database, nullptr, {}, {}, options);
+    return page.errorMessage.isEmpty() ? page.checkedPaths : -1;
+  };
+  DatabaseManager::CacheCleanupOptions timestamped;
+  timestamped.validationRunId = 77;
+  timestamped.prioritizeOldest = true;
+  timestamped.orderingLane = DatabaseManager::CacheValidationOrderingLane::Timestamped;
+  timestamped.volumeSerial = 7;
+  timestamped.timestampLane = DatabaseManager::CacheValidationTimestampLane::SuccessfullyVerified;
+  QCOMPARE(remainingRows(timestamped), 0);
+  timestamped.timestampLane =
+    DatabaseManager::CacheValidationTimestampLane::NeverSuccessfullyVerified;
+  QCOMPARE(remainingRows(timestamped), 0);
+  // The same rows are eligible for any other run.
+  timestamped.validationRunId = 78;
+  QCOMPARE(remainingRows(timestamped), 1);
 
   // Canonical target preparation must also exclude state rows stamped by the
   // resumed run, otherwise the controller's total is larger than its true
@@ -4815,14 +4887,9 @@ void DatabaseSchemaResetTests::cacheValidationRunExcludesHandledRowsAndCountsRem
       database.database, canonicalCount);
   QVERIFY2(canonicalRemaining.complete, qPrintable(canonicalRemaining.errorMessage));
   QCOMPARE(canonicalRemaining.count, qint64{0});
-  DatabaseManager::CacheValidationPageRequest canonicalPage;
-  canonicalPage.runId = 77;
-  canonicalPage.lane = DatabaseManager::CacheValidationOrderingLane::Untracked;
-  canonicalPage.maxRows = 4;
-  const auto canonicalPageResult = DatabaseManager::loadCacheValidationPageFromDatabase(
-    database.database, canonicalPage);
-  QVERIFY2(canonicalPageResult.errorMessage.isEmpty(), qPrintable(canonicalPageResult.errorMessage));
-  QVERIFY(canonicalPageResult.rows.isEmpty());
+  DatabaseManager::CacheCleanupOptions canonicalOptions;
+  canonicalOptions.validationRunId = 77;
+  QCOMPARE(remainingRows(canonicalOptions), 0);
 }
 
 void DatabaseSchemaResetTests::cacheValidationTargetCountAssignsOverlappingScopesOnce()
@@ -4939,7 +5006,7 @@ void DatabaseSchemaResetTests::cacheValidationUnknownVolumeUsesLegacyLaneOncePer
   insert.bindValue(4, 1);
   QVERIFY2(insert.exec(), qPrintable(insert.lastError().text()));
 
-  const auto initialState = DatabaseManager::loadCacheValidationFileStateFromDatabase(
+  const auto initialState = loadCacheValidationFileState(
     database.database, *pathKey, &error);
   QVERIFY2(initialState.has_value(), qPrintable(error));
   QCOMPARE(initialState->volumeSerial, quint64{0});
@@ -5019,7 +5086,7 @@ void DatabaseSchemaResetTests::cacheValidationUnknownVolumeUsesLegacyLaneOncePer
       database.database, verified, &error),
     qPrintable(error));
 
-  const auto handledState = DatabaseManager::loadCacheValidationFileStateFromDatabase(
+  const auto handledState = loadCacheValidationFileState(
     database.database, *pathKey, &error);
   QVERIFY2(handledState.has_value(), qPrintable(error));
   QCOMPARE(handledState->lastManualRunId, qint64{77});
@@ -5261,7 +5328,7 @@ void DatabaseSchemaResetTests::cacheValidationFileStateAndRunPersistence()
 
   // Fresh files default validation timestamps to unknown; no historical date
   // is fabricated from scan_runs.started_ms.
-  auto state = DatabaseManager::loadCacheValidationFileStateFromDatabase(
+  auto state = loadCacheValidationFileState(
     database.database, *pathKey, &error);
   QVERIFY2(state.has_value(), qPrintable(error));
   QCOMPARE(state->firstIndexedMs, qint64{0});
@@ -5269,7 +5336,7 @@ void DatabaseSchemaResetTests::cacheValidationFileStateAndRunPersistence()
 
   QVERIFY(DatabaseManager::markCacheValidationPathsVerifiedToDatabase(
     database.database, {*pathKey}, 500, 0, &error));
-  state = DatabaseManager::loadCacheValidationFileStateFromDatabase(
+  state = loadCacheValidationFileState(
     database.database, *pathKey, &error);
   QVERIFY2(state.has_value(), qPrintable(error));
   // A legacy row has no known insertion time.  Verification records its
@@ -5291,16 +5358,21 @@ void DatabaseSchemaResetTests::cacheValidationFileStateAndRunPersistence()
     database.database, timestampedCount);
   QVERIFY2(count.complete, qPrintable(count.errorMessage));
   QCOMPARE(count.count, qint64{1});
-  DatabaseManager::CacheValidationPageRequest timestampedPage;
-  timestampedPage.lane = DatabaseManager::CacheValidationOrderingLane::Timestamped;
-  timestampedPage.timestampLane = DatabaseManager::CacheValidationTimestampLane::SuccessfullyVerified;
+  const auto verifyPage = [&](const DatabaseManager::CacheCleanupOptions& options) {
+    return DatabaseManager::verifyStaleCacheRowsFromDatabase(
+      database.database, nullptr, {}, {}, options);
+  };
+  DatabaseManager::CacheCleanupOptions timestampedPage;
+  timestampedPage.prioritizeOldest = true;
+  timestampedPage.orderingLane = DatabaseManager::CacheValidationOrderingLane::Timestamped;
+  timestampedPage.timestampLane =
+    DatabaseManager::CacheValidationTimestampLane::SuccessfullyVerified;
   timestampedPage.volumeSerial = 7;
-  timestampedPage.maxRows = 2;
-  const auto page = DatabaseManager::loadCacheValidationPageFromDatabase(
-    database.database, timestampedPage);
+  timestampedPage.maxCheckedPaths = 2;
+  const auto page = verifyPage(timestampedPage);
   QVERIFY2(page.errorMessage.isEmpty(), qPrintable(page.errorMessage));
-  QCOMPARE(page.rows.size(), 1);
-  QCOMPARE(page.rows.front().pathKey, *pathKey);
+  QCOMPARE(page.checkedPaths, 1);
+  QCOMPARE(page.resumeAfterPathKeyBlob, *pathKey);
 
   DatabaseManager::CacheValidationCountRequest canonicalCount;
   canonicalCount.lane = DatabaseManager::CacheValidationOrderingLane::Untracked;
@@ -5314,28 +5386,24 @@ void DatabaseSchemaResetTests::cacheValidationFileStateAndRunPersistence()
     database.database, untrackedCount);
   QVERIFY2(untrackedCountResult.complete, qPrintable(untrackedCountResult.errorMessage));
   QCOMPARE(untrackedCountResult.count, qint64{0});
-  DatabaseManager::CacheValidationPageRequest canonicalPage;
-  canonicalPage.lane = DatabaseManager::CacheValidationOrderingLane::Untracked;
-  canonicalPage.maxRows = 2;
-  const auto canonicalPageResult = DatabaseManager::loadCacheValidationPageFromDatabase(
-    database.database, canonicalPage);
+  DatabaseManager::CacheCleanupOptions canonicalPage;
+  canonicalPage.maxCheckedPaths = 2;
+  const auto canonicalPageResult = verifyPage(canonicalPage);
   QVERIFY2(canonicalPageResult.errorMessage.isEmpty(), qPrintable(canonicalPageResult.errorMessage));
-  QCOMPARE(canonicalPageResult.rows.size(), 1);
-  QCOMPARE(canonicalPageResult.rows.front().pathKey, *pathKey);
+  QCOMPARE(canonicalPageResult.checkedPaths, 1);
+  QCOMPARE(canonicalPageResult.resumeAfterPathKeyBlob, *pathKey);
 
-  // A timestamped cursor has a five-parameter tuple (age, age, first-index,
-  // first-index, path-key).  Keep the second-page request covered so an
-  // accidental legacy rowid/path binding cannot make Qt reject the query or
-  // silently restart the page.
-  timestampedPage.cursorPathKey = page.rows.front().pathKey;
-  timestampedPage.cursorRowId = page.rows.front().fileId;
-  timestampedPage.cursorLastSuccessfulMs = page.rows.front().lastSuccessfulMs;
-  timestampedPage.cursorFirstIndexedMs = page.rows.front().firstIndexedMs;
-  const auto afterTimestampedPage = DatabaseManager::loadCacheValidationPageFromDatabase(
-    database.database, timestampedPage);
+  // The timestamped cursor binds five values (age, age, first-index, first-index,
+  // file id). A wrong binding makes Qt reject the query or restarts the page.
+  timestampedPage.resumeAfterPathKeyBlob = page.resumeAfterPathKeyBlob;
+  timestampedPage.resumeAfterRowId = page.resumeAfterRowId;
+  timestampedPage.resumeAfterLastAttemptMs = page.resumeAfterLastAttemptMs;
+  timestampedPage.resumeAfterLastSuccessfulMs = page.resumeAfterLastSuccessfulMs;
+  timestampedPage.resumeAfterFirstIndexedMs = page.resumeAfterFirstIndexedMs;
+  const auto afterTimestampedPage = verifyPage(timestampedPage);
   QVERIFY2(
     afterTimestampedPage.errorMessage.isEmpty(), qPrintable(afterTimestampedPage.errorMessage));
-  QVERIFY(afterTimestampedPage.rows.isEmpty());
+  QCOMPARE(afterTimestampedPage.checkedPaths, 0);
 
   QSqlQuery timestampedPlan(database.database);
   QVERIFY(timestampedPlan.prepare(QStringLiteral(
@@ -5421,7 +5489,7 @@ void DatabaseSchemaResetTests::cacheValidationFileStateAndRunPersistence()
     DatabaseManager::markCacheValidationScanRunVerifiedToDatabase(
       database.database, 2, 700, 2, &error),
     qPrintable(error));
-  state = DatabaseManager::loadCacheValidationFileStateFromDatabase(
+  state = loadCacheValidationFileState(
     database.database, *pathKey, &error);
   QVERIFY(state.has_value());
   QCOMPARE(state->firstIndexedMs, qint64{0});
@@ -5456,7 +5524,7 @@ void DatabaseSchemaResetTests::cacheValidationFileStateAndRunPersistence()
     DatabaseManager::markCacheValidationScanRunVerifiedToDatabase(
       database.database, 3, 800, 3, &error),
     qPrintable(error));
-  state = DatabaseManager::loadCacheValidationFileStateFromDatabase(
+  state = loadCacheValidationFileState(
     database.database, *pathKey, &error);
   QVERIFY(state.has_value());
   QCOMPARE(state->firstIndexedMs, qint64{800});
@@ -5552,7 +5620,7 @@ void DatabaseSchemaResetTests::cacheValidationFileStateAndRunPersistence()
   remove.bindValue(0, dirId);
   remove.bindValue(1, leafName);
   QVERIFY(remove.exec());
-  QVERIFY(!DatabaseManager::loadCacheValidationFileStateFromDatabase(
+  QVERIFY(!loadCacheValidationFileState(
              database.database, *pathKey, &error)
               .has_value());
 }
@@ -5751,7 +5819,7 @@ void DatabaseSchemaResetTests::cacheValidationMetadataSurvivesVacuum()
     scalarInt(database.database, QStringLiteral("PRAGMA user_version")),
     dedup::kCurrentDatabaseSchemaVersion);
 
-  const auto stateAfter = DatabaseManager::loadCacheValidationFileStateFromDatabase(
+  const auto stateAfter = loadCacheValidationFileState(
     database.database, statePathKey, &error);
   QVERIFY2(stateAfter.has_value(), qPrintable(error));
   QCOMPARE(stateAfter->volumeSerial, quint64{9});
@@ -6642,7 +6710,7 @@ void DatabaseSchemaResetTests::resultsRevisionObjectsCreatedForFreshDatabase()
   QVERIFY2(dedup::validateCurrentStorageLayout(database.database, &error), qPrintable(error));
 }
 
-void DatabaseSchemaResetTests::resultsRevisionObjectsAddedToExistingV1WithoutReset()
+void DatabaseSchemaResetTests::resultsRevisionObjectsAddedToExistingCacheWithoutReset()
 {
   ScopedDatabase database(QStringLiteral(":memory:"));
   QVERIFY2(database.database.open(), qPrintable(database.database.lastError().text()));
@@ -7271,13 +7339,13 @@ void DatabaseSchemaResetTests::groupsSummaryCancelLeavesNoSummary()
            qPrintable(error));
 }
 
-void DatabaseSchemaResetTests::legacyV1CacheWithRetiredIndexesUpgradesInBothOrientations()
+void DatabaseSchemaResetTests::retiredIndexesAreDroppedInBothOrientations()
 {
   const auto runOrientation = [&](const bool swapped) {
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     const QString path = directory.filePath(
-      swapped ? QStringLiteral("legacy-v1-swapped.sqlite") : QStringLiteral("legacy-v1-normal.sqlite"));
+      swapped ? QStringLiteral("retired-swapped.sqlite") : QStringLiteral("retired-normal.sqlite"));
     ScopedDatabase fixture(path);
     QVERIFY2(fixture.database.open(), qPrintable(fixture.database.lastError().text()));
     QString error;
@@ -7513,973 +7581,6 @@ void DatabaseSchemaResetTests::pathUtilsSplitComposeAndRangeHelpers()
   QVERIFY(uncNested->dirKey >= uncScopeRange->prefix && uncNested->dirKey < uncScopeRange->upper);
   QVERIFY(!dedup::directoryKeyRangeForScopeKey(QByteArrayLiteral("WL")).has_value());
   QVERIFY(!dedup::directoryKeyRangeForScopePath(QStringLiteral("relative")).has_value());
-}
-
-namespace {
-
-bool createAuthenticSchemaV1Fixture(
-  QSqlDatabase& db,
-  const bool swappedOrientation,
-  const bool originalV1DiscoveryLayout,
-  QString* errorMessage)
-{
-  auto exec = [&](const QString& sql) -> bool {
-    return executeSchemaQuery(db, sql, errorMessage);
-  };
-
-  if (!dedup::enableAndVerifyForeignKeys(db, errorMessage))
-  {
-    return false;
-  }
-  if (!exec(QStringLiteral("PRAGMA auto_vacuum = INCREMENTAL")))
-  {
-    return false;
-  }
-  // Initialize a full v2 schema first to get every unchanged table/index/trigger
-  // exactly right, then convert the v1-specific objects back to authentic v1.
-  if (!dedup::initializeEmptyDatabaseSchema(db, errorMessage))
-  {
-    return false;
-  }
-
-  const QStringList dropV2Statements{
-    QStringLiteral("DROP TABLE files"),
-    QStringLiteral("DROP TABLE scan_publish_files"),
-    QStringLiteral("DROP TABLE scan_stage_files"),
-    QStringLiteral("DROP TABLE file_directories"),
-  };
-  for (const QString& sql : dropV2Statements)
-  {
-    if (!exec(sql))
-    {
-      return false;
-    }
-  }
-
-  const QString v1CanonicalBody = QStringLiteral(
-    "file_id INTEGER PRIMARY KEY,"
-    "path TEXT NOT NULL,"
-    "path_key BLOB NOT NULL CHECK(typeof(path_key) = 'blob'),"
-    "hash BLOB NOT NULL CHECK(typeof(hash) = 'blob' AND length(hash) IN (0, 32)),"
-    "size_bytes INTEGER NOT NULL,"
-    "media_type INTEGER NOT NULL,"
-    "width INTEGER NOT NULL DEFAULT -1,"
-    "height INTEGER NOT NULL DEFAULT -1,"
-    "created_ms INTEGER NOT NULL DEFAULT 0,"
-    "modified_ms INTEGER NOT NULL DEFAULT 0,"
-    "accessed_ms INTEGER NOT NULL DEFAULT 0,"
-    "oldest_touch_ms INTEGER NOT NULL DEFAULT 0,"
-    "newest_touch_ms INTEGER NOT NULL DEFAULT 0,"
-    "volume_serial INTEGER NOT NULL DEFAULT 0,"
-    "physical_file_id BLOB NOT NULL DEFAULT X'' "
-    "CHECK(typeof(physical_file_id) = 'blob' AND length(physical_file_id) IN (0, 16)),"
-    "change_time_100ns INTEGER NOT NULL DEFAULT 0,"
-    "link_count INTEGER NOT NULL DEFAULT 0,"
-    "reparse_tag INTEGER NOT NULL DEFAULT 0,"
-    "attributes INTEGER NOT NULL DEFAULT 0,"
-    "last_seen_run INTEGER NOT NULL DEFAULT 0,"
-    "discovery_session_id INTEGER NOT NULL DEFAULT 0");
-
-  if (
-    !exec(QStringLiteral("CREATE TABLE files (%1)").arg(v1CanonicalBody))
-    || !exec(QStringLiteral("CREATE TABLE scan_publish_files (%1)").arg(v1CanonicalBody))
-    || !exec(QStringLiteral(
-      "CREATE TABLE scan_stage_files ("
-      "path TEXT NOT NULL,"
-      "path_key BLOB NOT NULL,"
-      "hash BLOB NOT NULL CHECK(typeof(hash) = 'blob' AND length(hash) IN (0, 32)),"
-      "size_bytes INTEGER NOT NULL,"
-      "media_type INTEGER NOT NULL,"
-      "width INTEGER NOT NULL DEFAULT -1,"
-      "height INTEGER NOT NULL DEFAULT -1,"
-      "created_ms INTEGER NOT NULL DEFAULT 0,"
-      "modified_ms INTEGER NOT NULL DEFAULT 0,"
-      "accessed_ms INTEGER NOT NULL DEFAULT 0,"
-      "oldest_touch_ms INTEGER NOT NULL DEFAULT 0,"
-      "newest_touch_ms INTEGER NOT NULL DEFAULT 0,"
-      "volume_serial INTEGER NOT NULL DEFAULT 0,"
-      "physical_file_id BLOB NOT NULL DEFAULT X'' "
-      "CHECK(typeof(physical_file_id) = 'blob' AND length(physical_file_id) IN (0, 16)),"
-      "change_time_100ns INTEGER NOT NULL DEFAULT 0,"
-      "link_count INTEGER NOT NULL DEFAULT 0,"
-      "reparse_tag INTEGER NOT NULL DEFAULT 0,"
-      "attributes INTEGER NOT NULL DEFAULT 0,"
-      "last_seen_run INTEGER NOT NULL,"
-      "skip_reason INTEGER NOT NULL DEFAULT 0,"
-      "cloud_verified INTEGER NOT NULL DEFAULT 0 CHECK(cloud_verified IN(0,1)),"
-      "discovery_session_id INTEGER NOT NULL DEFAULT 0,"
-      "PRIMARY KEY(last_seen_run, path_key),"
-      "FOREIGN KEY(last_seen_run) REFERENCES scan_runs(id) ON DELETE CASCADE"
-      ")"))
-    || !exec(QStringLiteral(
-      "CREATE TABLE cache_validation_file_state ("
-      "file_id INTEGER PRIMARY KEY CHECK(file_id > 0),"
-      "volume_serial INTEGER NOT NULL DEFAULT 0,"
-      "first_indexed_ms INTEGER NOT NULL DEFAULT 0 CHECK(first_indexed_ms >= 0),"
-      "last_attempt_ms INTEGER NOT NULL DEFAULT 0 CHECK(last_attempt_ms >= 0),"
-      "last_successful_ms INTEGER NOT NULL DEFAULT 0 CHECK(last_successful_ms >= 0),"
-      "last_manual_run_id INTEGER NOT NULL DEFAULT 0 CHECK(last_manual_run_id >= 0)"
-      ") WITHOUT ROWID"))
-    || !exec(QStringLiteral(
-      "CREATE INDEX idx_cache_validation_file_state_unverified "
-      "ON cache_validation_file_state(volume_serial,last_attempt_ms,first_indexed_ms,file_id) "
-      "WHERE last_successful_ms=0 AND volume_serial<>0"))
-    || !exec(QStringLiteral(
-      "CREATE INDEX idx_cache_validation_file_state_verified "
-      "ON cache_validation_file_state(volume_serial,last_successful_ms,first_indexed_ms,file_id) "
-      "WHERE last_successful_ms>0 AND volume_serial<>0")))
-  {
-    return false;
-  }
-
-  const QString canonicalOwner =
-    swappedOrientation ? QStringLiteral("scan_publish_files") : QStringLiteral("files");
-  const QString stagingOwner =
-    swappedOrientation ? QStringLiteral("files") : QStringLiteral("scan_publish_files");
-
-  const QStringList v1PubObjects{
-    QStringLiteral("CREATE UNIQUE INDEX idx_files_path_key_unique ON %1(path_key)")
-      .arg(canonicalOwner),
-    QStringLiteral("CREATE UNIQUE INDEX idx_scan_publish_path_key_unique ON %1(path_key)")
-      .arg(stagingOwner),
-    QStringLiteral("CREATE INDEX idx_files_seen ON %1(last_seen_run, media_type)")
-      .arg(canonicalOwner),
-    QStringLiteral("CREATE INDEX idx_scan_publish_seen ON %1(last_seen_run, media_type)")
-      .arg(stagingOwner),
-    QStringLiteral(
-      "CREATE INDEX idx_files_physical_identity ON %1(volume_serial, physical_file_id) "
-      "WHERE volume_serial <> 0 AND length(physical_file_id) = 16")
-      .arg(canonicalOwner),
-    QStringLiteral(
-      "CREATE INDEX idx_scan_publish_physical_identity ON %1(volume_serial, physical_file_id) "
-      "WHERE volume_serial <> 0 AND length(physical_file_id) = 16")
-      .arg(stagingOwner),
-    QStringLiteral(
-      "CREATE INDEX idx_files_invalid_cache_rows ON %1(file_id) "
-      "WHERE path = '' OR length(path_key) = 0 OR size_bytes < 0 "
-      "OR media_type NOT IN (1, 2) OR length(hash) <> 32")
-      .arg(canonicalOwner),
-    QStringLiteral(
-      "CREATE INDEX idx_scan_publish_invalid_cache_rows ON %1(file_id) "
-      "WHERE path = '' OR length(path_key) = 0 OR size_bytes < 0 "
-      "OR media_type NOT IN (1, 2) OR length(hash) <> 32")
-      .arg(stagingOwner),
-    QStringLiteral(
-      "CREATE INDEX idx_files_group_active ON %1(media_type, hash, size_bytes, width, height) "
-      "WHERE typeof(hash) = 'blob' AND length(hash) = 32")
-      .arg(canonicalOwner),
-    QStringLiteral(
-      "CREATE INDEX idx_scan_publish_group_active ON %1(media_type, hash, size_bytes, width, height) "
-      "WHERE typeof(hash) = 'blob' AND length(hash) = 32")
-      .arg(stagingOwner),
-    // Also include retired v1.0 indexes to verify they are cleanly dropped on upgrade.
-    QStringLiteral(
-      "CREATE INDEX idx_files_cleanup_cursor ON %1(path_key) WHERE path <> '' AND length(path_key) > 0")
-      .arg(canonicalOwner),
-    QStringLiteral(
-      "CREATE INDEX idx_files_duplicate_file_path_load "
-      "ON %1(hash, size_bytes, media_type, width, height, path) "
-      "WHERE typeof(hash) = 'blob' AND length(hash) = 32 AND path <> '' AND length(path_key) > 0")
-      .arg(canonicalOwner),
-    QStringLiteral(
-      "CREATE TRIGGER trg_cache_validation_file_state_insert AFTER INSERT ON %1 "
-      "WHEN NEW.file_id > 0 "
-      "BEGIN INSERT OR IGNORE INTO cache_validation_file_state(file_id,volume_serial) "
-      "VALUES(NEW.file_id,COALESCE(NEW.volume_serial,0)); END")
-      .arg(canonicalOwner),
-    QStringLiteral(
-      "CREATE TRIGGER trg_cache_validation_publish_state_insert AFTER INSERT ON %1 "
-      "WHEN NEW.file_id > 0 "
-      "BEGIN INSERT OR IGNORE INTO cache_validation_file_state(file_id,volume_serial) "
-      "VALUES(NEW.file_id,COALESCE(NEW.volume_serial,0)); END")
-      .arg(stagingOwner),
-    QStringLiteral(
-      "CREATE TRIGGER trg_cache_validation_file_state_delete AFTER DELETE ON %1 "
-      "WHEN OLD.file_id > 0 "
-      "AND NOT EXISTS(SELECT 1 FROM files WHERE files.file_id=OLD.file_id) "
-      "AND NOT EXISTS(SELECT 1 FROM scan_publish_files WHERE scan_publish_files.file_id=OLD.file_id) "
-      "BEGIN DELETE FROM cache_validation_file_state WHERE file_id=OLD.file_id; END")
-      .arg(canonicalOwner),
-    QStringLiteral(
-      "CREATE TRIGGER trg_cache_validation_publish_state_delete AFTER DELETE ON %1 "
-      "WHEN OLD.file_id > 0 "
-      "AND NOT EXISTS(SELECT 1 FROM files WHERE files.file_id=OLD.file_id) "
-      "AND NOT EXISTS(SELECT 1 FROM scan_publish_files WHERE scan_publish_files.file_id=OLD.file_id) "
-      "BEGIN DELETE FROM cache_validation_file_state WHERE file_id=OLD.file_id; END")
-      .arg(stagingOwner),
-    QStringLiteral(
-      "CREATE TRIGGER trg_cache_validation_file_state_rekey AFTER UPDATE OF volume_serial ON %1 "
-      "WHEN COALESCE(OLD.volume_serial,0) <> COALESCE(NEW.volume_serial,0) "
-      "BEGIN UPDATE cache_validation_file_state SET volume_serial=COALESCE(NEW.volume_serial,0) "
-      "WHERE file_id=NEW.file_id; END")
-      .arg(canonicalOwner),
-    QStringLiteral(
-      "CREATE TRIGGER trg_cache_validation_publish_state_rekey AFTER UPDATE OF volume_serial ON %1 "
-      "WHEN COALESCE(OLD.volume_serial,0) <> COALESCE(NEW.volume_serial,0) "
-      "BEGIN UPDATE cache_validation_file_state SET volume_serial=COALESCE(NEW.volume_serial,0) "
-      "WHERE file_id=NEW.file_id; END")
-      .arg(stagingOwner),
-    // Old v1 results_revision publication triggers referencing v1 columns.
-    QStringLiteral(
-      "CREATE TRIGGER trg_results_revision_live_insert AFTER INSERT ON %1 "
-      "BEGIN UPDATE results_revision SET revision=random() WHERE id=1; END")
-      .arg(canonicalOwner),
-    QStringLiteral(
-      "CREATE TRIGGER trg_results_revision_live_delete AFTER DELETE ON %1 "
-      "BEGIN UPDATE results_revision SET revision=random() WHERE id=1; END")
-      .arg(canonicalOwner),
-    QStringLiteral(
-      "CREATE TRIGGER trg_results_revision_live_update AFTER UPDATE OF "
-      "file_id,path,path_key,hash,size_bytes,media_type,width,height,"
-      "created_ms,modified_ms,accessed_ms,oldest_touch_ms,newest_touch_ms,"
-      "last_seen_run,discovery_session_id ON %1 "
-      "BEGIN UPDATE results_revision SET revision=random() WHERE id=1; END")
-      .arg(canonicalOwner),
-    QStringLiteral(
-      "CREATE TRIGGER trg_results_revision_publish_insert AFTER INSERT ON %1 "
-      "BEGIN UPDATE results_revision SET revision=random() WHERE id=1; END")
-      .arg(stagingOwner),
-    QStringLiteral(
-      "CREATE TRIGGER trg_results_revision_publish_delete AFTER DELETE ON %1 "
-      "BEGIN UPDATE results_revision SET revision=random() WHERE id=1; END")
-      .arg(stagingOwner),
-    QStringLiteral(
-      "CREATE TRIGGER trg_results_revision_publish_update AFTER UPDATE OF "
-      "file_id,path,path_key,hash,size_bytes,media_type,width,height,"
-      "created_ms,modified_ms,accessed_ms,oldest_touch_ms,newest_touch_ms,"
-      "last_seen_run,discovery_session_id ON %1 "
-      "BEGIN UPDATE results_revision SET revision=random() WHERE id=1; END")
-      .arg(stagingOwner),
-  };
-  for (const QString& sql : v1PubObjects)
-  {
-    if (!exec(sql))
-    {
-      return false;
-    }
-  }
-
-  if (originalV1DiscoveryLayout)
-  {
-    const QStringList revertDiscoveryStatements{
-      QStringLiteral("DROP TABLE scan_discovery_candidate_membership"),
-      QStringLiteral("DROP TABLE scan_discovery_membership_prefixes"),
-      QStringLiteral(
-        "CREATE TABLE scan_discovery_candidate_membership ("
-        "session_id INTEGER NOT NULL,"
-        "path_key BLOB NOT NULL CHECK(typeof(path_key) = 'blob' AND length(path_key) > 0),"
-        "first_seen_ms INTEGER NOT NULL DEFAULT 0 CHECK(first_seen_ms >= 0),"
-        "plan_generation INTEGER NOT NULL DEFAULT 0 CHECK(plan_generation >= 0),"
-        "checked_generation INTEGER NOT NULL DEFAULT 0 CHECK(checked_generation >= 0),"
-        "PRIMARY KEY(session_id, path_key),"
-        "FOREIGN KEY(session_id) REFERENCES scan_discovery_sessions(id) ON DELETE CASCADE"
-        ") WITHOUT ROWID"),
-      QStringLiteral("DROP TABLE scan_discovery_file_spool"),
-      // Recreate scan_discovery_dirs without UNIQUE(session_id, id) just like original v1.0.
-      QStringLiteral("PRAGMA foreign_keys = OFF"),
-      QStringLiteral("DROP TABLE scan_discovery_dirs"),
-      QStringLiteral(
-        "CREATE TABLE scan_discovery_dirs ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-        "session_id INTEGER NOT NULL,"
-        "scope_ordinal INTEGER NOT NULL CHECK(scope_ordinal >= 0),"
-        "generation INTEGER NOT NULL CHECK(generation > 0),"
-        "relative_path TEXT NOT NULL,"
-        "relative_path_key BLOB NOT NULL "
-        "CHECK(typeof(relative_path_key) = 'blob' AND length(relative_path_key) > 0),"
-        "volume_key BLOB NOT NULL "
-        "CHECK(typeof(volume_key) = 'blob' AND length(volume_key) > 0),"
-        "directory_file_id BLOB NOT NULL "
-        "CHECK(typeof(directory_file_id) = 'blob' AND length(directory_file_id) = 16),"
-        "parent_directory_id INTEGER,"
-        "state INTEGER NOT NULL DEFAULT 0 CHECK(state BETWEEN 0 AND 3),"
-        "lease_token BLOB,"
-        "pending_file_jobs INTEGER NOT NULL DEFAULT 0 CHECK(pending_file_jobs >= 0),"
-        "retry_count INTEGER NOT NULL DEFAULT 0 CHECK(retry_count >= 0),"
-        "error TEXT NOT NULL DEFAULT '',"
-        "traversal_retry_count INTEGER NOT NULL DEFAULT 0 CHECK(traversal_retry_count >= 0),"
-        "cloud_backed INTEGER NOT NULL DEFAULT 0 CHECK(cloud_backed IN (0,1)),"
-        "UNIQUE(session_id, scope_ordinal, generation, relative_path_key),"
-        "FOREIGN KEY(session_id) REFERENCES scan_discovery_sessions(id) ON DELETE CASCADE,"
-        "FOREIGN KEY(parent_directory_id) REFERENCES scan_discovery_dirs(id) ON DELETE CASCADE,"
-        "CHECK((state = 1 AND lease_token IS NOT NULL) OR (state <> 1 AND lease_token IS NULL))"
-        ")"),
-      QStringLiteral("PRAGMA foreign_keys = ON"),
-      QStringLiteral(
-        "CREATE TABLE scan_discovery_file_spool ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-        "session_id INTEGER NOT NULL,"
-        "directory_id INTEGER NOT NULL,"
-        "relative_path TEXT,"
-        "path_key BLOB,"
-        "leaf_name TEXT,"
-        "leaf_key BLOB,"
-        "volume_serial BLOB NOT NULL "
-        "CHECK(typeof(volume_serial) = 'blob' AND length(volume_serial) = 8),"
-        "file_id BLOB NOT NULL CHECK(typeof(file_id) = 'blob' AND length(file_id) = 16),"
-        "parent_volume_serial BLOB NOT NULL "
-        "CHECK(typeof(parent_volume_serial) = 'blob' AND length(parent_volume_serial) = 8),"
-        "parent_file_id BLOB NOT NULL "
-        "CHECK(typeof(parent_file_id) = 'blob' AND length(parent_file_id) = 16),"
-        "media_type INTEGER NOT NULL DEFAULT 0 CHECK(media_type BETWEEN 0 AND 2),"
-        "size_bytes INTEGER NOT NULL DEFAULT 0 CHECK(size_bytes >= 0),"
-        "file_created_ms INTEGER NOT NULL DEFAULT 0,"
-        "file_modified_ms INTEGER NOT NULL DEFAULT 0,"
-        "file_accessed_ms INTEGER NOT NULL DEFAULT 0,"
-        "attributes INTEGER NOT NULL DEFAULT 0,"
-        "reparse_tag INTEGER NOT NULL DEFAULT 0,"
-        "created_ms INTEGER NOT NULL,"
-        "updated_ms INTEGER NOT NULL,"
-        "FOREIGN KEY(session_id) REFERENCES scan_discovery_sessions(id) ON DELETE CASCADE,"
-        "FOREIGN KEY(directory_id) REFERENCES scan_discovery_dirs(id) ON DELETE CASCADE"
-        ")"),
-      QStringLiteral(
-        "CREATE UNIQUE INDEX idx_scan_discovery_file_spool_leaf_unique "
-        "ON scan_discovery_file_spool(session_id,directory_id,leaf_key) "
-        "WHERE leaf_key IS NOT NULL AND length(leaf_key)>0"),
-      QStringLiteral(
-        "CREATE UNIQUE INDEX idx_scan_discovery_file_spool_full_path_unique "
-        "ON scan_discovery_file_spool(session_id,path_key) "
-        "WHERE leaf_key IS NULL AND path_key IS NOT NULL AND length(path_key)>0"),
-      QStringLiteral(
-        "CREATE INDEX idx_scan_discovery_file_spool_pending "
-        "ON scan_discovery_file_spool(session_id, id)"),
-      QStringLiteral(
-        "CREATE INDEX idx_scan_discovery_file_spool_directory "
-        "ON scan_discovery_file_spool(directory_id, id)"),
-      QStringLiteral(
-        "CREATE TRIGGER trg_scan_cloud_directory_finished "
-        "AFTER UPDATE OF state ON scan_discovery_dirs WHEN NEW.state=3 "
-        "BEGIN DELETE FROM scan_discovery_cloud_work "
-        "WHERE session_id=NEW.session_id AND work_kind=1 AND work_id=NEW.id; END"),
-    };
-    for (const QString& sql : revertDiscoveryStatements)
-    {
-      if (!exec(sql))
-      {
-        return false;
-      }
-    }
-  }
-
-  return exec(QStringLiteral("PRAGMA user_version = 1"));
-}
-
-}  // namespace
-
-void DatabaseSchemaResetTests::schemaV1MigratesAtomicallyToV2InAllVariants()
-{
-  const auto runCase = [](const bool swappedOrientation, const bool originalV1DiscoveryLayout) {
-    QTemporaryDir directory;
-    QVERIFY(directory.isValid());
-    const QString dbPath = directory.filePath(QStringLiteral("v1-migrate.sqlite"));
-    ScopedDatabase fixture(dbPath);
-    QVERIFY2(fixture.database.open(), qPrintable(fixture.database.lastError().text()));
-    QString error;
-    QVERIFY2(
-      createAuthenticSchemaV1Fixture(
-        fixture.database, swappedOrientation, originalV1DiscoveryLayout, &error),
-      qPrintable(error));
-
-    const auto revisionBefore = dedup::readResultsRevisionState(fixture.database);
-    Q_UNUSED(revisionBefore);
-    QSqlQuery oldLineageQuery(fixture.database);
-    QVERIFY(oldLineageQuery.exec(QStringLiteral("SELECT lineage FROM results_revision WHERE id=1")));
-    QVERIFY(oldLineageQuery.next());
-    const QByteArray oldLineage = oldLineageQuery.value(0).toByteArray();
-    oldLineageQuery.finish();
-
-    QVERIFY2(
-      executeSchemaQuery(
-        fixture.database,
-        QStringLiteral(
-          "INSERT INTO scan_runs(id,started_ms,finished_ms,media_mode,is_partial) "
-          "VALUES(1,100,200,0,0),(2,300,0,0,1)"),
-        &error),
-      qPrintable(error));
-    QVERIFY2(
-      executeSchemaQuery(
-        fixture.database,
-        QStringLiteral(
-          "INSERT INTO cache_validation_runs("
-          "id,configuration_digest,created_ms) "
-          "VALUES(5,X'0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20',1000)"),
-        &error),
-      qPrintable(error));
-
-    const QByteArray dupHash(32, '\x55');
-    const QByteArray uniqueHash1(32, '\x66');
-    const QByteArray uniqueHash2(32, '\x77');
-    const QByteArray pubHash(32, '\x88');
-    const QByteArray stageHash(32, '\x99');
-    const QByteArray physId16(16, '\xAB');
-    const QByteArray emptyBlob = QByteArray::fromRawData("", 0);
-
-    const auto insertV1File = [&](const QString& table,
-                                  const qint64 fileId,
-                                  const QString& path,
-                                  const QByteArray& pathKey,
-                                  const QByteArray& hash,
-                                  const qint64 sizeBytes,
-                                  const int mediaType,
-                                  const qint64 createdMs,
-                                  const qint64 modifiedMs,
-                                  const qint64 accessedMs,
-                                  const qint64 volumeSerial,
-                                  const QByteArray& physicalId,
-                                  const qint64 lastSeenRun) {
-      QSqlQuery ins(fixture.database);
-      QVERIFY2(
-        ins.prepare(QStringLiteral(
-          "INSERT INTO %1("
-          "file_id,path,path_key,hash,size_bytes,media_type,width,height,"
-          "created_ms,modified_ms,accessed_ms,oldest_touch_ms,newest_touch_ms,"
-          "volume_serial,physical_file_id,change_time_100ns,link_count,reparse_tag,"
-          "attributes,last_seen_run,discovery_session_id) "
-          "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-                      .arg(table)),
-        qPrintable(ins.lastError().text()));
-      ins.bindValue(0, fileId);
-      ins.bindValue(1, path);
-      ins.bindValue(2, pathKey);
-      ins.bindValue(3, hash);
-      ins.bindValue(4, sizeBytes);
-      ins.bindValue(5, mediaType);
-      ins.bindValue(6, 1920);
-      ins.bindValue(7, 1080);
-      ins.bindValue(8, createdMs);
-      ins.bindValue(9, modifiedMs);
-      ins.bindValue(10, accessedMs);
-      ins.bindValue(11, createdMs);
-      ins.bindValue(12, accessedMs);
-      ins.bindValue(13, volumeSerial);
-      ins.bindValue(14, physicalId);
-      ins.bindValue(15, qint64{4242});
-      ins.bindValue(16, 1);
-      ins.bindValue(17, 0);
-      ins.bindValue(18, 32);
-      ins.bindValue(19, lastSeenRun);
-      ins.bindValue(20, qint64{10});
-      QVERIFY2(ins.exec(), qPrintable(ins.lastError().text()));
-    };
-
-    const QString pathA = QStringLiteral("C:/photos/2026/a.jpg");
-    const QString pathB = QStringLiteral("C:/photos/2026/b.jpg");
-    const QString pathUnicode = QStringLiteral("D:/Photos/Zażółć/GĘŚLĄ.jpg");
-    const QString pathUnc = QStringLiteral("//SERVER/Share/sub/Video.MP4");
-    const QString pathPublish = QStringLiteral("C:/photos/publish_row.jpg");
-    const QString pathStage = QStringLiteral("C:/photos/staged.jpg");
-
-    insertV1File(
-      QStringLiteral("files"), 101, pathA, dedup::binaryPathKeyForDatabase(pathA).value(), dupHash,
-      4096, 1, 100, 200, 300, 77, physId16, 1);
-    insertV1File(
-      QStringLiteral("files"), 102, pathB, dedup::binaryPathKeyForDatabase(pathB).value(), dupHash,
-      4096, 1, 150, 250, 350, 77, physId16, 1);
-    insertV1File(
-      QStringLiteral("files"), 103, pathUnicode,
-      dedup::binaryPathKeyForDatabase(pathUnicode).value(), uniqueHash1, 8192, 1, 400, 500, 600,
-      88, physId16, 1);
-    insertV1File(
-      QStringLiteral("files"), 104, pathUnc, dedup::binaryPathKeyForDatabase(pathUnc).value(),
-      uniqueHash2, 16384, 2, 700, 800, 900, 0, emptyBlob, 1);
-    // Two distinct invalid rows in v1 that must remain invalid and non-colliding in v2.
-    insertV1File(
-      QStringLiteral("files"), 105, QString::fromLatin1("", 0), emptyBlob, emptyBlob, -1, 0, 0, 0,
-      0, 0, emptyBlob, 1);
-    insertV1File(
-      QStringLiteral("files"), 106, QStringLiteral("relative/bad.jpg"), QByteArrayLiteral("bad"),
-      emptyBlob, 0, 0, 0, 0, 0, 0, emptyBlob, 1);
-    // Interrupted-swap row in scan_publish_files.
-    insertV1File(
-      QStringLiteral("scan_publish_files"), 201, pathPublish,
-      dedup::binaryPathKeyForDatabase(pathPublish).value(), pubHash, 512, 1, 10, 20, 30, 99,
-      physId16, 1);
-
-    // Stamp distinct cache_validation_file_state timestamps that must fold onto files & publish.
-    QVERIFY2(
-      executeSchemaQuery(
-        fixture.database,
-        QStringLiteral(
-          "UPDATE cache_validation_file_state "
-          "SET first_indexed_ms=1000,last_attempt_ms=2000,last_successful_ms=2000,"
-          "last_manual_run_id=5 WHERE file_id=101"),
-        &error),
-      qPrintable(error));
-    QVERIFY2(
-      executeSchemaQuery(
-        fixture.database,
-        QStringLiteral(
-          "UPDATE cache_validation_file_state "
-          "SET first_indexed_ms=1100,last_attempt_ms=1500,last_successful_ms=0,"
-          "last_manual_run_id=0 WHERE file_id=102"),
-        &error),
-      qPrintable(error));
-    QVERIFY2(
-      executeSchemaQuery(
-        fixture.database,
-        QStringLiteral(
-          "UPDATE cache_validation_file_state "
-          "SET first_indexed_ms=3000,last_attempt_ms=3500,last_successful_ms=3500,"
-          "last_manual_run_id=5 WHERE file_id=201"),
-        &error),
-      qPrintable(error));
-
-    // Seed scan_stage_files.
-    {
-      QSqlQuery stageIns(fixture.database);
-      QVERIFY(stageIns.prepare(QStringLiteral(
-        "INSERT INTO scan_stage_files("
-        "path,path_key,hash,size_bytes,media_type,width,height,"
-        "created_ms,modified_ms,accessed_ms,oldest_touch_ms,newest_touch_ms,"
-        "volume_serial,physical_file_id,last_seen_run,skip_reason,cloud_verified,"
-        "discovery_session_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")));
-      stageIns.bindValue(0, pathStage);
-      stageIns.bindValue(1, dedup::binaryPathKeyForDatabase(pathStage).value());
-      stageIns.bindValue(2, stageHash);
-      stageIns.bindValue(3, 2048);
-      stageIns.bindValue(4, 1);
-      stageIns.bindValue(5, 640);
-      stageIns.bindValue(6, 480);
-      stageIns.bindValue(7, 11);
-      stageIns.bindValue(8, 22);
-      stageIns.bindValue(9, 33);
-      stageIns.bindValue(10, 11);
-      stageIns.bindValue(11, 33);
-      stageIns.bindValue(12, 77);
-      stageIns.bindValue(13, physId16);
-      stageIns.bindValue(14, 2);
-      stageIns.bindValue(15, 1);
-      stageIns.bindValue(16, 1);
-      stageIns.bindValue(17, 10);
-      QVERIFY2(stageIns.exec(), qPrintable(stageIns.lastError().text()));
-    }
-
-    // Seed discovery session + dir + membership + spool + gc cursor.
-    QVERIFY2(
-      executeSchemaQuery(
-        fixture.database,
-        QStringLiteral(
-          "INSERT INTO scan_discovery_sessions("
-          "id,configuration_digest,generation,state,coverage_state,media_mode,"
-          "created_ms,updated_ms) VALUES(10,"
-          "X'0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20',"
-          "3,1,0,0,100,200)"),
-        &error),
-      qPrintable(error));
-    QVERIFY2(
-      executeSchemaQuery(
-        fixture.database,
-        QStringLiteral(
-          "INSERT INTO scan_discovery_dirs("
-          "id,session_id,scope_ordinal,generation,relative_path,relative_path_key,"
-          "volume_key,directory_file_id,state) "
-          "VALUES(20,10,0,3,'photos',X'0102',X'0304',"
-          "X'11111111111111111111111111111111',0)"),
-        &error),
-      qPrintable(error));
-    QVERIFY2(
-      executeSchemaQuery(
-        fixture.database,
-        QStringLiteral(
-          "INSERT INTO scan_discovery_gc_cursor("
-          "session_id,phase,table_name,cursor_kind,last_numeric_key,last_blob_key,updated_ms) "
-          "VALUES(10,1,'scan_discovery_file_spool',0,99,X'',500)"),
-        &error),
-      qPrintable(error));
-
-    const QByteArray memberKeyA = dedup::binaryPathKeyForDatabase(pathA).value();
-    const QByteArray memberKeyUnc = dedup::binaryPathKeyForDatabase(pathUnc).value();
-    if (originalV1DiscoveryLayout)
-    {
-      for (const QByteArray& key : {memberKeyA, memberKeyUnc})
-      {
-        QSqlQuery m(fixture.database);
-        QVERIFY(m.prepare(QStringLiteral(
-          "INSERT INTO scan_discovery_candidate_membership("
-          "session_id,path_key,first_seen_ms,plan_generation,checked_generation) "
-          "VALUES(10,?,500,3,2)")));
-        m.bindValue(0, key);
-        QVERIFY2(m.exec(), qPrintable(m.lastError().text()));
-      }
-      // 1 compact-lane row + 1 full-path-lane row in original v1.0 spool.
-      QVERIFY2(
-        executeSchemaQuery(
-          fixture.database,
-          QStringLiteral(
-            "INSERT INTO scan_discovery_file_spool("
-            "session_id,directory_id,relative_path,path_key,leaf_name,leaf_key,"
-            "volume_serial,file_id,parent_volume_serial,parent_file_id,"
-            "media_type,size_bytes,created_ms,updated_ms) VALUES"
-            "(10,20,NULL,NULL,'compact.jpg',X'434C016300',"
-            "X'0100000000000000',X'22222222222222222222222222222222',"
-            "X'0100000000000000',X'11111111111111111111111111111111',1,1024,10,20),"
-            "(10,20,'sub/full.jpg',X'574C010143003A002F006600',NULL,NULL,"
-            "X'0100000000000000',X'33333333333333333333333333333333',"
-            "X'0100000000000000',X'11111111111111111111111111111111',1,2048,10,20)"),
-          &error),
-        qPrintable(error));
-    }
-
-    // Valid v1 must NOT require clean reset.
-    int sourceVersion = -1;
-    QVERIFY2(
-      !dedup::databaseSchemaRequiresCleanReset(fixture.database, &sourceVersion, &error),
-      qPrintable(error));
-    QVERIFY2(error.isEmpty(), qPrintable(error));
-    QCOMPARE(sourceVersion, 1);
-
-    // Upgrade v1 -> v2 atomically.
-    dedup::SchemaMaintenanceStatus status;
-    QVERIFY2(dedup::ensureDatabaseSchema(fixture.database, &error, &status), qPrintable(error));
-    QVERIFY(!status.cleanResetRequired);
-    QCOMPARE(status.sourceSchemaVersion, 1);
-    QCOMPARE(
-      scalarInt(fixture.database, QStringLiteral("PRAGMA user_version")),
-      dedup::kCurrentDatabaseSchemaVersion);
-    QVERIFY2(dedup::validateCurrentStorageLayout(fixture.database, &error), qPrintable(error));
-
-    // Integrity & FK checks pass.
-    {
-      QSqlQuery qc(fixture.database);
-      QVERIFY(qc.exec(QStringLiteral("PRAGMA quick_check")) && qc.next());
-      QCOMPARE(qc.value(0).toString(), QStringLiteral("ok"));
-      QSqlQuery fkc(fixture.database);
-      QVERIFY(fkc.exec(QStringLiteral("PRAGMA foreign_key_check")));
-      QVERIFY(!fkc.next());
-    }
-
-    // Legacy table & triggers & retired indexes are gone.
-    QCOMPARE(
-      scalarInt(
-        fixture.database,
-        QStringLiteral(
-          "SELECT COUNT(*) FROM sqlite_schema "
-          "WHERE type='table' AND name='cache_validation_file_state'")),
-      0);
-    QCOMPARE(
-      scalarInt(
-        fixture.database,
-        QStringLiteral(
-          "SELECT COUNT(*) FROM sqlite_schema "
-          "WHERE type='trigger' AND name LIKE 'trg_cache_validation_%'")),
-      0);
-    QCOMPARE(
-      scalarInt(
-        fixture.database,
-        QStringLiteral(
-          "SELECT COUNT(*) FROM sqlite_schema "
-          "WHERE type='index' AND name IN "
-          "('idx_files_cleanup_cursor','idx_files_duplicate_file_path_load')")),
-      0);
-
-    // Verify all files rows and folded validation timestamps.
-    QCOMPARE(scalarInt(fixture.database, QStringLiteral("SELECT COUNT(*) FROM files")), 6);
-    QCOMPARE(
-      scalarInt(fixture.database, QStringLiteral("SELECT COUNT(*) FROM scan_publish_files")), 1);
-    QCOMPARE(
-      scalarInt(fixture.database, QStringLiteral("SELECT COUNT(*) FROM scan_stage_files")), 1);
-    // 4 distinct canonical dirs: C:/photos/2026/, D:/Photos/Zażółć/, //SERVER/Share/sub/, C:/photos/
-    QCOMPARE(
-      scalarInt(fixture.database, QStringLiteral("SELECT COUNT(*) FROM file_directories")), 4);
-
-    {
-      QSqlQuery check(fixture.database);
-      QVERIFY(check.exec(QStringLiteral(
-        "SELECT f.file_id, d.dir_path || f.leaf_name, f.first_indexed_ms, f.last_attempt_ms, "
-        "f.last_successful_ms, f.last_manual_run_id, f.volume_serial, f.hash, f.change_time_100ns "
-        "FROM files AS f JOIN file_directories AS d ON d.dir_id = f.dir_id "
-        "ORDER BY f.file_id")));
-      QVERIFY(check.next());
-      QCOMPARE(check.value(0).toLongLong(), qint64{101});
-      QCOMPARE(check.value(1).toString(), pathA);
-      QCOMPARE(check.value(2).toLongLong(), qint64{1000});
-      QCOMPARE(check.value(3).toLongLong(), qint64{2000});
-      QCOMPARE(check.value(4).toLongLong(), qint64{2000});
-      QCOMPARE(check.value(5).toLongLong(), qint64{5});
-      QCOMPARE(check.value(6).toLongLong(), qint64{77});
-      QCOMPARE(check.value(7).toByteArray(), dupHash);
-      QCOMPARE(check.value(8).toLongLong(), qint64{4242});
-
-      QVERIFY(check.next());
-      QCOMPARE(check.value(0).toLongLong(), qint64{102});
-      QCOMPARE(check.value(1).toString(), pathB);
-      QCOMPARE(check.value(2).toLongLong(), qint64{1100});
-      QCOMPARE(check.value(3).toLongLong(), qint64{1500});
-      QCOMPARE(check.value(4).toLongLong(), qint64{0});
-      QCOMPARE(check.value(5).toLongLong(), qint64{0});
-
-      QVERIFY(check.next());
-      QCOMPARE(check.value(0).toLongLong(), qint64{103});
-      QCOMPARE(check.value(1).toString(), pathUnicode);
-      QCOMPARE(check.value(7).toByteArray(), uniqueHash1);
-
-      QVERIFY(check.next());
-      QCOMPARE(check.value(0).toLongLong(), qint64{104});
-      QCOMPARE(check.value(1).toString(), pathUnc);
-      QCOMPARE(check.value(6).toLongLong(), qint64{0});
-      QCOMPARE(check.value(7).toByteArray(), uniqueHash2);
-      QVERIFY(!check.next());
-    }
-
-    // Both invalid rows migrated with distinct negative dir_ids and match invalid index predicate.
-    QCOMPARE(
-      scalarInt(
-        fixture.database,
-        QStringLiteral(
-          "SELECT COUNT(*) FROM files INDEXED BY idx_files_invalid_cache_rows "
-          "WHERE dir_id <= 0")),
-      2);
-
-    // Verify scan_publish_files folded validation state and scan_stage_files path normalization.
-    {
-      QSqlQuery pubCheck(fixture.database);
-      QVERIFY(pubCheck.exec(QStringLiteral(
-        "SELECT f.file_id, d.dir_path || f.leaf_name, f.first_indexed_ms, f.last_successful_ms, "
-        "f.last_manual_run_id FROM scan_publish_files AS f "
-        "JOIN file_directories AS d ON d.dir_id = f.dir_id")));
-      QVERIFY(pubCheck.next());
-      QCOMPARE(pubCheck.value(0).toLongLong(), qint64{201});
-      QCOMPARE(pubCheck.value(1).toString(), pathPublish);
-      QCOMPARE(pubCheck.value(2).toLongLong(), qint64{3000});
-      QCOMPARE(pubCheck.value(3).toLongLong(), qint64{3500});
-      QCOMPARE(pubCheck.value(4).toLongLong(), qint64{5});
-
-      QSqlQuery stageCheck(fixture.database);
-      QVERIFY(stageCheck.exec(QStringLiteral(
-        "SELECT d.dir_path || s.leaf_name, s.last_seen_run, s.skip_reason, s.cloud_verified "
-        "FROM scan_stage_files AS s JOIN file_directories AS d ON d.dir_id = s.dir_id")));
-      QVERIFY(stageCheck.next());
-      QCOMPARE(stageCheck.value(0).toString(), pathStage);
-      QCOMPARE(stageCheck.value(1).toLongLong(), qint64{2});
-      QCOMPARE(stageCheck.value(2).toInt(), 1);
-      QCOMPARE(stageCheck.value(3).toInt(), 1);
-    }
-
-    if (originalV1DiscoveryLayout)
-    {
-      QCOMPARE(
-        scalarInt(
-          fixture.database,
-          QStringLiteral("SELECT COUNT(*) FROM scan_discovery_candidate_membership")),
-        2);
-      QCOMPARE(
-        scalarInt(
-          fixture.database,
-          QStringLiteral("SELECT COUNT(*) FROM scan_discovery_membership_prefixes")),
-        2);
-      for (const QByteArray& key : {memberKeyA, memberKeyUnc})
-      {
-        const dedup::CompactMembershipKey expectedParts =
-          dedup::compactMembershipKeyForPathKey(key);
-        QSqlQuery mq(fixture.database);
-        QVERIFY(mq.prepare(QStringLiteral(
-          "SELECT m.plan_generation, m.checked_generation "
-          "FROM scan_discovery_candidate_membership AS m "
-          "JOIN scan_discovery_membership_prefixes AS p "
-          "ON p.session_id = m.session_id AND p.id = m.prefix_id "
-          "WHERE m.session_id = 10 AND p.dir_key = ? AND m.leaf_hash = ?")));
-        mq.bindValue(0, expectedParts.dirKey);
-        mq.bindValue(1, expectedParts.leafHash);
-        QVERIFY2(mq.exec() && mq.next(), qPrintable(mq.lastError().text()));
-        QCOMPARE(mq.value(0).toInt(), 3);
-        QCOMPARE(mq.value(1).toInt(), 2);
-      }
-
-      QCOMPARE(
-        scalarInt(
-          fixture.database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_file_spool")),
-        2);
-      QCOMPARE(
-        scalarInt(
-          fixture.database,
-          QStringLiteral(
-            "SELECT COUNT(*) FROM scan_discovery_file_spool "
-            "WHERE entry_kind = 0 AND leaf_name = 'compact.jpg' AND relative_path IS NULL")),
-        1);
-      QCOMPARE(
-        scalarInt(
-          fixture.database,
-          QStringLiteral(
-            "SELECT COUNT(*) FROM scan_discovery_file_spool "
-            "WHERE entry_kind = 1 AND relative_path = 'sub/full.jpg' AND leaf_name IS NULL")),
-        1);
-      QCOMPARE(
-        scalarInt(
-          fixture.database,
-          QStringLiteral(
-            "SELECT COUNT(*) FROM scan_discovery_gc_cursor "
-            "WHERE table_name = 'scan_discovery_file_spool'")),
-        0);
-      // Verify composite FK cascade from scan_discovery_dirs -> scan_discovery_file_spool works.
-      QVERIFY2(
-        executeSchemaQuery(
-          fixture.database, QStringLiteral("DELETE FROM scan_discovery_dirs WHERE id = 20"),
-          &error),
-        qPrintable(error));
-      QCOMPARE(
-        scalarInt(
-          fixture.database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_file_spool")),
-        0);
-    }
-
-    // results_revision recreated with rotated lineage and all 15 v2 triggers.
-    const auto revisionAfter = dedup::readResultsRevisionState(fixture.database);
-    QVERIFY(revisionAfter.has_value());
-    QVERIFY(revisionAfter->lineage != oldLineage);
-    QCOMPARE(resultsRevisionTriggerCount(fixture.database), 15);
-
-    // End-to-end production queries work on migrated DB.
-    const auto groups = DatabaseManager::loadDuplicateGroupsFromDatabase(
-      fixture.database, dedup::MediaMode::Both, {QStringLiteral("C:/photos")}, {}, 1, &error);
-    QVERIFY2(error.isEmpty(), qPrintable(error));
-    QCOMPARE(groups.size(), 1);
-    QCOMPARE(groups.at(0).occurrences, 2);
-    QCOMPARE(groups.at(0).oldestMs, qint64{100});
-    QCOMPARE(groups.at(0).newestMs, qint64{350});
-    const auto members = DatabaseManager::loadFilesForGroupFromDatabase(
-      fixture.database, groups.at(0), {QStringLiteral("C:/photos")}, {}, -1, &error);
-    QVERIFY2(error.isEmpty(), qPrintable(error));
-    QCOMPARE(members.size(), 2);
-
-    // Re-running ensureDatabaseSchema on the migrated v2 DB is a pure no-op.
-    const int schemaCookieBefore =
-      scalarInt(fixture.database, QStringLiteral("PRAGMA schema_version"));
-    dedup::SchemaMaintenanceStatus secondStatus;
-    QVERIFY2(
-      dedup::ensureDatabaseSchema(fixture.database, &error, &secondStatus), qPrintable(error));
-    QVERIFY(!secondStatus.cleanResetRequired);
-    QCOMPARE(secondStatus.sourceSchemaVersion, dedup::kCurrentDatabaseSchemaVersion);
-    QCOMPARE(
-      scalarInt(fixture.database, QStringLiteral("PRAGMA schema_version")), schemaCookieBefore);
-  };
-
-  runCase(false, true);
-  runCase(true, true);
-  runCase(true, false);
-}
-
-void DatabaseSchemaResetTests::schemaV1MigrationRollsBackAtomicallyOnFailureAndCancellation()
-{
-  // Part A: Pre-cancelled migration leaves the v1 database completely untouched on disk.
-  {
-    QTemporaryDir directory;
-    QVERIFY(directory.isValid());
-    const QString dbPath = directory.filePath(QStringLiteral("v1-cancelled.sqlite"));
-    QString error;
-    {
-      ScopedDatabase setup(dbPath);
-      QVERIFY(setup.database.open());
-      QVERIFY2(
-        createAuthenticSchemaV1Fixture(setup.database, false, true, &error), qPrintable(error));
-    }
-    const QByteArray bytesBefore = fileHash(dbPath);
-    {
-      ScopedDatabase reopen(dbPath);
-      QVERIFY(reopen.database.open());
-      QVERIFY2(dedup::enableAndVerifyForeignKeys(reopen.database, &error), qPrintable(error));
-      std::atomic_bool cancelled{true};
-      dedup::SchemaMaintenanceStatus status;
-      QVERIFY(!dedup::ensureDatabaseSchema(reopen.database, &error, &status, &cancelled));
-      QVERIFY(error.isEmpty());
-      QCOMPARE(scalarInt(reopen.database, QStringLiteral("PRAGMA user_version")), 1);
-      QCOMPARE(
-        scalarInt(
-          reopen.database,
-          QStringLiteral(
-            "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='file_directories'")),
-        0);
-    }
-    QCOMPARE(fileHash(dbPath), bytesBefore);
-  }
-
-  // Part B: Mid-migration failure (duplicate canonical path collision when building
-  // idx_files_dir_leaf_unique after rebuilding files & dropping cache_validation_file_state)
-  // rolls back the entire transaction atomically, restoring v1 intact.
-  {
-    QTemporaryDir directory;
-    QVERIFY(directory.isValid());
-    const QString dbPath = directory.filePath(QStringLiteral("v1-rollback.sqlite"));
-    ScopedDatabase fixture(dbPath);
-    QVERIFY(fixture.database.open());
-    QString error;
-    QVERIFY2(
-      createAuthenticSchemaV1Fixture(fixture.database, false, true, &error), qPrintable(error));
-
-    const QByteArray hash(32, '\x44');
-    for (int idx = 0; idx < 2; ++idx)
-    {
-      QSqlQuery ins(fixture.database);
-      QVERIFY(ins.prepare(QStringLiteral(
-        "INSERT INTO files(file_id,path,path_key,hash,size_bytes,media_type,last_seen_run) "
-        "VALUES(?,?,?,?,?,?,?)")));
-      ins.bindValue(0, idx + 1);
-      ins.bindValue(
-        1, idx == 0 ? QStringLiteral("C:/photos/clash.jpg") : QStringLiteral("c:/photos/clash.jpg"));
-      ins.bindValue(2, idx == 0 ? QByteArrayLiteral("k1") : QByteArrayLiteral("k2"));
-      ins.bindValue(3, hash);
-      ins.bindValue(4, 128);
-      ins.bindValue(5, 1);
-      ins.bindValue(6, 0);
-      QVERIFY2(ins.exec(), qPrintable(ins.lastError().text()));
-    }
-
-    dedup::SchemaMaintenanceStatus status;
-    QVERIFY(!dedup::ensureDatabaseSchema(fixture.database, &error, &status));
-    QVERIFY(!error.isEmpty());
-    QCOMPARE(scalarInt(fixture.database, QStringLiteral("PRAGMA user_version")), 1);
-    QCOMPARE(
-      scalarInt(
-        fixture.database,
-        QStringLiteral(
-          "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='file_directories'")),
-      0);
-    QCOMPARE(
-      scalarInt(
-        fixture.database,
-        QStringLiteral(
-          "SELECT COUNT(*) FROM sqlite_schema "
-          "WHERE type='table' AND name='cache_validation_file_state'")),
-      1);
-    QCOMPARE(
-      scalarInt(fixture.database, QStringLiteral("SELECT COUNT(*) FROM cache_validation_file_state")),
-      2);
-    QCOMPARE(scalarInt(fixture.database, QStringLiteral("SELECT COUNT(*) FROM files")), 2);
-  }
-
-  // Part C: Corrupted v1 (dropped validation trigger) still routes to confirmed clean reset
-  // without mutating a single byte.
-  {
-    QTemporaryDir directory;
-    QVERIFY(directory.isValid());
-    const QString dbPath = directory.filePath(QStringLiteral("v1-corrupt.sqlite"));
-    QString error;
-    {
-      ScopedDatabase setup(dbPath);
-      QVERIFY(setup.database.open());
-      QVERIFY2(
-        createAuthenticSchemaV1Fixture(setup.database, false, true, &error), qPrintable(error));
-      QVERIFY2(
-        executeSchemaQuery(
-          setup.database, QStringLiteral("DROP TRIGGER trg_cache_validation_file_state_insert"),
-          &error),
-        qPrintable(error));
-    }
-    const QByteArray bytesBefore = fileHash(dbPath);
-    {
-      ScopedDatabase reopen(dbPath);
-      QVERIFY(reopen.database.open());
-      int sourceVersion = -1;
-      QVERIFY(dedup::databaseSchemaRequiresCleanReset(reopen.database, &sourceVersion, &error));
-      QCOMPARE(sourceVersion, 1);
-      dedup::SchemaMaintenanceStatus status;
-      QVERIFY2(dedup::ensureDatabaseSchema(reopen.database, &error, &status), qPrintable(error));
-      QVERIFY(status.cleanResetRequired);
-      QCOMPARE(status.sourceSchemaVersion, 1);
-      QCOMPARE(scalarInt(reopen.database, QStringLiteral("PRAGMA user_version")), 1);
-    }
-    QCOMPARE(fileHash(dbPath), bytesBefore);
-  }
 }
 
 void DatabaseSchemaResetTests::initializeEmptyDatabaseSchemaCreatesIntrinsicProtectedPruneState()
@@ -8833,11 +7934,11 @@ void DatabaseSchemaResetTests::applyCacheValidationSkipsConcurrentlyDeletedUnres
       database.database, applied, &error, nullptr),
     qPrintable(error));
 
-  const auto firstState = DatabaseManager::loadCacheValidationFileStateFromDatabase(
+  const auto firstState = loadCacheValidationFileState(
     database.database, *firstKey, &error);
-  const auto secondState = DatabaseManager::loadCacheValidationFileStateFromDatabase(
+  const auto secondState = loadCacheValidationFileState(
     database.database, *secondKey, &error);
-  const auto deletedState = DatabaseManager::loadCacheValidationFileStateFromDatabase(
+  const auto deletedState = loadCacheValidationFileState(
     database.database, *deletedKey, &error);
   QVERIFY(firstState.has_value());
   QCOMPARE(firstState->lastManualRunId, qint64{88});

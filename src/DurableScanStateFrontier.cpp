@@ -2954,9 +2954,8 @@ bool DurableScanState::appendDirectoryEnumerationChunk(
   {
     *discoveredCandidateCountAfterCommit = discoveredCandidateCount;
   }
-  // Every envelope used to be logged here, which dominated the diagnostics
-  // rotation budget during large discoveries. Only slow envelopes remain
-  // interesting for diagnosing writer stalls.
+  // Log only slow envelopes: logging each one fills the diagnostics rotation
+  // budget during large discoveries.
   constexpr qint64 kSlowDiscoveryEnvelopeLogThresholdNs = 50'000'000;
   const qint64 totalEnvelopeNs = totalTimer.nsecsElapsed();
   if (totalEnvelopeNs < kSlowDiscoveryEnvelopeLogThresholdNs)
@@ -3412,10 +3411,8 @@ QVector<DiscoveryFileCandidate> DurableScanState::leaseFileCandidates(
   {
     QByteArray volumeKey;
     qint64 fileLeaseCount = 0;
-    // Keep only the bounded indexed frontier IDs until the global fair round
-    // has selected the lease.  Hydrating every volume's page here used to
-    // materialize up to volume_count * limit full metadata rows even though
-    // only `limit` rows could ever be leased.
+    // Only frontier IDs until the global fair round selects the lease: hydrating
+    // here would load volume_count * limit metadata rows to lease `limit`.
     QVector<qint64> candidateIds;
     QSet<qint64> cloudRetryIds;
   };

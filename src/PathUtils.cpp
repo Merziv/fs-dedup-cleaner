@@ -604,20 +604,12 @@ ScopeLikeFilter buildScopeLikeFilter(const QStringList& scopes, QStringView colu
       filter.values.push_back(backslashPattern);
     }
 
-    // SQLite LOWER(), LIKE and GLOB fold ASCII only (Qt's SQLite has no ICU), so
-    // the ASCII-lowered LIKE prefix matches only the configured case of any
-    // non-ASCII letter. A scope with a cased non-ASCII letter also gets one GLOB
-    // term on the ASCII-lowered path where each such letter is a class of its
-    // non-ASCII simple case forms (Unicode defines no cased letters above
-    // U+1FFFF). Letters whose only Unicode partner is ASCII (U+212A Kelvin sign,
-    // U+017F long s, U+0130 dotted I) keep their literal code point in LIKE and
-    // get no ASCII partner in GLOB because NTFS ($UpCase) treats them as
-    // distinct names from k/s/i; multi-letter foldings (U+00DF sharp s vs "ss")
-    // are likewise distinct on NTFS and cannot be expressed in a single-character
-    // GLOB class (U+00DF and U+1E9E already share a class). Included and excluded
-    // scopes are built here alike, so both sides are case-blind on the same
-    // letters and a wider included term always meets an equally wide exclusion.
-    // An ASCII scope gets no extra term.
+    // SQLite LOWER(), LIKE and GLOB fold ASCII only (Qt's SQLite has no ICU). A
+    // scope with a cased non-ASCII letter also gets one GLOB term where each such
+    // letter is a class of its non-ASCII simple case forms. Letters whose only
+    // partner is ASCII (U+212A, U+017F, U+0130) and multi-letter foldings (U+00DF
+    // vs "ss") get none: NTFS ($UpCase) treats those as distinct names. Included
+    // and excluded scopes are built here alike, so both are equally case-blind.
     const QString separatorClass = QStringLiteral("[/\\]");
     bool hasNonAsciiCase = false;
     QString globPattern =

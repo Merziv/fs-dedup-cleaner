@@ -247,9 +247,6 @@ class AppController : public QObject
   Q_PROPERTY(
     bool trashHistoryAcknowledgementInProgress READ trashHistoryAcknowledgementInProgress NOTIFY
       trashRecoveryStateChanged)
-  // Compatibility surface for older QML bundles. Partial results are no longer globally read-only.
-  Q_PROPERTY(
-    bool partialResultsReadOnly READ partialResultsReadOnly NOTIFY partialResultsReadOnlyChanged)
   Q_PROPERTY(QVariantList duplicateGroups READ duplicateGroups NOTIFY duplicateGroupsChanged)
   Q_PROPERTY(QAbstractItemModel* duplicateGroupModel READ duplicateGroupModel CONSTANT)
   Q_PROPERTY(int duplicateGroupCount READ duplicateGroupCount NOTIFY duplicateGroupsChanged)
@@ -984,7 +981,6 @@ public:
   qint64 unresolvedTrashHistoryCount() const;
   bool canAcknowledgeUnresolvedTrashHistory() const;
   bool trashHistoryAcknowledgementInProgress() const;
-  bool partialResultsReadOnly() const;
   QVariantList duplicateGroups() const;
   QAbstractItemModel* duplicateGroupModel() const;
   int duplicateGroupCount() const;
@@ -1289,9 +1285,6 @@ public:
   Q_INVOKABLE void beginControlledShutdown();
   Q_INVOKABLE void cancelControlledShutdown();
   Q_INVOKABLE void forceControlledShutdown();
-  // Compatibility alias for older UI integrations that used the broader
-  // application-exit verb.  It remains subject to the same 30-second guard.
-  Q_INVOKABLE void forceApplicationExit();
 
   void setMediaMode(int mode);
   void setCleanupModeEnabled(bool enabled);
@@ -1318,7 +1311,6 @@ signals:
   void showingPreviousResultsChanged();
   void partialResultsAvailableChanged();
   void canEditTrashMarksChanged();
-  void partialResultsReadOnlyChanged();
   void duplicateGroupsChanged();
   void scanCommitSummaryChanged();
   void duplicateGroupPaginationChanged();
@@ -2234,6 +2226,9 @@ private:
   void onMoveMarkedToTrashFinished();
   void handleScanProgress(ScanProgress progressPacket, quint64 scanGeneration);
   void noteCommittedResultsProgress(const ScanProgress& progressPacket);
+  // Every reader whose watcher counts in databaseReadersIdle() belongs here.
+  void cancelDatabaseReaders();
+  void scheduleDeferredScanReaderRetry();
   void resumeDeferredScanStartAfterDatabaseReader();
   void refreshGroupsFromDatabase(
     bool preservePageState = false, bool committedGenerationChanged = false,
@@ -2487,6 +2482,7 @@ private:
   qint64 m_guiStallProbeLastTickMs = -1;
   qint64 m_guiStallProbeLastCpuMs = -1;
   bool m_scanStartDeferredForDatabaseReader = false;
+  QTimer m_deferredScanReaderRetryTimer;
   quint64 m_latestCommittedResultsGenerationObserved = 0;
   QHash<QString, qint64> m_volumeLastProgressAtMs;
   QHash<QString, qint64> m_volumeLastProgressWork;

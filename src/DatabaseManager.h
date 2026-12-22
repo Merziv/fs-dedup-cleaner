@@ -467,49 +467,13 @@ public:
     QString lastError;
   };
 
-  struct CacheValidationPageRequest
-  {
-    qint64 runId = 0;
-    qint64 targetGeneration = 0;
-    CacheValidationOrderingLane lane{CacheValidationOrderingLane::Untracked};
-    // Oldest-first uses the untracked lane for rows that have no state row,
-    // no known volume, or state from a different physical volume than the
-    // currently authorized root. Canonical ordering uses the path-key plus
-    // file_id cursor; timestamped ordering uses its timestamp plus file_id.
-    bool untrackedOnly = false;
-    CacheValidationTimestampLane timestampLane{
-      CacheValidationTimestampLane::NeverSuccessfullyVerified};
-    QByteArray scopePathKeyPrefix;
-    quint64 volumeSerial = 0;
-    QByteArray cursorPathKey;
-    // Compatibility spelling: canonical files.file_id tie-breaker.
-    qint64 cursorRowId = 0;
-    qint64 cursorLastAttemptMs = 0;
-    qint64 cursorLastSuccessfulMs = 0;
-    qint64 cursorFirstIndexedMs = 0;
-    int maxRows = 4096;
-  };
-
-  struct CacheValidationPageResult
-  {
-    QVector<CacheValidationRow> rows;
-    QByteArray lastPathKey;
-    // Compatibility spelling: canonical files.file_id of the last row.
-    qint64 lastRowId = 0;
-    qint64 lastAttemptMs = 0;
-    qint64 lastSuccessfulMs = 0;
-    qint64 lastFirstIndexedMs = 0;
-    bool moreRemaining = false;
-    bool cancelled = false;
-    QString errorMessage;
-  };
-
   struct CacheValidationCountRequest
   {
     qint64 runId = 0;
     qint64 targetGeneration = 0;
     CacheValidationOrderingLane lane{CacheValidationOrderingLane::Untracked};
-    // See CacheValidationPageRequest::untrackedOnly.
+    // Selects rows without a known volume, or with state from a different
+    // physical volume than the currently authorized root.
     bool untrackedOnly = false;
     CacheValidationTimestampLane timestampLane{
       CacheValidationTimestampLane::NeverSuccessfullyVerified};
@@ -567,9 +531,6 @@ public:
     // More-specific configured scopes are excluded from a broad parent lane;
     // each row is then verified exactly once by its most-specific authority.
     QVector<QByteArray> excludedScopePathKeyPrefixes;
-    bool deleteInvalidRows = true;
-    bool deleteMissingRows = true;
-    bool deleteChangedRows = false;
     // Foreground manual verification may request oldest-first ordering over
     // the validation-state lanes; when false, canonical path-key ordering is
     // retained.
@@ -913,17 +874,6 @@ public:
       int maxRows,
       QString* errorMessage = nullptr,
       const std::atomic_bool* cancelToken = nullptr);
-  [[nodiscard]] static CacheCleanupResult cleanupStaleCacheRowsFromDatabase(
-    QSqlDatabase& db,
-    const std::atomic_bool* cancelToken = nullptr,
-    const std::function<dedup::LocalFileState(const QString&)>& pathStateForPath = {},
-    const std::function<void(int, int)>& progressCallback = {});
-  [[nodiscard]] static CacheCleanupResult cleanupStaleCacheRowsFromDatabase(
-    QSqlDatabase& db,
-    const std::atomic_bool* cancelToken,
-    const std::function<dedup::LocalFileState(const QString&)>& pathStateForPath,
-    const std::function<void(int, int)>& progressCallback,
-    const CacheCleanupOptions& options);
   // Performs one bounded, canonical path-key page of cache verification. The
   // callback is invoked only after the row has been read from SQLite and must
   // perform any secure, no-follow filesystem proof. Missing rows are safe to
@@ -973,11 +923,6 @@ public:
     QString* errorMessage = nullptr,
     const std::atomic_bool* cancelToken = nullptr,
     bool manageTransaction = true);
-  [[nodiscard]] static std::optional<CacheValidationFileState>
-    loadCacheValidationFileStateFromDatabase(
-      const QSqlDatabase& db,
-      const QByteArray& pathKey,
-      QString* errorMessage = nullptr);
 
   static bool createCacheValidationRunToDatabase(
     QSqlDatabase& db,
@@ -1012,10 +957,6 @@ public:
   static bool markAbandonedCacheValidationRunsInterrupted(
     QSqlDatabase& db,
     QString* errorMessage = nullptr);
-  [[nodiscard]] static CacheValidationPageResult loadCacheValidationPageFromDatabase(
-    const QSqlDatabase& db,
-    const CacheValidationPageRequest& request,
-    const std::atomic_bool* cancelToken = nullptr);
   [[nodiscard]] static CacheValidationCountResult countCacheValidationEligibleRowsFromDatabase(
     const QSqlDatabase& db,
     const CacheValidationCountRequest& request,

@@ -1344,27 +1344,6 @@ template<typename Info>
          && isReparsePoint(current.attributes) == isReparsePoint(expected.attributes);
 }
 
-[[nodiscard]] std::wstring comparableDosPath(std::wstring path)
-{
-  constexpr std::wstring_view kExtendedUncPrefix = L"\\\\?\\UNC\\";
-  constexpr std::wstring_view kExtendedPrefix = L"\\\\?\\";
-  if (startsWithAsciiInsensitive(path, kExtendedUncPrefix))
-  {
-    return L"\\\\" + path.substr(kExtendedUncPrefix.size());
-  }
-  if (startsWithAsciiInsensitive(path, kExtendedPrefix))
-  {
-    path.erase(0U, kExtendedPrefix.size());
-  }
-  return path;
-}
-
-[[nodiscard]] bool
-  equalDosPathAsciiInsensitive(const std::wstring_view left, const std::wstring_view right) noexcept
-{
-  return left.size() == right.size() && startsWithAsciiInsensitive(left, right);
-}
-
 [[nodiscard]] bool finalTagAllowed(const ReparseTag tag, const FileInspectionPolicy policy) noexcept
 {
   return std::ranges::find(policy.allowedFinalReparseTags, tag)
@@ -2931,58 +2910,6 @@ PhysicalFileMutationResult removePhysicalFileByHandle(InspectedFile openedFile)
       NativeErrorDomain::None,
       0U,
       openedFile.identity.finalNormalizedPath,
-      std::nullopt});
-#endif
-}
-
-ReparsePointResult detectReparsePoint(const std::filesystem::path& path)
-{
-#ifdef _WIN32
-  auto opened = openAnchoredPath(path);
-  if (!opened)
-  {
-    return std::unexpected(opened.error());
-  }
-
-  const auto finalPath = queryFinalPath(
-    opened->target,
-    opened->normalizedInputPath,
-    isReparsePoint(opened->attributes.attributes)
-      ? std::optional<ReparseTag>(opened->attributes.tag)
-      : std::nullopt);
-  if (!finalPath)
-  {
-    return std::unexpected(finalPath.error());
-  }
-  const auto secondAttributes = queryAttributes(opened->target, opened->normalizedInputPath);
-  if (!secondAttributes)
-  {
-    return std::unexpected(secondAttributes.error());
-  }
-  if (*secondAttributes != opened->attributes)
-  {
-    return std::unexpected(makeError(
-      FileIdentityErrorCode::PathChangedDuringInspection,
-      FileIdentityOperation::QueryAttributesAndTag,
-      opened->normalizedInputPath,
-      NativeErrorDomain::None,
-      0U,
-      secondAttributes->tag));
-  }
-  if (!isReparsePoint(opened->attributes.attributes))
-  {
-    return std::optional<ReparsePointInfo>{};
-  }
-  return std::optional<ReparsePointInfo>(
-    ReparsePointInfo{*finalPath, opened->attributes.attributes, opened->attributes.tag});
-#else
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::None,
-      NativeErrorDomain::None,
-      0U,
-      path,
       std::nullopt});
 #endif
 }

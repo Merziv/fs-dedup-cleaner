@@ -9,9 +9,11 @@
 #include "JournalCursorPolicy.h"
 #include "NativeDirectoryWalker.h"
 #include "PathUtils.h"
+#include "ProductionQueryIndexManifest.h"
 #include "QtPluginPolicy.h"
 #include "ScanSlotRunner.h"
 #include "ScanStagedMerge.h"
+#include "ScanStateTestSupport.h"
 #include "ScanTypes.h"
 #include "ScanWorker.h"
 #include "TrashJournal.h"
@@ -2435,7 +2437,6 @@ private slots:
   void databaseSchemaRecoversValidRowsFromIncompleteRuns();
   void databaseSchemaSkipsFullRecoveryWhenAllRunsFinished();
   void databaseSchemaDefersLargeIncompleteRunRecovery();
-  void databaseManagerCleansStaleCacheRowsFromDatabase();
   void databaseManagerCleanupSkipsUnfinishedRunRows();
   void databaseDeleteFilesByPathFromDatabaseRemovesRequestedRows();
   void databaseDeleteFilesByPathFromDatabaseCanBeCancelled();
@@ -2446,8 +2447,6 @@ private slots:
   void resultsRevisionUnloggedWriteBreaksChain();
   void resultsRevisionLogAbsentFailsClosed();
   void databaseManagerCleanupCanBeCancelled();
-  void databaseManagerCleanupCanStopAtBoundedSlice();
-  void databaseManagerInvalidCleanupCanBeCancelled();
   void databaseLoadHelpersReturnGroupsAndFilesFromProvidedConnection();
   void databaseLoadHelpersIncludeRowsFromAllCompletedRuns();
   void databaseLoadHelpersIgnoreRowsFromUnfinishedScanRuns();
@@ -3949,121 +3948,6 @@ void CoreLogicTests::databaseSchemaDefersLargeIncompleteRunRecovery()
   QSqlDatabase::removeDatabase(connectionName);
 }
 
-void CoreLogicTests::databaseManagerCleansStaleCacheRowsFromDatabase()
-{
-  const QString connectionName =
-    QStringLiteral("cleanup_stale_rows_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
-  QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-  db.setDatabaseName(QStringLiteral(":memory:"));
-  QVERIFY(db.open());
-
-  {
-    QString schemaError;
-    QVERIFY2(dedup::ensureDatabaseSchema(db, &schemaError), qPrintable(schemaError));
-    QVERIFY(insertCompletedRun(db));
-
-    QSqlQuery insertQuery(db);
-    QVERIFY(insertQuery.prepare(QStringLiteral(
-      "INSERT INTO files(dir_id, leaf_name, hash, size_bytes, media_type, width, height, "
-      "created_ms, modified_ms, accessed_ms, last_seen_run) "
-      "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")));
-
-    auto insertFile = [&](const QString& path, const QString& hashHex, qint64 runId) {
-      qint64 dirId = 0;
-      QString leafName;
-      if (!dedup::ensureFileDirectoryForPath(db, path, &dirId, &leafName))
-      {
-        return false;
-      }
-      const QFileInfo fileInfo(path);
-      insertQuery.bindValue(0, dirId);
-      insertQuery.bindValue(1, leafName);
-      insertQuery.bindValue(2, testSha256DigestOrEmpty(QStringView(hashHex)));
-      insertQuery.bindValue(3, fileInfo.size());
-      insertQuery.bindValue(4, static_cast<int>(dedup::MediaType::Photo));
-      insertQuery.bindValue(5, 800);
-      insertQuery.bindValue(6, 600);
-      insertQuery.bindValue(7, timestampToMs(fileInfo.birthTime()));
-      insertQuery.bindValue(8, timestampToMs(fileInfo.lastModified()));
-      insertQuery.bindValue(9, timestampToMs(fileInfo.lastRead()));
-      insertQuery.bindValue(10, runId);
-      const bool inserted = insertQuery.exec();
-      insertQuery.finish();
-      return inserted;
-    };
-
-    QDir root(QDir::tempPath());
-    QVERIFY(root.mkpath(QStringLiteral("fs_dedup_cleaner_tests")));
-    const QString workspace = root.filePath(QStringLiteral("fs_dedup_cleaner_tests"));
-    const QString regularPath = root.filePath(QStringLiteral("fs_dedup_cleaner_tests/regular.jpg"));
-    const QString missingPath = root.filePath(QStringLiteral("fs_dedup_cleaner_tests/missing.jpg"));
-    const QString cloudPath = root.filePath(QStringLiteral("fs_dedup_cleaner_tests/cloud.jpg"));
-    const QString probeFailedPath =
-      root.filePath(QStringLiteral("fs_dedup_cleaner_tests/probe_failed.jpg"));
-    const QString invalidPath = root.filePath(QStringLiteral("fs_dedup_cleaner_tests/invalid.jpg"));
-    QVERIFY(writeTestFile(regularPath, QByteArrayLiteral("regular")));
-
-    const QString hashHex(64, QLatin1Char('c'));
-    QVERIFY(insertFile(regularPath, hashHex, 1));
-    QVERIFY(insertFile(missingPath, hashHex, 1));
-    QVERIFY(insertFile(cloudPath, hashHex, 1));
-    QVERIFY(insertFile(probeFailedPath, hashHex, 1));
-    QVERIFY(insertFile(invalidPath, QString(), 1));
-
-    int callbackChecked = 0;
-    int callbackRemoved = 0;
-    int callbackCalls = 0;
-    const DatabaseManager::CacheCleanupResult cleanupResult =
-      DatabaseManager::cleanupStaleCacheRowsFromDatabase(
-        db,
-        nullptr,
-        [&](const QString& path) -> dedup::LocalFileState {
-          const QString pathKey = dedup::pathKeyForDatabase(path);
-          if (pathKey == dedup::pathKeyForDatabase(cloudPath))
-          {
-            return dedup::LocalFileState::CloudPlaceholder;
-          }
-          if (pathKey == dedup::pathKeyForDatabase(probeFailedPath))
-          {
-            return dedup::LocalFileState::Unknown;
-          }
-          if (pathKey == dedup::pathKeyForDatabase(missingPath))
-          {
-            return dedup::LocalFileState::MissingOrNotRegularFile;
-          }
-          return dedup::LocalFileState::RegularFile;
-        },
-        [&](int checkedPaths, int removedPaths) {
-          callbackChecked = checkedPaths;
-          callbackRemoved = removedPaths;
-          ++callbackCalls;
-        });
-    QVERIFY2(cleanupResult.errorMessage.isEmpty(), qPrintable(cleanupResult.errorMessage));
-    QCOMPARE(cleanupResult.checkedPaths, 4);
-    QCOMPARE(cleanupResult.removedPaths, 2);
-    QVERIFY(callbackCalls >= 1);
-    QCOMPARE(callbackChecked, cleanupResult.checkedPaths);
-    QCOMPARE(callbackRemoved, cleanupResult.removedPaths);
-
-    QSqlQuery remainingQuery(db);
-    QVERIFY(remainingQuery.exec(QStringLiteral(
-      "SELECT d.dir_path || f.leaf_name FROM files f "
-      "JOIN file_directories d ON d.dir_id = f.dir_id ORDER BY 1 ASC")));
-    QStringList remainingPaths;
-    while (remainingQuery.next())
-    {
-      remainingPaths.push_back(remainingQuery.value(0).toString());
-    }
-    QCOMPARE(
-      normalizeAndSortPaths(remainingPaths),
-      normalizeAndSortPaths({regularPath, cloudPath, probeFailedPath}));
-  }
-
-  db.close();
-  db = QSqlDatabase();
-  QSqlDatabase::removeDatabase(connectionName);
-}
-
 void CoreLogicTests::databaseManagerCleanupSkipsUnfinishedRunRows()
 {
   const QString connectionName =
@@ -4126,30 +4010,23 @@ void CoreLogicTests::databaseManagerCleanupSkipsUnfinishedRunRows()
 
     QStringList probedPaths;
     const DatabaseManager::CacheCleanupResult cleanupResult =
-      DatabaseManager::cleanupStaleCacheRowsFromDatabase(
+      DatabaseManager::verifyStaleCacheRowsFromDatabase(
         db,
         nullptr,
-        [&](const QString& path) -> dedup::LocalFileState {
-          probedPaths.push_back(path);
-          return dedup::LocalFileState::MissingOrNotRegularFile;
+        [&](const DatabaseManager::CacheValidationRow& row) {
+          probedPaths.push_back(row.path);
+          return DatabaseManager::CacheValidationObservation{
+            .state = dedup::LocalFileState::MissingOrNotRegularFile};
         },
+        {},
         {});
 
     QVERIFY2(cleanupResult.errorMessage.isEmpty(), qPrintable(cleanupResult.errorMessage));
     QCOMPARE(cleanupResult.checkedPaths, 1);
-    QCOMPARE(cleanupResult.removedPaths, 1);
     QCOMPARE(normalizeAndSortPaths(probedPaths), normalizeAndSortPaths({completedMissingPath}));
-
-    QSqlQuery remainingQuery(db);
-    QVERIFY(remainingQuery.exec(QStringLiteral(
-      "SELECT d.dir_path || f.leaf_name FROM files f "
-      "JOIN file_directories d ON d.dir_id = f.dir_id ORDER BY 1 ASC")));
-    QStringList remainingPaths;
-    while (remainingQuery.next())
-    {
-      remainingPaths.push_back(remainingQuery.value(0).toString());
-    }
-    QCOMPARE(normalizeAndSortPaths(remainingPaths), normalizeAndSortPaths({unfinishedMissingPath}));
+    QCOMPARE(
+      normalizeAndSortPaths(cleanupResult.stalePathKeys),
+      normalizeAndSortPaths({completedMissingPath}));
   }
 
   db.close();
@@ -4829,17 +4706,19 @@ void CoreLogicTests::databaseManagerCleanupCanBeCancelled()
     auto cancelToken = std::make_shared<std::atomic_bool>(false);
     int seen = 0;
     const DatabaseManager::CacheCleanupResult cleanupResult =
-      DatabaseManager::cleanupStaleCacheRowsFromDatabase(
+      DatabaseManager::verifyStaleCacheRowsFromDatabase(
         db,
         cancelToken.get(),
-        [&](const QString&) -> dedup::LocalFileState {
+        [&](const DatabaseManager::CacheValidationRow&) {
           const int seenNow = ++seen;
           if (seenNow >= 2)
           {
             cancelToken->store(true);
           }
-          return dedup::LocalFileState::MissingOrNotRegularFile;
+          return DatabaseManager::CacheValidationObservation{
+            .state = dedup::LocalFileState::MissingOrNotRegularFile};
         },
+        {},
         {});
     QVERIFY(cleanupResult.cancelled);
     QVERIFY(cleanupResult.errorMessage.isEmpty());
@@ -4851,190 +4730,6 @@ void CoreLogicTests::databaseManagerCleanupCanBeCancelled()
     QVERIFY(countQuery.exec(QStringLiteral("SELECT COUNT(*) FROM files")));
     QVERIFY(countQuery.next());
     QCOMPARE(countQuery.value(0).toInt(), scannedPaths.size());
-  }
-
-  db.close();
-  db = QSqlDatabase();
-  QSqlDatabase::removeDatabase(connectionName);
-}
-
-void CoreLogicTests::databaseManagerCleanupCanStopAtBoundedSlice()
-{
-  const QString connectionName =
-    QStringLiteral("cleanup_bounded_slice_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
-  QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-  db.setDatabaseName(QStringLiteral(":memory:"));
-  QVERIFY(db.open());
-
-  {
-    QString schemaError;
-    QVERIFY2(dedup::ensureDatabaseSchema(db, &schemaError), qPrintable(schemaError));
-    QVERIFY(insertCompletedRun(db));
-
-    QSqlQuery insertQuery(db);
-    QVERIFY(insertQuery.prepare(QStringLiteral(
-      "INSERT INTO files(dir_id, leaf_name, hash, size_bytes, media_type, width, height, "
-      "created_ms, modified_ms, accessed_ms, last_seen_run) "
-      "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")));
-
-    const QString hashHex(64, QLatin1Char('e'));
-    for (int index = 0; index < 10; ++index)
-    {
-      const QString path =
-        QStringLiteral("c:/scope/bounded_%1.jpg").arg(index, 2, 10, QLatin1Char('0'));
-      qint64 dirId = 0;
-      QString leafName;
-      QVERIFY2(
-        dedup::ensureFileDirectoryForPath(db, path, &dirId, &leafName, &schemaError),
-        qPrintable(schemaError));
-      insertQuery.bindValue(0, dirId);
-      insertQuery.bindValue(1, leafName);
-      insertQuery.bindValue(2, testSha256Digest(QStringView(hashHex)));
-      insertQuery.bindValue(3, 10);
-      insertQuery.bindValue(4, static_cast<int>(dedup::MediaType::Photo));
-      insertQuery.bindValue(5, 800);
-      insertQuery.bindValue(6, 600);
-      insertQuery.bindValue(7, 100);
-      insertQuery.bindValue(8, 200);
-      insertQuery.bindValue(9, 300);
-      insertQuery.bindValue(10, 1);
-      QVERIFY(insertQuery.exec());
-      insertQuery.finish();
-    }
-
-    int probedPaths = 0;
-    DatabaseManager::CacheCleanupOptions options;
-    options.maxCheckedPaths = 3;
-    options.deleteInvalidRows = false;
-    DatabaseManager::CacheCleanupResult cleanupResult =
-      DatabaseManager::cleanupStaleCacheRowsFromDatabase(
-        db,
-        nullptr,
-        [&](const QString&) -> dedup::LocalFileState {
-          probedPaths += 1;
-          return dedup::LocalFileState::RegularFile;
-        },
-        {},
-        options);
-
-    QVERIFY2(cleanupResult.errorMessage.isEmpty(), qPrintable(cleanupResult.errorMessage));
-    QVERIFY(!cleanupResult.cancelled);
-    QVERIFY(cleanupResult.moreRemaining);
-    QVERIFY(!cleanupResult.resumeAfterPathKey.isEmpty());
-    QCOMPARE(cleanupResult.checkedPaths, 3);
-    QCOMPARE(probedPaths, 3);
-
-    options.maxCheckedPaths = 100;
-    options.resumeAfterPathKey = cleanupResult.resumeAfterPathKey;
-    probedPaths = 0;
-    cleanupResult = DatabaseManager::cleanupStaleCacheRowsFromDatabase(
-      db,
-      nullptr,
-      [&](const QString&) -> dedup::LocalFileState {
-        probedPaths += 1;
-        return dedup::LocalFileState::RegularFile;
-      },
-      {},
-      options);
-
-    QVERIFY2(cleanupResult.errorMessage.isEmpty(), qPrintable(cleanupResult.errorMessage));
-    QVERIFY(!cleanupResult.cancelled);
-    QVERIFY(!cleanupResult.moreRemaining);
-    QVERIFY(cleanupResult.resumeAfterPathKey.isEmpty());
-    QCOMPARE(cleanupResult.checkedPaths, 7);
-    QCOMPARE(probedPaths, 7);
-  }
-
-  db.close();
-  db = QSqlDatabase();
-  QSqlDatabase::removeDatabase(connectionName);
-}
-
-void CoreLogicTests::databaseManagerInvalidCleanupCanBeCancelled()
-{
-  const QString connectionName = QStringLiteral("cleanup_invalid_rows_cancel_%1")
-                                   .arg(QUuid::createUuid().toString(QUuid::Id128));
-  QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-  db.setDatabaseName(QStringLiteral(":memory:"));
-  QVERIFY(db.open());
-
-  {
-    QString schemaError;
-    QVERIFY2(dedup::ensureDatabaseSchema(db, &schemaError), qPrintable(schemaError));
-    QVERIFY(insertCompletedRun(db));
-
-    QSqlQuery insertQuery(db);
-    QVERIFY(insertQuery.prepare(QStringLiteral(
-      "INSERT INTO files(dir_id, leaf_name, hash, size_bytes, media_type, width, height, "
-      "created_ms, modified_ms, accessed_ms, last_seen_run) "
-      "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")));
-
-    auto insertFile = [&](const QString& path, const QString& hashHex) {
-      qint64 dirId = 0;
-      QString leafName;
-      if (!dedup::ensureFileDirectoryForPath(db, path, &dirId, &leafName))
-      {
-        return false;
-      }
-      insertQuery.bindValue(0, dirId);
-      insertQuery.bindValue(1, leafName);
-      insertQuery.bindValue(2, testSha256DigestOrEmpty(QStringView(hashHex)));
-      insertQuery.bindValue(3, 10);
-      insertQuery.bindValue(4, static_cast<int>(dedup::MediaType::Photo));
-      insertQuery.bindValue(5, 800);
-      insertQuery.bindValue(6, 600);
-      insertQuery.bindValue(7, 100);
-      insertQuery.bindValue(8, 200);
-      insertQuery.bindValue(9, 300);
-      insertQuery.bindValue(10, 1);
-      const bool inserted = insertQuery.exec();
-      insertQuery.finish();
-      return inserted;
-    };
-
-    constexpr int kInvalidRows = 96;
-    for (int index = 0; index < kInvalidRows; ++index)
-    {
-      QVERIFY(insertFile(QStringLiteral("c:/invalid/%1.jpg").arg(index), QString()));
-    }
-    const QString validPath = QStringLiteral("c:/valid/keep.jpg");
-    QVERIFY(insertFile(validPath, QString(64, QLatin1Char('f'))));
-
-    auto cancelToken = std::make_shared<std::atomic_bool>(false);
-    int callbackCalls = 0;
-    const DatabaseManager::CacheCleanupResult cleanupResult =
-      DatabaseManager::cleanupStaleCacheRowsFromDatabase(
-        db,
-        cancelToken.get(),
-        [](const QString&) -> dedup::LocalFileState {
-          return dedup::LocalFileState::MissingOrNotRegularFile;
-        },
-        [&](int, int removedPaths) {
-          ++callbackCalls;
-          if (removedPaths > 0)
-          {
-            cancelToken->store(true);
-          }
-        });
-
-    QVERIFY(cleanupResult.cancelled);
-    QVERIFY(cleanupResult.errorMessage.isEmpty());
-    QVERIFY(callbackCalls >= 1);
-    QCOMPARE(cleanupResult.checkedPaths, 0);
-    QVERIFY(cleanupResult.removedPaths > 0);
-    QVERIFY(cleanupResult.removedPaths < kInvalidRows);
-
-    const auto validSplit = dedup::splitCanonicalFilePath(QStringView(validPath));
-    QVERIFY(validSplit.has_value());
-    QSqlQuery validQuery(db);
-    QVERIFY(validQuery.prepare(QStringLiteral(
-      "SELECT COUNT(*) FROM files f JOIN file_directories d ON d.dir_id = f.dir_id "
-      "WHERE d.dir_key = ? AND f.leaf_name = ?")));
-    validQuery.bindValue(0, validSplit->dirKey);
-    validQuery.bindValue(1, validSplit->leafName);
-    QVERIFY(validQuery.exec());
-    QVERIFY(validQuery.next());
-    QCOMPARE(validQuery.value(0).toInt(), 1);
   }
 
   db.close();
@@ -25504,15 +25199,14 @@ void CoreLogicTests::scanDurableCandidateBindingFailureReturnsLeases()
 
     QString membershipError;
     QVERIFY2(
-      dedup::DurableScanState::upsertCandidateMembershipKeys(
+      test_support::upsertCandidateMembershipKeys(
         database,
         session->id,
         session->generation + 1,
         {candidate.pathKey},
         nullptr,
         &membershipError,
-        std::nullopt,
-        false),
+        std::nullopt),
       qPrintable(membershipError));
 
     QSqlQuery updateSession(database);
@@ -28300,13 +27994,12 @@ void CoreLogicTests::scanTableSwapPublicationPreservesIdsAndAllocatesNewIds()
       reopened, countRequest);
     QVERIFY2(countResult.complete, qPrintable(countResult.errorMessage));
 
-    DatabaseManager::CacheValidationPageRequest pageRequest;
-    pageRequest.lane = DatabaseManager::CacheValidationOrderingLane::Untracked;
-    pageRequest.maxRows = 1;
-    const auto pageResult = DatabaseManager::loadCacheValidationPageFromDatabase(
-      reopened, pageRequest);
+    DatabaseManager::CacheCleanupOptions pageOptions;
+    pageOptions.maxCheckedPaths = 1;
+    const auto pageResult = DatabaseManager::verifyStaleCacheRowsFromDatabase(
+      reopened, nullptr, {}, {}, pageOptions);
     QVERIFY2(pageResult.errorMessage.isEmpty(), qPrintable(pageResult.errorMessage));
-    QVERIFY(!pageResult.rows.isEmpty());
+    QCOMPARE(pageResult.checkedPaths, 1);
 
     QString runtimeError;
     QCOMPARE(
@@ -28338,8 +28031,8 @@ void CoreLogicTests::scanTableSwapPublicationPreservesIdsAndAllocatesNewIds()
     QSqlQuery owner(reopened);
     QVERIFY(owner.prepare(
       QStringLiteral("SELECT tbl_name FROM sqlite_schema WHERE type='index' AND name=?")));
-    for (const dedup::ProductionQueryIndexManifestEntry& entry :
-         dedup::productionQueryIndexManifest())
+    for (const test_support::ProductionQueryIndexManifestEntry& entry :
+         test_support::productionQueryIndexManifest())
     {
       QString activeIndexName = entry.indexName;
       if (entry.indexName.startsWith(QStringLiteral("idx_files_")))
@@ -41192,15 +40885,14 @@ void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
     // ledger implementation detail.
     QString membershipError;
     QVERIFY2(
-      dedup::DurableScanState::upsertCandidateMembershipKeys(
+      test_support::upsertCandidateMembershipKeys(
         database,
         session->id,
         session->generation + 1,
         restoredPathKeys,
         nullptr,
         &membershipError,
-        std::nullopt,
-        false),
+        std::nullopt),
       qPrintable(membershipError));
     // The restored membership is complete, not a directory awaiting another
     // enumeration. Leave only its candidate validation frontier pending.
@@ -41922,15 +41614,14 @@ void CoreLogicTests::scanRollingPrepared4096ProducerWaitFollowsRetiredCohort()
     QCOMPARE(restoredMembershipKeys.size(), kFileCount);
     QString membershipError;
     QVERIFY2(
-      dedup::DurableScanState::upsertCandidateMembershipKeys(
+      test_support::upsertCandidateMembershipKeys(
         database,
         session->id,
         session->generation + 1,
         restoredMembershipKeys,
         nullptr,
         &membershipError,
-        std::nullopt,
-        false),
+        std::nullopt),
       qPrintable(membershipError));
     restore.prepare(QStringLiteral(
       "UPDATE scan_discovery_dirs SET state=2,pending_file_jobs=? WHERE id=?"));

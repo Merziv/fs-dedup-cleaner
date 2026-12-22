@@ -941,10 +941,8 @@ void AppController::startSelectedFilesLoad(SelectedFilesLoadRequest request)
         return result;
       }
 
-      // Publish the visible page immediately.  Loading an entire 10,000-file
-      // group here used to block the UI even though bulk marking already owns
-      // a dedicated full-group, fail-closed query.  A global survivor is
-      // recorded only when this bounded result is known to be complete; the
+      // Publish only the visible page; bulk marking owns its own full-group query.
+      // Record a global survivor only when this page is the complete group; the
       // location manifest supplies it later for larger groups.
       if (request.group.occurrences <= result.files.size())
       {

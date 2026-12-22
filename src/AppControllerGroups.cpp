@@ -187,13 +187,6 @@ bool AppController::partialResultsAvailable() const
   return m_partialResultsAvailable;
 }
 
-bool AppController::partialResultsReadOnly() const
-{
-  // Kept for binary/QML compatibility with older packaged UI resources. A partial scan is an
-  // incomplete-coverage condition, not an unverified-results condition.
-  return false;
-}
-
 QVariantList AppController::duplicateGroups() const
 {
   return m_duplicateGroupModel->toVariantList();
@@ -539,8 +532,6 @@ void AppController::setPartialResultsAvailable(const bool available)
   }
   m_partialResultsAvailable = available;
   emit partialResultsAvailableChanged();
-  // Compatibility notification: consumers that still bind this property need to re-evaluate it.
-  emit partialResultsReadOnlyChanged();
   notifyCanMoveMarkedToTrashDependencyChanged();
 }
 

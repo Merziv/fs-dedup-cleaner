@@ -2163,9 +2163,6 @@ dedup::MaintenanceService::CleanupResult
     || request.verificationOrder == CacheVerificationOrder::OldestFirst;
   options.validationRunId = request.verificationRunId;
   options.targetGeneration = static_cast<qint64>(request.targetScanGeneration);
-  options.deleteInvalidRows = false;
-  options.deleteMissingRows = false;
-  options.deleteChangedRows = false;
 
   const QStringList protectedScopes = normalizedCleanupScopes(request);
   struct ScopeBinding
@@ -2193,12 +2190,9 @@ dedup::MaintenanceService::CleanupResult
       ScopeBinding{scope, normalizedScope, pathKey, -1, {}, {}, false});
   }
 
-  // Scope roots are authorized independently immediately before their small
-  // verification quantum below.  The previous implementation authorized all
-  // roots here, synchronously, before opening the database; one offline or
-  // cloud-backed root could therefore hide all progress for the slice.  Keep
-  // one shared budget so each bounded snapshot accounts for its retained root
-  // handles without allowing a later scope to wait on an earlier scope.
+  // Each scope root is authorized just before its own verification quantum: one
+  // offline or cloud-backed root must not hide the progress of the whole slice.
+  // The shared budget counts the root handles every bounded snapshot retains.
   const auto sharedHandleBudget = std::make_shared<dedup::OperationHandleBudget>();
   QVector<std::shared_ptr<const dedup::ScopeAuthorizationSnapshot>> scopeSnapshots;
   scopeSnapshots.resize(scopeBindings.size());

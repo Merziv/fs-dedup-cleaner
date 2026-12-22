@@ -640,9 +640,6 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
     options.scopePathKeyPrefix.append('/');
     options.scopePathKeyPrefix.append('\0');
   }
-  options.deleteInvalidRows = false;
-  options.deleteMissingRows = false;
-  options.deleteChangedRows = false;
   options.prioritizeOldest = request.cachePreferOldest
     || request.cacheVerificationOrder
          == dedup::DatabaseQueryHelperCacheVerificationOrder::OldestFirst;

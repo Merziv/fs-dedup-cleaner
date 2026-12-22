@@ -1161,12 +1161,6 @@ struct JournalMaterializationPageResult
   bool idempotentReplay = false;
 };
 
-struct JournalMaterializationPruneResult
-{
-  qint64 rowsPruned = 0;
-  bool moreRemaining = false;
-};
-
 // A journal page changes queue rows to an applied/rejected terminal state
 // before advancing the durable cursor.  Retention is intentionally separate
 // from commitJournalPage so callers can prune in a short follow-up write after
@@ -1394,15 +1388,6 @@ public:
     qint64 sessionId,
     const QVector<QByteArray>& pathKeys,
     qint64* insertedCount = nullptr,
-    QString* errorMessage = nullptr);
-  // Tombstones are idempotent for unknown/historical keys. A tombstone that
-  // targets a key in a closed current-generation plan is rejected so the
-  // frozen snapshot can only change after the caller starts a new generation.
-  [[nodiscard]] static bool removeDiscoveryCandidatePathKeys(
-    QSqlDatabase& database,
-    qint64 sessionId,
-    const QVector<QByteArray>& pathKeys,
-    qint64* removedCount = nullptr,
     QString* errorMessage = nullptr);
   [[nodiscard]] static bool invalidateDiscoveryCandidatePlan(
     QSqlDatabase& database, qint64 sessionId, QString* errorMessage = nullptr);
@@ -1694,15 +1679,6 @@ public:
     qint64 sessionId,
     const QByteArray& pathKey,
     QString* errorMessage = nullptr);
-  [[nodiscard]] static bool upsertCandidateMembershipKeys(
-    QSqlDatabase& database,
-    qint64 sessionId,
-    int planGeneration,
-    const QVector<QByteArray>& pathKeys,
-    qint64* changedCount = nullptr,
-    QString* errorMessage = nullptr,
-    std::optional<int> checkedGeneration = std::nullopt,
-    bool manageTransaction = true);
 
   // Uses maintained per-volume counters plus one indexed spool EXISTS probe.
   // It intentionally does not count the discovery frontier or scan directories.
@@ -1844,21 +1820,6 @@ public:
       const QVector<JournalMaterializationDispositionRecord>& dispositions,
       QString* errorMessage = nullptr,
       bool manageTransaction = true);
-
-  // Dispositions are retained for bounded crash/replay idempotency.  Once
-  // the corresponding queue rows are terminal, callers may prune a bounded
-  // prefix below an applied USN.  Replaying a pruned page is intentionally
-  // not supported; recovery must resume from the durable materialization
-  // cursor.  The method never removes obligations for still-pending queue
-  // rows and reports whether another bounded prune is needed.
-  [[nodiscard]] static std::optional<JournalMaterializationPruneResult>
-    pruneJournalMaterializationDispositions(
-      QSqlDatabase& database,
-      qint64 sessionId,
-      const QByteArray& volumeKey,
-      qint64 beforeUsnExclusive,
-      int maximumRows = kMaximumJournalPageRecords,
-      QString* errorMessage = nullptr);
 
   // Returns the bounded pending queue ownership for one journal page.  USN
   // page intervals use the same convention as UsnJournal::readSince(): the
@@ -2014,22 +1975,6 @@ public:
     QString* errorMessage = nullptr,
     bool manageTransaction = true);
 
-  // Prepared uses the ordinary discovery-file lane, whose rows have no
-  // explicit lease owner columns.  This marker supplies the missing
-  // restart-safe exact ownership without changing those hot rows.  A marker
-  // is created only after a non-empty exact lease and is appended to by later
-  // pages for the same owner; it is never an empty reservation marker.
-  [[nodiscard]] static bool markPreparedStageRun(
-    QSqlDatabase& database,
-    qint64 scanRunId,
-    qint64 sessionId,
-    int generation,
-    qint64 leaseRunId,
-    const QByteArray& leaseToken,
-    const QVector<qint64>& leasedFileIds,
-    QString* errorMessage = nullptr,
-    bool manageTransaction = true);
-
   [[nodiscard]] static std::optional<PreparedStageRunMarker>
     loadPreparedStageRunMarker(
       const QSqlDatabase& database,
@@ -2126,13 +2071,6 @@ public:
     QSqlDatabase& database, qint64 sessionId, int expectedGeneration,
     qint64 targetDirectoryId, SuccessfulFilePruneCursor& cursor,
     QString* errorMessage = nullptr, int maxDirectories = 32, int maxFiles = 128);
-
-  [[nodiscard]] static bool pruneCompletedFrontier(
-    QSqlDatabase& database,
-    qint64 sessionId,
-    int maximumRows,
-    bool* moreRemaining = nullptr,
-    QString* errorMessage = nullptr);
 
   // Idle-only continuation for the current, completely closed session. Unlike
   // superseded GC, this retains scopes, volumes and journal checkpoint proof.

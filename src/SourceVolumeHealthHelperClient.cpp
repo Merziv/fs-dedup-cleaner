@@ -133,11 +133,9 @@ bool stopProcess(
   }
 
   // Always let QProcess observe the native exit before its destructor runs.
-  // A single waitForFinished() is not sufficient here: Windows can deliver
-  // the process signal just after the wait interval expires, which used to
-  // leave a short-lived child behind and produce "QProcess: Destroyed while
-  // process is still running" during shutdown.  Poll in small increments so
-  // the caller remains bounded while the event dispatcher can reap the child.
+  // One waitForFinished() is not enough: Windows can deliver the process signal
+  // just after the interval expires. Poll in small increments so the caller stays
+  // bounded while the event dispatcher reaps the child.
   const auto waitForExit = [process](const qint64 timeoutMs) {
     QElapsedTimer timer;
     timer.start();

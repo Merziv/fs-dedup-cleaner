@@ -1676,28 +1676,6 @@ ResourceGovernor::AcquireResult ResourceGovernor::reserveWorkImpl(
   return state->reserve(work, std::move(stopToken), cancelToken, tryOnly);
 }
 
-void ResourceGovernor::setLimits(Limits limits)
-{
-  const std::shared_ptr<State> state = m_state;
-  if (state == nullptr)
-  {
-    return;
-  }
-
-  {
-    std::lock_guard lock(state->mutex);
-    state->limits = sanitizeLimits(limits);
-    for (auto iterator = state->volumes.begin(); iterator != state->volumes.end(); ++iterator)
-    {
-      if (!iterator->readerLimitOverride.has_value())
-      {
-        iterator->readerLimit = defaultReaderLimit(iterator->volumeClass, state->limits);
-      }
-    }
-  }
-  state->condition.notify_all();
-}
-
 ResourceGovernor::Limits ResourceGovernor::limits() const
 {
   const std::shared_ptr<State> state = m_state;
@@ -1763,62 +1741,6 @@ bool ResourceGovernor::setVolumeReaderLimit(
   }
   state->condition.notify_all();
   return true;
-}
-
-bool ResourceGovernor::setReaderLimitForPath(const QString& path, std::uint32_t readerLimit)
-{
-  if (readerLimit == 0)
-  {
-    return false;
-  }
-  const VolumeInfo info = defaultVolumeInfoForPath(path);
-  if (!info.isValid() || !registerVolume(info))
-  {
-    return false;
-  }
-  return setVolumeReaderLimit(info.key, readerLimit);
-}
-
-bool ResourceGovernor::clearVolumeReaderLimit(const QString& normalizedVolumeKey)
-{
-  const QString key = canonicalVolumeKey(normalizedVolumeKey);
-  const std::shared_ptr<State> state = m_state;
-  if (state == nullptr || key.isEmpty())
-  {
-    return false;
-  }
-
-  bool changed = false;
-  {
-    std::lock_guard lock(state->mutex);
-    auto iterator = state->volumes.find(key);
-    if (iterator != state->volumes.end() && iterator->readerLimitOverride.has_value())
-    {
-      iterator->readerLimitOverride.reset();
-      iterator->readerLimit = defaultReaderLimit(iterator->volumeClass, state->limits);
-      changed = true;
-    }
-  }
-  if (changed)
-  {
-    state->condition.notify_all();
-  }
-  return changed;
-}
-
-std::uint32_t ResourceGovernor::readerLimitForPath(const QString& path) const
-{
-  const VolumeInfo info = defaultVolumeInfoForPath(path);
-  const std::shared_ptr<State> state = m_state;
-  if (state == nullptr)
-  {
-    return defaultReaderLimit(info.volumeClass, Limits{});
-  }
-
-  std::lock_guard lock(state->mutex);
-  const auto iterator = state->volumes.constFind(info.key);
-  return iterator != state->volumes.cend() ? iterator->readerLimit
-                                           : defaultReaderLimit(info.volumeClass, state->limits);
 }
 
 ResourceGovernor::ReadSampleResult ResourceGovernor::recordReadSample(

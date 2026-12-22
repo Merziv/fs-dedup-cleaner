@@ -19,23 +19,16 @@ namespace dedup {
 // A bounded, latest-only handoff from arbitrary producer threads to one Qt
 // object's affinity thread.
 //
-// The mailbox owns at most one waiting packet. One packet may additionally be
-// inside the delivery callback while producers replace the waiting packet. A
-// single payload-free QMetaCall is queued at a time; its functor contains only
-// a weak pointer to the shared state, so destroying the mailbox while that call
-// is queued is safe.
+// At most one packet waits and one is being delivered. Destroying the mailbox
+// while its QMetaCall is queued is safe.
 //
-// Producers should retain Producer rather than a pointer/reference to the
-// mailbox. Producer is copyable, thread-safe, and becomes inert after mailbox
-// destruction. beginEpoch(), cancel(), and close() are also thread-safe while
-// the mailbox object remains alive. Except when invoked reentrantly by the
-// delivery callback, lifecycle calls wait for the delivery they invalidate to
-// finish before returning.
+// Producers keep a Producer, not a pointer to the mailbox: it is copyable,
+// thread-safe, and inert after the mailbox is gone. beginEpoch(), cancel() and
+// close() are thread-safe and, unless called from the delivery callback, wait for
+// the delivery they invalidate.
 //
-// Epoch values identify operation lifetimes and must not be reused. A cancelled
-// epoch cannot be reopened; beginEpoch() requires a different value. The
-// delivery callback runs on deliveryContext's thread and must not throw.
-// deliveryContext must be destroyed according to Qt's QObject affinity rules.
+// Never reuse an epoch value. The delivery callback runs on deliveryContext's
+// thread and must not throw.
 template<typename Packet>
 class ProgressMailbox final
 {

@@ -1921,9 +1921,8 @@ void bindValues(QSqlQuery& query, int* bindIndex, const QVariantList& values);
 //   5. SQLite read connection + ScopedSqlConnection guard, spools, permits & queues
 //   6. Producers, in-flight futures/tasks & stop callbacks (destroyed FIRST)
 //
-// In addition, run() / executePhases() arms all 10 original RAII scope guards
-// in exact original phase order so every worker thread, traversal job, stop
-// callback, and durable lease is explicitly joined/settled before run() returns.
+// executePhases() also arms scope guards in phase order, so every worker thread,
+// traversal job, stop callback and durable lease settles before run() returns.
 class PipelineSlotRunner final
 {
 public:
@@ -2013,7 +2012,7 @@ private:
   [[nodiscard]] std::optional<ScanResult> configureDiscoveryProducer();
   [[nodiscard]] std::optional<ScanResult> intakeDiscoveryAndLeaseBatch();
   [[nodiscard]] std::optional<ScanResult> openSpoolsAndIndexes();
-  [[nodiscard]] std::optional<ScanResult> drainLegacyDiscoveryQueueAndBarrier();
+  [[nodiscard]] std::optional<ScanResult> drainDiscoveryQueueAndBarrier();
   [[nodiscard]] std::optional<ScanResult> runReplayAndValidationLoop();
   [[nodiscard]] std::optional<ScanResult> settlePostReplayCommitsAndDeferrals();
   [[nodiscard]] ScanResult finalizeAndPublishSlot();
@@ -2057,7 +2056,6 @@ private:
   [[nodiscard]] std::optional<dedup::DiscoveryProgress> durableProgress(
     bool forceAuthoritative = false);
   void publishLocalActiveCandidateEstimate();
-  [[nodiscard]] bool refreshActiveCandidateEstimate();
   void applyLocalDurableDelta(
     int scopeOrdinal,
     qint64 completedDirectories,
@@ -2070,17 +2068,6 @@ private:
     const dedup::DiscoveryProgress& progress, bool refreshBreakdown = true);
   [[nodiscard]] bool refreshDurableProgressForGeneration();
   [[nodiscard]] bool tryCloseCandidatePlan(bool revalidatedFallbackTraversalBarrier = false);
-  [[nodiscard]] bool rejectDurableDirectory(
-    const dedup::DiscoveryDirectory& directory,
-    const QString& reason,
-    const dedup::DirectoryIssueFailureDetails* details = nullptr);
-  [[nodiscard]] bool retireIntrinsicDirectory(const dedup::DiscoveryDirectory& directory);
-  [[nodiscard]] bool requeueReplacedDurableDirectory(
-    const dedup::DiscoveryDirectory& directory, const QByteArray& observedFileId);
-  [[nodiscard]] bool retireVanishedDurableDirectory(
-    const dedup::DiscoveryDirectory& directory,
-    const dedup::DirectoryIssueFailureDetails& details);
-  [[nodiscard]] bool publishProducerEvent(DurableDiscoveryProducer::EventPayload payload);
   [[nodiscard]] bool drainProducerEvents();
   [[nodiscard]] bool pumpDurableDiscovery(
     int directoryBudget, bool settleCurrentDirectoryOnly = false, qint64 maximumServiceMs = 0);

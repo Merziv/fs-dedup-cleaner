@@ -806,16 +806,15 @@ void DatabaseConcurrencyTests::cleanupDryRunFilesystemProbeDoesNotOwnWriteTransa
   DatabaseManager::CacheCleanupOptions options;
   options.maxCheckedPaths = 1;
   options.maxElapsedMs = 2000;
-  options.deleteInvalidRows = false;
-  options.deleteMissingRows = false;
 
   auto cleanupFuture = coordinator->submit([probeGate, options](QSqlDatabase& database) {
-    return DatabaseManager::cleanupStaleCacheRowsFromDatabase(
+    return DatabaseManager::verifyStaleCacheRowsFromDatabase(
       database,
       nullptr,
-      [probeGate](const QString&) {
+      [probeGate](const DatabaseManager::CacheValidationRow&) {
         probeGate->enterAndWait();
-        return dedup::LocalFileState::MissingOrNotRegularFile;
+        return DatabaseManager::CacheValidationObservation{
+          .state = dedup::LocalFileState::MissingOrNotRegularFile};
       },
       {},
       options);

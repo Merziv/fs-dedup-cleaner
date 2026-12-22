@@ -290,11 +290,6 @@ void AppController::cancelControlledShutdown()
   emit shutdownStateChanged();
 }
 
-void AppController::forceApplicationExit()
-{
-  forceControlledShutdown();
-}
-
 void AppController::forceControlledShutdown()
 {
   if (!shutdownForceExitAvailable())
@@ -380,7 +375,6 @@ void AppController::requestControlledShutdownCancellations()
   };
   cancel(m_databaseInitCancelToken);
   cancel(m_databaseStorageCancelToken);
-  cancel(m_storageDiagnosticsCancelToken);
   cancel(m_storageMaintenanceCancelToken);
   cancel(m_trashRecoveryCancelToken);
   if (m_manualCacheVerification
@@ -393,21 +387,10 @@ void AppController::requestControlledShutdownCancellations()
       CacheVerificationState::Pausing,
       QStringLiteral("Saving a resumable verification boundary for application exit."));
   }
-  cancel(m_duplicateReconciliationCancelToken);
+  cancelDatabaseReaders();
   cancel(m_backgroundCleanupCancelToken);
-  cancel(m_cacheHealthSummaryCancelToken);
   cancel(m_sourceVolumeHealthCancelToken);
-  cancel(m_selectedFilesLoadCancelToken);
-  cancel(m_selectedLocationIndexCancelToken);
-  cancel(m_selectedLocationPageCancelToken);
-  cancel(m_duplicateGroupsLoadCancelToken);
-  cancel(m_partialResultsRefreshCancelToken);
-  cancel(m_excludedScopePruneCancelToken);
-  cancel(m_bulkMarkCancelToken);
   cancel(m_excludedWorkRepairCancelToken);
-  cancel(m_directoryIssuesLoadCancelToken);
-  cancel(m_directoryIssueCountCancelToken);
-  cancel(m_directoryIssueExclusionPreviewCancelToken);
   cancel(m_directoryIssueClearCancelToken);
   cancel(m_directoryIssueRetryCancelToken);
   cancel(m_databaseCandidateCancelToken);

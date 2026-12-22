@@ -5,6 +5,7 @@
 #include "FileIdentityQt.h"
 #include "IntrinsicPathPolicy.h"
 #include "PathUtils.h"
+#include "ScanStateTestSupport.h"
 
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QCoreApplication>
@@ -599,8 +600,8 @@ bool seedSupersededFrontier(
     }
     changes.finish();
   }
-  if (!dedup::DurableScanState::upsertCandidateMembershipKeys(
-        database, sessionId, 1, membershipKeys, nullptr, nullptr, std::nullopt, false))
+  if (!test_support::upsertCandidateMembershipKeys(
+        database, sessionId, 1, membershipKeys, nullptr, nullptr, std::nullopt))
   {
     return false;
   }
@@ -1163,9 +1164,8 @@ bool insertMembershipRow(
   const std::optional<int> checkedGeneration = std::nullopt,
   QString* errorMessage = nullptr)
 {
-  return dedup::DurableScanState::upsertCandidateMembershipKeys(
-    database, sessionId, planGeneration, {pathKey}, nullptr, errorMessage, checkedGeneration,
-    false);
+  return test_support::upsertCandidateMembershipKeys(
+    database, sessionId, planGeneration, {pathKey}, nullptr, errorMessage, checkedGeneration);
 }
 
 qint64 membershipCountForKey(
@@ -1354,7 +1354,7 @@ private slots:
   void candidateCompletionDoesNotCompleteLeasedDirectoryWithRemainingSpool();
   void candidateCompletionUsesBoundedAffectedDirectoryPlans();
   void candidateCompletionRemainsBoundedInsideLargeDirectory();
-  void completionQueueBlocksFinalizationAndPruning();
+  void completionQueueBlocksFinalization();
   void directoryIssueWriteFailureRollsBackTerminalDirectoryState();
   void directoryIssueRecoveryRequeuesBoundedAndResolvesOnEnumeration();
   void directoryIssueRecoveryKeepsUnsafeReasonAndTripsScopeCircuit();
@@ -1419,7 +1419,6 @@ private slots:
   void preparedStageRunMarkerIsAtomicWithExactFileLease();
   void journalMaterializationWitnessRetiresAcrossRestarts();
   void journalMaterializationRejectsMalformedPersistedWitness();
-  void journalMaterializationPruningIsBoundedAndPendingSafe();
   void journalCandidateLaneAdmitsIdempotentlyAndFindsPersistedEvent();
   void journalCandidateLaneLeasesReturnsAndFinishesExactOwner();
   void journalCandidateLaneRejectsActiveNormalOwnerOnPendingReplay();
@@ -1657,12 +1656,12 @@ void DurableScanStateTests::successfulFilePruneAdvancesProtectedPagesAndRollsBac
   }
   QString membershipError;
   QVERIFY2(
-    dedup::DurableScanState::upsertCandidateMembershipKeys(
-      database, session, 1, uncheckedKeys, nullptr, &membershipError, 0, false),
+    test_support::upsertCandidateMembershipKeys(
+      database, session, 1, uncheckedKeys, nullptr, &membershipError, 0),
     qPrintable(membershipError));
   QVERIFY2(
-    dedup::DurableScanState::upsertCandidateMembershipKeys(
-      database, session, 1, checkedKeys, nullptr, &membershipError, 1, false),
+    test_support::upsertCandidateMembershipKeys(
+      database, session, 1, checkedKeys, nullptr, &membershipError, 1),
     qPrintable(membershipError));
   QVERIFY(exec(database, QStringLiteral(
     "CREATE TEMP TRIGGER prune_abort BEFORE DELETE ON scan_discovery_files "
@@ -1832,12 +1831,6 @@ void DurableScanStateTests::candidatePlanMembershipTracksDeltasAndRejectsPostFen
       database, sessionId, {firstKey, firstKey, secondKey}, &inserted, &error),
     qPrintable(error));
   QCOMPARE(inserted, qint64{2});
-  qint64 removed = 0;
-  QVERIFY2(
-    dedup::DurableScanState::removeDiscoveryCandidatePathKeys(
-      database, sessionId, {firstKey, firstKey}, &removed, &error),
-    qPrintable(error));
-  QCOMPARE(removed, qint64{1});
   QVERIFY2(database.commit(), qPrintable(database.lastError().text()));
   QCOMPARE(
     scalar(
@@ -1845,22 +1838,22 @@ void DurableScanStateTests::candidatePlanMembershipTracksDeltasAndRejectsPostFen
       QStringLiteral(
         "SELECT COUNT(*) FROM scan_discovery_candidate_membership WHERE session_id=%1")
         .arg(sessionId)),
-    qint64{1});
+    qint64{2});
   QCOMPARE(
     scalar(
       database,
       QStringLiteral(
         "SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
         .arg(sessionId)),
-    qint64{1});
+    qint64{2});
 
-  // The directory frontier is still open, so an add/delete pair before its
+  // The directory frontier is still open, so additions before its
   // fence closes cannot claim an exact total yet.
   const auto openPlan = dedup::DurableScanState::closeCandidatePlanIfDiscoverySettled(
     database, sessionId, &error);
   QVERIFY2(openPlan.has_value(), qPrintable(error));
   QVERIFY(!openPlan->discoveredCandidatesExact);
-  QCOMPARE(openPlan->discoveredCandidates, qint64{1});
+  QCOMPARE(openPlan->discoveredCandidates, qint64{2});
 
   // Discovery can close while validation still owns active and durable-spool
   // rows. Those rows are already in the session membership ledger and must
@@ -1929,7 +1922,7 @@ void DurableScanStateTests::candidatePlanMembershipTracksDeltasAndRejectsPostFen
     database, sessionId, &error);
   QVERIFY2(closedPlan.has_value(), qPrintable(error));
   QVERIFY(closedPlan->discoveredCandidatesExact);
-  QCOMPARE(closedPlan->discoveredCandidates, qint64{3});
+  QCOMPARE(closedPlan->discoveredCandidates, qint64{4});
 
   // Replaying an already-known key after the fence is a no-op and must not
   // reopen the exact plan.
@@ -1963,56 +1956,8 @@ void DurableScanStateTests::candidatePlanMembershipTracksDeltasAndRejectsPostFen
       QStringLiteral(
         "SELECT COUNT(*) FROM scan_discovery_candidate_membership WHERE session_id=%1")
         .arg(sessionId)),
-    qint64{3});
+    qint64{4});
 
-  // A tombstone for a key in the closed generation must not mutate the
-  // frozen snapshot.  The caller owns the surrounding journal transaction,
-  // so verify that a rejected removal can roll back sibling writes too.
-  const qint64 updatedBeforeRejectedRemoval =
-    scalar(
-      database,
-      QStringLiteral("SELECT updated_ms FROM scan_discovery_sessions WHERE id=%1")
-        .arg(sessionId));
-  QVERIFY(database.transaction());
-  QVERIFY2(
-    exec(
-      database,
-      QStringLiteral("UPDATE scan_discovery_sessions SET updated_ms=updated_ms+1 WHERE id=%1")
-        .arg(sessionId),
-      &error),
-    qPrintable(error));
-  removed = -1;
-  error.clear();
-  QVERIFY(!dedup::DurableScanState::removeDiscoveryCandidatePathKeys(
-    database, sessionId, {secondKey}, &removed, &error));
-  QCOMPARE(removed, qint64{0});
-  QVERIFY(error.contains(QStringLiteral("closed"), Qt::CaseInsensitive));
-  QVERIFY(database.rollback());
-  QCOMPARE(
-    scalar(
-      database,
-      QStringLiteral("SELECT updated_ms FROM scan_discovery_sessions WHERE id=%1")
-        .arg(sessionId)),
-    updatedBeforeRejectedRemoval);
-  QCOMPARE(
-    scalar(
-      database,
-      QStringLiteral(
-        "SELECT COUNT(*) FROM scan_discovery_candidate_membership WHERE session_id=%1")
-        .arg(sessionId)),
-    qint64{3});
-
-  // Replaying a tombstone for a key that is not in the current generation is
-  // an idempotent no-op, including after the exact-plan fence.
-  QVERIFY(database.transaction());
-  removed = -1;
-  error.clear();
-  QVERIFY2(
-    dedup::DurableScanState::removeDiscoveryCandidatePathKeys(
-      database, sessionId, {QByteArrayLiteral("unknown-after-fence")}, &removed, &error),
-    qPrintable(error));
-  QCOMPARE(removed, qint64{0});
-  QVERIFY2(database.commit(), qPrintable(database.lastError().text()));
   QCOMPARE(
     scalar(
       database,
@@ -2031,7 +1976,7 @@ void DurableScanStateTests::candidatePlanMembershipTracksDeltasAndRejectsPostFen
       QStringLiteral(
         "SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
         .arg(sessionId)),
-    qint64{3});
+    qint64{4});
 }
 
 void DurableScanStateTests::journalSuccessorCopiesOnlyContractAndPreservesClosedSnapshot()
@@ -7113,7 +7058,7 @@ void DurableScanStateTests::candidateCompletionRemainsBoundedInsideLargeDirector
     qint64{0});
 }
 
-void DurableScanStateTests::completionQueueBlocksFinalizationAndPruning()
+void DurableScanStateTests::completionQueueBlocksFinalization()
 {
   TemporaryDatabase fixture;
   QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
@@ -7139,14 +7084,6 @@ void DurableScanStateTests::completionQueueBlocksFinalizationAndPruning()
   QString error;
   QVERIFY(!dedup::DurableScanState::completeSession(database, sessionId, &error));
   QVERIFY(error.contains(QStringLiteral("completion_queue=1")));
-  bool moreRemaining = false;
-  QVERIFY2(
-    dedup::DurableScanState::pruneCompletedFrontier(
-      database, sessionId, 64, &moreRemaining, &error),
-    qPrintable(error));
-  QVERIFY(moreRemaining);
-  QCOMPARE(
-    scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_dirs")), qint64{1});
 
   const auto drained = dedup::DurableScanState::drainDirectoryCompletionQueue(
     database, sessionId, 64, &error);
@@ -8270,17 +8207,10 @@ void DurableScanStateTests::rejectedDirectoryKeepsCoveragePartialAndRemainsTermi
   QCOMPARE(
     scalar(database, QStringLiteral("SELECT retry_count FROM scan_discovery_dirs")), qint64{1});
 
-  // Frontier pruning must not turn an archived unresolved issue into proof of
-  // complete coverage.  The issue row outlives its terminal frontier row and
-  // remains the authoritative partial-coverage blocker until it is resolved.
-  bool morePruning = false;
-  error.clear();
-  QVERIFY2(
-    dedup::DurableScanState::pruneCompletedFrontier(
-      database, sessionId, 64, &morePruning, &error),
-    qPrintable(error));
-  QCOMPARE(
-    scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_dirs")), qint64{0});
+  // Losing the terminal frontier row must not turn an archived unresolved
+  // issue into proof of complete coverage: the issue row remains the
+  // authoritative partial-coverage blocker until it is resolved.
+  QVERIFY(exec(database, QStringLiteral("DELETE FROM scan_discovery_dirs")));
   error.clear();
   QVERIFY(!dedup::DurableScanState::completeSession(database, sessionId, &error));
   QVERIFY(error.contains(QStringLiteral("unresolved_directory_issues=1")));
@@ -11555,116 +11485,6 @@ void DurableScanStateTests::journalMaterializationRejectsMalformedPersistedWitne
              database, sessionId, bytes(8, '\x22'), &error)
              .has_value());
   QVERIFY(error.contains(QStringLiteral("malformed"), Qt::CaseInsensitive));
-}
-
-void DurableScanStateTests::journalMaterializationPruningIsBoundedAndPendingSafe()
-{
-  TemporaryDatabase fixture;
-  QVERIFY2(fixture.isValid(), qPrintable(fixture.error()));
-  QSqlDatabase& database = fixture.database();
-  const qint64 sessionId = seedSession(database);
-  QVERIFY(sessionId > 0);
-  QVERIFY(seedIncludedScope(database, sessionId));
-  QVERIFY(seedVolumeAndDirectory(database, sessionId));
-  QVERIFY(exec(
-    database,
-    QStringLiteral(
-      "UPDATE scan_discovery_volumes SET fence_usn=20 WHERE session_id=%1")
-      .arg(sessionId)));
-  QVector<dedup::DiscoveryChange> changes;
-  for (qint64 usn = 10; usn < 13; ++usn)
-  {
-    dedup::DiscoveryChange change;
-    change.volumeKey = bytes(8, '\x22');
-    change.usn = usn;
-    change.reasonMask = 1;
-    change.fileId = bytes(16, static_cast<char>('P' + usn - 10));
-    change.parentFileId = bytes(16, '\x55');
-    change.changeKind = 1;
-    changes.push_back(change);
-  }
-  QString error;
-  QVERIFY2(
-    dedup::DurableScanState::enqueueJournalChanges(database, sessionId, changes, &error),
-    qPrintable(error));
-  const auto witness = dedup::DurableScanState::reserveJournalMaterializationWitness(
-    database,
-    sessionId,
-    bytes(8, '\x22'),
-    1,
-    1,
-    bytes(32, '\x11'),
-    bytes(8, '\x33'),
-    bytes(8, '\x44'),
-    20,
-    &error);
-  QVERIFY2(witness.has_value(), qPrintable(error));
-  QSqlQuery queue(database);
-  QVERIFY(queue.exec(QStringLiteral(
-    "SELECT id,usn FROM scan_change_queue WHERE session_id=%1 ORDER BY usn")
-                              .arg(sessionId)));
-  QVector<qint64> queueIds;
-  QVector<qint64> queueUsns;
-  while (queue.next())
-  {
-    queueIds.push_back(queue.value(0).toLongLong());
-    queueUsns.push_back(queue.value(1).toLongLong());
-  }
-  QCOMPARE(queueIds.size(), 3);
-  QVector<dedup::JournalMaterializationDispositionRecord> dispositions;
-  for (int index = 0; index < queueIds.size(); ++index)
-  {
-    dedup::JournalMaterializationDispositionRecord record;
-    record.queueId = queueIds.at(index);
-    record.usn = queueUsns.at(index);
-    record.operation = dedup::JournalMaterializationOperation::Irrelevant;
-    record.disposition = dedup::JournalMaterializationDisposition::Ignored;
-    dispositions.push_back(record);
-  }
-  const auto page = dedup::DurableScanState::recordJournalMaterializationPage(
-    database, *witness, 10, 13, queueIds, dispositions, &error);
-  QVERIFY2(page.has_value(), qPrintable(error));
-  QVERIFY(exec(
-    database,
-    QStringLiteral(
-      "UPDATE scan_change_queue SET state=1 WHERE session_id=%1 AND usn<12")
-      .arg(sessionId)));
-  const auto firstPrune = dedup::DurableScanState::pruneJournalMaterializationDispositions(
-    database, sessionId, bytes(8, '\x22'), 13, 1, &error);
-  QVERIFY2(firstPrune.has_value(), qPrintable(error));
-  QCOMPARE(firstPrune->rowsPruned, qint64{1});
-  QVERIFY(firstPrune->moreRemaining);
-  QCOMPARE(
-    scalar(
-      database,
-      QStringLiteral(
-        "SELECT COUNT(*) FROM scan_discovery_journal_materialization_dispositions "
-        "WHERE session_id=%1")
-        .arg(sessionId)),
-    qint64{2});
-  QVERIFY(exec(
-    database,
-    QStringLiteral(
-      "UPDATE scan_change_queue SET state=1 WHERE session_id=%1 AND usn=12")
-      .arg(sessionId)));
-  const auto secondPrune = dedup::DurableScanState::pruneJournalMaterializationDispositions(
-    database, sessionId, bytes(8, '\x22'), 13, 1, &error);
-  QVERIFY2(secondPrune.has_value(), qPrintable(error));
-  QCOMPARE(secondPrune->rowsPruned, qint64{1});
-  QVERIFY(secondPrune->moreRemaining);
-  const auto finalPrune = dedup::DurableScanState::pruneJournalMaterializationDispositions(
-    database, sessionId, bytes(8, '\x22'), 13, 4'096, &error);
-  QVERIFY2(finalPrune.has_value(), qPrintable(error));
-  QCOMPARE(finalPrune->rowsPruned, qint64{1});
-  QVERIFY(!finalPrune->moreRemaining);
-  QCOMPARE(
-    scalar(
-      database,
-      QStringLiteral(
-        "SELECT COUNT(*) FROM scan_discovery_journal_materialization_dispositions "
-        "WHERE session_id=%1")
-        .arg(sessionId)),
-    qint64{0});
 }
 
 void DurableScanStateTests::journalCandidateLaneAdmitsIdempotentlyAndFindsPersistedEvent()
@@ -15130,15 +14950,26 @@ void DurableScanStateTests::completedJournalFrontierPrunesWithoutDroppingCheckpo
       "journal_id = X'0100000000000000', cursor_usn = 10, fence_usn = 10, state = 3 "
       "WHERE session_id = %1")
       .arg(sessionId)));
+  // Pruning needs a closed candidate plan.
+  QVERIFY(exec(
+    database,
+    QStringLiteral(
+      "UPDATE scan_discovery_sessions SET candidate_plan_state = 1, candidate_count_valid = 1 "
+      "WHERE id = %1")
+      .arg(sessionId)));
   QString error;
   QVERIFY2(
     dedup::DurableScanState::completeSession(database, sessionId, &error), qPrintable(error));
 
   bool more = true;
-  QVERIFY2(
-    dedup::DurableScanState::pruneCompletedFrontier(
-      database, sessionId, 512, &more, &error),
-    qPrintable(error));
+  dedup::SupersededSessionGcContinuation continuation;
+  for (int index = 0; more && index < 50; ++index)
+  {
+    const auto page = dedup::DurableScanState::pruneCompletedSessionPage(
+      database, sessionId, 512, &error, 0, &continuation);
+    QVERIFY2(page.has_value(), qPrintable(error));
+    more = page->moreRemaining;
+  }
   QVERIFY(!more);
   QCOMPARE(
     scalar(database, QStringLiteral("SELECT COUNT(*) FROM scan_discovery_dirs")), qint64{0});
@@ -20594,15 +20425,14 @@ void DurableScanStateTests::mixedJournalRecoveryPreservesJournalPlanAndRestartsO
 
   QString membershipError;
   QVERIFY2(
-    dedup::DurableScanState::upsertCandidateMembershipKeys(
+    test_support::upsertCandidateMembershipKeys(
       database,
       sessionId,
       1,
       {*journalFirstKey, *journalSecondKey, *fallbackOldKey},
       nullptr,
       &membershipError,
-      std::nullopt,
-      false),
+      std::nullopt),
     qPrintable(membershipError));
   QVERIFY2(exec(
     database,
@@ -20775,7 +20605,7 @@ void DurableScanStateTests::recoveryPreservesCandidateCountAndSeedsLegacyLowerBo
   QVERIFY(seedIncludedScope(database, legacySessionId, QStringLiteral("D:/scope")));
   QString legacyMembershipError;
   QVERIFY2(
-    dedup::DurableScanState::upsertCandidateMembershipKeys(
+    test_support::upsertCandidateMembershipKeys(
       database,
       legacySessionId,
       1,
@@ -20783,8 +20613,7 @@ void DurableScanStateTests::recoveryPreservesCandidateCountAndSeedsLegacyLowerBo
        QByteArrayLiteral("legacy-c")},
       nullptr,
       &legacyMembershipError,
-      std::nullopt,
-      false),
+      std::nullopt),
     qPrintable(legacyMembershipError));
   QVERIFY2(exec(
     database,
@@ -20818,12 +20647,6 @@ void DurableScanStateTests::recoveryPreservesCandidateCountAndSeedsLegacyLowerBo
       database, legacySessionId, {QByteArrayLiteral("legacy-d")}, &inserted, &error),
     qPrintable(error));
   QCOMPARE(inserted, qint64{1});
-  qint64 removed = 0;
-  QVERIFY2(
-    dedup::DurableScanState::removeDiscoveryCandidatePathKeys(
-      database, legacySessionId, {QByteArrayLiteral("legacy-a")}, &removed, &error),
-    qPrintable(error));
-  QCOMPARE(removed, qint64{1});
   QVERIFY2(database.commit(), qPrintable(database.lastError().text()));
   QCOMPARE(
     scalar(
@@ -20831,7 +20654,7 @@ void DurableScanStateTests::recoveryPreservesCandidateCountAndSeedsLegacyLowerBo
       QStringLiteral(
         "SELECT discovered_candidates FROM scan_discovery_sessions WHERE id=%1")
         .arg(legacySessionId)),
-    qint64{3});
+    qint64{4});
 }
 
 void DurableScanStateTests::baselineRequiresVolumeStateForEveryEnabledRoot()
@@ -23781,8 +23604,8 @@ void DurableScanStateTests::successfulFilePruneSupportsExpandedPageAndPreservesD
   }
   QString membershipError;
   QVERIFY2(
-    dedup::DurableScanState::upsertCandidateMembershipKeys(
-      database, sessionId, 1, memberKeys, nullptr, &membershipError, 1, false),
+    test_support::upsertCandidateMembershipKeys(
+      database, sessionId, 1, memberKeys, nullptr, &membershipError, 1),
     qPrintable(membershipError));
 
   // Default signature must retain 128-file page cap for compatibility.
@@ -24166,7 +23989,7 @@ void DurableScanStateTests::compactCandidateMembershipNormalizesPrefixesAndSuppo
     QString error;
     qint64 changed = 0;
     QVERIFY2(
-      dedup::DurableScanState::upsertCandidateMembershipKeys(
+      test_support::upsertCandidateMembershipKeys(
         database, sessionId, 1, keys, &changed, &error),
       qPrintable(error));
     QCOMPARE(changed, qint64{keys.size()});
@@ -24255,7 +24078,7 @@ void DurableScanStateTests::compactCandidateMembershipNormalizesPrefixesAndSuppo
     key(QStringLiteral("C:/Scope2/keep.jpg")),
   };
   QVERIFY2(
-    dedup::DurableScanState::upsertCandidateMembershipKeys(
+    test_support::upsertCandidateMembershipKeys(
       database, target.sessionId, 1, scopeMembers, nullptr, &error),
     qPrintable(error));
   QVERIFY2(
@@ -24311,7 +24134,7 @@ void DurableScanStateTests::compactCandidateMembershipNormalizesPrefixesAndSuppo
     key(QStringLiteral("C:/Scope2/keep2.jpg")),
   };
   QVERIFY2(
-    dedup::DurableScanState::upsertCandidateMembershipKeys(
+    test_support::upsertCandidateMembershipKeys(
       database, target.sessionId, 1, extraMembers, nullptr, &error),
     qPrintable(error));
   QVERIFY2(

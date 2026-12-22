@@ -244,13 +244,6 @@ struct InspectedFile
   ReparseAccessPolicy reparseAccess{ReparseAccessPolicy::RejectAll};
 };
 
-struct ReparsePointInfo
-{
-  FinalNormalizedPath finalNormalizedPath;
-  FileAttributes attributes{};
-  ReparseTag tag{kNoReparseTag};
-};
-
 struct FileInspectionPolicy
 {
   using CaseSensitivityQuery = std::function<bool(std::uintptr_t, bool&, std::uint32_t&)>;
@@ -275,7 +268,6 @@ struct FileInspectionPolicy
 };
 
 using FileInspectionResult = std::expected<InspectedFile, FileIdentityError>;
-using ReparsePointResult = std::expected<std::optional<ReparsePointInfo>, FileIdentityError>;
 using PhysicalIdentityResult = std::expected<PhysicalFileIdentity, FileIdentityError>;
 using PhysicalFileReadResult = std::expected<std::size_t, FileIdentityError>;
 using PhysicalFileSeekResult = std::expected<void, FileIdentityError>;
@@ -436,10 +428,6 @@ struct HandleRenameTestingHooks final
 // and ancestor chain. The caller must retain the returned identity context
 // until this operation completes; path text is never reopened for deletion.
 [[nodiscard]] PhysicalFileMutationResult removePhysicalFileByHandle(InspectedFile openedFile);
-
-// Detects the generic reparse attribute, so unknown and future tags are not
-// missed. A reparse point below another reparse point is denied at the ancestor.
-[[nodiscard]] ReparsePointResult detectReparsePoint(const std::filesystem::path& path);
 
 // Change time, link count, attributes, tag, and path describe a snapshot but do
 // not participate in physical identity. Windows identity is volume + all 128 ID bits.
