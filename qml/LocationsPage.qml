@@ -36,30 +36,12 @@ Item {
         return /^[A-Za-z]:[\\/]?$/.test(String(path || ""))
     }
 
-    function normalizedRootKey(locator) {
-        const normalized = String(locator || "").trim().replace(/\\/g, "/")
-        if (normalized.length >= 2 && normalized.charAt(1) === ":")
-            return normalized.charAt(0).toUpperCase() + ":/"
-        if (normalized.indexOf("//") === 0) {
-            let parts = normalized.slice(2).split("/").filter(function(segment) {
-                return segment.length > 0
-            })
-            if (parts.length >= 2 && parts[0] === "?"
-                    && parts[1].toLowerCase() === "unc") {
-                parts = parts.slice(2)
-            }
-            if (parts.length >= 2)
-                return ("//" + parts[0] + "/" + parts[1] + "/").toLowerCase()
-        }
-        return normalized.toLowerCase()
-    }
-
     function storageEntryForPath(path) {
         const map = page.controller && page.controller.scopeStorageInfo
                 ? page.controller.scopeStorageInfo : null
         if (!map)
             return null
-        const key = page.normalizedRootKey(path)
+        const key = FluentTheme.normalizedRootKey(path)
         if (key.length > 0 && map[key] !== undefined && map[key] !== null)
             return map[key]
         return null
@@ -422,9 +404,10 @@ Item {
                     anchors.margins: FluentTheme.space16
                     spacing: FluentTheme.space12
 
-                    CheckBox {
+                    CleanupModeCheckBox {
                         id: locationsCleanupModeToggle
                         objectName: "locationsCleanupModeToggle"
+                        controller: page.controller
                         padding: 0
                         implicitWidth: indicator ? indicator.implicitWidth : 20
                         implicitHeight: indicator ? indicator.implicitHeight : 20
@@ -435,43 +418,9 @@ Item {
                                             ? locationsCleanupModeToggle.indicator.implicitHeight : 20
                         }
                         enabled: page.scopeEditingAllowed
-                        Accessible.role: Accessible.CheckBox
-                        Accessible.checkable: true
-                        Accessible.checked: checked
                         Accessible.name: qsTr("Prioritize largest files first")
-                        Accessible.description: enabled
-                                                ? qsTr("Check the largest files first so big space savings appear early. Results stay the same.")
-                                                : qsTr("Can't be changed during a scan.")
-                        ToolTip.visible: hovered && !enabled
-                        ToolTip.delay: 400
-                        ToolTip.text: qsTr("Can't be changed during a scan.")
-
-                        function requestCleanupMode(requested) {
-                            if (!enabled)
-                                return
-                            page.controller.cleanupModeEnabled = requested
-                            Qt.callLater(function() {
-                                locationsCleanupModeToggle.checked = Qt.binding(function() {
-                                    return Boolean(page.controller.cleanupModeEnabled)
-                                })
-                            })
-                        }
-
-                        onToggled: requestCleanupMode(checked)
-                        Keys.onReturnPressed: function(event) {
-                            requestCleanupMode(!checked)
-                            event.accepted = true
-                        }
-                        Keys.onEnterPressed: function(event) {
-                            requestCleanupMode(!checked)
-                            event.accepted = true
-                        }
-                    }
-
-                    Binding {
-                        target: locationsCleanupModeToggle
-                        property: "checked"
-                        value: Boolean(page.controller.cleanupModeEnabled)
+                        enabledDescription: qsTr("Check the largest files first so big space savings appear early. Results stay the same.")
+                        showDisabledTooltip: true
                     }
 
                     ColumnLayout {

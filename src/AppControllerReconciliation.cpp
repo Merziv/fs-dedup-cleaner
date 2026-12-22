@@ -479,6 +479,12 @@ void AppController::onDuplicateReconciliationFinished()
   m_duplicateReconciliationCancelToken.reset();
   m_activeDuplicateReconciliationGroupKey.clear();
   m_activeDuplicateReconciliationForeground = false;
+  const auto resumeDeferredScan = qScopeGuard([this]() {
+    if (m_scanStartDeferredForDatabaseReader)
+    {
+      QTimer::singleShot(0, this, &AppController::resumeDeferredScanStartAfterDatabaseReader);
+    }
+  });
   // Idle maintenance that met this in-flight page stayed queued without a
   // timer; re-arm it so passive visible-row checks cannot starve cleanup.
   if (m_pendingBackgroundMaintenance) scheduleBackgroundMaintenance();

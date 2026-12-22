@@ -1,5 +1,7 @@
 #include "PathUtils.h"
 
+#include "FileIdentity.h"
+
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QDir>
 #include <QtCore/QFileInfo>
@@ -340,7 +342,8 @@ LocalFileState localFileStateForCacheProbe(const QString& path)
   }
 
 #ifdef Q_OS_WIN
-  const QString nativePath = QDir::toNativeSeparators(path);
+  const auto locator = parseWindowsAbsoluteLocator(path);
+  const QString nativePath = locator ? locator->nativeText() : QDir::toNativeSeparators(path);
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
   const auto* widePath = reinterpret_cast<LPCWSTR>(nativePath.utf16());
   const DWORD attributes = GetFileAttributesW(widePath);
@@ -360,6 +363,37 @@ LocalFileState localFileStateForCacheProbe(const QString& path)
   {
     return LocalFileState::CloudPlaceholder;
   }
+  if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U)
+  {
+    if (!nativePath.endsWith(QLatin1Char('\\')))
+    {
+      WIN32_FIND_DATAW findData{};
+      const HANDLE findHandle = FindFirstFileExW(
+        widePath, FindExInfoBasic, &findData, FindExSearchNameMatch, nullptr, 0);
+      if (findHandle != INVALID_HANDLE_VALUE)
+      {
+        FindClose(findHandle);
+        if (isCloudReparseTag(static_cast<ReparseTag>(findData.dwReserved0)))
+        {
+          return LocalFileState::CloudPlaceholder;
+        }
+      }
+      else
+      {
+        const DWORD findError = GetLastError();
+        if (findError == ERROR_FILE_NOT_FOUND || findError == ERROR_PATH_NOT_FOUND)
+        {
+          return LocalFileState::MissingOrNotRegularFile;
+        }
+        return LocalFileState::Unknown;
+      }
+    }
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0U)
+    {
+      return LocalFileState::MissingOrNotRegularFile;
+    }
+    return LocalFileState::Unknown;
+  }
   if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0U)
   {
     return LocalFileState::MissingOrNotRegularFile;
@@ -374,6 +408,20 @@ LocalFileState localFileStateForCacheProbe(const QString& path)
   }
   return LocalFileState::MissingOrNotRegularFile;
 #endif
+}
+
+QString asciiLowerForSql(QStringView text)
+{
+  QString lowered = text.toString();
+  for (QChar& character : lowered)
+  {
+    const ushort unit = character.unicode();
+    if (unit >= u'A' && unit <= u'Z')
+    {
+      character = QChar(static_cast<ushort>(unit + (u'a' - u'A')));
+    }
+  }
+  return lowered;
 }
 
 QString escapeSqlLikePattern(const QString& value)
@@ -411,7 +459,6 @@ QString prefixRangeUpperBound(QString value)
   return {};
 }
 
-#ifdef Q_OS_WIN
 namespace {
 
 // Folded value -> every code point that folds to it (built once). Final sigma,
@@ -435,7 +482,79 @@ const QMultiHash<char32_t, char32_t>& caseFoldMembers()
 }
 
 }  // namespace
-#endif
+
+QString buildCaseBlindSqlGlobPattern(
+  QStringView text, bool normalizeSeparators, bool* hasNonAsciiCaseOut)
+{
+  const QString separatorClass = QStringLiteral("[/\\]");
+  QString globPattern;
+  globPattern.reserve(text.size() * 2);
+  bool hasNonAsciiCase = false;
+
+  for (const uint unit : text.toString().toUcs4())
+  {
+    const char32_t codePoint = static_cast<char32_t>(unit);
+    if (normalizeSeparators && (codePoint == U'/' || codePoint == U'\\'))
+    {
+      globPattern += separatorClass;
+    }
+    else if (codePoint == U'*' || codePoint == U'?' || codePoint == U'[')
+    {
+      // GLOB has no ESCAPE clause; a one-letter class is a literal.
+      globPattern += QLatin1Char('[');
+      globPattern += QChar(static_cast<char16_t>(codePoint));
+      globPattern += QLatin1Char(']');
+    }
+    else if (codePoint < char32_t{0x80})
+    {
+      globPattern += QChar(static_cast<char16_t>(codePoint)).toLower();
+    }
+    else
+    {
+      const char32_t folded = QChar::toCaseFolded(codePoint);
+      QList<char32_t> forms{codePoint};
+      for (const char32_t form :
+           {QChar::toLower(codePoint), QChar::toUpper(codePoint),
+            QChar::toTitleCase(codePoint), folded})
+      {
+        // NTFS never pairs a non-ASCII letter with an ASCII one (dotted I and i,
+        // Kelvin sign and k, long s and s are different names), so no ASCII form
+        // joins a class.
+        if (form >= char32_t{0x80} && !forms.contains(form))
+        {
+          forms.push_back(form);
+        }
+      }
+      for (const char32_t member : caseFoldMembers().values(folded))
+      {
+        if (member >= char32_t{0x80} && !forms.contains(member))
+        {
+          forms.push_back(member);
+        }
+      }
+      const bool cased = forms.size() > 1;
+      hasNonAsciiCase = hasNonAsciiCase || cased;
+      if (cased)
+      {
+        globPattern += QLatin1Char('[');
+      }
+      for (const char32_t form : std::as_const(forms))
+      {
+        globPattern += QString::fromUcs4(&form, 1);
+      }
+      if (cased)
+      {
+        globPattern += QLatin1Char(']');
+      }
+    }
+  }
+
+  if (hasNonAsciiCaseOut != nullptr)
+  {
+    *hasNonAsciiCaseOut = hasNonAsciiCase;
+  }
+  return globPattern;
+}
 
 ScopeLikeFilter buildScopeLikeFilter(const QStringList& scopes, QStringView columnExpression)
 {
@@ -466,15 +585,7 @@ ScopeLikeFilter buildScopeLikeFilter(const QStringList& scopes, QStringView colu
     // QString::toLower() here keeps U+212A (Kelvin sign) and U+0130 (dotted
     // capital I) intact instead of folding them to ASCII "k" / "i\u0307",
     // which would miss the real NTFS folder and cross-match ASCII siblings.
-    QString asciiLowerPrefix = locator->lexical();
-    for (QChar& character : asciiLowerPrefix)
-    {
-      const ushort unit = character.unicode();
-      if (unit >= u'A' && unit <= u'Z')
-      {
-        character = QChar(static_cast<ushort>(unit + (u'a' - u'A')));
-      }
-    }
+    QString asciiLowerPrefix = asciiLowerForSql(locator->lexical());
     if (!asciiLowerPrefix.endsWith(QLatin1Char('/')))
     {
       asciiLowerPrefix += QLatin1Char('/');
@@ -508,65 +619,9 @@ ScopeLikeFilter buildScopeLikeFilter(const QStringList& scopes, QStringView colu
     // letters and a wider included term always meets an equally wide exclusion.
     // An ASCII scope gets no extra term.
     const QString separatorClass = QStringLiteral("[/\\]");
-    QString globPattern;
     bool hasNonAsciiCase = false;
-    for (const uint unit : locator->lexical().toUcs4())
-    {
-      const char32_t codePoint = static_cast<char32_t>(unit);
-      if (codePoint == U'/' || codePoint == U'\\')
-      {
-        globPattern += separatorClass;
-      }
-      else if (codePoint == U'*' || codePoint == U'?' || codePoint == U'[')
-      {
-        // GLOB has no ESCAPE clause; a one-letter class is a literal.
-        globPattern += QLatin1Char('[');
-        globPattern += QChar(static_cast<char16_t>(codePoint));
-        globPattern += QLatin1Char(']');
-      }
-      else if (codePoint < char32_t{0x80})
-      {
-        globPattern += QChar(static_cast<char16_t>(codePoint)).toLower();
-      }
-      else
-      {
-        const char32_t folded = QChar::toCaseFolded(codePoint);
-        QList<char32_t> forms{codePoint};
-        for (const char32_t form :
-             {QChar::toLower(codePoint), QChar::toUpper(codePoint),
-              QChar::toTitleCase(codePoint), folded})
-        {
-          // NTFS never pairs a non-ASCII letter with an ASCII one (dotted I and i,
-          // Kelvin sign and k, long s and s are different names), so no ASCII form
-          // joins a class.
-          if (form >= char32_t{0x80} && !forms.contains(form))
-          {
-            forms.push_back(form);
-          }
-        }
-        for (const char32_t member : caseFoldMembers().values(folded))
-        {
-          if (!forms.contains(member))
-          {
-            forms.push_back(member);
-          }
-        }
-        const bool cased = forms.size() > 1;
-        hasNonAsciiCase = hasNonAsciiCase || cased;
-        if (cased)
-        {
-          globPattern += QLatin1Char('[');
-        }
-        for (const char32_t form : std::as_const(forms))
-        {
-          globPattern += QString::fromUcs4(&form, 1);
-        }
-        if (cased)
-        {
-          globPattern += QLatin1Char(']');
-        }
-      }
-    }
+    QString globPattern =
+      buildCaseBlindSqlGlobPattern(locator->lexical(), /*normalizeSeparators=*/true, &hasNonAsciiCase);
     if (hasNonAsciiCase)
     {
       if (!globPattern.endsWith(separatorClass))

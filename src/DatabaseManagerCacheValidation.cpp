@@ -1459,7 +1459,18 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
       {
         continue;
       }
+      QString lookupError;
+      const auto fileId = lookupCacheValidationFileId(db, 0, finding.pathKey, &lookupError);
+      if (!lookupError.isEmpty())
+      {
+        return rollback(lookupError);
+      }
+      if (!fileId)
+      {
+        continue;  // A concurrent publication already removed this cached row.
+      }
       CacheValidationFileState state;
+      state.fileId = *fileId;
       state.pathKey = finding.pathKey;
       state.lastAttemptMs = validationNow;
       state.lastManualRunId = result.validationRunId;

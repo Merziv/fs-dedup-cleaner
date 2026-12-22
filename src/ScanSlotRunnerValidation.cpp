@@ -3281,7 +3281,7 @@ bool PipelineSlotRunner::processCandidateBatch(QVector<DiscoveredCandidate>& bat
     while (cohortBegin < batch.size())
     {
       qsizetype cohortEnd = batch.size();
-      if (request.schedulingMode == dedup::ScanSchedulingMode::Cleanup)
+      if (cleanupScheduling)
       {
         cohortEnd = cohortBegin + 1;
         while (cohortEnd < batch.size()
@@ -3313,7 +3313,7 @@ bool PipelineSlotRunner::processCandidateBatch(QVector<DiscoveredCandidate>& bat
       QVector<qsizetype> nextByScope(candidatesByScope.size(), 0);
       const qsizetype expectedCohortSize = cohortEnd - cohortBegin;
       qsizetype emittedCohortSize = 0;
-      if (request.schedulingMode == dedup::ScanSchedulingMode::Cleanup)
+      if (cleanupScheduling)
       {
         // CleanupScheduleIndex already owns global cohort rank, 31:1 aging,
         // and device rotation. Preserve every materialized device position,
@@ -3451,7 +3451,7 @@ bool PipelineSlotRunner::processCandidateBatch(QVector<DiscoveredCandidate>& bat
         closeTraversalQueues();
         break;
       }
-      if (request.schedulingMode == dedup::ScanSchedulingMode::Cleanup && !skipCandidate)
+      if (cleanupScheduling && !skipCandidate)
       {
         while (
           inFlightCandidateValidations.size() + inFlightHashTasks.size()
@@ -4080,8 +4080,9 @@ if (!result.cancelled && cleanupScheduleIndex)
     return handleSpoolOpenFailure(physicalIdentitySetError);
   }
 
+  bool fallbackToDeduplicateSchedule = false;
   qint64 canonicalizedRows = 0;
-  while (canonicalizedRows < completedCandidateCount)
+  while (canonicalizedRows < completedCandidateCount && !fallbackToDeduplicateSchedule)
   {
     if (request.beforeCleanupCanonicalizationBatchForTesting)
     {
@@ -4160,32 +4161,58 @@ if (!result.cancelled && cleanupScheduleIndex)
             canonicalRankable,
             &cleanupScheduleError))
       {
+        if (cleanupScheduleIndex->capacityLimitExceeded())
+        {
+          fallbackToDeduplicateSchedule = true;
+          break;
+        }
         return rollbackAndClose(cleanupScheduleError);
       }
       ++canonicalizedRows;
     }
+    if (fallbackToDeduplicateSchedule)
+    {
+      break;
+    }
     if (!cleanupScheduleIndex->checkpoint(&cleanupScheduleError))
     {
+      if (cleanupScheduleIndex->capacityLimitExceeded())
+      {
+        fallbackToDeduplicateSchedule = true;
+        break;
+      }
       return rollbackAndClose(cleanupScheduleError);
     }
   }
-  if (canonicalizedRows != completedCandidateCount)
+  if (!fallbackToDeduplicateSchedule)
   {
-    return rollbackAndClose(
-      QStringLiteral("Cleanup canonicalization did not cover completed candidates."));
+    if (canonicalizedRows != completedCandidateCount)
+    {
+      return rollbackAndClose(
+        QStringLiteral("Cleanup canonicalization did not cover completed candidates."));
+    }
+    if (!cleanupScheduleIndex->appendSyntheticRowsForTesting(
+          request.cleanupSyntheticUniqueCohortRowsForTesting,
+          request.cleanupSyntheticSameCohortRowsByDeviceForTesting,
+          &cleanupScheduleError))
+    {
+      if (cleanupScheduleIndex->capacityLimitExceeded())
+      {
+        fallbackToDeduplicateSchedule = true;
+      }
+      else
+      {
+        return rollbackAndClose(cleanupScheduleError);
+      }
+    }
   }
-  if (!cleanupScheduleIndex->appendSyntheticRowsForTesting(
-        request.cleanupSyntheticUniqueCohortRowsForTesting,
-        request.cleanupSyntheticSameCohortRowsByDeviceForTesting,
-        &cleanupScheduleError))
-  {
-    return rollbackAndClose(cleanupScheduleError);
-  }
-  if (!cleanupScheduleIndex->seal(
-        scheduleControlCallback,
-        request.beforeCleanupCohortRebuildBatchForTesting,
-        request.beforeCleanupScheduleMaterializationBatchForTesting,
-        &cleanupScheduleError))
+  if (
+    !fallbackToDeduplicateSchedule
+    && !cleanupScheduleIndex->seal(
+      scheduleControlCallback,
+      request.beforeCleanupCohortRebuildBatchForTesting,
+      request.beforeCleanupScheduleMaterializationBatchForTesting,
+      &cleanupScheduleError))
   {
     if (cancellationRequested())
     {
@@ -4197,11 +4224,37 @@ if (!result.cancelled && cleanupScheduleIndex)
     {
       return rollbackAndClose(result.errorMessage);
     }
-    return rollbackAndClose(cleanupScheduleError);
+    if (cleanupScheduleIndex->capacityLimitExceeded())
+    {
+      fallbackToDeduplicateSchedule = true;
+    }
+    else
+    {
+      return rollbackAndClose(cleanupScheduleError);
+    }
   }
-  cleanupCanonicalIdentitySet.reset();
+  if (fallbackToDeduplicateSchedule)
+  {
+    qCWarning(dedup::diagnostics::scan).noquote()
+      << QStringLiteral(
+           "Cleanup schedule exceeded its capacity limit (%1); falling back to Deduplicate "
+           "schedule.")
+           .arg(cleanupScheduleError);
+    cleanupScheduleError.clear();
+    cleanupScheduleIndex.reset();
+    cleanupCanonicalIdentitySet.reset();
+    cleanupScheduling = false;
+    if (!eligibilitySpool.rewind(&eligibilitySpoolError))
+    {
+      return rollbackAndClose(eligibilitySpoolError);
+    }
+  }
+  else
+  {
+    cleanupCanonicalIdentitySet.reset();
+  }
 }
-else if (!result.cancelled)
+if (!result.cancelled && !cleanupScheduleIndex)
 {
   QVector<qint64> completedCountsByScope;
   if (!countCompletedSpoolRecordsByScope(&completedCountsByScope))
@@ -4299,107 +4352,6 @@ else if (!result.cancelled)
       eligibilitySpoolError.isEmpty()
         ? QStringLiteral("Deduplicate schedule did not cover the eligibility spool.")
         : eligibilitySpoolError);
-  }
-
-  // Validate the sealed replay's identity coverage and safety ceiling before
-  // admission. This discovery-time prepass does not claim representatives:
-  // runtime validation must still let a valid alias replace an unreadable
-  // earlier path. Same-identity completion retirement preserves admission
-  // order without serializing unrelated native operations.
-  QSet<QByteArray> canonicalReplayIdentityKeys;
-  canonicalReplayIdentityKeys.reserve(
-    static_cast<qsizetype>(qMin<qint64>(scheduledRecords, 32'768)));
-  const qint64 maximumCanonicalIdentities =
-    request.maxPhysicalIdentityEntriesOverrideForTesting > 0
-      ? qBound<qint64>(
-          qint64{1}, request.maxPhysicalIdentityEntriesOverrideForTesting, qint64{64'000'000})
-      : std::numeric_limits<qint64>::max();
-  qint64 canonicalReplayRecords = 0;
-  while (canonicalReplayRecords < scheduledRecords)
-  {
-    if (scheduleControlRequested())
-    {
-      if (!cancellationRequested())
-      {
-        return rollbackAndClose(
-          result.errorMessage.isEmpty() ? QStringLiteral("Deduplicate canonical replay control failed.")
-                                        : result.errorMessage);
-      }
-      result.cancelled = true;
-      beginCancellationMode();
-      return commitCancelledRun();
-    }
-
-    QVector<DeduplicateScheduleEntry> canonicalEntries;
-    if (!deduplicateScheduleIndex->takeNextBatch(
-          kCacheLookupBatchSize, &canonicalEntries, &eligibilitySpoolError))
-    {
-      return rollbackAndClose(eligibilitySpoolError);
-    }
-    if (canonicalEntries.isEmpty())
-    {
-      return rollbackAndClose(
-        QStringLiteral("Deduplicate canonical replay lost scheduled candidate rows."));
-    }
-    for (const DeduplicateScheduleEntry& entry : std::as_const(canonicalEntries))
-    {
-      DiscoveredCandidate canonicalCandidate;
-      const EligibilitySpoolReadResult readResult = eligibilitySpool.readAtOffset(
-        entry.spoolOffset, &canonicalCandidate, &eligibilitySpoolError);
-      if (readResult != EligibilitySpoolReadResult::Candidate)
-      {
-        return rollbackAndClose(
-          eligibilitySpoolError.isEmpty()
-            ? QStringLiteral("Deduplicate canonical replay could not resolve a candidate.")
-            : eligibilitySpoolError);
-      }
-      if (!hydrateSpooledCandidate(&canonicalCandidate))
-      {
-        return rollbackAndClose(result.errorMessage);
-      }
-      if (canonicalCandidate.pathKey.isEmpty())
-      {
-        return rollbackAndClose(
-          QStringLiteral("Deduplicate canonical replay has an empty path identity."));
-      }
-      if (canonicalCandidate.skipReason == CandidateSkipReason::None
-          && canonicalCandidate.identityValid)
-      {
-        const QByteArray identityKey = binaryPhysicalIdentityKey(canonicalCandidate.identity);
-        if (identityKey.isEmpty())
-        {
-          return rollbackAndClose(
-            QStringLiteral("Deduplicate canonical replay has an invalid physical identity."));
-        }
-        const bool canonical = !canonicalReplayIdentityKeys.contains(identityKey);
-        if (canonical && canonicalReplayIdentityKeys.size() >= maximumCanonicalIdentities)
-        {
-          if (request.observePhysicalIdentitySetUsageForTesting)
-          {
-            const qint64 rows = maximumCanonicalIdentities;
-            const qint64 bytes = rows > std::numeric_limits<qint64>::max() / 32
-                                   ? std::numeric_limits<qint64>::max()
-                                   : rows * 32;
-            request.observePhysicalIdentitySetUsageForTesting(rows, bytes);
-          }
-          return rollbackAndClose(
-            QStringLiteral("Scan physical-identity spool reached its %1-entry safety limit.")
-              .arg(maximumCanonicalIdentities));
-        }
-        canonicalReplayIdentityKeys.insert(identityKey);
-      }
-      ++canonicalReplayRecords;
-    }
-  }
-  if (canonicalReplayRecords != scheduledRecords)
-  {
-    return rollbackAndClose(
-      QStringLiteral("Deduplicate canonical replay did not cover scheduled candidates."));
-  }
-  deduplicateScheduleIndex->rewind();
-  if (!eligibilitySpool.rewind(&eligibilitySpoolError))
-  {
-    return rollbackAndClose(eligibilitySpoolError);
   }
 }
 

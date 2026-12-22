@@ -1732,6 +1732,8 @@ bool CleanupScheduleIndex::open(
   QString* errorMessage,
   const std::function<void(qsizetype)>& observeNamespaceHandlesForTesting)
 {
+  m_capacityLimitExceeded = false;
+  m_effectiveMaxPageCount = -1;
 #ifdef Q_OS_WIN
   if (!m_fileGuard.create(
         QLatin1StringView(kCleanupSchedulePrefix),
@@ -1795,7 +1797,7 @@ bool CleanupScheduleIndex::open(
     QStringLiteral("PRAGMA temp_store = FILE"),
     QStringLiteral("PRAGMA mmap_size = 0"),
     QStringLiteral("PRAGMA cache_size = -4096"),
-    QStringLiteral("PRAGMA max_page_count = 262144"),
+    QStringLiteral("PRAGMA max_page_count = %1").arg(m_maxPageCount),
   };
   for (const QString& statement : setupStatements)
   {
@@ -1808,6 +1810,18 @@ bool CleanupScheduleIndex::open(
           .arg(setup.lastError().text()));
       return false;
     }
+  }
+  {
+    QSqlQuery maxPageQuery(m_database);
+    if (!maxPageQuery.exec(QStringLiteral("PRAGMA max_page_count")) || !maxPageQuery.next())
+    {
+      setError(
+        errorMessage,
+        QStringLiteral("Cannot verify Cleanup schedule index max_page_count: %1")
+          .arg(maxPageQuery.lastError().text()));
+      return false;
+    }
+    m_effectiveMaxPageCount = maxPageQuery.value(0).toLongLong();
   }
 
   QString schemaError;
@@ -1911,10 +1925,17 @@ bool CleanupScheduleIndex::appendCompleted(
   insert.bindValue(4, sizeBytes);
   if (!insert.exec() || insert.numRowsAffected() != 1)
   {
+    const QSqlError insertError = insert.lastError();
+    if (insertError.nativeErrorCode() == QStringLiteral("13")
+        || insertError.text().contains(
+             QStringLiteral("database or disk is full"), Qt::CaseInsensitive))
+    {
+      m_capacityLimitExceeded = true;
+    }
     setError(
       errorMessage,
       QStringLiteral("Cannot append completed Cleanup schedule candidate: %1")
-        .arg(insert.lastError().text()));
+        .arg(insertError.text()));
     insert.finish();
     return false;
   }
@@ -1940,7 +1961,14 @@ bool CleanupScheduleIndex::checkpoint(QString* errorMessage)
 {
   if (!m_database.commit())
   {
-    setError(errorMessage, m_database.lastError().text());
+    const QSqlError commitError = m_database.lastError();
+    if (commitError.nativeErrorCode() == QStringLiteral("13")
+        || commitError.text().contains(
+             QStringLiteral("database or disk is full"), Qt::CaseInsensitive))
+    {
+      m_capacityLimitExceeded = true;
+    }
+    setError(errorMessage, commitError.text());
     return false;
   }
   if (!m_database.transaction())
@@ -1993,7 +2021,14 @@ bool CleanupScheduleIndex::appendSyntheticRowsForTesting(
     m_insertRankable.bindValue(4, sizeBytes);
     if (!m_insertRankable.exec() || m_insertRankable.numRowsAffected() != 1)
     {
-      setError(errorMessage, m_insertRankable.lastError().text());
+      const QSqlError insertError = m_insertRankable.lastError();
+      if (insertError.nativeErrorCode() == QStringLiteral("13")
+          || insertError.text().contains(
+               QStringLiteral("database or disk is full"), Qt::CaseInsensitive))
+      {
+        m_capacityLimitExceeded = true;
+      }
+      setError(errorMessage, insertError.text());
       m_insertRankable.finish();
       return false;
     }
@@ -2046,10 +2081,16 @@ bool CleanupScheduleIndex::seal(
   }
   if (!m_database.commit())
   {
+    const QSqlError commitError = m_database.lastError();
+    if (commitError.nativeErrorCode() == QStringLiteral("13")
+        || commitError.text().contains(
+             QStringLiteral("database or disk is full"), Qt::CaseInsensitive))
+    {
+      m_capacityLimitExceeded = true;
+    }
     setError(
       errorMessage,
-      QStringLiteral("Cannot seal Cleanup schedule index: %1")
-        .arg(m_database.lastError().text()));
+      QStringLiteral("Cannot seal Cleanup schedule index: %1").arg(commitError.text()));
     return false;
   }
 
@@ -2068,7 +2109,7 @@ bool CleanupScheduleIndex::seal(
   m_cohortsByKey.clear();
   m_cohortDeviceFacts.clear();
   const std::size_t boundedReserve = static_cast<std::size_t>(
-    qMin(m_rankableRowCount, static_cast<qint64>(kMaximumTransientEntries)));
+    qMin(m_rankableRowCount, static_cast<qint64>(m_maxTransientEntries)));
   m_cohortsByKey.reserve(boundedReserve);
   m_cohortDeviceFacts.reserve(boundedReserve);
   qint64 cohortRowsInspected = 0;
@@ -2118,6 +2159,7 @@ bool CleanupScheduleIndex::seal(
         if (!transientMetadataWithinBound(
               m_cohortsByKey.size() + 1, m_cohortDeviceFacts.size() + 1))
         {
+          m_capacityLimitExceeded = true;
           cohortScan.finish();
           setError(
             errorMessage, QStringLiteral("Cleanup cohort metadata exceeds its memory bound."));
@@ -2154,6 +2196,7 @@ bool CleanupScheduleIndex::seal(
           if (!transientMetadataWithinBound(
                 m_cohortsByKey.size(), m_cohortDeviceFacts.size() + 1))
           {
+            m_capacityLimitExceeded = true;
             cohortScan.finish();
             setError(
               errorMessage, QStringLiteral("Cleanup cohort metadata exceeds its memory bound."));
@@ -2398,9 +2441,16 @@ bool CleanupScheduleIndex::seal(
       insertRanked.bindValue(4, entry.sizeBytes);
       if (!insertRanked.exec() || insertRanked.numRowsAffected() != 1)
       {
+        const QSqlError insertError = insertRanked.lastError();
+        if (insertError.nativeErrorCode() == QStringLiteral("13")
+            || insertError.text().contains(
+                 QStringLiteral("database or disk is full"), Qt::CaseInsensitive))
+        {
+          m_capacityLimitExceeded = true;
+        }
         rankableRows.finish();
         m_database.rollback();
-        setError(errorMessage, insertRanked.lastError().text());
+        setError(errorMessage, insertError.text());
         insertRanked.finish();
         return false;
       }
@@ -3151,12 +3201,32 @@ bool CleanupScheduleIndex::isTrulyLowerPriority(
          && cohortPrecedes(*referenceCohort, *candidateCohort);
 }
 
+bool CleanupScheduleIndex::capacityLimitExceeded() const noexcept
+{
+  return m_capacityLimitExceeded;
+}
+
+qint64 CleanupScheduleIndex::effectiveMaxPageCount() const noexcept
+{
+  return m_effectiveMaxPageCount;
+}
+
+void CleanupScheduleIndex::setMaxPageCountForTesting(const qint64 maxPageCount) noexcept
+{
+  m_maxPageCount = qMax<qint64>(1, maxPageCount);
+}
+
+void CleanupScheduleIndex::setMaxTransientEntriesForTesting(const std::size_t maxEntries) noexcept
+{
+  m_maxTransientEntries = (std::max)(std::size_t{1}, maxEntries);
+}
+
 bool CleanupScheduleIndex::transientMetadataWithinBound(
-  const std::size_t cohortCount, const std::size_t deviceFactCount) noexcept
+  const std::size_t cohortCount, const std::size_t deviceFactCount) const noexcept
 {
   constexpr std::size_t cohortBytes = sizeof(CleanupCohort) + (2 * sizeof(std::size_t));
   if (
-    cohortCount > kMaximumTransientEntries || deviceFactCount > kMaximumTransientEntries
+    cohortCount > m_maxTransientEntries || deviceFactCount > m_maxTransientEntries
     || cohortCount > kMaximumTransientMetadataBytes / cohortBytes
     || deviceFactCount > kMaximumTransientMetadataBytes / sizeof(CleanupCohortDeviceFact))
   {

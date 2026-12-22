@@ -217,4 +217,22 @@ QtObject {
             return glyphInfo
         }
     }
+
+    function normalizedRootKey(locator) {
+        const normalized = String(locator || "").trim().replace(/\\/g, "/")
+        if (normalized.length >= 2 && normalized.charAt(1) === ":")
+            return normalized.charAt(0).toUpperCase() + ":/"
+        if (normalized.indexOf("//") === 0) {
+            let parts = normalized.slice(2).split("/").filter(function(segment) {
+                return segment.length > 0
+            })
+            if (parts.length >= 2 && parts[0] === "?"
+                    && parts[1].toLowerCase() === "unc") {
+                parts = parts.slice(2)
+            }
+            if (parts.length >= 2)
+                return ("//" + parts[0] + "/" + parts[1] + "/").toLowerCase()
+        }
+        return normalized.toLowerCase()
+    }
 }

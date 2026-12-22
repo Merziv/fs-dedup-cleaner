@@ -61,5 +61,7 @@ inline constexpr std::uint32_t kIntrinsicPathPolicyVersion = 1U;
 // conservatively excluded as ambiguous aliases because the SQLite expression
 // cannot perform the native component-stack normalization.
 [[nodiscard]] QString intrinsicProtectedPathSqlClause(const QString& pathExpression);
+[[nodiscard]] QString intrinsicProtectedPathSqlClause(
+  const QString& pathExpression, const QStringList& applicationDirectoryPrefixes);
 
 }  // namespace dedup

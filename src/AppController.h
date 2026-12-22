@@ -2032,13 +2032,16 @@ private:
   bool removeMarkedForTrashByKey(const QString& markKey);
   bool removeMarkedForTrashPath(const QString& path);
   void clearAllMarkedForTrash();
-  bool pruneNonTrashableMarks(const QStringList& paths);
+  bool pruneNonTrashableMarks(
+    const QStringList& paths, TrashCapabilityMemo* capabilityMemo = nullptr);
   bool isPathMarkedForTrash(const QString& path) const;
   QStringList loadGroupPathsByKey(const QString& groupKey);
-  int groupMarkStateForKey(const QString& groupKey);
+  int groupMarkStateForKey(
+    const QString& groupKey, TrashCapabilityMemo* capabilityMemo = nullptr);
   QVector<dedup::DuplicateFile> selectedGroupFilesFromCache() const;
   void refreshMarkedStateInSelectedVariants();
-  void refreshMarkedStateForGroup(const QString& groupKey);
+  void refreshMarkedStateForGroup(
+    const QString& groupKey, TrashCapabilityMemo* capabilityMemo = nullptr);
   void clearGroupFileCaches(bool releaseMemory = false);
   void clearGroupMarkStateCache(bool releaseMemory = false);
   void updateTrashMoveProgress(int processed, int total, const QString& stage);

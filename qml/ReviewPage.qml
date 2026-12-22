@@ -756,7 +756,6 @@ Item {
                         id: groupSortCombo
                         objectName: "groupSortCombo"
                         width: masterPane.width >= 760 ? 148 : 132
-                        height: 32
                         model: page.sortOptions
                         textRole: "label"
                         valueRole: "value"

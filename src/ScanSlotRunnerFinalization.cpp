@@ -3812,42 +3812,62 @@ if (!tableSwapPublicationRequiredForTesting)
     return false;
   };
 
-  if (
-    !localizedJournalFallback
-    && !deleteStaleRows(
-      publicationScopeFilter,
-      QStringLiteral("(") + mediaWhereClause(request.mediaMode)
-        + QStringLiteral(") AND discovery_session_id <> ? AND last_seen_run < ?"),
-      {durableSession.sessionId, firstRunIdThisTake}))
-  {
-    return result;
-  }
   QSet<QByteArray> consistencyStaleVolumeKeys = completedConsistencyVolumeKeys;
   consistencyStaleVolumeKeys.subtract(localizedJournalFallbackVolumeKeys);
-  if (!consistencyStaleVolumeKeys.isEmpty())
+  QVector<qint64> consistencyVolumeSerials;
+  consistencyVolumeSerials.reserve(consistencyStaleVolumeKeys.size());
+  for (const QByteArray& volumeKey : std::as_const(consistencyStaleVolumeKeys))
   {
-    QVariantList consistencyValues{
-      durableSession.sessionId,
-      firstRunIdThisTake,
-    };
-    for (const QByteArray& volumeKey : std::as_const(consistencyStaleVolumeKeys))
+    std::uint64_t volumeSerial = 0;
+    if (!dedup::volumeSerialFromBytes(volumeKey, &volumeSerial))
     {
-      std::uint64_t volumeSerial = 0;
-      if (!dedup::volumeSerialFromBytes(volumeKey, &volumeSerial))
-      {
-        result.errorMessage =
-          QStringLiteral("A completed consistency traversal had an invalid volume identity.");
-        return result;
-      }
-      consistencyValues.push_back(dedup::unsignedIdentityValueToSqlInteger(volumeSerial));
+      result.errorMessage =
+        QStringLiteral("A completed consistency traversal had an invalid volume identity.");
+      return result;
     }
-    const QString consistencyPredicate =
+    consistencyVolumeSerials.push_back(dedup::unsignedIdentityValueToSqlInteger(volumeSerial));
+  }
+  std::sort(consistencyVolumeSerials.begin(), consistencyVolumeSerials.end());
+
+  const bool deletePriorSessionStaleRows = !localizedJournalFallback;
+  const bool deleteConsistencyStaleRows = !consistencyVolumeSerials.isEmpty();
+  if (deletePriorSessionStaleRows || deleteConsistencyStaleRows)
+  {
+    QString stalePredicate =
       QStringLiteral("(") + mediaWhereClause(request.mediaMode)
-      + QStringLiteral(") AND discovery_session_id = ? AND last_seen_run < ? "
+      + QStringLiteral(") AND last_seen_run < ? AND ");
+    QVariantList staleValues{firstRunIdThisTake};
+    if (deletePriorSessionStaleRows && deleteConsistencyStaleRows)
+    {
+      stalePredicate +=
+        QStringLiteral("(discovery_session_id <> ? OR (discovery_session_id = ? "
                        "AND volume_serial IN (")
-      + partialSqlPlaceholders(consistencyStaleVolumeKeys.size()) + QLatin1Char(')');
-    if (!deleteStaleRows(
-          publicationScopeFilter, consistencyPredicate, consistencyValues))
+        + partialSqlPlaceholders(consistencyVolumeSerials.size())
+        + QStringLiteral(")))");
+      staleValues.push_back(durableSession.sessionId);
+      staleValues.push_back(durableSession.sessionId);
+      for (const qint64 volumeSerial : std::as_const(consistencyVolumeSerials))
+      {
+        staleValues.push_back(volumeSerial);
+      }
+    }
+    else if (deletePriorSessionStaleRows)
+    {
+      stalePredicate += QStringLiteral("discovery_session_id <> ?");
+      staleValues.push_back(durableSession.sessionId);
+    }
+    else
+    {
+      stalePredicate +=
+        QStringLiteral("discovery_session_id = ? AND volume_serial IN (")
+        + partialSqlPlaceholders(consistencyVolumeSerials.size()) + QLatin1Char(')');
+      staleValues.push_back(durableSession.sessionId);
+      for (const qint64 volumeSerial : std::as_const(consistencyVolumeSerials))
+      {
+        staleValues.push_back(volumeSerial);
+      }
+    }
+    if (!deleteStaleRows(publicationScopeFilter, stalePredicate, staleValues))
     {
       return result;
     }

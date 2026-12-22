@@ -19,6 +19,7 @@
 #include <QtCore/QThread>
 #include <QtCore/QUuid>
 #include <QtCore/QtLogging>
+#include <atomic>
 #include <cstdio>
 
 #ifdef Q_OS_WIN
@@ -43,10 +44,11 @@ struct DiagnosticsState
 {
   QMutex mutex;
   QFile file;
+  qint64 activeFileBytes = 0;
   QString directory;
   QByteArray redactionSalt = QUuid::createUuid().toRfc4122();
   QtMessageHandler previousHandler = nullptr;
-  bool redactPaths = true;
+  std::atomic_bool redactPaths{true};
   bool initialized = false;
 };
 
@@ -74,7 +76,14 @@ QString archivePath(const DiagnosticsState& diagnosticsState, int index)
 bool openActiveFileLocked(DiagnosticsState& diagnosticsState)
 {
   diagnosticsState.file.setFileName(activePath(diagnosticsState));
-  return diagnosticsState.file.open(QIODevice::WriteOnly | QIODevice::Append);
+  if (!diagnosticsState.file.open(
+        QIODevice::WriteOnly | QIODevice::Append | QIODevice::Unbuffered))
+  {
+    diagnosticsState.activeFileBytes = 0;
+    return false;
+  }
+  diagnosticsState.activeFileBytes = diagnosticsState.file.size();
+  return true;
 }
 
 bool rotateLocked(DiagnosticsState& diagnosticsState)
@@ -322,7 +331,9 @@ QByteArray makeRecordLocked(
     const QString sourceFile = QString::fromUtf8(context.file);
     record.insert(
       QStringLiteral("source_file"),
-      diagnosticsState.redactPaths ? pathTokenLocked(sourceFile, diagnosticsState) : sourceFile);
+      diagnosticsState.redactPaths.load(std::memory_order_relaxed)
+        ? pathTokenLocked(sourceFile, diagnosticsState)
+        : sourceFile);
   }
   if (context.line > 0)
   {
@@ -332,7 +343,9 @@ QByteArray makeRecordLocked(
   {
     record.insert(
       QStringLiteral("source_function"),
-      sanitizeMessageInternal(QString::fromUtf8(context.function), diagnosticsState.redactPaths));
+      sanitizeMessageInternal(
+        QString::fromUtf8(context.function),
+        diagnosticsState.redactPaths.load(std::memory_order_relaxed)));
   }
 
   QByteArray encoded = QJsonDocument(record).toJson(QJsonDocument::Compact);
@@ -344,30 +357,30 @@ void writeRecordLocked(
   DiagnosticsState& diagnosticsState,
   QtMsgType type,
   const QMessageLogContext& context,
-  const QString& message)
+  const QString& sanitizedMessage)
 {
   if (!diagnosticsState.file.isOpen())
   {
     return;
   }
 
-  QString sanitized = sanitizeMessageInternal(message, diagnosticsState.redactPaths);
-  const bool truncated = sanitized.size() > MaxMessageCharacters;
+  const bool truncated = sanitizedMessage.size() > MaxMessageCharacters;
+  QString truncatedMessage;
   if (truncated)
   {
-    sanitized.truncate(MaxMessageCharacters);
-    sanitized.append(QStringLiteral(" [truncated]"));
+    truncatedMessage = sanitizedMessage.left(MaxMessageCharacters);
+    truncatedMessage.append(QStringLiteral(" [truncated]"));
   }
 
-  const QByteArray encoded =
-    makeRecordLocked(type, context, sanitized, truncated, diagnosticsState);
+  const QByteArray encoded = makeRecordLocked(
+    type, context, truncated ? truncatedMessage : sanitizedMessage, truncated, diagnosticsState);
   const qint64 recordBytes = static_cast<qint64>(encoded.size());
   if (recordBytes > MaxLogFileBytes)
   {
     return;
   }
 
-  const qint64 currentBytes = diagnosticsState.file.size();
+  const qint64 currentBytes = diagnosticsState.activeFileBytes;
   if (
     currentBytes > 0 && currentBytes + recordBytes > MaxLogFileBytes
     && !rotateLocked(diagnosticsState))
@@ -375,8 +388,15 @@ void writeRecordLocked(
     return;
   }
 
-  diagnosticsState.file.write(encoded);
-  diagnosticsState.file.flush();
+  const qint64 written = diagnosticsState.file.write(encoded);
+  if (written > 0)
+  {
+    diagnosticsState.activeFileBytes += written;
+  }
+  if (type == QtWarningMsg || type == QtCriticalMsg || type == QtFatalMsg)
+  {
+    diagnosticsState.file.flush();
+  }
 }
 
 void writeToStandardError(QtMsgType type, const QMessageLogContext& context, const QString& message)
@@ -410,18 +430,22 @@ void diagnosticsMessageHandler(
     }
   } resetHandlingFlag;
 
+  DiagnosticsState& diagnosticsState = state();
   QtMessageHandler previousHandler = nullptr;
-  bool redactPaths = true;
-  QString sanitizedMessage;
+  bool redactPaths = diagnosticsState.redactPaths.load(std::memory_order_acquire);
+  QString sanitizedMessage = sanitizeMessageInternal(message, redactPaths);
   {
-    DiagnosticsState& diagnosticsState = state();
     QMutexLocker locker(&diagnosticsState.mutex);
     previousHandler = diagnosticsState.previousHandler;
-    redactPaths = diagnosticsState.redactPaths;
-    sanitizedMessage = sanitizeMessageInternal(message, redactPaths);
+    const bool lockedRedactPaths = diagnosticsState.redactPaths.load(std::memory_order_relaxed);
+    if (lockedRedactPaths != redactPaths)
+    {
+      redactPaths = lockedRedactPaths;
+      sanitizedMessage = sanitizeMessageInternal(message, redactPaths);
+    }
     if (diagnosticsState.initialized)
     {
-      writeRecordLocked(diagnosticsState, type, context, message);
+      writeRecordLocked(diagnosticsState, type, context, sanitizedMessage);
     }
   }
 
@@ -518,7 +542,7 @@ bool initialize(const Options& options, QString* errorMessage)
   {
     if (
       sameDirectory(diagnosticsState.directory, resolvedDirectory)
-      && diagnosticsState.redactPaths == options.redactPaths)
+      && diagnosticsState.redactPaths.load(std::memory_order_relaxed) == options.redactPaths)
     {
       return true;
     }
@@ -534,20 +558,21 @@ bool initialize(const Options& options, QString* errorMessage)
   }
 
   diagnosticsState.directory = resolvedDirectory;
-  diagnosticsState.redactPaths = options.redactPaths;
+  diagnosticsState.redactPaths.store(options.redactPaths, std::memory_order_release);
   if (!openActiveFileLocked(diagnosticsState))
   {
     diagnosticsState.directory.clear();
-    diagnosticsState.redactPaths = true;
+    diagnosticsState.redactPaths.store(true, std::memory_order_release);
     setError(errorMessage, QStringLiteral("Failed to open the local diagnostics log."));
     return false;
   }
 
-  if (diagnosticsState.file.size() >= MaxLogFileBytes && !rotateLocked(diagnosticsState))
+  if (diagnosticsState.activeFileBytes >= MaxLogFileBytes && !rotateLocked(diagnosticsState))
   {
     diagnosticsState.file.close();
+    diagnosticsState.activeFileBytes = 0;
     diagnosticsState.directory.clear();
-    diagnosticsState.redactPaths = true;
+    diagnosticsState.redactPaths.store(true, std::memory_order_release);
     setError(errorMessage, QStringLiteral("Failed to rotate the local diagnostics log."));
     return false;
   }
@@ -579,9 +604,10 @@ void shutdown()
 
   diagnosticsState.file.flush();
   diagnosticsState.file.close();
+  diagnosticsState.activeFileBytes = 0;
   diagnosticsState.previousHandler = nullptr;
   diagnosticsState.directory.clear();
-  diagnosticsState.redactPaths = true;
+  diagnosticsState.redactPaths.store(true, std::memory_order_release);
 }
 
 bool isInitialized()
@@ -642,14 +668,17 @@ QString pathForLog(QStringView path)
 {
   DiagnosticsState& diagnosticsState = state();
   QMutexLocker locker(&diagnosticsState.mutex);
-  return diagnosticsState.redactPaths ? pathTokenLocked(path, diagnosticsState) : path.toString();
+  return diagnosticsState.redactPaths.load(std::memory_order_relaxed)
+           ? pathTokenLocked(path, diagnosticsState)
+           : path.toString();
 }
 
 QString sanitizeMessage(QStringView message)
 {
   DiagnosticsState& diagnosticsState = state();
   QMutexLocker locker(&diagnosticsState.mutex);
-  return sanitizeMessageInternal(message, diagnosticsState.redactPaths);
+  return sanitizeMessageInternal(
+    message, diagnosticsState.redactPaths.load(std::memory_order_relaxed));
 }
 
 void appendScanHistory(const QJsonObject& record)
@@ -664,7 +693,8 @@ void appendScanHistory(const QJsonObject& record)
 
   // Redact string fields (and keys, recursively) before JSON encoding so path-valued
   // fields never corrupt the JSON syntax of the line.
-  QJsonObject stamped = sanitizeJsonObject(record, diagnosticsState.redactPaths);
+  QJsonObject stamped = sanitizeJsonObject(
+    record, diagnosticsState.redactPaths.load(std::memory_order_relaxed));
   stamped.insert(
     QStringLiteral("timestamp_utc"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
   QByteArray line = QJsonDocument(stamped).toJson(QJsonDocument::Compact);

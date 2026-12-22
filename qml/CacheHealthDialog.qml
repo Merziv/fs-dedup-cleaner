@@ -483,7 +483,6 @@ Dialog {
                                 anchors.top: parent.top
                                 text: qsTr("Check older files first")
                                 height: Math.max(64, implicitHeight)
-                                checked: root.controller ? root.controller.cacheVerificationPrioritizeOldest : true
                                 enabled: root.controller
                                          && !(root.controller.cacheVerificationState >= 1
                                               && root.controller.cacheVerificationState <= 6)
@@ -498,9 +497,27 @@ Dialog {
                                                     + cacheVerificationOldestFirstCheckBox.spacing
                                                   : 0
                                 }
-                                onToggled: if (root.controller) root.controller.setCacheVerificationPrioritizeOldest(checked)
+                                onToggled: {
+                                    if (root.controller)
+                                        root.controller.setCacheVerificationPrioritizeOldest(checked)
+                                    Qt.callLater(function() {
+                                        if (!cacheVerificationOldestFirstCheckBox)
+                                            return
+                                        cacheVerificationOldestFirstCheckBox.checked = Qt.binding(function() {
+                                            return root.controller
+                                                   ? root.controller.cacheVerificationPrioritizeOldest
+                                                   : true
+                                        })
+                                    })
+                                }
                                 Accessible.name: qsTr("Check older files first")
                                 Accessible.description: qsTr("Check files that were never checked first, then those checked longest ago")
+                            }
+
+                            Binding {
+                                target: cacheVerificationOldestFirstCheckBox
+                                property: "checked"
+                                value: root.controller ? root.controller.cacheVerificationPrioritizeOldest : true
                             }
 
                             // Keep action placement deterministic at compact

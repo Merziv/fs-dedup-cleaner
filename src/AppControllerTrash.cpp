@@ -1792,15 +1792,18 @@ void AppController::clearAllMarkedForTrash()
   m_markedForTrashBytesByKey.clear();
 }
 
-bool AppController::pruneNonTrashableMarks(const QStringList& paths)
+bool AppController::pruneNonTrashableMarks(
+  const QStringList& paths, TrashCapabilityMemo* capabilityMemo)
 {
   refreshCanMoveMarkedToTrashCapability();
+  TrashCapabilityMemo localMemo;
+  TrashCapabilityMemo* activeMemo = capabilityMemo != nullptr ? capabilityMemo : &localMemo;
   int removed = 0;
   for (const QString& path : paths)
   {
     const QString markKey = markKeyForPath(path);
     // Each probe spawns a thread; only marked rows can be pruned.
-    if (markKey.isEmpty() || !m_markedForTrash.contains(markKey) || canTrashPath(path))
+    if (markKey.isEmpty() || !m_markedForTrash.contains(markKey) || canTrashPath(path, activeMemo))
     {
       continue;
     }
@@ -1869,7 +1872,8 @@ QStringList AppController::loadGroupPathsByKey(const QString& groupKey)
   return paths;
 }
 
-int AppController::groupMarkStateForKey(const QString& groupKey)
+int AppController::groupMarkStateForKey(
+  const QString& groupKey, TrashCapabilityMemo* capabilityMemo)
 {
   if (groupKey.isEmpty())
   {
@@ -1887,13 +1891,15 @@ int AppController::groupMarkStateForKey(const QString& groupKey)
   {
     return static_cast<int>(Qt::Unchecked);
   }
-  pruneNonTrashableMarks(groupPaths);
+  TrashCapabilityMemo localMemo;
+  TrashCapabilityMemo* activeMemo = capabilityMemo != nullptr ? capabilityMemo : &localMemo;
+  pruneNonTrashableMarks(groupPaths, activeMemo);
 
   int markedCount = 0;
   int trashableCount = 0;
   for (const QString& path : groupPaths)
   {
-    if (!canTrashPath(path))
+    if (!canTrashPath(path, activeMemo))
     {
       continue;
     }
@@ -1936,10 +1942,10 @@ void AppController::refreshMarkedStateInSelectedVariants()
       visiblePaths.push_back(path);
     }
   }
-  const bool marksPruned = pruneNonTrashableMarks(visiblePaths);
+  TrashCapabilityMemo trashCapabilityMemo;
+  const bool marksPruned = pruneNonTrashableMarks(visiblePaths, &trashCapabilityMemo);
 
   bool changed = false;
-  TrashCapabilityMemo trashCapabilityMemo;
   for (int row = 0; row < m_selectedFileModel->count(); ++row)
   {
     QVariantMap map = m_selectedFileModel->rowAt(row);
@@ -1970,12 +1976,13 @@ void AppController::refreshMarkedStateInSelectedVariants()
   }
   if (marksPruned && !m_selectedGroupKey.isEmpty())
   {
-    refreshMarkedStateForGroup(m_selectedGroupKey);
+    refreshMarkedStateForGroup(m_selectedGroupKey, &trashCapabilityMemo);
     refreshGroupVariantForKey(m_selectedGroupKey);
   }
 }
 
-void AppController::refreshMarkedStateForGroup(const QString& groupKey)
+void AppController::refreshMarkedStateForGroup(
+  const QString& groupKey, TrashCapabilityMemo* capabilityMemo)
 {
   if (groupKey.isEmpty())
   {
@@ -1983,7 +1990,7 @@ void AppController::refreshMarkedStateForGroup(const QString& groupKey)
   }
 
   m_groupMarkStateByKey.remove(groupKey);
-  groupMarkStateForKey(groupKey);
+  groupMarkStateForKey(groupKey, capabilityMemo);
 }
 
 void AppController::clearGroupMarkStateCache(bool releaseMemory)
@@ -2217,6 +2224,10 @@ void AppController::onBulkMarkLoadFinished()
       {
         QTimer::singleShot(0, this, &AppController::applyReconciledMarks);
         QTimer::singleShot(0, this, &AppController::dispatchDuplicateReconciliation);
+        if (m_scanStartDeferredForDatabaseReader)
+        {
+          QTimer::singleShot(0, this, &AppController::resumeDeferredScanStartAfterDatabaseReader);
+        }
       }
     });
   const bool currentRequest = bulkMarkInProgress()
@@ -2359,6 +2370,7 @@ void AppController::applyBulkMarkResult(const BulkMarkResult& result, const bool
   int changed = 0;
   int affectedFiles = 0;
   QString status;
+  TrashCapabilityMemo trashCapabilityMemo;
 
   switch (result.mode)
   {
@@ -2367,7 +2379,7 @@ void AppController::applyBulkMarkResult(const BulkMarkResult& result, const bool
       {
         if (!file.path.isEmpty())
         {
-          if (result.marked && !canTrashPath(file.path))
+          if (result.marked && !canTrashPath(file.path, &trashCapabilityMemo))
           {
             continue;
           }
@@ -2408,7 +2420,7 @@ void AppController::applyBulkMarkResult(const BulkMarkResult& result, const bool
       QSet<QString> trashableKeys; // Probe each file once; the marking loop reuses it.
       for (const dedup::DuplicateFile& file : result.files)
       {
-        if (canTrashPath(file.path))
+        if (canTrashPath(file.path, &trashCapabilityMemo))
         {
           trashableFiles.push_back(file);
           trashableKeys.insert(markKeyForPath(file.path));
@@ -2544,7 +2556,7 @@ void AppController::applyBulkMarkResult(const BulkMarkResult& result, const bool
       refreshMarkedStateInSelectedVariants();
     }
   }
-  refreshMarkedStateForGroup(result.groupKey);
+  refreshMarkedStateForGroup(result.groupKey, &trashCapabilityMemo);
   refreshGroupVariantForKey(result.groupKey);
   publish(status);
 }

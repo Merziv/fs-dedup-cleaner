@@ -18,6 +18,7 @@
 #include <QtCore/QJsonObject>
 #include <QtCore/QMetaObject>
 #include <QtCore/QPointer>
+#include <QtCore/QScopeGuard>
 #include <QtCore/QSettings>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QThread>
@@ -1320,7 +1321,7 @@ void AppController::onManualCacheVerificationRunReserved()
 void AppController::persistManualCacheVerificationRun(
   const DatabaseManager::CacheValidationRunState state, const QString& errorMessage)
 {
-  if (m_cacheVerificationNumericRunId <= 0 || !m_dbWriteCoordinator
+  if (m_shuttingDown || m_cacheVerificationNumericRunId <= 0 || !m_dbWriteCoordinator
       || !m_dbWriteCoordinator->ready())
   {
     return;
@@ -1743,6 +1744,12 @@ void AppController::onCacheHealthSummaryFinished()
 {
   const CacheHealthSummaryLoadResult result = m_cacheHealthSummaryWatcher.result();
   m_cacheHealthSummaryCancelToken.reset();
+  const auto resumeDeferredScan = qScopeGuard([this]() {
+    if (m_scanStartDeferredForDatabaseReader)
+    {
+      QTimer::singleShot(0, this, &AppController::resumeDeferredScanStartAfterDatabaseReader);
+    }
+  });
   emit cacheVerificationChanged();
   emit cacheHealthChanged();
 
@@ -2719,19 +2726,6 @@ void AppController::onBackgroundStaleCleanupFinished()
   }
   m_backgroundCleanupCompletionCallbackQueued = false;
   BackgroundCleanupResult cleanupResult = m_backgroundCleanupWatcher.result();
-  if (!cleanupResult.storageMaintenanceOnly)
-  {
-    // The cleanup reports the exact groups it changed; patch those. Malformed
-    // rows are deleted without a group report, and without any report a real
-    // change also needs a full rebuild.
-    if (!cleanupResult.affectedDuplicateGroupKeys.isEmpty()
-        && cleanupResult.malformedRowsRemoved == 0)
-      invalidateGroupsSummaryForGroups(cleanupResult.affectedDuplicateGroupKeys);
-    else if (cleanupResult.removedPaths > 0 || cleanupResult.changedPaths > 0
-             || cleanupResult.malformedRowsRemoved > 0
-             || !cleanupResult.affectedDuplicateGroupKeys.isEmpty())
-      invalidateGroupsSummary();
-  }
   setBackgroundCleanupInProgress(false);
   m_backgroundCleanupActiveStorageOnly = false;
   stopCacheHealthProgressWatchdog();
@@ -2745,6 +2739,52 @@ void AppController::onBackgroundStaleCleanupFinished()
     cleanupResult.verificationMode
     == dedup::MaintenanceService::CacheVerificationMode::ManualFull;
   m_backgroundCleanupActiveManualSlice = false;
+  if (m_shuttingDown || m_controlledShutdownRequested)
+  {
+    m_backgroundCleanupCancelToken.reset();
+    m_backgroundCleanupRequested = false;
+    m_scanStartPendingAfterCleanup = false;
+    if (manualSlice && m_manualCacheVerification)
+    {
+      completeManualCacheVerification(cleanupResult);
+      return;
+    }
+    if (m_storageMaintenanceWaitingForAutomaticCleanup)
+    {
+      if (!m_shuttingDown)
+      {
+        const quint64 generation = m_storageMaintenanceGeneration;
+        QTimer::singleShot(0, this, [this, generation]() {
+          if (generation == m_storageMaintenanceGeneration)
+            dispatchStorageOptimizationSlice();
+        });
+      }
+      else
+      {
+        m_storageMaintenanceWaitingForAutomaticCleanup = false;
+        m_storageMaintenanceInProgress = false;
+        m_storageMaintenanceCancelToken.reset();
+      }
+    }
+    if (m_controlledShutdownRequested && !m_shuttingDown)
+    {
+      advanceControlledShutdown();
+    }
+    return;
+  }
+  if (!cleanupResult.storageMaintenanceOnly)
+  {
+    // The cleanup reports the exact groups it changed; patch those. Malformed
+    // rows are deleted without a group report, and without any report a real
+    // change also needs a full rebuild.
+    if (!cleanupResult.affectedDuplicateGroupKeys.isEmpty()
+        && cleanupResult.malformedRowsRemoved == 0)
+      invalidateGroupsSummaryForGroups(cleanupResult.affectedDuplicateGroupKeys);
+    else if (cleanupResult.removedPaths > 0 || cleanupResult.changedPaths > 0
+             || cleanupResult.malformedRowsRemoved > 0
+             || !cleanupResult.affectedDuplicateGroupKeys.isEmpty())
+      invalidateGroupsSummary();
+  }
   if (manualSlice)
   {
     const bool resumePendingScan = m_scanStartPendingAfterCleanup;
@@ -3499,9 +3539,36 @@ void AppController::applyCacheValidationGroupChanges(
 
 void AppController::dispatchNextManualCacheVerificationSlice()
 {
-  if (!m_manualCacheVerification
-      || m_cacheVerificationState != CacheVerificationState::Running
-      || m_shuttingDown || m_scanning || m_trashOperationInProgress)
+  if (!m_manualCacheVerification || m_shuttingDown || m_scanning || m_trashOperationInProgress)
+  {
+    return;
+  }
+  if (m_cacheVerificationState != CacheVerificationState::Running
+      && m_cacheVerificationState != CacheVerificationState::Pausing)
+  {
+    return;
+  }
+  if (m_manualCacheVerificationPauseRequested || m_controlledShutdownRequested
+      || m_shutdownIrreversible)
+  {
+    m_manualCacheVerificationPauseRequested = false;
+    m_manualCacheVerificationYieldForForeground = false;
+    m_manualCacheVerificationResumeAfterForeground = false;
+    m_manualCacheVerificationCancelRequested = false;
+    setCacheVerificationState(
+      CacheVerificationState::Paused,
+      QStringLiteral("Paused at a durable verification boundary."));
+    m_cacheHealthVerificationInProgress = false;
+    updateCacheHealthPhase(CacheHealthPhase::Interrupted, m_cacheVerificationWaitReason);
+    setBackgroundCleanupInfo(QStringLiteral("Full cache verification paused."));
+    emit cacheHealthChanged();
+    if (m_controlledShutdownRequested && !m_shuttingDown)
+    {
+      advanceControlledShutdown();
+    }
+    return;
+  }
+  if (m_cacheVerificationState != CacheVerificationState::Running)
   {
     return;
   }
@@ -3679,39 +3746,75 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
   // change at every durable manual slice, including a slice that immediately
   // queues its successor, so notify them before any terminal/continuation
   // branch returns.
+  const bool shutdownStopping = m_shuttingDown || m_controlledShutdownRequested;
   emit cacheVerificationChanged();
-  persistManualCacheVerificationRun(
-    DatabaseManager::CacheValidationRunState::Running, m_cacheVerificationWaitReason);
+  if (!shutdownStopping && !m_manualCacheVerificationPauseRequested)
+  {
+    persistManualCacheVerificationRun(
+      DatabaseManager::CacheValidationRunState::Running, m_cacheVerificationWaitReason);
+  }
   persistCacheVerificationState();
-  requestCacheHealthSummary();
+  if (!shutdownStopping)
+  {
+    requestCacheHealthSummary();
+  }
   refreshCacheHealthPresentation();
   m_backgroundCleanupCancelToken.reset();
   m_backgroundCleanupRequested = false;
-  dispatchPendingSelectedFilesAfterMaintenance();
+  if (!shutdownStopping)
+  {
+    dispatchPendingSelectedFilesAfterMaintenance();
+  }
+
+  const auto advanceShutdownIfNeeded = [&]() {
+    if (m_controlledShutdownRequested && !m_shuttingDown)
+    {
+      advanceControlledShutdown();
+    }
+  };
+  const auto pauseAtDurableBoundary = [&]() {
+    m_manualCacheVerificationPauseRequested = false;
+    m_manualCacheVerificationYieldForForeground = false;
+    m_manualCacheVerificationResumeAfterForeground = false;
+    m_manualCacheVerificationCancelRequested = false;
+    setCacheVerificationState(
+      CacheVerificationState::Paused,
+      QStringLiteral("Paused at a durable verification boundary."));
+    m_cacheHealthVerificationInProgress = false;
+    updateCacheHealthPhase(CacheHealthPhase::Interrupted, m_cacheVerificationWaitReason);
+    setBackgroundCleanupInfo(QStringLiteral("Full cache verification paused."));
+    // Pausing keeps the run resumable and suppresses automatic slices until
+    // the user explicitly resumes it.
+    emit cacheHealthChanged();
+    advanceShutdownIfNeeded();
+  };
 
   if (m_manualCacheVerificationRestartPending)
   {
     m_manualCacheVerificationRestartPending = false;
-    m_manualCacheVerificationCancelRequested = false;
-    m_manualCacheVerificationPauseRequested = false;
-    // Persist the terminal state while the old durable run identity is still
-    // attached to the controller. Clearing the identity first leaves the old
-    // row Running and makes startup recovery resurrect a run the user already
-    // superseded.
-    setCacheVerificationState(
-      CacheVerificationState::Superseded,
-      QStringLiteral("Superseded by a new full verification requested by the user."));
-    m_cacheVerificationRunId.clear();
-    m_cacheVerificationNumericRunId = 0;
-    m_cacheVerificationTargetGeneration = 0;
-    m_backgroundCleanupResumeAfterPathKey.clear();
-    m_cacheVerificationChecked = 0;
-    m_cacheVerificationRemoved = 0;
-    m_cacheVerificationChanged = 0;
-    m_cacheVerificationUnresolved = 0;
-    persistCacheVerificationState();
-    QTimer::singleShot(0, this, &AppController::startFullCacheVerification);
-    return;
+    if (!shutdownStopping)
+    {
+      m_manualCacheVerificationCancelRequested = false;
+      m_manualCacheVerificationPauseRequested = false;
+      // Persist the terminal state while the old durable run identity is still
+      // attached to the controller. Clearing the identity first leaves the old
+      // row Running and makes startup recovery resurrect a run the user already
+      // superseded.
+      setCacheVerificationState(
+        CacheVerificationState::Superseded,
+        QStringLiteral("Superseded by a new full verification requested by the user."));
+      m_cacheVerificationRunId.clear();
+      m_cacheVerificationNumericRunId = 0;
+      m_cacheVerificationTargetGeneration = 0;
+      m_backgroundCleanupResumeAfterPathKey.clear();
+      m_cacheVerificationChecked = 0;
+      m_cacheVerificationRemoved = 0;
+      m_cacheVerificationChanged = 0;
+      m_cacheVerificationUnresolved = 0;
+      persistCacheVerificationState();
+      QTimer::singleShot(0, this, &AppController::startFullCacheVerification);
+      return;
+    }
   }
 
   if (targetInvariantViolated)
@@ -3735,6 +3838,7 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
     setBackgroundCleanupInfo(invariantReason);
     scheduleBackgroundMaintenance();
     emit cacheHealthChanged();
+    advanceShutdownIfNeeded();
     return;
   }
 
@@ -3748,25 +3852,13 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
 
   if (result.cancelled && !targetExhausted)
   {
-    // An explicit Pause wins over a foreground yield.  Both paths cancel the
-    // current bounded helper, but only the explicit user request should leave
+    // An explicit Pause or shutdown wins over a foreground yield.  Both paths
+    // cancel the current bounded helper, but only Pause/shutdown should leave
     // the durable ManualFull run in Paused; otherwise the next foreground
     // completion would silently resume it.
-    if (m_manualCacheVerificationPauseRequested)
+    if (m_manualCacheVerificationPauseRequested || shutdownStopping)
     {
-      m_manualCacheVerificationPauseRequested = false;
-      m_manualCacheVerificationYieldForForeground = false;
-      m_manualCacheVerificationResumeAfterForeground = false;
-      m_manualCacheVerificationCancelRequested = false;
-      setCacheVerificationState(
-        CacheVerificationState::Paused,
-        QStringLiteral("Paused at a durable verification boundary."));
-      m_cacheHealthVerificationInProgress = false;
-      updateCacheHealthPhase(CacheHealthPhase::Interrupted, m_cacheVerificationWaitReason);
-      setBackgroundCleanupInfo(QStringLiteral("Full cache verification paused."));
-      // Pausing keeps the run resumable and suppresses automatic slices until
-      // the user explicitly resumes it.
-      emit cacheHealthChanged();
+      pauseAtDurableBoundary();
       return;
     }
     if (m_manualCacheVerificationYieldForForeground)
@@ -3799,6 +3891,7 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
       scheduleBackgroundMaintenance();
     }
     emit cacheHealthChanged();
+    advanceShutdownIfNeeded();
     return;
   }
 
@@ -3824,6 +3917,7 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
     // resumable, while automatic cleanup can safely continue.
     scheduleBackgroundMaintenance();
     emit cacheHealthChanged();
+    advanceShutdownIfNeeded();
     return;
   }
 
@@ -3862,11 +3956,50 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
     // lane, so the normal scheduler may continue while the user can resume.
     scheduleBackgroundMaintenance();
     emit cacheHealthChanged();
+    advanceShutdownIfNeeded();
     return;
   }
 
   if (result.moreRemaining && !targetExhausted)
   {
+    // A bounded slice can finish cleanly just before observing a pause,
+    // cancel, foreground-yield, or quit request.  Settle at this durable
+    // boundary instead of dispatching another slice that would be rejected
+    // and misclassified as Failed.
+    if (m_manualCacheVerificationPauseRequested || shutdownStopping)
+    {
+      pauseAtDurableBoundary();
+      return;
+    }
+    if (m_manualCacheVerificationYieldForForeground)
+    {
+      m_manualCacheVerificationYieldForForeground = false;
+      m_manualCacheVerificationPauseRequested = false;
+      m_manualCacheVerificationCancelRequested = false;
+      m_cacheHealthVerificationInProgress = false;
+      setCacheVerificationState(
+        CacheVerificationState::Running,
+        QStringLiteral("Verification paused for foreground browsing; it will resume afterward."));
+      updateCacheHealthPhase(CacheHealthPhase::Queued, m_cacheVerificationWaitReason);
+      setBackgroundCleanupInfo(QStringLiteral(
+        "Foreground browsing has priority; full cache verification will resume at the next boundary."));
+      emit cacheHealthChanged();
+      dispatchPendingSelectedFilesAfterMaintenance();
+      return;
+    }
+    if (m_manualCacheVerificationCancelRequested)
+    {
+      m_manualCacheVerificationCancelRequested = false;
+      setCacheVerificationState(
+        CacheVerificationState::Interrupted,
+        QStringLiteral("Full cache verification stopped at a durable boundary."));
+      m_cacheHealthVerificationInProgress = false;
+      updateCacheHealthPhase(CacheHealthPhase::Interrupted, m_cacheVerificationWaitReason);
+      setBackgroundCleanupInfo(QStringLiteral("Full cache verification cancelled; progress was saved."));
+      scheduleBackgroundMaintenance();
+      emit cacheHealthChanged();
+      return;
+    }
     const bool finishingFinalBoundary =
       m_cacheVerificationTotal >= 0
       && m_cacheVerificationChecked >= m_cacheVerificationTotal;
@@ -3937,6 +4070,7 @@ void AppController::completeManualCacheVerification(const BackgroundCleanupResul
   persistCacheVerificationState();
   emit cacheHealthChanged();
   scheduleBackgroundMaintenance();
+  advanceShutdownIfNeeded();
 }
 
 bool AppController::backgroundMaintenanceForegroundBusy() const
@@ -3986,16 +4120,6 @@ AppController::BackgroundMaintenanceDispatch AppController::dispatchBackgroundMa
     m_backgroundMaintenanceIdleTimer.stop();
   }
 
-  if (!m_manualCacheVerification && !m_backgroundCleanupWatcher.isRunning()
-      && (databaseStorageOperationInProgress() || m_databaseCandidateWatcher.isRunning()
-          || !m_candidateDatabasePath.isEmpty()
-          || !databaseReadersIdle() || m_trashRecoveryInProgress))
-  {
-    m_pendingBackgroundMaintenance = true;
-    m_backgroundMaintenanceIdleTimer.start(kBackgroundMaintenanceIdleDelayMs);
-    return BackgroundMaintenanceDispatch::Queued;
-  }
-
   if (!m_databaseReady)
   {
     m_pendingBackgroundMaintenance = true;
@@ -4009,6 +4133,16 @@ AppController::BackgroundMaintenanceDispatch AppController::dispatchBackgroundMa
     setBackgroundCleanupInfo(
       QStringLiteral("Cache cleanup queued until foreground work finishes."));
     updateCacheHealthPhase(CacheHealthPhase::Queued);
+    return BackgroundMaintenanceDispatch::Queued;
+  }
+
+  if (!m_manualCacheVerification && !m_backgroundCleanupWatcher.isRunning()
+      && (databaseStorageOperationInProgress() || m_databaseCandidateWatcher.isRunning()
+          || !m_candidateDatabasePath.isEmpty()
+          || !databaseReadersIdle() || m_trashRecoveryInProgress))
+  {
+    m_pendingBackgroundMaintenance = true;
+    m_backgroundMaintenanceIdleTimer.start(kBackgroundMaintenanceIdleDelayMs);
     return BackgroundMaintenanceDispatch::Queued;
   }
 

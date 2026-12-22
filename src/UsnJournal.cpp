@@ -38,13 +38,16 @@ constexpr std::uint32_t kReasonFileCreate = 0x00000100U;
 constexpr std::uint32_t kReasonFileDelete = 0x00000200U;
 constexpr std::uint32_t kReasonRenameOldName = 0x00001000U;
 constexpr std::uint32_t kReasonRenameNewName = 0x00002000U;
+constexpr std::uint32_t kReasonHardLinkChange = 0x00010000U;
+constexpr std::uint32_t kReasonReparsePointChange = 0x00100000U;
 constexpr std::uint32_t kReasonStreamChange = 0x00200000U;
 constexpr std::uint32_t kDataReasonMask =
   kReasonDataOverwrite | kReasonDataExtend | kReasonDataTruncation | kReasonNamedDataOverwrite
   | kReasonNamedDataExtend | kReasonNamedDataTruncation | kReasonStreamChange;
 constexpr std::uint32_t kRequestedReasonMask = kDataReasonMask | kReasonFileCreate
                                                | kReasonFileDelete | kReasonRenameOldName
-                                               | kReasonRenameNewName;
+                                               | kReasonRenameNewName | kReasonHardLinkChange
+                                               | kReasonReparsePointChange;
 
 [[nodiscard]] constexpr UsnJournalError
   makeError(const UsnJournalErrorCode code, const std::uint32_t nativeError = 0U) noexcept
@@ -65,17 +68,6 @@ template<typename T>
   if (offset > bytes.size() || sizeof(T) > bytes.size() - offset) return false;
   std::memcpy(&value, bytes.data() + offset, sizeof(T));
   return true;
-}
-
-[[nodiscard]] UsnChangeKind classifyReasons(const std::uint32_t reasons) noexcept
-{
-  UsnChangeKind kinds = UsnChangeKind::None;
-  if ((reasons & kReasonFileCreate) != 0U) kinds |= UsnChangeKind::Create;
-  if ((reasons & kReasonFileDelete) != 0U) kinds |= UsnChangeKind::Delete;
-  if ((reasons & kReasonRenameOldName) != 0U) kinds |= UsnChangeKind::RenameFrom;
-  if ((reasons & kReasonRenameNewName) != 0U) kinds |= UsnChangeKind::RenameTo;
-  if ((reasons & kDataReasonMask) != 0U) kinds |= UsnChangeKind::DataChange;
-  return kinds;
 }
 
 struct ParsedRecord
@@ -166,7 +158,7 @@ struct ParsedRecord
   {
     std::memcpy(change.fileName.data(), record.data() + nameOffset, nameBytes);
   }
-  change.kinds = classifyReasons(change.nativeReasons);
+  change.kinds = UsnJournal::classifyReasons(change.nativeReasons);
   change.recordMajorVersion = majorVersion;
   change.recordMinorVersion = minorVersion;
   return ParsedRecord{std::move(change), record.size()};
@@ -490,6 +482,19 @@ std::size_t VolumeFileIdHash::operator()(const VolumeFileId& value) const noexce
   for (const std::byte byte : value.fileId)
     mix(byte);
   return hash;
+}
+
+UsnChangeKind UsnJournal::classifyReasons(const std::uint32_t reasons) noexcept
+{
+  UsnChangeKind kinds = UsnChangeKind::None;
+  if ((reasons & kReasonFileCreate) != 0U) kinds |= UsnChangeKind::Create;
+  if ((reasons & kReasonFileDelete) != 0U) kinds |= UsnChangeKind::Delete;
+  if ((reasons & kReasonRenameOldName) != 0U) kinds |= UsnChangeKind::RenameFrom;
+  if ((reasons & kReasonRenameNewName) != 0U) kinds |= UsnChangeKind::RenameTo;
+  if ((reasons & kDataReasonMask) != 0U) kinds |= UsnChangeKind::DataChange;
+  if ((reasons & kReasonHardLinkChange) != 0U) kinds |= UsnChangeKind::HardLinkChange;
+  if ((reasons & kReasonReparsePointChange) != 0U) kinds |= UsnChangeKind::ReparsePointChange;
+  return kinds;
 }
 
 UsnJournalResult<UsnParsedBuffer> UsnJournal::parseReadBuffer(

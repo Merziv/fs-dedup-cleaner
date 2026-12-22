@@ -465,7 +465,6 @@ Item {
                 id: fileSortCombo
                 objectName: "fileSortCombo"
                 width: 140
-                height: 32
                 model: [
                     qsTr("Newest first"),
                     qsTr("Oldest first"),

@@ -129,17 +129,6 @@ public:
     QString error;
   };
 
-  struct ReconcileReport
-  {
-    qint64 itemsLoaded = 0;
-    qint64 callbacksInvoked = 0;
-    qint64 reconciled = 0;
-    qint64 rolledBack = 0;
-    qint64 failed = 0;
-    qint64 operationsFinished = 0;
-    qint64 operationsRemaining = 0;
-  };
-
   using ReconcileCallback = std::function<Result<ReconcileDecision>(const ItemRecord&)>;
 
   TrashJournal() = delete;
@@ -175,15 +164,9 @@ public:
   // startup recovery finish an operation after a crash between its last item write and final write.
   [[nodiscard]] static Result<QVector<ItemRecord>> loadIncompleteItems(QSqlDatabase& database);
 
-  // Runs the callback for one item and normalises its outcome into the update reconcileStartup
+  // Runs the callback for one item and normalises its outcome into the update startup recovery
   // persists: callback errors become retryable Failed items; only Cancelled is returned as an
   // error. Performs no database access, so callers may run it off the writer thread.
   [[nodiscard]] static Result<ItemUpdate>
     decideItem(const ReconcileCallback& callback, const ItemRecord& item);
-
-  // TrashJournal performs no filesystem I/O. The callback may inspect paths and perform only
-  // non-destructive/reversible recovery; it must never permanently delete or overwrite a file.
-  // Callback errors are persisted as retryable Failed items. SQL errors stop reconciliation.
-  [[nodiscard]] static Result<ReconcileReport>
-    reconcileStartup(QSqlDatabase& database, const ReconcileCallback& callback);
 };

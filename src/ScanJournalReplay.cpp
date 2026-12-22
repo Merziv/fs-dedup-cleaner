@@ -779,34 +779,6 @@ void CandidateQueue::close(){
     return parsed->lexical();
   };
 
-  const auto rawKinds = [](const std::uint32_t reasons) {
-    dedup::UsnChangeKind kinds = dedup::UsnChangeKind::None;
-    constexpr std::uint32_t kDataChangeMask =
-      0x00000001U | 0x00000002U | 0x00000004U | 0x00000010U | 0x00000020U
-      | 0x00000040U | 0x00200000U;
-    if ((reasons & kDataChangeMask) != 0U)
-    {
-      kinds |= dedup::UsnChangeKind::DataChange;
-    }
-    if ((reasons & 0x00000100U) != 0U)
-    {
-      kinds |= dedup::UsnChangeKind::Create;
-    }
-    if ((reasons & 0x00000200U) != 0U)
-    {
-      kinds |= dedup::UsnChangeKind::Delete;
-    }
-    if ((reasons & 0x00001000U) != 0U)
-    {
-      kinds |= dedup::UsnChangeKind::RenameFrom;
-    }
-    if ((reasons & 0x00002000U) != 0U)
-    {
-      kinds |= dedup::UsnChangeKind::RenameTo;
-    }
-    return kinds;
-  };
-
   struct ProofRow final
   {
     QByteArray pathKey;
@@ -974,7 +946,7 @@ void CandidateQueue::close(){
     }
     next.change.usn = row.usn;
     next.change.nativeReasons = row.nativeReasons;
-    next.change.kinds = rawKinds(row.nativeReasons);
+    next.change.kinds = dedup::UsnJournal::classifyReasons(row.nativeReasons);
     if (next.change.kinds == dedup::UsnChangeKind::None)
     {
       return RowReplayState::Fallback;
@@ -1199,7 +1171,9 @@ void CandidateQueue::close(){
     dedup::UsnChangeRecord& retained = aggregate.latest;
     const std::uint32_t combinedReasons = retained.nativeReasons | change.nativeReasons;
     const dedup::UsnChangeKind combinedKinds = retained.kinds | change.kinds;
-    if (dedup::hasUsnChangeKind(change.kinds, dedup::UsnChangeKind::RenameFrom))
+    if (
+      dedup::hasUsnChangeKind(change.kinds, dedup::UsnChangeKind::RenameFrom)
+      && (!aggregate.renameFrom || change.usn < aggregate.renameFrom->usn))
     {
       aggregate.renameFrom = change;
     }
@@ -1741,7 +1715,12 @@ void CandidateQueue::close(){
         const dedup::DiscoveryChange queued = toChange(change);
         queuedChanges.push_back(queued);
         const auto operation = operationFor(change.change);
-        const bool eligible = change.currentMediaFile && !change.indexedInScope
+        const bool requiresRevalidation =
+          dedup::hasUsnChangeKind(change.change.kinds, dedup::UsnChangeKind::HardLinkChange)
+          || dedup::hasUsnChangeKind(
+               change.change.kinds, dedup::UsnChangeKind::ReparsePointChange);
+        const bool eligible = !requiresRevalidation && change.currentMediaFile
+          && !change.indexedInScope
           && !change.directoryChange
           && (operation == dedup::JournalMaterializationOperation::Add
               || operation == dedup::JournalMaterializationOperation::Modify)

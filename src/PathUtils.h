@@ -70,6 +70,9 @@ struct CompactMembershipKey
 [[nodiscard]] QString normalizeScopePrefixForCompare(const QString& path);
 [[nodiscard]] bool pathContains(const QString& parentPath, const QString& childPath);
 [[nodiscard]] LocalFileState localFileStateForCacheProbe(const QString& path);
+[[nodiscard]] QString asciiLowerForSql(QStringView text);
+[[nodiscard]] QString buildCaseBlindSqlGlobPattern(
+  QStringView text, bool normalizeSeparators, bool* hasNonAsciiCaseOut = nullptr);
 [[nodiscard]] QString escapeSqlLikePattern(const QString& value);
 [[nodiscard]] ScopeLikeFilter buildScopeLikeFilter(
   const QStringList& scopes, QStringView columnExpression = u"path");

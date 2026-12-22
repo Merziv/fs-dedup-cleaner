@@ -278,9 +278,9 @@ Rectangle {
             Text {
                 id: detailText
                 objectName: "operationStripDetailText"
-                Layout.row: root.wrapDetail ? 1 : 0
-                Layout.column: root.wrapDetail ? 0 : 1
-                Layout.columnSpan: root.wrapDetail ? 2 : 1
+                Layout.row: root.wrapDetail || !detailText.visible ? 1 : 0
+                Layout.column: root.wrapDetail || !detailText.visible ? 0 : 1
+                Layout.columnSpan: root.wrapDetail || !detailText.visible ? 2 : 1
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
                 Layout.alignment: Qt.AlignLeft | Qt.AlignTop

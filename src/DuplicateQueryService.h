@@ -19,6 +19,7 @@
 #include <QtCore/QHash>
 #include <QtCore/QVector>
 #include <algorithm>
+#include <functional>
 #include <optional>
 
 class DuplicateQueryService final
@@ -79,6 +80,7 @@ public:
     QStringList groupsSummaryPatchGroupKeys;
     int minimumCopies = 2;
     QString searchQuery;
+    std::function<void()> beforeSummaryReadForTesting;
   };
 
   struct GroupsResult final

@@ -2,6 +2,7 @@
 
 #include "DatabaseStorageLocation.h"
 
+#include <QtCore/QByteArray>
 #include <QtCore/QHash>
 #include <QtCore/QString>
 #include <QtCore/QStringList>
@@ -109,9 +110,21 @@ public:
   struct ValidationResult
   {
     bool valid = false;
+    bool trashJournalSchemaReady = false;
     int schemaVersion = 0;
     QHash<QString, qint64> rowCounts;
     QString errorMessage;
+  };
+
+  struct VerifiedFileSnapshot
+  {
+    DatabaseStoragePhysicalIdentity physicalIdentity;
+    qint64 sizeBytes = 0;
+    qint64 changeTime100ns = 0;
+    quint64 linkCount = 0;
+    bool deleteJournalMode = false;
+    bool trashJournalSchemaReady = false;
+    QByteArray sqliteHeader;
   };
 
   struct PrepareRequest
@@ -142,6 +155,7 @@ public:
     std::optional<DatabaseStoragePhysicalIdentity> destinationParentIdentity;
     std::optional<DatabaseStoragePhysicalIdentity> preparedDatabaseIdentity;
     std::optional<DatabaseStoragePhysicalIdentity> destinationGuardIdentity;
+    std::optional<VerifiedFileSnapshot> verifiedPreparedSnapshot;
     QString warningMessage;
     ValidationResult validation;
     QString errorMessage;
@@ -152,6 +166,7 @@ public:
     bool published = false;
     bool destinationCreatedByService = false;
     bool sourceAuthoritative = true;
+    int fullValidationCount = 0;
     QString destinationDatabasePath;
     // The exact object published by the service is required for any later
     // rollback.  A path-only rollback could delete a replacement object.

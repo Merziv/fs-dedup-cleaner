@@ -2462,6 +2462,14 @@ private slots:
   void samplePathSearchEscapesSqlLikeWildcardsLiterally();
   void groupSearchQueryClampsOversizedInputBelowIpcLimit();
   void directQueryFallbackAndNonRetainingScanClearResetStaleOverviewMetrics();
+  void intrinsicProtectedPathSqlClauseHandlesNonAsciiCaseAndSharpS();
+  void bulkMarkReusesCapabilityMemoAndPrunesNonTrashableMarks();
+  void controlledShutdownWaitsForBackgroundCleanupAndSkipsPostCleanupFollowUps();
+  void destructorDrainsManualCacheVerificationRunWatcherBeforeWriterStop();
+  void databaseReadersIdleChecksPendingFlagsAndReconciliation();
+  void requestScanStartDefersForAllSqliteReadersAndResumes();
+  void scanCacheResetDrainIdleWaitsForDuplicateReconciliation();
+  void manualCacheVerificationQuitWhileSliceFinishesPausesWithoutFailing();
 };
 
 bool AppControllerStartupTests::completeForegroundVerification(
@@ -5054,23 +5062,41 @@ void AppControllerStartupTests::storageOptimizationReclaimsFreelistWithoutVerifi
       && query.exec(QStringLiteral("INSERT INTO disposable_payload VALUES (zeroblob(2097152))"))
       && query.exec(QStringLiteral("DROP TABLE disposable_payload"));
   }));
-  dedup::MaintenanceService::CleanupRequest request;
-  request.databasePath = path;
-  request.writeCoordinator = writer;
-  request.storageMaintenanceOnly = true;
-  request.storageContinuation.retiredComplete = true;
-  request.storageContinuation.gcComplete = true;
-  request.context.dataEpoch = 23;
-  const auto result = dedup::MaintenanceService::cleanupStaleCache(std::move(request));
-  QVERIFY2(result.storageMaintenanceError.isEmpty(), qPrintable(result.storageMaintenanceError));
-  QVERIFY(result.storageMaintenanceOnly);
-  QCOMPARE(result.dataEpoch, quint64(23));
+  dedup::MaintenanceService::StorageMaintenanceContinuation continuation;
+  continuation.retiredComplete = true;
+  continuation.gcComplete = true;
+  qint64 initialFreelistPages = -1;
+  dedup::MaintenanceService::CleanupResult result;
+  for (int slice = 0; slice < 10; ++slice)
+  {
+    dedup::MaintenanceService::CleanupRequest request;
+    request.databasePath = path;
+    request.writeCoordinator = writer;
+    request.storageMaintenanceOnly = true;
+    request.storageContinuation = continuation;
+    request.context.dataEpoch = 23;
+    result = dedup::MaintenanceService::cleanupStaleCache(std::move(request));
+    QVERIFY2(result.storageMaintenanceError.isEmpty(), qPrintable(result.storageMaintenanceError));
+    QVERIFY(result.storageMaintenanceOnly);
+    QCOMPARE(result.dataEpoch, quint64(23));
+    QCOMPARE(result.checkedPaths, qint64(0));
+    QVERIFY(result.sweepProgress.isEmpty());
+    QVERIFY(!result.sessionGc.attempted);
+    if (initialFreelistPages < 0 && result.incrementalVacuum.attempted)
+    {
+      initialFreelistPages = result.incrementalVacuum.freelistPagesBefore;
+    }
+    continuation = result.storageContinuation;
+    if (result.incrementalVacuum.completed)
+    {
+      break;
+    }
+    QVERIFY(result.incrementalVacuum.yielded || continuation.vacuumCheckpointPending);
+  }
   QVERIFY(result.incrementalVacuum.attempted);
   QVERIFY(result.incrementalVacuum.completed);
-  QVERIFY(result.incrementalVacuum.freelistPagesAfter < result.incrementalVacuum.freelistPagesBefore);
-  QCOMPARE(result.checkedPaths, qint64(0));
-  QVERIFY(result.sweepProgress.isEmpty());
-  QVERIFY(!result.sessionGc.attempted);
+  QVERIFY(initialFreelistPages > 0);
+  QVERIFY(result.incrementalVacuum.freelistPagesAfter < initialFreelistPages);
   writer->requestStop();
   QVERIFY(writer->close(std::chrono::seconds(2)));
 }
@@ -11702,7 +11728,10 @@ void AppControllerStartupTests::rapidSelectionDuringTerminalReloadSettlesOnLates
 
   resolverState->release.store(true, std::memory_order_release);
   QTRY_VERIFY_WITH_TIMEOUT(resolverState->returned.load(std::memory_order_acquire), 5000);
-  QTRY_VERIFY_WITH_TIMEOUT(!controller.m_duplicateGroupsLoadWatcher.isRunning(), 5000);
+  QTRY_VERIFY_WITH_TIMEOUT(
+    !controller.m_duplicateGroupsLoadWatcher.isRunning()
+      && !controller.m_duplicateGroupsLoadCompletionPending,
+    5000);
   QTRY_VERIFY_WITH_TIMEOUT(!controller.m_scanResultsReloadPending, 5000);
   QTRY_VERIFY_WITH_TIMEOUT(!controller.m_scanFinishing, 5000);
   QCOMPARE(controller.selectedGroupKey(), QStringLiteral("group-c"));
@@ -11821,7 +11850,10 @@ void AppControllerStartupTests::selectedGroupOutsideReloadedPageRemainsPinned()
 
   resolverState->release.store(true, std::memory_order_release);
   QTRY_VERIFY_WITH_TIMEOUT(resolverState->returned.load(std::memory_order_acquire), 5000);
-  QTRY_VERIFY_WITH_TIMEOUT(!controller.m_duplicateGroupsLoadWatcher.isRunning(), 5000);
+  QTRY_VERIFY_WITH_TIMEOUT(
+    !controller.m_duplicateGroupsLoadWatcher.isRunning()
+      && !controller.m_duplicateGroupsLoadCompletionPending,
+    5000);
   QTRY_VERIFY_WITH_TIMEOUT(!controller.m_scanResultsReloadPending, 5000);
   QCOMPARE(controller.selectedGroupKey(), selected.key);
 
@@ -12061,7 +12093,10 @@ void AppControllerStartupTests::zeroPublicationScanErrorQueuesOrdinaryRestoratio
 
   resolverState->release.store(true, std::memory_order_release);
   QTRY_VERIFY_WITH_TIMEOUT(resolverState->returned.load(std::memory_order_acquire), 5000);
-  QTRY_VERIFY_WITH_TIMEOUT(!controller.m_duplicateGroupsLoadWatcher.isRunning(), 5000);
+  QTRY_VERIFY_WITH_TIMEOUT(
+    !controller.m_duplicateGroupsLoadWatcher.isRunning()
+      && !controller.m_duplicateGroupsLoadCompletionPending,
+    5000);
   QTRY_VERIFY_WITH_TIMEOUT(!controller.m_scanResultsReloadPending, 5000);
   QTRY_VERIFY_WITH_TIMEOUT(!controller.m_scanFinishing, 5000);
   QCOMPARE(controller.duplicateGroupCount(), 1);
@@ -26178,6 +26213,539 @@ void AppControllerStartupTests::directQueryFallbackAndNonRetainingScanClearReset
            "Non-retaining scan start clear must reset overviewMetrics.valid to false.");
   // Wait for the tiny scan on the empty/temp directory to finish cleanly before teardown.
   QTRY_VERIFY_WITH_TIMEOUT(!controller.scanning() && !controller.m_scanFinishing && settled(), 30000);
+}
+
+void AppControllerStartupTests::intrinsicProtectedPathSqlClauseHandlesNonAsciiCaseAndSharpS()
+{
+  const QString connectionName =
+    QStringLiteral("intrinsic-non-ascii-%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+  {
+    QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+    database.setDatabaseName(QStringLiteral(":memory:"));
+    QVERIFY2(database.open(), qPrintable(database.lastError().text()));
+
+    const QStringList prefixes{
+      QStringLiteral("C:/\u0141\u00F3d\u017A/fsdc"),
+      QStringLiteral("C:/Stra\u00DFe/fsdc"),
+    };
+    const QString clause =
+      dedup::intrinsicProtectedPathSqlClause(QStringLiteral("path"), prefixes);
+
+    QSqlQuery query(database);
+    QVERIFY2(
+      query.prepare(QStringLiteral("SELECT CASE WHEN %1 THEN 1 ELSE 0 END FROM (SELECT :path AS path)")
+                      .arg(clause)),
+      qPrintable(query.lastError().text()));
+
+    struct CaseRow
+    {
+      QString path;
+      int expectedAllowed;
+    };
+    const QVector<CaseRow> rows{
+      {QStringLiteral("C:/\u0141\u00F3d\u017A/fsdc/app.db"), 0},
+      {QStringLiteral("c:/\u0142\u00F3d\u017A/fsdc/app.db"), 0},
+      {QStringLiteral("C:/\u0141\u00D3D\u0179/FSDC/app.db"), 0},
+      {QStringLiteral("C:/\u0141\u00D3D\u0179/fsdc"), 0},
+      {QStringLiteral("C:/\u0141\u00F3d\u017A/fsdc2/app.db"), 1},
+      {QStringLiteral("C:/\u0141\u00F3d\u017A/other/photo.jpg"), 1},
+      {QStringLiteral("C:/Stra\u00DFe/fsdc/app.db"), 0},
+      {QStringLiteral("c:/stra\u00DFe/fsdc/sub/file.bin"), 0},
+      {QStringLiteral("C:/STRA\u1E9EE/fsdc/app.db"), 0},
+      {QStringLiteral("C:/STRASSE/fsdc/app.db"), 1},
+    };
+    for (const CaseRow& row : rows)
+    {
+      query.bindValue(QStringLiteral(":path"), row.path);
+      QVERIFY2(query.exec() && query.next(), qPrintable(query.lastError().text()));
+      QVERIFY2(
+        query.value(0).toInt() == row.expectedAllowed,
+        qPrintable(QStringLiteral("Unexpected intrinsic SQL result for %1: got %2 expected %3")
+                     .arg(row.path)
+                     .arg(query.value(0).toInt())
+                     .arg(row.expectedAllowed)));
+      query.finish();
+    }
+    database.close();
+  }
+  QSqlDatabase::removeDatabase(connectionName);
+}
+
+void AppControllerStartupTests::bulkMarkReusesCapabilityMemoAndPrunesNonTrashableMarks()
+{
+  const QString trashableA = QStringLiteral("C:/synthetic/memo-group/a.jpg");
+  const QString trashableB = QStringLiteral("C:/synthetic/memo-group/b.jpg");
+  const QString scanOnlyC = QStringLiteral("C:/synthetic/memo-group/c.jpg");
+  const QString groupKey = QStringLiteral("memo-group");
+
+  dedup::DuplicateFile fileA;
+  fileA.path = trashableA;
+  fileA.sizeBytes = 100;
+  fileA.mediaType = dedup::MediaType::Photo;
+  dedup::DuplicateFile fileB = fileA;
+  fileB.path = trashableB;
+  dedup::DuplicateFile fileC = fileA;
+  fileC.path = scanOnlyC;
+
+  // 1. Native classifier consults and populates a shared drive-level TrashCapabilityMemo
+  //    inside pruneNonTrashableMarks and groupMarkStateForKey without re-probing per path.
+  {
+    AppController nativeController;
+    nativeController.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+    nativeController.m_databaseReady = true;
+    nativeController.m_resultsReadyForTrash = true;
+    nativeController.m_enabledScopes = {QStringLiteral("C:/synthetic")};
+    nativeController.m_duplicateGroupData = {syntheticDuplicateGroup(groupKey, 3)};
+    nativeController.m_fullFilesByGroup.insert(groupKey, {fileA, fileB});
+
+    nativeController.upsertMarkedForTrash(trashableA, 100);
+    nativeController.upsertMarkedForTrash(trashableB, 100);
+    AppController::TrashCapabilityMemo forcedScanOnlyMemo;
+    forcedScanOnlyMemo.insert(QStringLiteral("C:"), dedup::TrashCapability::ScanOnly);
+    QVERIFY(nativeController.pruneNonTrashableMarks({trashableA, trashableB}, &forcedScanOnlyMemo));
+    QVERIFY(!nativeController.isPathMarkedForTrash(trashableA));
+    QVERIFY(!nativeController.isPathMarkedForTrash(trashableB));
+    QCOMPARE(forcedScanOnlyMemo.size(), 1);
+
+    nativeController.upsertMarkedForTrash(trashableA, 100);
+    nativeController.upsertMarkedForTrash(trashableB, 100);
+    AppController::TrashCapabilityMemo forcedRecycleMemo;
+    forcedRecycleMemo.insert(QStringLiteral("C:"), dedup::TrashCapability::RecycleBin);
+    QVERIFY(!nativeController.pruneNonTrashableMarks({trashableA, trashableB}, &forcedRecycleMemo));
+    QCOMPARE(
+      nativeController.groupMarkStateForKey(groupKey, &forcedRecycleMemo),
+      static_cast<int>(Qt::Checked));
+    QCOMPARE(forcedRecycleMemo.size(), 1);
+
+    QCOMPARE(
+      nativeController.groupMarkStateForKey(groupKey, &forcedScanOnlyMemo),
+      static_cast<int>(Qt::Unchecked));
+    QVERIFY(!nativeController.isPathMarkedForTrash(trashableA));
+    QVERIFY(!nativeController.isPathMarkedForTrash(trashableB));
+
+    AppController::TrashCapabilityMemo freshMemo;
+    nativeController.upsertMarkedForTrash(trashableA, 100);
+    nativeController.upsertMarkedForTrash(trashableB, 100);
+    static_cast<void>(nativeController.groupMarkStateForKey(groupKey, &freshMemo));
+    QVERIFY(freshMemo.size() <= 1);
+    QVERIFY(freshMemo.isEmpty() || freshMemo.contains(QStringLiteral("C:")));
+  }
+
+  // 2. Bulk mark & selection refresh prune ScanOnly marks and skip ScanOnly copies cleanly.
+  AppController::ServiceOverrides services;
+  services.trashCapabilityResolver = [scanOnlyC](const QString& path) {
+    return path == scanOnlyC ? dedup::TrashCapability::ScanOnly
+                             : dedup::TrashCapability::RecycleBin;
+  };
+
+  AppController controller(nullptr, std::move(services));
+  controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+  controller.m_databaseReady = true;
+  controller.m_resultsReadyForTrash = true;
+  controller.m_enabledScopes = {QStringLiteral("C:/synthetic")};
+  controller.m_duplicateGroupData = {syntheticDuplicateGroup(groupKey, 3)};
+  controller.m_fullFilesByGroup.insert(groupKey, {fileA, fileB, fileC});
+
+  controller.m_selectedGroupKey = groupKey;
+  QVector<QVariantMap> selectedRows;
+  for (const QString& path : {trashableA, trashableB, scanOnlyC})
+  {
+    QVariantMap row;
+    row.insert(QStringLiteral("path"), path);
+    row.insert(QStringLiteral("markedForTrash"), true);
+    selectedRows.push_back(std::move(row));
+  }
+  controller.m_selectedFileModel->setRows(std::move(selectedRows));
+  controller.upsertMarkedForTrash(trashableA, 100);
+  controller.upsertMarkedForTrash(scanOnlyC, 100);
+  controller.refreshMarkedStateInSelectedVariants();
+  QVERIFY(controller.isPathMarkedForTrash(trashableA));
+  QVERIFY(!controller.isPathMarkedForTrash(scanOnlyC));
+
+  controller.upsertMarkedForTrash(scanOnlyC, 100);
+  QVERIFY(controller.pruneNonTrashableMarks({scanOnlyC, scanOnlyC, trashableA, trashableA}));
+  QVERIFY(!controller.isPathMarkedForTrash(scanOnlyC));
+  QVERIFY(controller.isPathMarkedForTrash(trashableA));
+
+  controller.clearAllMarkedForTrash();
+  controller.m_selectedGroupKey.clear();
+  AppController::BulkMarkResult setResult;
+  setResult.groupKey = groupKey;
+  setResult.mode = AppController::BulkMarkMode::SetGroupMarked;
+  setResult.marked = true;
+  setResult.files = {fileA, fileA, fileB, fileC};
+  controller.applyBulkMarkResult(setResult);
+  QVERIFY(controller.isPathMarkedForTrash(trashableA));
+  QVERIFY(controller.isPathMarkedForTrash(trashableB));
+  QVERIFY(!controller.isPathMarkedForTrash(scanOnlyC));
+
+  controller.clearAllMarkedForTrash();
+  AppController::BulkMarkResult autoResult;
+  autoResult.groupKey = groupKey;
+  autoResult.mode = AppController::BulkMarkMode::AutoKeepOldest;
+  autoResult.files = {fileA, fileB, fileC};
+  controller.applyBulkMarkResult(autoResult);
+  QCOMPARE(controller.markedForTrashCount(), 1);
+  QVERIFY(!controller.isPathMarkedForTrash(scanOnlyC));
+}
+
+void AppControllerStartupTests::controlledShutdownWaitsForBackgroundCleanupAndSkipsPostCleanupFollowUps()
+{
+  AppController controller;
+  controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+  controller.m_backgroundCleanupInProgress = true;
+  controller.m_backgroundCleanupRequested = true;
+  controller.m_scanStartPendingAfterCleanup = true;
+  controller.m_cacheHealthSummaryLoaded = false;
+
+  controller.beginControlledShutdown();
+  QCOMPARE(
+    controller.shutdownPhase(),
+    static_cast<int>(AppController::ShutdownPhase::WaitingForAtomicBoundary));
+  QVERIFY(!controller.m_shuttingDown);
+  QCOMPARE(
+    controller.shutdownWaitOwner(),
+    static_cast<int>(AppController::ShutdownWaitOwner::BackgroundMaintenance));
+  QVERIFY(controller.controlledShutdownWorkPending());
+
+  QPromise<AppController::BackgroundCleanupResult> cleanupPromise;
+  cleanupPromise.start();
+  AppController::BackgroundCleanupResult cleanupResult;
+  cleanupResult.removedPaths = 1;
+  cleanupResult.affectedDuplicateGroupKeys = {QStringLiteral("g1")};
+  cleanupResult.moreRemaining = false;
+  cleanupResult.storageMaintenanceOnly = false;
+  cleanupPromise.addResult(std::move(cleanupResult));
+  cleanupPromise.finish();
+  controller.m_backgroundCleanupWatcher.setFuture(cleanupPromise.future());
+
+  const quint64 summaryGenBefore = controller.m_cacheHealthSummaryGeneration;
+  controller.m_pendingSelectedFilesLoad.valid = true;
+  controller.onBackgroundStaleCleanupFinished();
+
+  QVERIFY(!controller.m_backgroundCleanupInProgress);
+  QVERIFY(!controller.m_backgroundCleanupRequested);
+  QVERIFY(!controller.m_scanStartPendingAfterCleanup);
+  QVERIFY(!controller.m_cacheHealthSummaryWatcher.isRunning());
+  QCOMPARE(controller.m_cacheHealthSummaryGeneration, summaryGenBefore);
+  QVERIFY(!controller.m_selectedFilesLoadWatcher.isRunning());
+  QVERIFY(controller.m_pendingSelectedFilesLoad.valid);
+  QTRY_COMPARE_WITH_TIMEOUT(
+    controller.shutdownPhase(),
+    static_cast<int>(AppController::ShutdownPhase::Ready),
+    5000);
+}
+
+void AppControllerStartupTests::destructorDrainsManualCacheVerificationRunWatcherBeforeWriterStop()
+{
+  resetAppDataDirectoryOrFail();
+  auto workerEntered = std::make_shared<std::atomic_bool>(false);
+  auto allowFinish = std::make_shared<std::atomic_bool>(false);
+  auto workerCompleted = std::make_shared<std::atomic_bool>(false);
+  auto writerAliveAtCompletion = std::make_shared<std::atomic_bool>(false);
+  const auto releaseGuard =
+    qScopeGuard([&]() { allowFinish->store(true, std::memory_order_release); });
+  std::thread releaser;
+  const auto joinReleaser = qScopeGuard([&]() {
+    allowFinish->store(true, std::memory_order_release);
+    if (releaser.joinable())
+    {
+      releaser.join();
+    }
+  });
+
+  {
+    AppController controller;
+    controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+    controller.startApplicationServices();
+    QTRY_VERIFY_WITH_TIMEOUT(controller.m_databaseReady, 10000);
+    QVERIFY(controller.m_dbWriteCoordinator != nullptr);
+    const std::weak_ptr<DbWriteCoordinator> weakWriter = controller.m_dbWriteCoordinator;
+
+    controller.m_manualCacheVerificationRunWatcher.setFuture(QtConcurrent::run(
+      [workerEntered, allowFinish, workerCompleted, writerAliveAtCompletion, weakWriter]() {
+        workerEntered->store(true, std::memory_order_release);
+        while (!allowFinish->load(std::memory_order_acquire))
+        {
+          QThread::msleep(2);
+        }
+        writerAliveAtCompletion->store(
+          weakWriter.lock() != nullptr, std::memory_order_release);
+        workerCompleted->store(true, std::memory_order_release);
+        return AppController::ManualCacheVerificationRunOperationResult{};
+      }));
+    QTRY_VERIFY_WITH_TIMEOUT(workerEntered->load(std::memory_order_acquire), 5000);
+    // Use a background thread rather than QTimer because ~AppController() blocks in waitForFinished().
+    releaser = std::thread([allowFinish]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      allowFinish->store(true, std::memory_order_release);
+    });
+  }
+
+  QVERIFY(workerCompleted->load(std::memory_order_acquire));
+  QVERIFY(writerAliveAtCompletion->load(std::memory_order_acquire));
+}
+
+void AppControllerStartupTests::databaseReadersIdleChecksPendingFlagsAndReconciliation()
+{
+  AppController controller;
+  QVERIFY(controller.databaseReadersIdle());
+
+  const auto checkFlag = [&](bool& flag) {
+    flag = true;
+    QVERIFY(!controller.databaseReadersIdle());
+    flag = false;
+    QVERIFY(controller.databaseReadersIdle());
+  };
+  checkFlag(controller.m_storageDiagnosticsLoading);
+  checkFlag(controller.m_selectedFilesLoadCompletionPending);
+  checkFlag(controller.m_duplicateGroupsLoadCompletionPending);
+  checkFlag(controller.m_selectedLocationIndexCompletionPending);
+  checkFlag(controller.m_selectedLocationPageCompletionPending);
+  checkFlag(controller.m_duplicateReconciliationCompletionPending);
+
+  QPromise<AppController::DuplicateReconciliationResult> promise;
+  promise.start();
+  controller.m_duplicateReconciliationWatcher.setFuture(promise.future());
+  const auto finishPromise = qScopeGuard([&]() {
+    if (!promise.future().isFinished())
+    {
+      AppController::DuplicateReconciliationResult result;
+      result.cancelled = true;
+      promise.addResult(std::move(result));
+      promise.finish();
+    }
+  });
+  QVERIFY(!controller.databaseReadersIdle());
+  QVERIFY(controller.controlledShutdownWorkPending());
+  QVERIFY(!controller.scanCacheResetDrainIdle());
+
+  AppController::DuplicateReconciliationResult result;
+  result.cancelled = true;
+  promise.addResult(std::move(result));
+  promise.finish();
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.m_duplicateReconciliationWatcher.isRunning(), 5000);
+  QVERIFY(controller.databaseReadersIdle());
+  QVERIFY(controller.scanCacheResetDrainIdle());
+}
+
+void AppControllerStartupTests::requestScanStartDefersForAllSqliteReadersAndResumes()
+{
+  resetAppDataDirectoryOrFail();
+  QTemporaryDir scopeDir;
+  QVERIFY(scopeDir.isValid());
+  QVERIFY(writeTestFile(
+    QDir(scopeDir.path()).filePath(QStringLiteral("sample.txt")),
+    QByteArrayLiteral("deferred scan reader gate test")));
+
+  {
+    DatabaseManager manager;
+    QString errorMessage;
+    QVERIFY2(manager.initialize(&errorMessage), qPrintable(errorMessage));
+    QVERIFY2(saveProfileScopesForTest({scopeDir.path()}, &errorMessage), qPrintable(errorMessage));
+  }
+
+  AppController controller;
+  controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+  controller.startApplicationServices();
+  QTRY_VERIFY_WITH_TIMEOUT(controller.m_databaseReady, 10000);
+  QTRY_VERIFY_WITH_TIMEOUT(controller.databaseReadersIdle(), 10000);
+
+  auto cancelToken = std::make_shared<std::atomic_bool>(false);
+  controller.m_directoryIssueCountCancelToken = cancelToken;
+  QPromise<AppController::DirectoryIssueCountLoadResult> issueCountPromise;
+  issueCountPromise.start();
+  controller.m_directoryIssueCountWatcher.setFuture(issueCountPromise.future());
+  const auto finishPromise = qScopeGuard([&]() {
+    if (!issueCountPromise.future().isFinished())
+    {
+      AppController::DirectoryIssueCountLoadResult result;
+      result.cancelled = true;
+      issueCountPromise.addResult(std::move(result));
+      issueCountPromise.finish();
+    }
+  });
+
+  QSignalSpy scanningSpy(&controller, &AppController::scanningChanged);
+  controller.startScan();
+  QTRY_VERIFY_WITH_TIMEOUT(controller.m_scanStartDeferredForDatabaseReader, 10000);
+  QVERIFY(cancelToken->load(std::memory_order_acquire));
+  QVERIFY(!controller.scanning());
+  QVERIFY(!controller.m_scanWatcher.isRunning());
+
+  AppController::DirectoryIssueCountLoadResult result;
+  result.cancelled = true;
+  issueCountPromise.addResult(std::move(result));
+  issueCountPromise.finish();
+
+  QTRY_VERIFY_WITH_TIMEOUT(
+    !controller.m_scanStartDeferredForDatabaseReader
+      && (controller.scanning() || scanningSpy.count() > 0),
+    10000);
+  QVERIFY2(
+    !controller.statusMessage().startsWith(QStringLiteral("Couldn't start the scan")),
+    qPrintable(controller.statusMessage()));
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.scanning() && !controller.m_scanFinishing, 30000);
+}
+
+void AppControllerStartupTests::scanCacheResetDrainIdleWaitsForDuplicateReconciliation()
+{
+  AppController controller;
+  QVERIFY(controller.scanCacheResetDrainIdle());
+
+  controller.m_duplicateReconciliationCompletionPending = true;
+  QVERIFY(!controller.scanCacheResetDrainIdle());
+  controller.m_duplicateReconciliationCompletionPending = false;
+  QVERIFY(controller.scanCacheResetDrainIdle());
+
+  QPromise<AppController::DuplicateReconciliationResult> promise;
+  promise.start();
+  controller.m_duplicateReconciliationWatcher.setFuture(promise.future());
+  const auto finishPromise = qScopeGuard([&]() {
+    if (!promise.future().isFinished())
+    {
+      AppController::DuplicateReconciliationResult result;
+      result.cancelled = true;
+      promise.addResult(std::move(result));
+      promise.finish();
+    }
+  });
+  QVERIFY(!controller.scanCacheResetDrainIdle());
+
+  AppController::DuplicateReconciliationResult result;
+  result.cancelled = true;
+  promise.addResult(std::move(result));
+  promise.finish();
+  QTRY_VERIFY_WITH_TIMEOUT(controller.scanCacheResetDrainIdle(), 5000);
+}
+
+void AppControllerStartupTests::manualCacheVerificationQuitWhileSliceFinishesPausesWithoutFailing()
+{
+  // 1. Direct completeManualCacheVerification() when controlled shutdown became
+  //    active just before a healthy slice finished (cancelled == false,
+  //    moreRemaining == true) must transition cleanly to Paused, never Failed.
+  {
+    AppController controller;
+    controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+    controller.m_databaseReady = false;
+    controller.m_manualCacheVerification = true;
+    controller.m_cacheVerificationMode = AppController::CacheVerificationMode::ManualFull;
+    controller.m_cacheVerificationState = AppController::CacheVerificationState::Pausing;
+    controller.m_manualCacheVerificationPauseRequested = true;
+    controller.m_controlledShutdownRequested = true;
+    controller.m_cacheVerificationTotal = 100;
+    controller.m_cacheVerificationChecked = 40;
+    controller.m_cacheVerificationRemaining = 60;
+    controller.m_cacheHealthVerificationInProgress = true;
+    controller.m_cacheHealthSummaryLoaded = false;
+
+    const quint64 summaryGenBefore = controller.m_cacheHealthSummaryGeneration;
+    AppController::BackgroundCleanupResult slice;
+    slice.verificationMode = dedup::MaintenanceService::CacheVerificationMode::ManualFull;
+    slice.checkedPaths = 10;
+    slice.moreRemaining = true;
+    slice.cancelled = false;
+
+    controller.completeManualCacheVerification(slice);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(
+      controller.cacheVerificationState(),
+      static_cast<int>(AppController::CacheVerificationState::Paused));
+    QCOMPARE(
+      controller.cacheHealthPhase(),
+      static_cast<int>(AppController::CacheHealthPhase::Interrupted));
+    QVERIFY(!controller.cacheHealthVerificationInProgress());
+    QVERIFY(controller.m_manualCacheVerification);
+    QCOMPARE(controller.cacheVerificationChecked(), qint64{50});
+    QCOMPARE(controller.cacheVerificationRemaining(), qint64{50});
+    QVERIFY(controller.cacheVerificationCanResume());
+    QCOMPARE(controller.m_cacheHealthSummaryGeneration, summaryGenBefore);
+    QVERIFY(!controller.m_cacheHealthSummaryWatcher.isRunning());
+    QVERIFY(!controller.m_backgroundMaintenanceIdleTimer.isActive());
+  }
+
+  // 2. Explicit user Pause arriving while a slice finishes cleanly without
+  //    observing cancel must also pause cleanly instead of dispatching another slice.
+  {
+    AppController controller;
+    controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+    controller.m_databaseReady = false;
+    controller.m_manualCacheVerification = true;
+    controller.m_cacheVerificationMode = AppController::CacheVerificationMode::ManualFull;
+    controller.m_cacheVerificationState = AppController::CacheVerificationState::Pausing;
+    controller.m_manualCacheVerificationPauseRequested = true;
+    controller.m_cacheVerificationTotal = 100;
+    controller.m_cacheVerificationChecked = 50;
+    controller.m_cacheVerificationRemaining = 50;
+    controller.m_cacheHealthVerificationInProgress = true;
+
+    AppController::BackgroundCleanupResult slice;
+    slice.verificationMode = dedup::MaintenanceService::CacheVerificationMode::ManualFull;
+    slice.checkedPaths = 10;
+    slice.moreRemaining = true;
+    slice.cancelled = false;
+
+    controller.completeManualCacheVerification(slice);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(
+      controller.cacheVerificationState(),
+      static_cast<int>(AppController::CacheVerificationState::Paused));
+    QVERIFY(!controller.cacheHealthVerificationInProgress());
+    QVERIFY(controller.m_manualCacheVerification);
+    QCOMPARE(controller.cacheVerificationChecked(), qint64{60});
+    QCOMPARE(controller.cacheVerificationRemaining(), qint64{40});
+    QVERIFY(controller.cacheVerificationCanResume());
+  }
+
+  // 3. Full controlled shutdown flow: beginControlledShutdown() sets Pausing,
+  //    then onBackgroundStaleCleanupFinished() consumes a completed ManualFull
+  //    slice (cancelled == false, moreRemaining == true) and reaches Ready.
+  {
+    AppController controller;
+    controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+    controller.m_databaseReady = false;
+    controller.m_manualCacheVerification = true;
+    controller.m_cacheVerificationMode = AppController::CacheVerificationMode::ManualFull;
+    controller.m_cacheVerificationState = AppController::CacheVerificationState::Running;
+    controller.m_cacheVerificationTotal = 100;
+    controller.m_cacheVerificationChecked = 25;
+    controller.m_cacheVerificationRemaining = 75;
+    controller.m_backgroundCleanupInProgress = true;
+    controller.m_backgroundCleanupRequested = true;
+    controller.m_cacheHealthVerificationInProgress = true;
+
+    controller.beginControlledShutdown();
+    QCOMPARE(
+      controller.cacheVerificationState(),
+      static_cast<int>(AppController::CacheVerificationState::Pausing));
+    QVERIFY(controller.controlledShutdownWorkPending());
+
+    QPromise<AppController::BackgroundCleanupResult> promise;
+    promise.start();
+    AppController::BackgroundCleanupResult slice;
+    slice.verificationMode = dedup::MaintenanceService::CacheVerificationMode::ManualFull;
+    slice.checkedPaths = 15;
+    slice.moreRemaining = true;
+    slice.cancelled = false;
+    promise.addResult(std::move(slice));
+    promise.finish();
+    controller.m_backgroundCleanupWatcher.setFuture(promise.future());
+
+    controller.onBackgroundStaleCleanupFinished();
+
+    QCOMPARE(
+      controller.cacheVerificationState(),
+      static_cast<int>(AppController::CacheVerificationState::Paused));
+    QCOMPARE(controller.cacheVerificationChecked(), qint64{40});
+    QCOMPARE(controller.cacheVerificationRemaining(), qint64{60});
+    QVERIFY(controller.m_manualCacheVerification);
+    QTRY_COMPARE_WITH_TIMEOUT(
+      controller.shutdownPhase(),
+      static_cast<int>(AppController::ShutdownPhase::Ready),
+      5000);
+  }
 }
 
 int main(int argc, char** argv)

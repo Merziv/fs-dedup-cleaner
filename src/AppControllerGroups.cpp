@@ -12,6 +12,7 @@
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
 #include <QtCore/QJsonObject>
+#include <QtCore/QScopeGuard>
 #include <QtCore/QSettings>
 #include <QtCore/QUuid>
 #include <QtCore/QVariantMap>
@@ -752,6 +753,12 @@ void AppController::onPartialResultsRefreshFinished()
   const PartialResultsRefreshResult result = m_partialResultsRefreshWatcher.result();
   m_partialResultsRefreshCompletionPending = false;
   m_partialResultsRefreshCancelToken.reset();
+  const auto resumeDeferredScan = qScopeGuard([this]() {
+    if (m_scanStartDeferredForDatabaseReader)
+    {
+      QTimer::singleShot(0, this, &AppController::resumeDeferredScanStartAfterDatabaseReader);
+    }
+  });
   if (m_shuttingDown)
   {
     return;
@@ -839,6 +846,12 @@ void AppController::onDuplicateGroupsLoadFinished()
   const qsizetype returnedGroupCount = result.groups.size();
   m_duplicateGroupsLoadCompletionPending = false;
   m_duplicateGroupsLoadCancelToken.reset();
+  const auto resumeDeferredScan = qScopeGuard([this]() {
+    if (m_scanStartDeferredForDatabaseReader)
+    {
+      QTimer::singleShot(0, this, &AppController::resumeDeferredScanStartAfterDatabaseReader);
+    }
+  });
   const DuplicateGroupsLoadRequest completedRequest = m_activeDuplicateGroupsLoadRequest;
   removeRetiredGroupsSummaries();
   if (!result.errorMessage.isEmpty())

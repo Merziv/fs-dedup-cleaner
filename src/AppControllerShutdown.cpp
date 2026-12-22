@@ -441,8 +441,10 @@ bool AppController::controlledShutdownWorkPending() const
          || m_excludedWorkRepairCompletionPending
          || m_directoryIssueClearInProgress || m_directoryIssueClearWatcher.isRunning()
          || m_directoryIssueRetryInProgress || m_directoryIssueRetryWatcher.isRunning()
+         || m_duplicateReconciliationWatcher.isRunning()
          || m_duplicateReconciliationCompletionPending
-         || m_backgroundCleanupWatcher.isRunning() || m_selectedFilesLoadWatcher.isRunning()
+         || m_backgroundCleanupWatcher.isRunning() || m_backgroundCleanupInProgress
+         || m_selectedFilesLoadWatcher.isRunning()
          || m_selectedFilesLoadCompletionPending
          || m_selectedLocationIndexWatcher.isRunning()
          || m_selectedLocationPageWatcher.isRunning()
@@ -553,7 +555,7 @@ void AppController::updateControlledShutdownDiagnostics()
     add(ShutdownWaitOwner::CacheVerification,
         QStringLiteral("Full cache verification is saving a resumable cursor."));
   }
-  if (m_duplicateReconciliationCompletionPending)
+  if (m_duplicateReconciliationWatcher.isRunning() || m_duplicateReconciliationCompletionPending)
     add(ShutdownWaitOwner::CacheVerification, QStringLiteral("Duplicate result checks are finishing safely."));
   if (m_backgroundCleanupWatcher.isRunning() || m_backgroundCleanupInProgress)
   {

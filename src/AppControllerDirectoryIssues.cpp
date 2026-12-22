@@ -15,6 +15,7 @@
 #include <QtCore/QFileInfo>
 #include <QtCore/QJsonObject>
 #include <QtCore/QMetaObject>
+#include <QtCore/QScopeGuard>
 #include <QtCore/QVariantMap>
 #include <QtSql/QSqlDatabase>
 #include <algorithm>
@@ -1061,6 +1062,12 @@ void AppController::onDirectoryIssueRetryFinished()
   m_directoryIssueRetryCancelToken.reset();
   const DirectoryIssueRetryControllerResult result = m_directoryIssueRetryWatcher.result();
   m_directoryIssueRetryInProgress = false;
+  const auto resumeDeferredScan = qScopeGuard([this]() {
+    if (m_scanStartDeferredForDatabaseReader)
+    {
+      QTimer::singleShot(0, this, &AppController::resumeDeferredScanStartAfterDatabaseReader);
+    }
+  });
   // Both the issue-action controls and the scan-start gate depend on this
   // shared lifecycle flag. Notify them before handling stale/cancelled
   // results so a completed watcher never leaves either side disabled.
@@ -1340,6 +1347,12 @@ void AppController::onDirectoryIssueCountFinished()
 {
   m_directoryIssueCountCancelToken.reset();
   const DirectoryIssueCountLoadResult result = m_directoryIssueCountWatcher.result();
+  const auto resumeDeferredScan = qScopeGuard([this]() {
+    if (m_scanStartDeferredForDatabaseReader)
+    {
+      QTimer::singleShot(0, this, &AppController::resumeDeferredScanStartAfterDatabaseReader);
+    }
+  });
   if (
     result.generation != m_directoryIssueCountGeneration
     || result.sessionId != m_directoryIssueSessionId
@@ -1486,6 +1499,12 @@ void AppController::onDirectoryIssuesLoadFinished()
 {
   m_directoryIssuesLoadCancelToken.reset();
   const DirectoryIssuesLoadResult result = m_directoryIssuesLoadWatcher.result();
+  const auto resumeDeferredScan = qScopeGuard([this]() {
+    if (m_scanStartDeferredForDatabaseReader)
+    {
+      QTimer::singleShot(0, this, &AppController::resumeDeferredScanStartAfterDatabaseReader);
+    }
+  });
   if (result.generation != m_directoryIssueLoadGeneration
       || result.dataEpoch != m_dataEpoch)
   {
@@ -1614,6 +1633,12 @@ void AppController::onDirectoryIssueExclusionPreviewFinished()
   m_directoryIssueExclusionPreviewCancelToken.reset();
   const DirectoryIssueExclusionPreviewResult result =
     m_directoryIssueExclusionPreviewWatcher.result();
+  const auto resumeDeferredScan = qScopeGuard([this]() {
+    if (m_scanStartDeferredForDatabaseReader)
+    {
+      QTimer::singleShot(0, this, &AppController::resumeDeferredScanStartAfterDatabaseReader);
+    }
+  });
   if (result.generation != m_directoryIssueExclusionPreviewGeneration
       || result.dataEpoch != m_dataEpoch)
   {
@@ -1704,6 +1729,12 @@ void AppController::onDirectoryIssueClearFinished()
   m_directoryIssueClearCancelToken.reset();
   const DirectoryIssueClearResult result = m_directoryIssueClearWatcher.result();
   m_directoryIssueClearInProgress = false;
+  const auto resumeDeferredScan = qScopeGuard([this]() {
+    if (m_scanStartDeferredForDatabaseReader)
+    {
+      QTimer::singleShot(0, this, &AppController::resumeDeferredScanStartAfterDatabaseReader);
+    }
+  });
   notifyDirectoryIssueActionsAllowedChanged();
   if (result.dataEpoch != m_dataEpoch)
   {

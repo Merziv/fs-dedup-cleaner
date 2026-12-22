@@ -163,7 +163,7 @@ std::expected<Service::DatabaseSizeInfo, QString> boundedDatabaseSize(const QStr
 }
 
 std::expected<Service::DatabaseSizeInfo, QString> boundedDatabaseSizeFromLease(
-  InspectedFile& lease)
+  InspectedFile& lease, QByteArray* outHeader = nullptr)
 {
   const auto current = refreshPhysicalFileHandle(lease);
   if (!current)
@@ -221,7 +221,18 @@ std::expected<Service::DatabaseSizeInfo, QString> boundedDatabaseSizeFromLease(
       QStringLiteral("The database exceeds the %1-byte logical relocation limit.")
         .arg(Service::kMaximumDatabaseBytes));
   }
+  if (outHeader != nullptr)
+  {
+    *outHeader = std::move(header);
+  }
   return Service::DatabaseSizeInfo{fileBytes, pageCount, pageSize, pageCount * pageSize};
+}
+
+bool sqliteHeaderIsDeleteJournalMode(const QByteArray& header)
+{
+  return header.size() >= kSqliteHeaderBytes
+         && static_cast<unsigned char>(header.at(18)) == 1U
+         && static_cast<unsigned char>(header.at(19)) == 1U;
 }
 
 std::expected<QByteArray, QString> hashHeldFile(InspectedFile& lease)
@@ -1001,8 +1012,14 @@ bool defaultPublishFile(
   const QString& source,
   const QString& destination,
   const std::optional<DatabaseStoragePhysicalIdentity>& expectedSource,
-  QString* errorMessage)
+  QString* errorMessage,
+  const PhysicalFileIdentity* expectedPreRenameSnapshot = nullptr,
+  std::optional<PhysicalFileIdentity>* outPostRenameIdentity = nullptr)
 {
+  if (outPostRenameIdentity != nullptr)
+  {
+    outPostRenameIdentity->reset();
+  }
   if (!expectedSource.has_value())
   {
     setError(errorMessage, QStringLiteral("The prepared database identity was not retained."));
@@ -1036,6 +1053,11 @@ bool defaultPublishFile(
     setError(errorMessage, QStringLiteral("Cannot refresh the prepared database publication lease."));
     return false;
   }
+  const bool matchedPreRename =
+    expectedPreRenameSnapshot != nullptr
+    && sameContentSnapshot(*currentMutationIdentity, *expectedPreRenameSnapshot)
+    && currentMutationIdentity->linkCount == 1
+    && !currentMutationIdentity->deletePending;
   mutation->identity = *currentMutationIdentity;
   auto renamed = renamePhysicalFileByHandle(
     std::move(*mutation), nativePath(destination), HandleRenamePolicy::SameVolumeRecovery);
@@ -1063,8 +1085,19 @@ bool defaultPublishFile(
     setError(errorMessage, QStringLiteral("The published database identity could not be proven."));
     return false;
   }
+  if (
+    outPostRenameIdentity != nullptr && matchedPreRename
+    && samePhysicalFile(*finalIdentity, *currentMutationIdentity)
+    && finalIdentity->sizeBytes == currentMutationIdentity->sizeBytes
+    && finalIdentity->linkCount == 1 && !finalIdentity->deletePending
+    && finalIdentity->attributes == currentMutationIdentity->attributes
+    && finalIdentity->reparseTag == currentMutationIdentity->reparseTag)
+  {
+    *outPostRenameIdentity = *finalIdentity;
+  }
   return true;
 #else
+  static_cast<void>(expectedPreRenameSnapshot);
   if (!QFile::rename(source, destination))
   {
     setError(errorMessage, QStringLiteral("Failed to publish the prepared database."));
@@ -1134,6 +1167,125 @@ bool sourceHasSidecars(const QString& source, QString* existingSidecar)
     }
   }
   return false;
+}
+
+std::optional<Service::VerifiedFileSnapshot> captureVerifiedFileSnapshot(
+  const QString& path,
+  const DatabaseStoragePhysicalIdentity& expectedStorageIdentity,
+  const bool trashJournalSchemaReady,
+  InspectedFile* existingLease = nullptr,
+  PhysicalFileIdentity* outLiveIdentity = nullptr)
+{
+  if (!expectedStorageIdentity.valid() || sourceHasSidecars(path, nullptr))
+  {
+    return std::nullopt;
+  }
+#ifdef Q_OS_WIN
+  std::optional<InspectedFile> ownedLease;
+  InspectedFile* lease = existingLease;
+  if (lease == nullptr)
+  {
+    auto inspected =
+      inspectPhysicalFile(nativePath(path), {}, FileContentLeaseMode::NoWriteOrDeleteSharing);
+    if (!inspected)
+    {
+      return std::nullopt;
+    }
+    ownedLease.emplace(std::move(*inspected));
+    lease = &*ownedLease;
+  }
+  const auto before = refreshPhysicalFileHandle(*lease);
+  if (
+    !before || !physicalIdentityMatchesStorage(*before, expectedStorageIdentity)
+    || before->linkCount != 1 || before->deletePending)
+  {
+    return std::nullopt;
+  }
+  QByteArray header;
+  if (!boundedDatabaseSizeFromLease(*lease, &header))
+  {
+    return std::nullopt;
+  }
+  const auto after = refreshPhysicalFileHandle(*lease);
+  if (!after || !sameContentSnapshot(*before, *after))
+  {
+    return std::nullopt;
+  }
+  if (outLiveIdentity != nullptr)
+  {
+    *outLiveIdentity = *before;
+  }
+  Service::VerifiedFileSnapshot snapshot;
+  snapshot.physicalIdentity = expectedStorageIdentity;
+  snapshot.sizeBytes = static_cast<qint64>(before->sizeBytes);
+  snapshot.changeTime100ns = before->changeTime;
+  snapshot.linkCount = before->linkCount;
+  snapshot.deleteJournalMode = sqliteHeaderIsDeleteJournalMode(header);
+  snapshot.trashJournalSchemaReady = trashJournalSchemaReady;
+  snapshot.sqliteHeader = std::move(header);
+  return snapshot;
+#else
+  static_cast<void>(trashJournalSchemaReady);
+  static_cast<void>(existingLease);
+  static_cast<void>(outLiveIdentity);
+  return std::nullopt;
+#endif
+}
+
+bool verifiedFileSnapshotMatchesLive(
+  const QString& path,
+  const Service::VerifiedFileSnapshot& expected,
+  PhysicalFileIdentity* outLiveIdentity = nullptr)
+{
+  if (
+    !expected.physicalIdentity.valid() || expected.linkCount != 1
+    || expected.sqliteHeader.size() != kSqliteHeaderBytes)
+  {
+    return false;
+  }
+  PhysicalFileIdentity liveIdentity;
+  const auto live = captureVerifiedFileSnapshot(
+    path, expected.physicalIdentity, expected.trashJournalSchemaReady, nullptr, &liveIdentity);
+  if (
+    !live.has_value() || live->sizeBytes != expected.sizeBytes
+    || live->changeTime100ns != expected.changeTime100ns
+    || live->linkCount != expected.linkCount
+    || live->deleteJournalMode != expected.deleteJournalMode
+    || live->sqliteHeader != expected.sqliteHeader)
+  {
+    return false;
+  }
+  if (outLiveIdentity != nullptr)
+  {
+    *outLiveIdentity = std::move(liveIdentity);
+  }
+  return true;
+}
+
+bool readOnlyTrashJournalSchemaReady(QSqlDatabase& database)
+{
+  QSqlQuery metadata(database);
+  if (
+    !metadata.exec(QStringLiteral(
+      "SELECT COUNT(*), MIN(schema_version), MAX(schema_version) "
+      "FROM main.trash_journal_metadata WHERE singleton = 1"))
+    || !metadata.next() || metadata.value(0).toLongLong() != 1
+    || metadata.value(1).toInt() != TrashJournal::schemaVersion()
+    || metadata.value(2).toInt() != TrashJournal::schemaVersion())
+  {
+    return false;
+  }
+  metadata.finish();
+  QSqlQuery indexes(database);
+  if (
+    !indexes.exec(QStringLiteral(
+      "SELECT COUNT(*) FROM main.sqlite_schema WHERE type='index' AND name IN "
+      "('idx_trash_operations_incomplete','idx_trash_items_operation_state')"))
+    || !indexes.next() || indexes.value(0).toLongLong() != 2)
+  {
+    return false;
+  }
+  return true;
 }
 
 bool removeIdentityBoundDatabaseAndSidecars(
@@ -2288,6 +2440,11 @@ Service::PreparedRelocation Service::prepare(const PrepareRequest& request)
     return result;
   }
   result.preparedDatabaseIdentity = std::move(*preparedIdentity);
+  result.verifiedPreparedSnapshot = captureVerifiedFileSnapshot(
+    result.temporaryDatabasePath,
+    *result.preparedDatabaseIdentity,
+    result.validation.trashJournalSchemaReady,
+    temporaryLease.has_value() ? &*temporaryLease : nullptr);
   result.destinationBytes = QFileInfo(result.temporaryDatabasePath).size();
   result.prepared = true;
   return result;
@@ -2426,11 +2583,19 @@ Service::ValidationResult
       {
         const auto journal = TrashJournal::ensureSchema(database);
         valid = journal.has_value();
-        if (!valid)
+        if (valid)
+        {
+          result.trashJournalSchemaReady = true;
+        }
+        else
         {
           result.errorMessage = QStringLiteral("Destination Trash journal validation failed: %1")
                                   .arg(journal.error().message);
         }
+      }
+      else if (valid && heldExclusiveLease)
+      {
+        result.trashJournalSchemaReady = readOnlyTrashJournalSchemaReady(database);
       }
       for (const QString& table : kCountedTables)
       {
@@ -2801,12 +2966,29 @@ Service::PublishResult Service::publish(PreparedRelocation* prepared, const Hook
   const ValidationPolicy validationPolicy = prepared->mode == PrepareMode::ExistingDatabaseSnapshot
                                               ? ValidationPolicy::SupportedInitializedExisting
                                               : ValidationPolicy::CurrentSchema;
-  const ValidationResult validation =
-    validateDatabaseFile(prepared->temporaryDatabasePath, validationPolicy);
-  if (!validation.valid)
+  ValidationResult validation;
+  bool reusedPreparedValidation = false;
+  if (
+    prepared->validation.valid && prepared->verifiedPreparedSnapshot.has_value()
+    && prepared->verifiedPreparedSnapshot->deleteJournalMode
+    && prepared->verifiedPreparedSnapshot->trashJournalSchemaReady
+    && prepared->verifiedPreparedSnapshot->physicalIdentity.sameObject(
+      *prepared->preparedDatabaseIdentity)
+    && verifiedFileSnapshotMatchesLive(
+      prepared->temporaryDatabasePath, *prepared->verifiedPreparedSnapshot))
   {
-    result.errorMessage = validation.errorMessage;
-    return result;
+    validation = prepared->validation;
+    reusedPreparedValidation = true;
+  }
+  else
+  {
+    validation = validateDatabaseFile(prepared->temporaryDatabasePath, validationPolicy);
+    ++result.fullValidationCount;
+    if (!validation.valid)
+    {
+      result.errorMessage = validation.errorMessage;
+      return result;
+    }
   }
   const auto flush = hooks.flushFile ? hooks.flushFile : defaultFlushFile;
   if (!flush(prepared->temporaryDatabasePath, &result.errorMessage))
@@ -2823,6 +3005,51 @@ Service::PublishResult Service::publish(PreparedRelocation* prepared, const Hook
       &result.errorMessage))
   {
     return result;
+  }
+  std::optional<PhysicalFileIdentity> preRenameLiveIdentity;
+  std::optional<VerifiedFileSnapshot> preRenameSnapshot;
+  {
+    PhysicalFileIdentity capturedLiveIdentity;
+    preRenameSnapshot = captureVerifiedFileSnapshot(
+      prepared->temporaryDatabasePath,
+      *prepared->preparedDatabaseIdentity,
+      validation.trashJournalSchemaReady,
+      nullptr,
+      &capturedLiveIdentity);
+    if (preRenameSnapshot.has_value())
+    {
+      preRenameLiveIdentity = std::move(capturedLiveIdentity);
+    }
+  }
+  if (
+    reusedPreparedValidation
+    && (!preRenameSnapshot.has_value()
+        || !preRenameSnapshot->deleteJournalMode
+        || preRenameSnapshot->sizeBytes != prepared->verifiedPreparedSnapshot->sizeBytes
+        || preRenameSnapshot->changeTime100ns != prepared->verifiedPreparedSnapshot->changeTime100ns
+        || preRenameSnapshot->sqliteHeader != prepared->verifiedPreparedSnapshot->sqliteHeader))
+  {
+    // A custom flush hook or external writer modified the staged file after
+    // pre-rename checks; fall back to full validation before publishing.
+    validation = validateDatabaseFile(prepared->temporaryDatabasePath, validationPolicy);
+    ++result.fullValidationCount;
+    if (!validation.valid)
+    {
+      result.errorMessage = validation.errorMessage;
+      return result;
+    }
+    preRenameLiveIdentity.reset();
+    PhysicalFileIdentity capturedLiveIdentity;
+    preRenameSnapshot = captureVerifiedFileSnapshot(
+      prepared->temporaryDatabasePath,
+      *prepared->preparedDatabaseIdentity,
+      validation.trashJournalSchemaReady,
+      nullptr,
+      &capturedLiveIdentity);
+    if (preRenameSnapshot.has_value())
+    {
+      preRenameLiveIdentity = std::move(capturedLiveIdentity);
+    }
   }
   std::optional<InspectedFile> retainedGuard;
   const QString guardBackup = prepared->temporaryDatabasePath + QStringLiteral(".guard");
@@ -2855,6 +3082,7 @@ Service::PublishResult Service::publish(PreparedRelocation* prepared, const Hook
     }
     else retainedGuard.emplace(std::move(*guard));
   }
+  std::optional<PhysicalFileIdentity> postRenameIdentity;
   const bool published = hooks.publishFile
                            ? hooks.publishFile(
                                prepared->temporaryDatabasePath,
@@ -2864,7 +3092,10 @@ Service::PublishResult Service::publish(PreparedRelocation* prepared, const Hook
                                prepared->temporaryDatabasePath,
                                result.destinationDatabasePath,
                                prepared->preparedDatabaseIdentity,
-                               &result.errorMessage);
+                               &result.errorMessage,
+                               preRenameLiveIdentity.has_value() ? &*preRenameLiveIdentity
+                                                                 : nullptr,
+                               &postRenameIdentity);
   if (!published)
   {
     if (retainedGuard && !QFileInfo::exists(result.destinationDatabasePath))
@@ -2895,12 +3126,34 @@ Service::PublishResult Service::publish(PreparedRelocation* prepared, const Hook
   result.destinationDatabaseIdentity = *publishedIdentity;
   prepared->temporaryDatabasePath.clear();
   prepared->prepared = false;
-  result.validation = validateDatabaseFile(result.destinationDatabasePath, validationPolicy);
-  if (!result.validation.valid)
+  bool postRenameVerified = false;
+  if (
+    postRenameIdentity.has_value() && preRenameSnapshot.has_value()
+    && preRenameSnapshot->deleteJournalMode && preRenameSnapshot->trashJournalSchemaReady)
   {
-    result.errorMessage = QStringLiteral("The published destination failed final validation: %1")
-                            .arg(result.validation.errorMessage);
-    return result;
+    VerifiedFileSnapshot expectedPublishedSnapshot = *preRenameSnapshot;
+    expectedPublishedSnapshot.physicalIdentity = *publishedIdentity;
+    expectedPublishedSnapshot.changeTime100ns = postRenameIdentity->changeTime;
+    PhysicalFileIdentity livePublishedIdentity;
+    if (
+      verifiedFileSnapshotMatchesLive(
+        result.destinationDatabasePath, expectedPublishedSnapshot, &livePublishedIdentity)
+      && sameContentSnapshot(livePublishedIdentity, *postRenameIdentity))
+    {
+      result.validation = validation;
+      postRenameVerified = true;
+    }
+  }
+  if (!postRenameVerified)
+  {
+    result.validation = validateDatabaseFile(result.destinationDatabasePath, validationPolicy);
+    ++result.fullValidationCount;
+    if (!result.validation.valid)
+    {
+      result.errorMessage = QStringLiteral("The published destination failed final validation: %1")
+                              .arg(result.validation.errorMessage);
+      return result;
+    }
   }
   result.published = true;
   return result;

@@ -47,14 +47,24 @@ signals:
   void chromeStateChanged();
 
 private:
+  class NativeEventFilter;
+
   void applyPendingRegistrations();
-  void refreshMicaState(bool emitOnChange = true);
+  void refreshMicaState(bool emitOnChange = true, bool forceReapply = false);
+  void clearMicaRedirectionSurface();
+  void scheduleClearMicaRedirectionSurface();
+  void scheduleMicaRecovery(bool reapplyBackdrop);
 
   QPointer<QQuickWindow> m_window;
   std::unique_ptr<QWK::QuickWindowAgent> m_agent;
+  std::unique_ptr<NativeEventFilter> m_nativeEventFilter;
   bool m_customChromeActive = false;
   bool m_micaActive = false;
   bool m_themeSignalsConnected = false;
+  bool m_wasExposed = false;
+  bool m_redirectionClearPending = false;
+  bool m_micaRecoveryPending = false;
+  bool m_micaRecoveryReapplyBackdrop = false;
 
   QPointer<QQuickItem> m_pendingTitleBar;
   struct PendingHitTest

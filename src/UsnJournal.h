@@ -34,6 +34,8 @@ enum class UsnChangeKind : std::uint8_t
   RenameFrom = 1U << 2U,
   RenameTo = 1U << 3U,
   DataChange = 1U << 4U,
+  HardLinkChange = 1U << 5U,
+  ReparsePointChange = 1U << 6U,
 };
 
 [[nodiscard]] constexpr UsnChangeKind
@@ -192,6 +194,8 @@ public:
 
   [[nodiscard]] static UsnJournalResult<void>
     validateCheckpoint(const UsnJournalState& state, const UsnCheckpoint& checkpoint) noexcept;
+
+  [[nodiscard]] static UsnChangeKind classifyReasons(std::uint32_t reasons) noexcept;
 
   // Parses the exact byte count returned by FSCTL_READ_USN_JOURNAL, including its leading USN.
   // This entry point is platform-independent so malformed native buffers can be tested directly.

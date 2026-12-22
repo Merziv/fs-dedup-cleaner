@@ -315,6 +315,14 @@ public:
 
   [[nodiscard]] QString databasePath() const;
 
+  [[nodiscard]] bool capacityLimitExceeded() const noexcept;
+
+  [[nodiscard]] qint64 effectiveMaxPageCount() const noexcept;
+
+  void setMaxPageCountForTesting(qint64 maxPageCount) noexcept;
+
+  void setMaxTransientEntriesForTesting(std::size_t maxEntries) noexcept;
+
 private:
   [[nodiscard]] static CleanupScheduleEntry entryFromQuery(const QSqlQuery& query);
 
@@ -333,8 +341,8 @@ private:
   [[nodiscard]] bool isTrulyLowerPriority(
     const CleanupScheduleEntry& candidate, const CleanupScheduleEntry& reference) const;
 
-  [[nodiscard]] static bool transientMetadataWithinBound(
-    const std::size_t cohortCount, const std::size_t deviceFactCount) noexcept;
+  [[nodiscard]] bool transientMetadataWithinBound(
+    const std::size_t cohortCount, const std::size_t deviceFactCount) const noexcept;
 
   [[nodiscard]] bool
     removeEntries(const QVector<CleanupScheduleEntry>& entries, QString* errorMessage);
@@ -376,8 +384,13 @@ private:
   static constexpr qint64 kAgingSequenceBatchSize = 256;
   static constexpr qsizetype kValidationBatchSize = 256;
   static constexpr qsizetype kPriorityDispatchCount = 31;
+  static constexpr qint64 kDefaultMaxPageCount = 1'048'576;
   static constexpr std::size_t kMaximumTransientEntries = 1'050'000;
   static constexpr std::size_t kMaximumTransientMetadataBytes = std::size_t{128} * 1024U * 1024U;
+  qint64 m_maxPageCount = kDefaultMaxPageCount;
+  qint64 m_effectiveMaxPageCount = -1;
+  std::size_t m_maxTransientEntries = kMaximumTransientEntries;
+  bool m_capacityLimitExceeded = false;
   bool m_sealed = false;
 };
 

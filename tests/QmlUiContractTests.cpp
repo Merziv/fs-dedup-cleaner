@@ -23,6 +23,7 @@
 #include <QtQml/QQmlApplicationEngine>
 #include <QtQml/QQmlContext>
 #include <QtQml/QQmlError>
+#include <QtQml/QQmlProperty>
 #include <QtQuick/QQuickImageProvider>
 #include <QtQuick/QQuickItem>
 #include <QtQuick/QQuickWindow>
@@ -38,6 +39,8 @@
 namespace {
 
 QString capturedAccessibilityAnnouncement;
+QStringList* capturedQtWarnings = nullptr;
+QtMessageHandler previousQtMessageHandler = nullptr;
 
 void captureAccessibilityAnnouncement(QAccessibleEvent* event)
 {
@@ -45,6 +48,21 @@ void captureAccessibilityAnnouncement(QAccessibleEvent* event)
   {
     capturedAccessibilityAnnouncement =
       static_cast<QAccessibleAnnouncementEvent*>(event)->message();
+  }
+}
+
+void captureQtWarningsHandler(
+  const QtMsgType type,
+  const QMessageLogContext& context,
+  const QString& message)
+{
+  if (capturedQtWarnings != nullptr && (type == QtWarningMsg || type == QtCriticalMsg))
+  {
+    capturedQtWarnings->push_back(message);
+  }
+  if (previousQtMessageHandler != nullptr)
+  {
+    previousQtMessageHandler(type, context, message);
   }
 }
 
@@ -1461,12 +1479,12 @@ public:
     emit cacheHealthChanged();
   }
   bool cacheVerificationPrioritizeOldest() const { return m_cacheVerificationPrioritizeOldest; }
-  void setCacheVerificationPrioritizeOldest(const bool enabled)
+  Q_INVOKABLE void setCacheVerificationPrioritizeOldest(const bool enabled)
   {
     setCacheVerificationOrder(enabled ? 1 : 0);
   }
   bool recycleCompletionSoundEnabled() const { return m_recycleCompletionSoundEnabled; }
-  void setRecycleCompletionSoundEnabled(const bool enabled)
+  Q_INVOKABLE void setRecycleCompletionSoundEnabled(const bool enabled)
   {
     if (m_recycleCompletionSoundEnabled == enabled)
     {
@@ -2972,6 +2990,7 @@ public:
   int startScanRequests() const { return m_startScanRequests; }
   int restartScanRequests() const { return m_restartScanRequests; }
   int controlledShutdownRequests() const { return m_controlledShutdownRequests; }
+  int controlledShutdownCancels() const { return m_controlledShutdownCancels; }
 
 signals:
   void scopesChanged();
@@ -11822,6 +11841,317 @@ private slots:
     fixture.controller.setMediaMode(0);
     QTRY_COMPARE(groupsList->property("contentY").toReal(), qreal(0));
 
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void reviewComboBoxBackgroundsFillControlHeight()
+  {
+    // Regression: in Qt 6.11 FluentWinUI3, setting an explicit `height: 32` equal to
+    // ComboBox's implicitHeight leaves ItemGroup's visible StyleImage background child at
+    // height 0 (BorderImage clamped to 8 px), which renders as a stray empty pill bar above
+    // the ComboBox text. Verify both ReviewPage's groupSortCombo and GroupInspectorPane's
+    // fileSortCombo size their visible background child to match the full control box.
+    auto checkCombosAtSize = [](const QSize& windowSize) {
+      UiFixture fixture;
+      QQuickWindow* window = fixture.load();
+      QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+      window->resize(windowSize);
+      window->show();
+      QTest::qWait(50);
+      QVERIFY(QMetaObject::invokeMethod(window, "navigateToPage", Q_ARG(QVariant, 1)));
+      QTRY_COMPARE(window->property("activePageIndex").toInt(), 1);
+      QTest::qWait(50);
+
+      for (const char* name : {"groupSortCombo", "fileSortCombo"})
+      {
+        auto* combo = qobject_cast<QQuickItem*>(findRequired(window, name));
+        QVERIFY2(combo != nullptr, name);
+        QTRY_VERIFY2(combo->isVisible() && combo->width() >= 100.0 && combo->height() >= 28.0,
+                     name);
+        auto* background = combo->property("background").value<QQuickItem*>();
+        QVERIFY2(background != nullptr, name);
+        QTRY_VERIFY2(background->width() >= combo->width() - 1.0
+                       && background->height() >= combo->height() - 1.0,
+                     name);
+        bool checkedVisibleChild = false;
+        for (QQuickItem* child : background->childItems())
+        {
+          if (!child->isVisible())
+          {
+            continue;
+          }
+          checkedVisibleChild = true;
+          QVERIFY2(
+            child->width() >= background->width() - 1.0
+              && child->height() >= background->height() - 1.0,
+            qPrintable(QStringLiteral("%1 background child collapsed (%2x%3 vs %4x%5 at %6x%7)")
+                         .arg(QLatin1String(name))
+                         .arg(child->width())
+                         .arg(child->height())
+                         .arg(background->width())
+                         .arg(background->height())
+                         .arg(windowSize.width())
+                         .arg(windowSize.height())));
+        }
+        QVERIFY2(checkedVisibleChild, name);
+      }
+      QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+    };
+
+    checkCombosAtSize(QSize(1440, 900));
+    checkCombosAtSize(QSize(1024, 640));
+  }
+
+  void controlledShutdownDialogReopensAfterCancel()
+  {
+    UiFixture fixture;
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+
+    QObject* shutdownDialog = findRequired(window, "controlledShutdownDialog");
+    QObject* keepOpenButton = findRequired(window, "keepAppOpenDuringShutdownButton");
+    QVERIFY(shutdownDialog != nullptr);
+    QVERIFY(keepOpenButton != nullptr);
+    QTRY_VERIFY(!shutdownDialog->property("visible").toBool());
+
+    fixture.controller.setCloseGuardState(
+      {QStringLiteral("A scan is running.")}, 1,
+      QStringLiteral("Stopping safely for test"), {}, QStringLiteral("Scan"), 100, true, false);
+    QTRY_VERIFY(shutdownDialog->property("visible").toBool());
+    QTRY_VERIFY(keepOpenButton->property("enabled").toBool());
+
+    // Re-entering close/exit paths while shutdown is active must preserve the declarative binding.
+    window->close();
+    QVERIFY(QMetaObject::invokeMethod(window, "handleApplicationExitRequest"));
+    QTRY_VERIFY(shutdownDialog->property("visible").toBool());
+
+    QVERIFY(QMetaObject::invokeMethod(keepOpenButton, "clicked"));
+    QTRY_COMPARE(fixture.controller.controlledShutdownCancels(), 1);
+    QTRY_VERIFY(!shutdownDialog->property("visible").toBool());
+
+    fixture.controller.beginControlledShutdown();
+    QTRY_COMPARE(fixture.controller.controlledShutdownRequests(), 1);
+    QTRY_VERIFY(shutdownDialog->property("visible").toBool());
+
+    fixture.controller.setCloseGuardState(
+      {QStringLiteral("A scan is running.")}, 2,
+      QStringLiteral("Waiting for atomic boundary"), {}, QStringLiteral("Scan"), 200, true, false);
+    QTRY_VERIFY(shutdownDialog->property("visible").toBool());
+    fixture.controller.setCloseGuardState(
+      {QStringLiteral("A scan is running.")}, 3, QStringLiteral("Safe to close."), {}, {}, 300,
+      false, false);
+    QTRY_VERIFY(!shutdownDialog->property("visible").toBool());
+    fixture.controller.setCloseGuardState(
+      {QStringLiteral("Closing writer.")}, 4, QStringLiteral("Finishing close."), {},
+      QStringLiteral("Writer"), 400, false, true);
+    QTRY_VERIFY(shutdownDialog->property("visible").toBool());
+
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void settingsAndCacheControlsPreserveBindingsAfterUserInteraction()
+  {
+    UiFixture fixture;
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QCoreApplication::processEvents();
+
+    QObject* settingsButton = findRequired(window, "settingsButton");
+    QObject* settingsDialog = findRequired(window, "settingsDialog");
+    QObject* closeSettingsButton = findRequired(window, "closeSettingsButton");
+    QObject* settingsThemeComboBox = findRequired(window, "settingsThemeComboBox");
+    QObject* minimizeCheckBox = findRequired(window, "minimizeToTrayCheckBox");
+    QObject* soundCheckBox = findRequired(window, "recycleCompletionSoundCheckBox");
+    QObject* hashCheckBox = findRequired(window, "hashDuringDiscoveryCheckBox");
+    QObject* cacheOldestCheckBox = findRequired(window, "cacheVerificationOldestFirstCheckBox");
+    QVERIFY(settingsButton != nullptr);
+    QVERIFY(settingsDialog != nullptr);
+    QVERIFY(closeSettingsButton != nullptr);
+    QVERIFY(settingsThemeComboBox != nullptr);
+    QVERIFY(minimizeCheckBox != nullptr);
+    QVERIFY(soundCheckBox != nullptr);
+    QVERIFY(hashCheckBox != nullptr);
+    QVERIFY(cacheOldestCheckBox != nullptr);
+
+    // 1. settingsThemeComboBox: user selection (imperative currentIndex write + activated)
+    //    must not break subsequent external updates (controller or AppTitleBar menu).
+    QVERIFY(QMetaObject::invokeMethod(settingsButton, "click"));
+    QTRY_VERIFY(settingsDialog->property("visible").toBool());
+    QCOMPARE(settingsThemeComboBox->property("currentIndex").toInt(), 0);
+    QVERIFY(settingsThemeComboBox->setProperty("currentIndex", 2));
+    QVERIFY(QMetaObject::invokeMethod(settingsThemeComboBox, "activated", Q_ARG(int, 2)));
+    QTRY_COMPARE(fixture.controller.themeMode(), QStringLiteral("dark"));
+    QTRY_COMPARE(settingsThemeComboBox->property("currentIndex").toInt(), 2);
+
+    fixture.controller.setThemeMode(QStringLiteral("light"));
+    QTRY_COMPARE(settingsThemeComboBox->property("currentIndex").toInt(), 1);
+    QCOMPARE(settingsThemeComboBox->property("currentText").toString(), QStringLiteral("Light"));
+
+    // 2. minimizeToTrayCheckBox & recycleCompletionSoundCheckBox: imperative checked write +
+    //    toggled must keep tracking external tray/controller updates.
+    QVERIFY(QMetaObject::invokeMethod(findRequired(window, "settingsNavGeneral"), "click"));
+    QTRY_COMPARE(settingsDialog->property("activeCategoryIndex").toInt(), 1);
+    fixture.trayController.setTrayAvailable(true);
+    QTRY_VERIFY(minimizeCheckBox->property("enabled").toBool());
+    QVERIFY(!minimizeCheckBox->property("checked").toBool());
+    QVERIFY(minimizeCheckBox->setProperty("checked", true));
+    QVERIFY(QMetaObject::invokeMethod(minimizeCheckBox, "toggled"));
+    QTRY_VERIFY(fixture.trayController.minimizeToTray());
+    QTRY_VERIFY(minimizeCheckBox->property("checked").toBool());
+    fixture.trayController.setMinimizeToTray(false);
+    QTRY_VERIFY(!minimizeCheckBox->property("checked").toBool());
+    fixture.trayController.setMinimizeToTray(true);
+    QTRY_VERIFY(minimizeCheckBox->property("checked").toBool());
+
+    QVERIFY(soundCheckBox->property("checked").toBool());
+    QVERIFY(soundCheckBox->setProperty("checked", false));
+    QVERIFY(QMetaObject::invokeMethod(soundCheckBox, "toggled"));
+    QTRY_VERIFY(!fixture.controller.recycleCompletionSoundEnabled());
+    fixture.controller.setRecycleCompletionSoundEnabled(true);
+    QTRY_VERIFY(soundCheckBox->property("checked").toBool());
+    fixture.controller.setRecycleCompletionSoundEnabled(false);
+    QTRY_VERIFY(!soundCheckBox->property("checked").toBool());
+
+    // 3. hashDuringDiscoveryCheckBox: accepted toggle preserves binding AND rejected write
+    //    (while scanning) snaps checked back to controller state.
+    QVERIFY(QMetaObject::invokeMethod(findRequired(window, "settingsNavScanning"), "click"));
+    QTRY_COMPARE(settingsDialog->property("activeCategoryIndex").toInt(), 2);
+    QVERIFY(!hashCheckBox->property("checked").toBool());
+    QVERIFY(hashCheckBox->setProperty("checked", true));
+    QVERIFY(QMetaObject::invokeMethod(hashCheckBox, "toggled"));
+    QTRY_VERIFY(fixture.controller.hashDuringDiscoveryEnabled());
+    fixture.controller.setHashDuringDiscoveryEnabled(false);
+    QTRY_VERIFY(!hashCheckBox->property("checked").toBool());
+
+    fixture.controller.setScanning(true);
+    QTRY_VERIFY(!hashCheckBox->property("enabled").toBool());
+    QVERIFY(hashCheckBox->setProperty("checked", true));
+    QVERIFY(QMetaObject::invokeMethod(hashCheckBox, "toggled"));
+    QTRY_VERIFY(!fixture.controller.hashDuringDiscoveryEnabled());
+    QTRY_VERIFY(!hashCheckBox->property("checked").toBool());
+    fixture.controller.setScanning(false);
+    QTRY_VERIFY(hashCheckBox->property("enabled").toBool());
+    fixture.controller.setHashDuringDiscoveryEnabled(true);
+    QTRY_VERIFY(hashCheckBox->property("checked").toBool());
+
+    // Close Settings and verify AppTitleBar theme menu still updates settingsThemeComboBox.
+    QVERIFY(QMetaObject::invokeMethod(closeSettingsButton, "click"));
+    QTRY_VERIFY(!settingsDialog->property("visible").toBool());
+    QObject* themeMenuButton = findRequired(window, "themeMenuButton");
+    QObject* themeMenu = findRequired(window, "themeMenu");
+    QObject* themeOptionSystem = findRequired(window, "themeOptionSystem");
+    QVERIFY(themeMenuButton != nullptr && themeMenu != nullptr && themeOptionSystem != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(themeMenuButton, "click"));
+    QTRY_VERIFY_WITH_TIMEOUT(themeMenu->property("visible").toBool(), 1000);
+    QVERIFY(QMetaObject::invokeMethod(themeOptionSystem, "click"));
+    QTRY_COMPARE(fixture.controller.themeMode(), QStringLiteral("system"));
+    QTRY_COMPARE(settingsThemeComboBox->property("currentIndex").toInt(), 0);
+    QCOMPARE(settingsThemeComboBox->property("currentText").toString(), QStringLiteral("System"));
+
+    // 4. cacheVerificationOldestFirstCheckBox: imperative checked write + toggled preserves
+    //    binding to controller.cacheVerificationPrioritizeOldest.
+    QObject* navHealth = findRequired(window, "navHealthButton");
+    QObject* cacheButton = findRequired(window, "healthOpenCacheButton");
+    QObject* cacheDialog = findRequired(window, "cacheHealthDialog");
+    QVERIFY(navHealth != nullptr && cacheButton != nullptr && cacheDialog != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(navHealth, "click"));
+    QTRY_COMPARE(window->property("activePageIndex").toInt(), 3);
+    QVERIFY(QMetaObject::invokeMethod(cacheButton, "click"));
+    QTRY_VERIFY(cacheDialog->property("visible").toBool());
+    QVERIFY(cacheOldestCheckBox->property("checked").toBool());
+    QVERIFY(cacheOldestCheckBox->setProperty("checked", false));
+    QVERIFY(QMetaObject::invokeMethod(cacheOldestCheckBox, "toggled"));
+    QTRY_VERIFY(!fixture.controller.cacheVerificationPrioritizeOldest());
+    fixture.controller.setCacheVerificationPrioritizeOldest(true);
+    QTRY_VERIFY(cacheOldestCheckBox->property("checked").toBool());
+    fixture.controller.setCacheVerificationPrioritizeOldest(false);
+    QTRY_VERIFY(!cacheOldestCheckBox->property("checked").toBool());
+
+    QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
+  }
+
+  void operationStripHiddenDetailAvoidsGridCellCollision()
+  {
+    QStringList qtWarnings;
+    capturedQtWarnings = &qtWarnings;
+    previousQtMessageHandler = qInstallMessageHandler(captureQtWarningsHandler);
+    const auto restoreHandler = qScopeGuard([]() {
+      qInstallMessageHandler(previousQtMessageHandler);
+      previousQtMessageHandler = nullptr;
+      capturedQtWarnings = nullptr;
+    });
+
+    UiFixture fixture;
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+
+    QQmlComponent component(
+      &fixture.engine,
+      QUrl(QStringLiteral("qrc:/qt/qml/DedupApp/qml/OperationStrip.qml")));
+    QVERIFY2(component.status() == QQmlComponent::Ready, qPrintable(component.errorString()));
+    std::unique_ptr<QObject> stripObject(component.create(fixture.engine.rootContext()));
+    auto* strip = qobject_cast<QQuickItem*>(stripObject.get());
+    QVERIFY(strip != nullptr);
+    strip->setParentItem(window->contentItem());
+    strip->setWidth(520);
+
+    auto* titleText = qobject_cast<QQuickItem*>(findRequired(strip, "operationStripTitleText"));
+    auto* detailText = qobject_cast<QQuickItem*>(findRequired(strip, "operationStripDetailText"));
+    QVERIFY(titleText != nullptr);
+    QVERIFY(detailText != nullptr);
+
+    const auto readAttachedInt = [](QQuickItem* item, const QString& propName) {
+      return QQmlProperty::read(item, propName, qmlContext(item)).toInt();
+    };
+
+    // Case 1: detail hidden (empty) and wrapDetail == false -> title spans (0,0..1), detail moves to row 1.
+    strip->setProperty("wrapDetail", false);
+    strip->setProperty("title", QStringLiteral("Moving files to Recycle Bin"));
+    strip->setProperty("detail", QString());
+    QTRY_VERIFY(!detailText->property("visible").toBool());
+    QCOMPARE(readAttachedInt(titleText, QStringLiteral("Layout.row")), 0);
+    QCOMPARE(readAttachedInt(titleText, QStringLiteral("Layout.column")), 0);
+    QCOMPARE(readAttachedInt(titleText, QStringLiteral("Layout.columnSpan")), 2);
+    QCOMPARE(readAttachedInt(detailText, QStringLiteral("Layout.row")), 1);
+    QCOMPARE(readAttachedInt(detailText, QStringLiteral("Layout.column")), 0);
+    QCOMPARE(readAttachedInt(detailText, QStringLiteral("Layout.columnSpan")), 2);
+
+    // Case 2: detail hidden because detail == title with wrapDetail == false -> still row 1.
+    strip->setProperty("detail", QStringLiteral("Moving files to Recycle Bin"));
+    QTRY_VERIFY(!detailText->property("visible").toBool());
+    QCOMPARE(readAttachedInt(detailText, QStringLiteral("Layout.row")), 1);
+    QCOMPARE(readAttachedInt(detailText, QStringLiteral("Layout.column")), 0);
+    QCOMPARE(readAttachedInt(detailText, QStringLiteral("Layout.columnSpan")), 2);
+
+    // Case 3: detail visible with wrapDetail == false -> side-by-side at (0,0) and (0,1).
+    strip->setProperty("detail", QStringLiteral("42 files checked"));
+    QTRY_VERIFY(detailText->property("visible").toBool());
+    QCOMPARE(readAttachedInt(titleText, QStringLiteral("Layout.row")), 0);
+    QCOMPARE(readAttachedInt(titleText, QStringLiteral("Layout.column")), 0);
+    QCOMPARE(readAttachedInt(titleText, QStringLiteral("Layout.columnSpan")), 1);
+    QCOMPARE(readAttachedInt(detailText, QStringLiteral("Layout.row")), 0);
+    QCOMPARE(readAttachedInt(detailText, QStringLiteral("Layout.column")), 1);
+    QCOMPARE(readAttachedInt(detailText, QStringLiteral("Layout.columnSpan")), 1);
+
+    // Case 4: wrapDetail == true -> title spans row 0, detail spans row 1.
+    strip->setProperty("wrapDetail", true);
+    QCOMPARE(readAttachedInt(titleText, QStringLiteral("Layout.columnSpan")), 2);
+    QCOMPARE(readAttachedInt(detailText, QStringLiteral("Layout.row")), 1);
+    QCOMPARE(readAttachedInt(detailText, QStringLiteral("Layout.column")), 0);
+    QCOMPARE(readAttachedInt(detailText, QStringLiteral("Layout.columnSpan")), 2);
+
+    QStringList gridWarnings;
+    for (const QString& warning : qtWarnings)
+    {
+      if (warning.contains(QStringLiteral("QGridLayoutEngine"), Qt::CaseInsensitive))
+      {
+        gridWarnings.push_back(warning);
+      }
+    }
+    QVERIFY2(gridWarnings.isEmpty(), qPrintable(gridWarnings.join(u'\n')));
     QVERIFY2(fixture.warnings.isEmpty(), qPrintable(warningReport(fixture.warnings)));
   }
 };

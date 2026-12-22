@@ -1652,14 +1652,7 @@ void AppController::requestScanStart(const bool requestedRestart)
   // the first few commits into a pinned checkpoint.  Cancel registered readers
   // and wait for their leases to leave before dispatching the scan, regardless
   // of the current WAL size.
-  const bool databaseReaderWatcherActive =
-    m_duplicateGroupsLoadWatcher.isRunning() || m_duplicateGroupsLoadCompletionPending
-    || m_partialResultsRefreshWatcher.isRunning() || m_partialResultsRefreshCompletionPending
-    || m_cacheHealthSummaryWatcher.isRunning()
-    || m_storageDiagnosticsWatcher.isRunning();
-  const bool databaseReaderLeaseActive =
-    m_databaseReadCoordinator && m_databaseReadCoordinator->activeReaderCount() > 0;
-  if (databaseReaderWatcherActive || databaseReaderLeaseActive)
+  if (!databaseReadersIdle())
   {
     if (m_duplicateGroupsLoadCancelToken)
     {
@@ -1677,6 +1670,42 @@ void AppController::requestScanStart(const bool requestedRestart)
     if (m_storageDiagnosticsCancelToken)
     {
       m_storageDiagnosticsCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_selectedFilesLoadCancelToken)
+    {
+      m_selectedFilesLoadCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_selectedLocationIndexCancelToken)
+    {
+      m_selectedLocationIndexCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_selectedLocationPageCancelToken)
+    {
+      m_selectedLocationPageCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_excludedScopePruneCancelToken)
+    {
+      m_excludedScopePruneCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_bulkMarkCancelToken)
+    {
+      m_bulkMarkCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_duplicateReconciliationCancelToken)
+    {
+      m_duplicateReconciliationCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_directoryIssuesLoadCancelToken)
+    {
+      m_directoryIssuesLoadCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_directoryIssueCountCancelToken)
+    {
+      m_directoryIssueCountCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_directoryIssueExclusionPreviewCancelToken)
+    {
+      m_directoryIssueExclusionPreviewCancelToken->store(true, std::memory_order_release);
     }
     if (m_databaseReadCoordinator)
     {
@@ -4596,13 +4625,7 @@ void AppController::resumeDeferredScanStartAfterDatabaseReader()
     }
     return;
   }
-  const bool databaseReaderWatcherActive =
-    m_duplicateGroupsLoadWatcher.isRunning() || m_duplicateGroupsLoadCompletionPending
-    || m_partialResultsRefreshWatcher.isRunning() || m_partialResultsRefreshCompletionPending
-    || m_cacheHealthSummaryWatcher.isRunning() || m_storageDiagnosticsWatcher.isRunning();
-  const bool databaseReaderLeaseActive =
-    m_databaseReadCoordinator && m_databaseReadCoordinator->activeReaderCount() > 0;
-  if (databaseReaderWatcherActive || databaseReaderLeaseActive)
+  if (!databaseReadersIdle())
   {
     if (m_duplicateGroupsLoadCancelToken)
     {
@@ -4619,6 +4642,42 @@ void AppController::resumeDeferredScanStartAfterDatabaseReader()
     if (m_storageDiagnosticsCancelToken)
     {
       m_storageDiagnosticsCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_selectedFilesLoadCancelToken)
+    {
+      m_selectedFilesLoadCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_selectedLocationIndexCancelToken)
+    {
+      m_selectedLocationIndexCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_selectedLocationPageCancelToken)
+    {
+      m_selectedLocationPageCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_excludedScopePruneCancelToken)
+    {
+      m_excludedScopePruneCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_bulkMarkCancelToken)
+    {
+      m_bulkMarkCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_duplicateReconciliationCancelToken)
+    {
+      m_duplicateReconciliationCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_directoryIssuesLoadCancelToken)
+    {
+      m_directoryIssuesLoadCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_directoryIssueCountCancelToken)
+    {
+      m_directoryIssueCountCancelToken->store(true, std::memory_order_release);
+    }
+    if (m_directoryIssueExclusionPreviewCancelToken)
+    {
+      m_directoryIssueExclusionPreviewCancelToken->store(true, std::memory_order_release);
     }
     if (m_databaseReadCoordinator)
     {

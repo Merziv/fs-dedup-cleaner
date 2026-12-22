@@ -2512,6 +2512,10 @@ AppController::~AppController()
   {
     m_backgroundCleanupWatcher.waitForFinished();
   }
+  if (m_manualCacheVerificationRunWatcher.isRunning())
+  {
+    m_manualCacheVerificationRunWatcher.waitForFinished();
+  }
   if (m_cacheHealthSummaryWatcher.isRunning())
   {
     m_cacheHealthSummaryWatcher.waitForFinished();
@@ -2531,7 +2535,7 @@ AppController::~AppController()
     DuplicateQueryService::removeLocationManifest(
       locationIndexFuture.result().index.manifestPath);
   }
-  if (m_selectedLocationPageCompletionPending)
+  if (m_selectedLocationPageWatcher.isRunning() || m_selectedLocationPageCompletionPending)
   {
     m_selectedLocationPageWatcher.waitForFinished();
   }
@@ -3826,8 +3830,12 @@ bool AppController::databaseReadersIdle(const QString& allowedOperationId) const
       }
   }
   return !m_storageDiagnosticsWatcher.isRunning()
+         && !m_storageDiagnosticsLoading
          && !m_cacheHealthSummaryWatcher.isRunning()
-         && !m_selectedFilesLoadWatcher.isRunning() && !m_duplicateGroupsLoadWatcher.isRunning()
+         && !m_selectedFilesLoadWatcher.isRunning()
+         && !m_selectedFilesLoadCompletionPending
+         && !m_duplicateGroupsLoadWatcher.isRunning()
+         && !m_duplicateGroupsLoadCompletionPending
          && !m_partialResultsRefreshWatcher.isRunning()
          && !m_partialResultsRefreshCompletionPending
          && !m_excludedScopePruneWatcher.isRunning() && !m_bulkMarkWatcher.isRunning()
@@ -3837,7 +3845,11 @@ bool AppController::databaseReadersIdle(const QString& allowedOperationId) const
          && !m_directoryIssueClearWatcher.isRunning()
          && !m_directoryIssueRetryWatcher.isRunning()
          && !m_selectedLocationIndexWatcher.isRunning()
-         && !m_selectedLocationPageWatcher.isRunning();
+         && !m_selectedLocationIndexCompletionPending
+         && !m_selectedLocationPageWatcher.isRunning()
+         && !m_selectedLocationPageCompletionPending
+         && !m_duplicateReconciliationWatcher.isRunning()
+         && !m_duplicateReconciliationCompletionPending;
 }
 
 void AppController::recordGuiStallProbeSample(

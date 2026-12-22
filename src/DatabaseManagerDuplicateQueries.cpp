@@ -61,6 +61,34 @@ QString escapeLikeLiteralPattern(const QString& raw)
   return escaped;
 }
 
+struct SamplePathSearchFilter final
+{
+  bool active = false;
+  QString predicate;
+  QString pattern;
+};
+
+SamplePathSearchFilter buildSamplePathSearchFilter(const QString& searchQuery)
+{
+  const QString trimmedSearch = searchQuery.trimmed();
+  if (trimmedSearch.isEmpty())
+    return {};
+  bool hasNonAsciiCase = false;
+  const QString globInner = dedup::buildCaseBlindSqlGlobPattern(
+    QStringView(trimmedSearch), /*normalizeSeparators=*/false, &hasNonAsciiCase);
+  if (hasNonAsciiCase)
+  {
+    return {
+      true,
+      QStringLiteral("LOWER(sample_path) GLOB ?"),
+      QLatin1Char('*') + globInner + QLatin1Char('*')};
+  }
+  return {
+    true,
+    QStringLiteral("sample_path LIKE ? ESCAPE '\\'"),
+    escapeLikeLiteralPattern(trimmedSearch)};
+}
+
 struct SummaryOverviewAggregates final
 {
   qint64 totalGroupCount = 0;
@@ -227,12 +255,9 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsFromDatabase(
     return groups;
   }
 
-  const QString trimmedSearch = searchQuery.trimmed();
-  const bool filterSearch = !trimmedSearch.isEmpty();
-  const QString searchPattern = filterSearch ? escapeLikeLiteralPattern(trimmedSearch) : QString();
-  const QString searchClause = filterSearch
-                                 ? QStringLiteral(" AND sample_path LIKE ? ESCAPE '\\'")
-                                 : QString();
+  const SamplePathSearchFilter searchFilter = buildSamplePathSearchFilter(searchQuery);
+  const QString searchClause =
+    searchFilter.active ? QStringLiteral(" AND ") + searchFilter.predicate : QString();
 
   const dedup::ScopeLikeFilter scopeFilter = dedup::buildScopeLikeFilter(scopes);
   const dedup::ScopeLikeFilter excludedScopeFilter = dedup::buildScopeLikeFilter(excludedScopes);
@@ -294,12 +319,12 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsFromDatabase(
   if (includeTotalGroupCount)
   {
     query.bindValue(bindIndex++, minimumCopies);
-    if (filterSearch)
-      query.bindValue(bindIndex++, searchPattern);
+    if (searchFilter.active)
+      query.bindValue(bindIndex++, searchFilter.pattern);
   }
   query.bindValue(bindIndex++, minimumCopies);
-  if (filterSearch)
-    query.bindValue(bindIndex++, searchPattern);
+  if (searchFilter.active)
+    query.bindValue(bindIndex++, searchFilter.pattern);
   if (maxGroups >= 0)
   {
     query.bindValue(bindIndex++, maxGroups);
@@ -876,15 +901,14 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsSummaryFromDa
   if (cancelled())
     return groups;
 
-  const QString trimmedSearch = searchQuery.trimmed();
+  const SamplePathSearchFilter searchFilter = buildSamplePathSearchFilter(searchQuery);
   const bool filterMedia = mode == dedup::MediaMode::Photos || mode == dedup::MediaMode::Videos;
   const bool filterCopies = minimumCopies > 2;
-  const bool filterSearch = !trimmedSearch.isEmpty();
+  const bool filterSearch = searchFilter.active;
   const bool anyFilter = filterMedia || filterCopies || filterSearch;
   const int mediaTypeValue =
     mode == dedup::MediaMode::Photos ? static_cast<int>(dedup::MediaType::Photo)
                                      : static_cast<int>(dedup::MediaType::Video);
-  const QString searchPattern = filterSearch ? escapeLikeLiteralPattern(trimmedSearch) : QString();
 
   QStringList whereClauses;
   if (filterMedia)
@@ -892,7 +916,7 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsSummaryFromDa
   if (filterCopies)
     whereClauses.push_back(QStringLiteral("copies >= ?"));
   if (filterSearch)
-    whereClauses.push_back(QStringLiteral("sample_path LIKE ? ESCAPE '\\'"));
+    whereClauses.push_back(searchFilter.predicate);
   const QString whereSql =
     whereClauses.isEmpty() ? QString() : QStringLiteral("WHERE ") + whereClauses.join(QStringLiteral(" AND ")) + QLatin1Char(' ');
 
@@ -902,47 +926,70 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsSummaryFromDa
     if (filterCopies)
       q.addBindValue(minimumCopies);
     if (filterSearch)
-      q.addBindValue(searchPattern);
+      q.addBindValue(searchFilter.pattern);
   };
 
   // Every summary row has copies >= 2 (HAVING COUNT(*) > 1): without a copies
   // threshold or search query, summary_meta already holds the exact count for
   // Both, Photos, and Videos in O(1).
-  if (matchingGroupCount != nullptr)
-  {
+  // For filtered queries that cannot use the sort-0 copies index range scan
+  // (any search filter, or a copies filter on a non-0 sort), compute the exact
+  // total via COUNT(*) OVER() in the page query so we scan groups once instead
+  // of twice. Keep the separate COUNT(*) when maxGroups == 0, when sort == 0
+  // with copies-only (which serves both COUNT(*) and LIMIT/OFFSET from
+  // groups[_media]_sort_0 without materializing the matching set), or as a
+  // rare fallback when an out-of-range OFFSET returns 0 rows.
+  const bool useWindowCount =
+    matchingGroupCount != nullptr
+    && maxGroups != 0
+    && (filterSearch || (filterCopies && groupSort != 0));
+  const auto runFilteredCount = [&]() -> bool {
     QSqlQuery count(db);
+    if (!count.prepare(QStringLiteral("SELECT COUNT(*) FROM groups ") + whereSql))
+    {
+      if (errorMessage != nullptr)
+        *errorMessage = count.lastError().text();
+      return false;
+    }
+    bindFilters(count);
+    if (!count.exec() || !count.next())
+    {
+      if (errorMessage != nullptr)
+        *errorMessage = count.lastError().text();
+      return false;
+    }
+    *matchingGroupCount = count.value(0).toLongLong();
+    return true;
+  };
+
+  if (matchingGroupCount != nullptr && !useWindowCount)
+  {
     if (!filterCopies && !filterSearch)
     {
+      QSqlQuery count(db);
       const QString metaCountSql =
         mode == dedup::MediaMode::Photos
           ? QStringLiteral("SELECT photo_group_count FROM summary_meta")
           : mode == dedup::MediaMode::Videos
               ? QStringLiteral("SELECT video_group_count FROM summary_meta")
               : QStringLiteral("SELECT total_count FROM summary_meta");
-      if (!count.prepare(metaCountSql))
+      if (!count.prepare(metaCountSql) || !count.exec() || !count.next())
       {
         if (errorMessage != nullptr)
           *errorMessage = count.lastError().text();
         return groups;
       }
+      *matchingGroupCount = count.value(0).toLongLong();
     }
     else
     {
-      if (!count.prepare(QStringLiteral("SELECT COUNT(*) FROM groups ") + whereSql))
-      {
-        if (errorMessage != nullptr)
-          *errorMessage = count.lastError().text();
+      if (maxGroups != 0)
+        ensureDuplicateGroupsSummarySortIndex(db, groupSort, mode, cancelToken);
+      if (cancelled())
         return groups;
-      }
-      bindFilters(count);
+      if (!runFilteredCount())
+        return groups;
     }
-    if (!count.exec() || !count.next())
-    {
-      if (errorMessage != nullptr)
-        *errorMessage = count.lastError().text();
-      return groups;
-    }
-    *matchingGroupCount = count.value(0).toLongLong();
   }
   if (maxGroups == 0 || cancelled())
     return groups;
@@ -951,10 +998,14 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsSummaryFromDa
     return groups;
   QSqlQuery query(db);
   query.setForwardOnly(true);
-  QString sql = QStringLiteral(
-    "SELECT hash,size_bytes,media_type,width,height,copies,total_size,oldest_touch,newest_touch,"
-    "sample_path,contains_partial FROM groups ")
-    + (anyFilter ? whereSql : QString()) + QStringLiteral("ORDER BY ")
+  QString sql = useWindowCount
+    ? QStringLiteral(
+        "SELECT hash,size_bytes,media_type,width,height,copies,total_size,oldest_touch,newest_touch,"
+        "sample_path,contains_partial,COUNT(*) OVER() FROM groups ")
+    : QStringLiteral(
+        "SELECT hash,size_bytes,media_type,width,height,copies,total_size,oldest_touch,newest_touch,"
+        "sample_path,contains_partial FROM groups ");
+  sql += (anyFilter ? whereSql : QString()) + QStringLiteral("ORDER BY ")
     + duplicateGroupOrderByClause(groupSort);
   if (maxGroups > 0)
     sql += QStringLiteral(" LIMIT ? OFFSET ?");
@@ -977,15 +1028,30 @@ QVector<dedup::DuplicateGroup> DatabaseManager::loadDuplicateGroupsSummaryFromDa
       *errorMessage = query.lastError().text();
     return groups;
   }
+  bool observedWindowCount = false;
   while (query.next())
   {
     if (cancelled())
       return {};
+    if (useWindowCount && !observedWindowCount)
+    {
+      *matchingGroupCount = query.value(11).toLongLong();
+      observedWindowCount = true;
+    }
     if (auto group = duplicateGroupFromQuery(query))
       groups.push_back(std::move(*group));
   }
-  if (query.lastError().isValid() && errorMessage != nullptr)
-    *errorMessage = query.lastError().text();
+  if (query.lastError().isValid())
+  {
+    if (errorMessage != nullptr)
+      *errorMessage = query.lastError().text();
+    return groups;
+  }
+  if (useWindowCount && !observedWindowCount && maxGroups > 0 && offsetGroups > 0 && !cancelled())
+  {
+    // An out-of-range OFFSET returns 0 window rows; resolve exact count only in this rare case.
+    static_cast<void>(runFilteredCount());
+  }
   return groups;
 }
 

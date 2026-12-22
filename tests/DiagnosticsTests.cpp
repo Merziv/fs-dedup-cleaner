@@ -262,6 +262,58 @@ private slots:
     QVERIFY(!error.isEmpty());
     QVERIFY(!dedup::diagnostics::isInitialized());
   }
+
+  void singlePassSanitizationAndFlushSemantics()
+  {
+    MessageHandlerScope handlers;
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    dedup::diagnostics::Options options;
+    options.directory = directory.path();
+    QString error;
+    QVERIFY2(dedup::diagnostics::initialize(options, &error), qPrintable(error));
+    const QString logPath = dedup::diagnostics::activeLogFilePath();
+
+    const QString rawInfo =
+      QStringLiteral("info C:\\secret\\a.jpg \\\\srv\\share\\b.jpg /home/secret/c.jpg \"D:/q/d.jpg\"");
+    const QString expectedInfo = dedup::diagnostics::sanitizeMessage(rawInfo);
+    qCInfo(dedup::diagnostics::scan).noquote() << rawInfo;
+    qCWarning(dedup::diagnostics::scan).noquote() << "warn E:\\private\\w.jpg";
+    qCCritical(dedup::diagnostics::scan).noquote() << "crit F:\\private\\c.jpg";
+    const QString oversized =
+      QStringLiteral("C:\\secret\\big.jpg, ") + QString(70 * 1024, QLatin1Char('z'));
+    qCInfo(dedup::diagnostics::scan).noquote() << oversized;
+
+    // Records must already be readable from diagnostics.jsonl before shutdown().
+    {
+      QFile liveLog(logPath);
+      QVERIFY(liveLog.open(QIODevice::ReadOnly));
+      const QList<QByteArray> liveLines = liveLog.readAll().trimmed().split('\n');
+      QCOMPARE(liveLines.size(), 4);
+
+      const QJsonObject infoRec = QJsonDocument::fromJson(liveLines.at(0)).object();
+      QCOMPARE(infoRec.value(QStringLiteral("level")).toString(), QStringLiteral("info"));
+      QCOMPARE(infoRec.value(QStringLiteral("message")).toString(), expectedInfo);
+      QVERIFY(!infoRec.value(QStringLiteral("message")).toString().contains(QStringLiteral("secret")));
+
+      const QJsonObject warnRec = QJsonDocument::fromJson(liveLines.at(1)).object();
+      QCOMPARE(warnRec.value(QStringLiteral("level")).toString(), QStringLiteral("warning"));
+      QVERIFY(!warnRec.value(QStringLiteral("message")).toString().contains(QStringLiteral("private")));
+      QVERIFY(warnRec.value(QStringLiteral("message")).toString().contains(QStringLiteral("<path:redacted>")));
+
+      const QJsonObject critRec = QJsonDocument::fromJson(liveLines.at(2)).object();
+      QCOMPARE(critRec.value(QStringLiteral("level")).toString(), QStringLiteral("critical"));
+      QVERIFY(!critRec.value(QStringLiteral("message")).toString().contains(QStringLiteral("private")));
+
+      const QJsonObject truncRec = QJsonDocument::fromJson(liveLines.at(3)).object();
+      QCOMPARE(truncRec.value(QStringLiteral("message_truncated")).toBool(), true);
+      QVERIFY(truncRec.value(QStringLiteral("message")).toString().endsWith(QStringLiteral(" [truncated]")));
+      QVERIFY(!truncRec.value(QStringLiteral("message")).toString().contains(QStringLiteral("secret")));
+    }
+
+    dedup::diagnostics::shutdown();
+    QVERIFY(!dedup::diagnostics::isInitialized());
+  }
 };
 
 QTEST_GUILESS_MAIN(DiagnosticsTests)

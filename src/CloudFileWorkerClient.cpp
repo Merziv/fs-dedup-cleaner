@@ -55,16 +55,6 @@ QString number(HANDLE value) { return QString::number(reinterpret_cast<quintptr>
 #endif
 }
 
-bool CloudFileWorkerClient::available()
-{
-#ifdef Q_OS_WIN
-  auto& state = registry(); const std::scoped_lock lock(state.mutex); state.reap();
-  return state.active + state.quarantined.size() < kMaximumCloudProcesses;
-#else
-  return false;
-#endif
-}
-
 CloudFileWorkerResult CloudFileWorkerClient::run(
   const InspectedFile& authorizedRoot, const CloudFileWorkerRequest& request,
   const std::atomic_bool* cancellationToken, const ProgressCallback& onProgress,

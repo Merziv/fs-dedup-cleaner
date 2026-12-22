@@ -28,9 +28,6 @@ public:
     const DirectoryBatchCallback& onDirectoryBatch = {},
     const std::function<bool()>& cancellationObserver = {}) const;
 
-  // Nonblocking; never causes native source filesystem I/O. Useful for retry admission.
-  [[nodiscard]] static bool available();
-
 private:
   Options m_options;
 };

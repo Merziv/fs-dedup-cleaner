@@ -1550,6 +1550,55 @@ void cloudWorkerIsolationAndPolicyBoundaries()
 #endif
 }
 
+void cloudWorkerThrottlesDirectoryProgressFramesToBatchBoundaries()
+{
+#ifdef _WIN32
+  TemporaryDirectory temporary;
+  constexpr std::size_t FileCount = 300;
+  for (std::size_t index = 0; index < FileCount; ++index)
+  {
+    std::ofstream file(temporary.path() / ("item-" + std::to_string(index) + ".jpg"), std::ios::binary);
+    REQUIRE(file.good());
+  }
+  auto root = dedup::inspectPhysicalDirectoryForTraversal(temporary.path());
+  REQUIRE(root.has_value());
+
+  dedup::CloudFileWorkerRequest request;
+  request.operation = dedup::CloudFileOperation::EnumerateDirectory;
+  request.expectedIdentity = root->identity;
+  request.attemptToken = QStringLiteral("real-worker-progress-throttle");
+
+  std::size_t progressFrames = 0;
+  quint64 maxReportedEntries = 0;
+  std::size_t deliveredEntries = 0;
+  dedup::CloudFileWorkerClient client;
+  const auto result = client.run(
+    *root,
+    request,
+    nullptr,
+    [&](const dedup::CloudFileProgress& progress) {
+      ++progressFrames;
+      if (progress.directoryEntries > maxReportedEntries)
+      {
+        maxReportedEntries = progress.directoryEntries;
+      }
+    },
+    [&](const QVector<dedup::NativeDirectoryEntry>& batch) {
+      deliveredEntries += static_cast<std::size_t>(batch.size());
+      return true;
+    });
+  REQUIRE(result.completed());
+  REQUIRE(deliveredEntries == FileCount);
+  REQUIRE(maxReportedEntries == FileCount);
+  // Batched throttling emits ~ceil(300/128) = 3 frames (or time-gated frames on slow hosts),
+  // never one JSON IPC frame per individual entry.
+  REQUIRE(progressFrames >= 1U);
+  REQUIRE(progressFrames < 64U);
+#else
+  throw TestSkipped("Cloud worker progress throttling is Windows-only.");
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -1560,6 +1609,8 @@ int main(int argc, char** argv)
 
   const std::vector<std::pair<std::string_view, std::function<void()>>> tests{
     {"cloud worker isolation and policy boundaries", cloudWorkerIsolationAndPolicyBoundaries},
+    {"cloud worker throttles directory progress frames to batch boundaries",
+     cloudWorkerThrottlesDirectoryProgressFramesToBatchBoundaries},
     {"slow native quantum diagnostic is bounded and path-free",
      slowNativeQuantumDiagnosticIsBoundedAndPathFree},
     {"producer publishes before consumer and respects 4096 bound",

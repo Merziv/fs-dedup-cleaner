@@ -3,8 +3,11 @@
 #include "Diagnostics.h"
 
 #include <QWKQuick/quickwindowagent.h>
+#include <QtCore/QAbstractNativeEventFilter>
+#include <QtCore/QByteArray>
 #include <QtCore/QCoreApplication>
 #include <QtCore/QEvent>
+#include <QtCore/QMetaObject>
 #include <QtCore/QOperatingSystemVersion>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QPalette>
@@ -65,6 +68,15 @@ bool isSoftwareRenderingActive(const QQuickWindow* window)
 }
 
 #ifdef Q_OS_WIN
+HWND nativeWindowHandle(const QQuickWindow* window)
+{
+  if (window == nullptr || window->handle() == nullptr)
+  {
+    return nullptr;
+  }
+  return reinterpret_cast<HWND>(window->winId());
+}
+
 bool isWindows1122H2OrGreater()
 {
   return QOperatingSystemVersion::current() >= QOperatingSystemVersion::Windows11_22H2;
@@ -103,26 +115,182 @@ QWK::WindowAgentBase::SystemButton mapSystemButtonRole(const int role)
 
 }  // namespace
 
+class WindowChromeController::NativeEventFilter final : public QAbstractNativeEventFilter
+{
+public:
+  explicit NativeEventFilter(WindowChromeController* owner) : m_owner(owner) {}
+
+  bool nativeEventFilter(
+    const QByteArray& eventType,
+    void* message,
+    qintptr* result) override
+  {
+#ifdef Q_OS_WIN
+    if (
+      m_owner == nullptr || message == nullptr
+      || (eventType != "windows_generic_MSG" && eventType != "windows_dispatcher_MSG"))
+    {
+      return false;
+    }
+
+    const QQuickWindow* const window = m_owner->m_window.data();
+    const HWND targetHwnd = nativeWindowHandle(window);
+    if (targetHwnd == nullptr)
+    {
+      return false;
+    }
+
+    const auto* const msg = static_cast<const MSG*>(message);
+    if (msg->hwnd != targetHwnd)
+    {
+      return false;
+    }
+
+    switch (msg->message)
+    {
+      case WM_ERASEBKGND: {
+        // Qt Quick composites transparent Mica windows through DirectComposition
+        // over a GDI redirection bitmap (Qt does not create top-level windows with
+        // WS_EX_NOREDIRECTIONBITMAP). Keep that GDI surface zeroed (ARGB 0,0,0,0)
+        // so DWM Mica remains visible instead of an opaque white erase fill.
+        if (m_owner->m_micaActive && !isSoftwareRenderingActive(window))
+        {
+          RECT clientRect{};
+          const auto hdc = reinterpret_cast<HDC>(msg->wParam);
+          if (hdc != nullptr && ::GetClientRect(targetHwnd, &clientRect) != FALSE)
+          {
+            const int width = clientRect.right - clientRect.left;
+            const int height = clientRect.bottom - clientRect.top;
+            if (width > 0 && height > 0)
+            {
+              ::PatBlt(hdc, 0, 0, width, height, BLACKNESS);
+            }
+          }
+          if (result != nullptr)
+          {
+            *result = 1;
+          }
+          return true;
+        }
+        break;
+      }
+      case WM_SHOWWINDOW: {
+        // Showing a previously hidden HWND (e.g. restoring from the system tray)
+        // makes DWM allocate a fresh white-filled GDI redirection bitmap.
+        if (msg->wParam != FALSE && m_owner->m_micaActive)
+        {
+          m_owner->scheduleClearMicaRedirectionSurface();
+        }
+        break;
+      }
+      case WM_ACTIVATE: {
+        if (LOWORD(msg->wParam) != WA_INACTIVE && m_owner->m_micaActive)
+        {
+          m_owner->scheduleClearMicaRedirectionSurface();
+        }
+        break;
+      }
+      case WM_DWMCOMPOSITIONCHANGED:
+      case WM_DISPLAYCHANGE:
+      case WM_DPICHANGED: {
+        m_owner->scheduleMicaRecovery(true);
+        break;
+      }
+      case WM_POWERBROADCAST: {
+        if (
+          msg->wParam == PBT_APMRESUMEAUTOMATIC || msg->wParam == PBT_APMRESUMESUSPEND)
+        {
+          m_owner->scheduleMicaRecovery(true);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    return false;
+#else
+    Q_UNUSED(eventType);
+    Q_UNUSED(message);
+    Q_UNUSED(result);
+    return false;
+#endif
+  }
+
+private:
+  WindowChromeController* m_owner = nullptr;
+};
+
 WindowChromeController::WindowChromeController(QObject* parent) : QObject(parent)
 {}
 
 WindowChromeController::~WindowChromeController()
 {
-  if (m_themeSignalsConnected)
+  if (QCoreApplication* const app = QCoreApplication::instance(); app != nullptr)
   {
-    if (QCoreApplication* const app = QCoreApplication::instance(); app != nullptr)
+    if (m_nativeEventFilter != nullptr)
+    {
+      app->removeNativeEventFilter(m_nativeEventFilter.get());
+    }
+    if (m_themeSignalsConnected)
     {
       app->removeEventFilter(this);
     }
+  }
+  if (!m_window.isNull())
+  {
+    m_window->removeEventFilter(this);
   }
 }
 
 bool WindowChromeController::eventFilter(QObject* watched, QEvent* event)
 {
+  if (event == nullptr)
+  {
+    return QObject::eventFilter(watched, event);
+  }
+
+  if (!m_window.isNull() && watched == m_window.data())
+  {
+    switch (event->type())
+    {
+      case QEvent::Show:
+        if (m_micaActive)
+        {
+          clearMicaRedirectionSurface();
+          scheduleClearMicaRedirectionSurface();
+        }
+        break;
+      case QEvent::Hide:
+        m_wasExposed = false;
+        break;
+      case QEvent::Expose: {
+        const bool exposed = m_window->isExposed();
+        if (exposed && !m_wasExposed && m_micaActive)
+        {
+          clearMicaRedirectionSurface();
+          scheduleClearMicaRedirectionSurface();
+        }
+        m_wasExposed = exposed;
+        break;
+      }
+      case QEvent::Resize:
+        if (m_micaActive && m_window->isVisible())
+        {
+          scheduleClearMicaRedirectionSurface();
+        }
+        break;
+      case QEvent::WinIdChange:
+        scheduleMicaRecovery(true);
+        break;
+      default:
+        break;
+    }
+    return QObject::eventFilter(watched, event);
+  }
+
   if (
-    event != nullptr
-    && (event->type() == QEvent::ApplicationPaletteChange
-        || event->type() == QEvent::ThemeChange))
+    event->type() == QEvent::ApplicationPaletteChange
+    || event->type() == QEvent::ThemeChange)
   {
     syncDarkMode();
     refreshMicaState();
@@ -163,6 +331,17 @@ bool WindowChromeController::attach(QQuickWindow* window)
   m_window = window;
   m_agent = std::move(agent);
   m_customChromeActive = true;
+  m_wasExposed = window->isExposed();
+  window->installEventFilter(this);
+
+  if (QCoreApplication* const app = QCoreApplication::instance(); app != nullptr)
+  {
+    if (m_nativeEventFilter == nullptr)
+    {
+      m_nativeEventFilter = std::make_unique<NativeEventFilter>(this);
+      app->installNativeEventFilter(m_nativeEventFilter.get());
+    }
+  }
 
   if (!m_themeSignalsConnected)
   {
@@ -186,6 +365,12 @@ bool WindowChromeController::attach(QQuickWindow* window)
     {
       syncDarkMode();
       refreshMicaState();
+      clearMicaRedirectionSurface();
+      scheduleClearMicaRedirectionSurface();
+    }
+    else
+    {
+      m_wasExposed = false;
     }
   });
   // sceneGraphInitialized is emitted on the render thread; queue back to the GUI
@@ -215,7 +400,7 @@ bool WindowChromeController::attach(QQuickWindow* window)
 #endif
 }
 
-void WindowChromeController::refreshMicaState(const bool emitOnChange)
+void WindowChromeController::refreshMicaState(const bool emitOnChange, const bool forceReapply)
 {
 #ifdef Q_OS_WIN
   if (m_window.isNull() || m_agent == nullptr)
@@ -230,7 +415,9 @@ void WindowChromeController::refreshMicaState(const bool emitOnChange)
   if (allowMica)
   {
     nextMicaActive =
-      m_micaActive ? true : m_agent->setWindowAttribute(QStringLiteral("mica"), true);
+      (m_micaActive && !forceReapply)
+        ? true
+        : m_agent->setWindowAttribute(QStringLiteral("mica"), true);
   }
   else if (m_micaActive)
   {
@@ -248,8 +435,97 @@ void WindowChromeController::refreshMicaState(const bool emitOnChange)
       emit chromeStateChanged();
     }
   }
+
+  if (m_micaActive)
+  {
+    clearMicaRedirectionSurface();
+    scheduleClearMicaRedirectionSurface();
+  }
 #else
   Q_UNUSED(emitOnChange);
+  Q_UNUSED(forceReapply);
+#endif
+}
+
+void WindowChromeController::clearMicaRedirectionSurface()
+{
+#ifdef Q_OS_WIN
+  if (
+    !m_micaActive || m_window.isNull() || !m_window->isVisible()
+    || isSoftwareRenderingActive(m_window.data()))
+  {
+    return;
+  }
+
+  const HWND hwnd = nativeWindowHandle(m_window.data());
+  if (hwnd == nullptr)
+  {
+    return;
+  }
+
+  RECT clientRect{};
+  if (::GetClientRect(hwnd, &clientRect) == FALSE)
+  {
+    return;
+  }
+
+  const int width = clientRect.right - clientRect.left;
+  const int height = clientRect.bottom - clientRect.top;
+  if (width <= 0 || height <= 0)
+  {
+    return;
+  }
+
+  if (HDC const hdc = ::GetDC(hwnd); hdc != nullptr)
+  {
+    // PatBlt(BLACKNESS) zeroes the GDI redirection bitmap (0x00000000 ARGB),
+    // making it transparent to DWM so Windows 11 Mica shows cleanly beneath
+    // Qt's DirectComposition surface in both Dark and Light themes.
+    ::PatBlt(hdc, 0, 0, width, height, BLACKNESS);
+    ::ReleaseDC(hwnd, hdc);
+  }
+#endif
+}
+
+void WindowChromeController::scheduleClearMicaRedirectionSurface()
+{
+#ifdef Q_OS_WIN
+  if (!m_micaActive || m_redirectionClearPending)
+  {
+    return;
+  }
+  m_redirectionClearPending = true;
+  QMetaObject::invokeMethod(
+    this,
+    [this]() {
+      m_redirectionClearPending = false;
+      clearMicaRedirectionSurface();
+    },
+    Qt::QueuedConnection);
+#endif
+}
+
+void WindowChromeController::scheduleMicaRecovery(const bool reapplyBackdrop)
+{
+#ifdef Q_OS_WIN
+  m_micaRecoveryReapplyBackdrop = m_micaRecoveryReapplyBackdrop || reapplyBackdrop;
+  if (m_micaRecoveryPending)
+  {
+    return;
+  }
+  m_micaRecoveryPending = true;
+  QMetaObject::invokeMethod(
+    this,
+    [this]() {
+      const bool reapply = m_micaRecoveryReapplyBackdrop;
+      m_micaRecoveryPending = false;
+      m_micaRecoveryReapplyBackdrop = false;
+      syncDarkMode();
+      refreshMicaState(true, reapply);
+    },
+    Qt::QueuedConnection);
+#else
+  Q_UNUSED(reapplyBackdrop);
 #endif
 }
 
@@ -267,7 +543,7 @@ void WindowChromeController::syncDarkMode()
     m_agent->setWindowAttribute(QStringLiteral("dark-mode"), darkMode);
   }
 
-  const auto hwnd = reinterpret_cast<HWND>(m_window->winId());
+  const HWND hwnd = nativeWindowHandle(m_window.data());
   if (hwnd != nullptr)
   {
     const BOOL useDarkMode = darkMode ? TRUE : FALSE;

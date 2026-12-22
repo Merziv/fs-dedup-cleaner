@@ -151,6 +151,7 @@ private slots:
   void schedulerMetadataValidationDoesNotTrialAfterQueueDrainsAtWindowBoundary();
   void schedulerMetadataValidationPromotesAfterTwoImprovingWindows();
   void schedulerMetadataValidationDownshiftRetainsBestLimit();
+  void schedulerMetadataValidationAcceptsInitialBaselineAndDownshiftsBeforePromotion();
   void schedulerMetadataValidationTrialRollsBackAfterSingleSignificantRegression_data();
   void schedulerMetadataValidationTrialRollsBackAfterSingleSignificantRegression();
   void schedulerMetadataValidationRollbackHasCooldown();
@@ -1547,6 +1548,92 @@ void ResourceGovernorTests::schedulerMetadataValidationDownshiftRetainsBestLimit
   QCOMPARE(device.metadataValidationBestLimit, std::uint32_t{2});
   QVERIFY(device.metadataValidationDecisionReason.contains(
     QStringLiteral("downshifted after a significant throughput regression")));
+}
+
+void ResourceGovernorTests::schedulerMetadataValidationAcceptsInitialBaselineAndDownshiftsBeforePromotion()
+{
+  Scheduler::Config config;
+  config.workerCount = 2;
+  config.descriptorLimit = 256;
+  config.metadataMetricsForTesting = [](const std::uint64_t evaluation) {
+    // Window 1 establishes the initial baseline at the UsbSsd seed limit (2).
+    // Window 2 degrades throughput by 50% before any +1 trial ever starts or
+    // promotes, proving the initial baseline was accepted and drives downshift.
+    return Scheduler::Config::MetadataValidationMetrics{
+      .throughputPerSecond = evaluation == 1U ? 100U : 50U,
+      .p95Nanoseconds = 100U,
+      .saturatedWindow = true,
+    };
+  };
+  Scheduler scheduler(config);
+  QVERIFY(scheduler.configure(
+    VolumePlan::fromResolvedScopes({VolumePlan::ResolvedScope{
+      .scopeIndex = 0,
+      .deviceKey = QStringLiteral("device:metadata-initial-baseline-downshift"),
+      .rootPath = QStringLiteral("D:\\"),
+      .volumeClass = Governor::VolumeClass::UsbSsd}})));
+
+  std::counting_semaphore<1024> releaseCallback{0};
+  std::counting_semaphore<1024> callbackStarted{0};
+  const auto releaseSchedulerOnExit = qScopeGuard([&]() {
+    releaseCallback.release(64);
+    scheduler.cancelPending();
+    scheduler.close();
+  });
+
+  constexpr int kSubmittedTasks = 33;
+  for (int index = 0; index < kSubmittedTasks; ++index)
+  {
+    QCOMPARE(
+      scheduler.submit(
+        Scheduler::TaskRequest{
+          .scopeIndex = 0,
+          .queuedDescriptorBytes = 1,
+          .outstandingReadBufferBytes = 0,
+          .needsContentReader = false,
+        },
+        [&releaseCallback, &callbackStarted](Governor::Permit) {
+          callbackStarted.release();
+          releaseCallback.acquire();
+        }),
+      Scheduler::SubmitOutcome::Accepted);
+  }
+
+  // Wait for both UsbSsd seed lanes to fill, then complete exactly 16 tasks
+  // (Window 1) and verify the initial baseline is accepted without promotion.
+  QVERIFY(callbackStarted.try_acquire_for(2s));
+  QVERIFY(callbackStarted.try_acquire_for(2s));
+  for (int completion = 0; completion < 16; ++completion)
+  {
+    releaseCallback.release();
+    QVERIFY(callbackStarted.try_acquire_for(2s));
+  }
+  QTRY_COMPARE_WITH_TIMEOUT(
+    scheduler.telemetrySnapshot().devices.constFirst().completedMetadataValidations,
+    std::uint64_t{16},
+    2000);
+  const Scheduler::DeviceTelemetry afterBaseline =
+    scheduler.telemetrySnapshot().devices.constFirst();
+  QCOMPARE(afterBaseline.completedMetadataValidations, std::uint64_t{16});
+  QCOMPARE(afterBaseline.metadataValidationLimit, std::uint32_t{2});
+  QVERIFY(!afterBaseline.metadataValidationTrialActive);
+  QCOMPARE(
+    afterBaseline.metadataValidationDecisionReason,
+    QStringLiteral("baseline validation window accepted"));
+
+  // Release the remaining tasks so Window 2 (completions 17..32) evaluates the
+  // 50% throughput regression against the accepted initial baseline and downshifts 2 -> 1.
+  releaseCallback.release(kSubmittedTasks - 16);
+  QVERIFY(scheduler.waitForIdle(5s));
+
+  const Scheduler::DeviceTelemetry afterDownshift =
+    scheduler.telemetrySnapshot().devices.constFirst();
+  QCOMPARE(afterDownshift.completedMetadataValidations, std::uint64_t{kSubmittedTasks});
+  QCOMPARE(afterDownshift.metadataValidationLimit, std::uint32_t{1});
+  QVERIFY(!afterDownshift.metadataValidationTrialActive);
+  QCOMPARE(
+    afterDownshift.metadataValidationDecisionReason,
+    QStringLiteral("downshifted after a significant throughput regression"));
 }
 
 void ResourceGovernorTests::schedulerMetadataValidationTrialRollsBackAfterSingleSignificantRegression_data()

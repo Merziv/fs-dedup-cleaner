@@ -72,6 +72,7 @@ add_library(fs_dedup_scope_scheduler STATIC
     src/ScopeAuthorization.h
     src/ScopeRepository.cpp
     src/ScopeRepository.h
+    src/ScanVolumePlan.cpp
     src/WorkScheduler.cpp
     src/WorkScheduler.h
 )
@@ -361,6 +362,7 @@ set(FS_DEDUP_QML_FILES
     qml/FluentButton.qml
     qml/FluentIcon.qml
     qml/FluentToggle.qml
+    qml/CleanupModeCheckBox.qml
     qml/FluentScrollBar.qml
     qml/SectionHeader.qml
     qml/StatusBadge.qml
@@ -375,6 +377,7 @@ set(FS_DEDUP_QML_FILES
     qml/QuickLookOverlay.qml
     qml/StagingDock.qml
     qml/SettingsDialog.qml
+    qml/MainAppDialogs.qml
     qml/DatabaseLocationRecoveryDialog.qml
     qml/DatabaseDecisionDialog.qml
 )
@@ -1231,9 +1234,24 @@ if(WIN32)
         "FS Dedup Cleaner database query helper"
         "fs_dedup_database_query_helper"
         "fs_dedup_database_query_helper.exe")
+    fs_dedup_add_windows_version_info(
+        fs_dedup_database_relocation_helper
+        "FS Dedup Cleaner database relocation helper"
+        "fs_dedup_database_relocation_helper"
+        "fs_dedup_database_relocation_helper.exe")
+    fs_dedup_add_windows_version_info(
+        fs_dedup_source_volume_health_helper
+        "FS Dedup Cleaner source volume health helper"
+        "fs_dedup_source_volume_health_helper"
+        "fs_dedup_source_volume_health_helper.exe")
+    fs_dedup_add_windows_version_info(
+        fsdc_cloud_file_worker
+        "FS Dedup Cleaner cloud file worker"
+        "fsdc_cloud_file_worker"
+        "fsdc_cloud_file_worker.exe")
 
     set_target_properties(fs_dedup_cleaner PROPERTIES WIN32_EXECUTABLE TRUE)
-    target_link_libraries(fs_dedup_cleaner PRIVATE dwmapi shell32 ole32 oleaut32 wbemuuid advapi32 bcrypt winmm)
+    target_link_libraries(fs_dedup_cleaner PRIVATE dwmapi gdi32 shell32 ole32 oleaut32 wbemuuid advapi32 bcrypt winmm)
     if(TARGET fs_dedup_cleaner_appcontroller_tests)
         target_link_libraries(fs_dedup_cleaner_appcontroller_tests PRIVATE shell32 ole32 oleaut32 wbemuuid advapi32 bcrypt winmm)
     endif()
@@ -1377,7 +1395,9 @@ if(WIN32)
 
         set(_fs_dedup_final_deployment_dependencies
             fs_dedup_cleaner
+            fsdc_cloud_file_worker
             fs_dedup_media_worker
+            fs_dedup_database_relocation_helper
             fs_dedup_database_query_helper
             fs_dedup_source_volume_health_helper)
         if(TARGET fs_dedup_cleaner_test_binaries)

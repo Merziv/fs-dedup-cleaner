@@ -1,4 +1,5 @@
 #include "IntrinsicPathPolicy.h"
+#include "PathUtils.h"
 
 #include <QtCore/QByteArray>
 #include <QtCore/QCoreApplication>
@@ -569,7 +570,8 @@ QByteArray intrinsicPathPolicyCompatibilityIdentity()
   return identity;
 }
 
-QString intrinsicProtectedPathSqlClause(const QString& pathExpression)
+QString intrinsicProtectedPathSqlClause(
+  const QString& pathExpression, const QStringList& applicationDirectoryPrefixes)
 {
   // Letter-free tests (separators, ':', '}', dot aliases, instr positions) read
   // the unlowered spelling: lower() without ICU maps only ASCII A-Z and keeps
@@ -664,26 +666,43 @@ QString intrinsicProtectedPathSqlClause(const QString& pathExpression)
       component + QStringLiteral(" IN (") + names.join(QStringLiteral(","))
       + QStringLiteral(")"));
   }
-  for (const QString& applicationPrefix : intrinsicApplicationDirectoryPrefixes())
+  for (const QString& applicationPrefix : applicationDirectoryPrefixes)
   {
-    QString escapedApplicationDirectory = applicationPrefix.toCaseFolded();
-    escapedApplicationDirectory.replace(QLatin1Char('\''), QStringLiteral("''"));
-    const QString quotedApplicationDirectory =
-      QStringLiteral("'") + escapedApplicationDirectory + QStringLiteral("'");
+    bool hasNonAsciiCase = false;
+    const QString globPattern = dedup::buildCaseBlindSqlGlobPattern(
+      applicationPrefix, /*normalizeSeparators=*/false, &hasNonAsciiCase);
     const QString comparablePath = QStringLiteral(
       "CASE "
       "WHEN substr(%1,1,8) IN ('//?/unc/','//./unc/') THEN '//'||substr(%1,9) "
       "WHEN substr(%2,1,4) IN ('//?/','//./') AND substr(%2,6,1)=':' THEN substr(%1,5) "
       "ELSE %1 END")
                                      .arg(normalized, raw);
-    protectedPredicates.push_back(
-      QStringLiteral("(%1=%2 OR substr(%1,1,length(%2)+1)=%2||'/')")
-        .arg(comparablePath, quotedApplicationDirectory));
+    if (hasNonAsciiCase)
+    {
+      const QString quotedGlob = quote(globPattern);
+      const QString quotedDescendantGlob = quote(globPattern + QStringLiteral("/*"));
+      protectedPredicates.push_back(
+        QStringLiteral("(%1 GLOB %2 OR %1 GLOB %3)")
+          .arg(comparablePath, quotedGlob, quotedDescendantGlob));
+    }
+    else
+    {
+      const QString quotedApplicationDirectory =
+        quote(dedup::asciiLowerForSql(applicationPrefix));
+      protectedPredicates.push_back(
+        QStringLiteral("(%1=%2 OR substr(%1,1,length(%2)+1)=%2||'/')")
+          .arg(comparablePath, quotedApplicationDirectory));
+    }
   }
   return protectedPredicates.isEmpty()
            ? QStringLiteral("1")
            : QStringLiteral("NOT (")
                + protectedPredicates.join(QStringLiteral(" OR ")) + QStringLiteral(")");
+}
+
+QString intrinsicProtectedPathSqlClause(const QString& pathExpression)
+{
+  return intrinsicProtectedPathSqlClause(pathExpression, intrinsicApplicationDirectoryPrefixes());
 }
 
 const std::vector<std::wstring>& intrinsicProtectedRootDirectoryNames()

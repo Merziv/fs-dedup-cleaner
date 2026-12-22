@@ -1566,6 +1566,8 @@ bool AppController::scanCacheResetDrainIdle() const
          && !m_partialResultsRefreshCompletionPending
          && !m_excludedScopePruneWatcher.isRunning() && !m_bulkMarkWatcher.isRunning()
          && !m_cacheHealthSummaryWatcher.isRunning()
+         && !m_duplicateReconciliationWatcher.isRunning()
+         && !m_duplicateReconciliationCompletionPending
          && !m_directoryIssuesLoadWatcher.isRunning()
          && !m_directoryIssueCountWatcher.isRunning()
          && !m_directoryIssueExclusionPreviewWatcher.isRunning()
@@ -1700,6 +1702,12 @@ void AppController::onStorageDiagnosticsFinished()
   {
     m_storageDiagnosticsCancelToken.reset();
   }
+  const auto resumeDeferredScan = qScopeGuard([this]() {
+    if (m_scanStartDeferredForDatabaseReader)
+    {
+      QTimer::singleShot(0, this, &AppController::resumeDeferredScanStartAfterDatabaseReader);
+    }
+  });
   const QString currentPath = m_database.databasePath();
   const bool accepted = result.generation == m_storageDiagnosticsGeneration
                         && result.dataEpoch == m_storageDiagnosticsDataEpoch
@@ -1915,6 +1923,10 @@ void AppController::dispatchStorageOptimizationSlice()
         setStatus(reason);
         dispatchPendingSelectedFilesAfterMaintenance();
         scheduleBackgroundMaintenance();
+      }
+      else if (m_controlledShutdownRequested && !m_shuttingDown)
+      {
+        advanceControlledShutdown();
       }
       return;
     }

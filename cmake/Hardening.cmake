@@ -41,7 +41,7 @@ set(FS_DEDUP_HARDENING_TARGETS
     "Optional target allowlist for hardening; empty hardens every executable, static, and object target"
 )
 set(FS_DEDUP_MANIFEST_TARGETS
-    "fs_dedup_cleaner;fs_dedup_media_worker;fs_dedup_database_relocation_helper;fs_dedup_database_query_helper;fs_dedup_source_volume_health_helper"
+    "fs_dedup_cleaner;fs_dedup_media_worker;fs_dedup_database_relocation_helper;fs_dedup_database_query_helper;fs_dedup_source_volume_health_helper;fsdc_cloud_file_worker"
     CACHE STRING
     "Executable targets that receive FS_DEDUP_APPLICATION_MANIFEST"
 )
@@ -281,6 +281,9 @@ function(_fs_dedup_apply_configured_release_engineering)
   endif()
   if(TARGET fs_dedup_source_volume_health_helper)
     list(APPEND _manifest_targets fs_dedup_source_volume_health_helper)
+  endif()
+  if(TARGET fsdc_cloud_file_worker)
+    list(APPEND _manifest_targets fsdc_cloud_file_worker)
   endif()
   list(REMOVE_DUPLICATES _manifest_targets)
   foreach(_target IN LISTS _manifest_targets)

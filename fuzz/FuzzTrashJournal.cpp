@@ -253,14 +253,19 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, const std::size_
   const auto loaded = TrashJournal::loadIncompleteItems(database);
   if (loaded)
   {
-    Q_UNUSED(
-      TrashJournal::reconcileStartup(
-        database,
-        [](const TrashJournal::ItemRecord&)
-          -> TrashJournal::Result<TrashJournal::ReconcileDecision> {
-          return TrashJournal::ReconcileDecision{
-            TrashJournal::ItemState::Failed, std::nullopt, QStringLiteral("fuzz reconciliation")};
-        }));
+    const auto callback =
+      [](const TrashJournal::ItemRecord&) -> TrashJournal::Result<TrashJournal::ReconcileDecision> {
+        return TrashJournal::ReconcileDecision{
+          TrashJournal::ItemState::Failed, std::nullopt, QStringLiteral("fuzz reconciliation")};
+      };
+    for (const TrashJournal::ItemRecord& item : *loaded)
+    {
+      const auto update = TrashJournal::decideItem(callback, item);
+      if (update)
+      {
+        Q_UNUSED(TrashJournal::updateItem(database, *update));
+      }
+    }
   }
   Q_UNUSED(
     TrashJournal::finishOperation(

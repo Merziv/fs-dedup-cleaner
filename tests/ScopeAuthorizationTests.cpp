@@ -1,6 +1,7 @@
 #include "BoundedScopeRevalidation.h"
 #include "FileIdentityQt.h"
 #include "IntrinsicPathPolicy.h"
+#include "PathUtils.h"
 #include "ScopeAuthorization.h"
 #include "WorkScheduler.h"
 
@@ -8,6 +9,7 @@
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
+#include <QtCore/QScopeGuard>
 #include <QtCore/QTemporaryDir>
 #include <QtCore/QThread>
 #include <QtTest/QTest>
@@ -570,6 +572,7 @@ private slots:
   void localFixedDriveWithoutReparseSupportIsRecycleCapable();
   void legacyMetadataFallbackRejectsUnsafeFailures();
   void remoteLocatorsAreScanOnly();
+  void localFileStateForCacheProbeHandlesLongPathsAndReparsePoints();
 };
 
 void ScopeAuthorizationTests::handleBudgetLeaseSplitsRetainExactOwnership()
@@ -3406,6 +3409,104 @@ void ScopeAuthorizationTests::remoteLocatorsAreScanOnly()
     dedup::TrashCapability::ScanOnly);
 #else
   QSKIP("Windows trash capability classification is only meaningful on Windows.");
+#endif
+}
+
+void ScopeAuthorizationTests::localFileStateForCacheProbeHandlesLongPathsAndReparsePoints()
+{
+#ifdef Q_OS_WIN
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+
+  // 1. Real regular file at a native path longer than MAX_PATH (260).
+  const auto toExtendedPath = [](const QString& path) {
+    const QString native = QDir::toNativeSeparators(path);
+    return native.startsWith(QStringLiteral("\\\\?\\")) ? native
+                                                        : QStringLiteral("\\\\?\\") + native;
+  };
+  QString deepDir = root.path();
+  QStringList createdDirs;
+  const QString segment(55, QLatin1Char('d'));
+  for (int depth = 0; depth < 6 && QDir::toNativeSeparators(deepDir).size() <= 270; ++depth)
+  {
+    deepDir = QDir(deepDir).filePath(segment);
+    const QString extendedDir = toExtendedPath(deepDir);
+    QVERIFY2(
+      CreateDirectoryW(reinterpret_cast<LPCWSTR>(extendedDir.utf16()), nullptr) != FALSE,
+      qPrintable(QStringLiteral("CreateDirectoryW failed for %1 (err=%2)")
+                   .arg(extendedDir)
+                   .arg(GetLastError())));
+    createdDirs.push_back(extendedDir);
+  }
+  const QString longFilePath = QDir(deepDir).filePath(QStringLiteral("probe-long-file.bin"));
+  const QString extendedLongFilePath = toExtendedPath(longFilePath);
+  const auto cleanupLongPath = qScopeGuard([&]() {
+    DeleteFileW(reinterpret_cast<LPCWSTR>(extendedLongFilePath.utf16()));
+    for (qsizetype index = createdDirs.size() - 1; index >= 0; --index)
+    {
+      RemoveDirectoryW(reinterpret_cast<LPCWSTR>(createdDirs.at(index).utf16()));
+    }
+  });
+  QVERIFY2(
+    QDir::toNativeSeparators(longFilePath).size() > 260,
+    qPrintable(QStringLiteral("Expected >260 char path, got %1")
+                 .arg(QDir::toNativeSeparators(longFilePath).size())));
+  const HANDLE longHandle = CreateFileW(
+    reinterpret_cast<LPCWSTR>(extendedLongFilePath.utf16()),
+    GENERIC_WRITE,
+    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    nullptr,
+    CREATE_ALWAYS,
+    FILE_ATTRIBUTE_NORMAL,
+    nullptr);
+  QVERIFY2(
+    longHandle != INVALID_HANDLE_VALUE,
+    qPrintable(QStringLiteral("CreateFileW failed (err=%1)").arg(GetLastError())));
+  static_cast<void>(CloseHandle(longHandle));
+
+  QCOMPARE(
+    dedup::localFileStateForCacheProbe(longFilePath),
+    dedup::LocalFileState::RegularFile);
+  QCOMPARE(
+    dedup::localFileStateForCacheProbe(extendedLongFilePath),
+    dedup::LocalFileState::RegularFile);
+
+  // 2. Directory junction returns MissingOrNotRegularFile.
+  const QString junctionTarget = QDir(root.path()).filePath(QStringLiteral("junction-target"));
+  const QString junctionPath = QDir(root.path()).filePath(QStringLiteral("junction-link"));
+  QVERIFY(QDir().mkpath(junctionTarget));
+  DWORD junctionError = ERROR_SUCCESS;
+  const JunctionCreationStatus junctionStatus =
+    createDirectoryJunction(junctionTarget, junctionPath, &junctionError);
+  QCOMPARE(junctionStatus, JunctionCreationStatus::Created);
+  const ScopedDirectoryJunction junctionGuard(junctionPath, &root);
+  QCOMPARE(
+    dedup::localFileStateForCacheProbe(junctionPath),
+    dedup::LocalFileState::MissingOrNotRegularFile);
+
+  // 3. File symlink (non-cloud reparse point) must not report RegularFile.
+  const QString symlinkTarget = QDir(root.path()).filePath(QStringLiteral("symlink-target.bin"));
+  const QString symlinkPath = QDir(root.path()).filePath(QStringLiteral("symlink-link.bin"));
+  QVERIFY(writeFile(symlinkTarget));
+  const QString nativeSymlinkTarget = QDir::toNativeSeparators(symlinkTarget);
+  const QString nativeSymlinkPath = QDir::toNativeSeparators(symlinkPath);
+  constexpr DWORD kAllowUnprivilegedCreate = 0x2U;
+  const BOOLEAN symlinkCreated = CreateSymbolicLinkW(
+    reinterpret_cast<LPCWSTR>(nativeSymlinkPath.utf16()),
+    reinterpret_cast<LPCWSTR>(nativeSymlinkTarget.utf16()),
+    kAllowUnprivilegedCreate);
+  if (symlinkCreated == FALSE)
+  {
+    QSKIP("Unprivileged file symlink creation is unavailable on this host.");
+  }
+  const auto cleanupSymlink = qScopeGuard([&]() {
+    DeleteFileW(reinterpret_cast<LPCWSTR>(nativeSymlinkPath.utf16()));
+  });
+  const dedup::LocalFileState symlinkState = dedup::localFileStateForCacheProbe(symlinkPath);
+  QVERIFY(symlinkState != dedup::LocalFileState::RegularFile);
+  QCOMPARE(symlinkState, dedup::LocalFileState::Unknown);
+#else
+  QSKIP("Windows localFileStateForCacheProbe test is Windows-only.");
 #endif
 }
 

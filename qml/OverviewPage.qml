@@ -121,24 +121,6 @@ Item {
         ? Math.max(4, 360 - page.videoRawSweep - 2)
         : (page.hasMediaBytes && page.photoReclaimableBytes > 0 ? 360 : 0)
 
-    function normalizedRootKey(locator) {
-        const normalized = String(locator || "").trim().replace(/\\/g, "/")
-        if (normalized.length >= 2 && normalized.charAt(1) === ":")
-            return normalized.charAt(0).toUpperCase() + ":/"
-        if (normalized.indexOf("//") === 0) {
-            let parts = normalized.slice(2).split("/").filter(function(segment) {
-                return segment.length > 0
-            })
-            if (parts.length >= 2 && parts[0] === "?"
-                    && parts[1].toLowerCase() === "unc") {
-                parts = parts.slice(2)
-            }
-            if (parts.length >= 2)
-                return ("//" + parts[0] + "/" + parts[1] + "/").toLowerCase()
-        }
-        return normalized.toLowerCase()
-    }
-
     function formatGroupCount(count) {
         const numeric = Math.max(0, Number(count || 0))
         return numeric === 1
@@ -177,7 +159,7 @@ Item {
                 ? page.controller.scopeStorageInfo : ({})
         for (let i = 0; i < scopes.length; ++i) {
             const raw = String(scopes[i] || "")
-            const rootKey = page.normalizedRootKey(raw)
+            const rootKey = FluentTheme.normalizedRootKey(raw)
             if (rootKey.length === 0 || seen[rootKey])
                 continue
             seen[rootKey] = true
@@ -593,51 +575,18 @@ Item {
                                         wrapMode: Text.Wrap
                                     }
 
-                                    CheckBox {
+                                    CleanupModeCheckBox {
                                         id: overviewCleanupModeToggle
                                         objectName: "overviewCleanupModeToggle"
+                                        controller: page.controller
                                         Layout.fillWidth: true
                                         leftPadding: 0
                                         text: qsTr("Prioritize largest files first (Cleanup mode)")
                                         font.family: FluentTheme.fontFamily
                                         font.pixelSize: FluentTheme.fontCaption
                                         enabled: page.scanOptionsEditable
-                                        Accessible.role: Accessible.CheckBox
-                                        Accessible.checkable: true
-                                        Accessible.checked: checked
                                         Accessible.name: qsTr("Prioritize largest files first")
-                                        Accessible.description: enabled
-                                                                ? qsTr("Check large videos and photos first (Cleanup mode) so big savings appear early.")
-                                                                : qsTr("Can't be changed during a scan.")
-
-                                        function requestCleanupMode(requested) {
-                                            if (!enabled || !page.controller)
-                                                return
-                                            page.controller.cleanupModeEnabled = requested
-                                            Qt.callLater(function() {
-                                                if (!overviewCleanupModeToggle || !page.controller)
-                                                    return
-                                                overviewCleanupModeToggle.checked = Qt.binding(function() {
-                                                    return Boolean(page.controller && page.controller.cleanupModeEnabled)
-                                                })
-                                            })
-                                        }
-
-                                        onToggled: requestCleanupMode(checked)
-                                        Keys.onReturnPressed: function(event) {
-                                            requestCleanupMode(!checked)
-                                            event.accepted = true
-                                        }
-                                        Keys.onEnterPressed: function(event) {
-                                            requestCleanupMode(!checked)
-                                            event.accepted = true
-                                        }
-                                    }
-
-                                    Binding {
-                                        target: overviewCleanupModeToggle
-                                        property: "checked"
-                                        value: Boolean(page.controller && page.controller.cleanupModeEnabled)
+                                        enabledDescription: qsTr("Check large videos and photos first (Cleanup mode) so big savings appear early.")
                                     }
 
                                     RowLayout {

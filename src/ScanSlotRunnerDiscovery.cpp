@@ -5894,6 +5894,10 @@ if (journalDeltaMode)
           dedup::binaryPathKeyForDatabase(QStringView(resolved.resolvedPath));
         const bool retiresFileLocator = !directory
           && (dedup::hasUsnChangeKind(resolved.change.kinds, dedup::UsnChangeKind::Delete)
+              || dedup::hasUsnChangeKind(
+                   resolved.change.kinds, dedup::UsnChangeKind::HardLinkChange)
+              || dedup::hasUsnChangeKind(
+                   resolved.change.kinds, dedup::UsnChangeKind::ReparsePointChange)
               || !resolved.renameFromPath.isEmpty()
               || (oldPathKey && currentPathKey && *oldPathKey != *currentPathKey));
         if (retiresFileLocator)
@@ -5932,6 +5936,25 @@ if (journalDeltaMode)
       // never every same-identity hard-link alias.
       appendDeletePathIfScoped(resolved.indexedPath, resolved.directoryChange);
     }
+    const bool hardLinkChange =
+      dedup::hasUsnChangeKind(resolved.change.kinds, dedup::UsnChangeKind::HardLinkChange);
+    const bool reparsePointChange =
+      dedup::hasUsnChangeKind(resolved.change.kinds, dedup::UsnChangeKind::ReparsePointChange);
+    const auto addFallbackScopesForPath = [&](const QString& path) {
+      if (path.isEmpty() || !pathUnderAnyScope(path, normalizedScopePrefixes)
+          || pathUnderExclusion(path, false))
+      {
+        return;
+      }
+      for (int index = 0; index < scanScopes.size(); ++index)
+      {
+        if (dedup::pathContains(scanScopes.at(index), path))
+        {
+          fallbackScopeIndices.insert(index);
+          break;
+        }
+      }
+    };
     if (resolved.directoryChange || (resolved.resolvedPath.isEmpty() && !resolved.indexedInScope))
     {
       const QString staleDirectoryPath =
@@ -5942,6 +5965,35 @@ if (journalDeltaMode)
         && !pathUnderExclusion(staleDirectoryPath, true))
       {
         staleSubtreePaths.push_back(staleDirectoryPath);
+      }
+
+      if (resolved.directoryChange && reparsePointChange)
+      {
+        bool addedFallbackScope = false;
+        for (const QString& candidatePath :
+             {resolved.provenDirectoryPath, staleDirectoryPath, resolved.resolvedPath})
+        {
+          if (
+            candidatePath.isEmpty() || !pathUnderAnyScope(candidatePath, normalizedScopePrefixes)
+            || pathUnderExclusion(candidatePath, true))
+          {
+            continue;
+          }
+          for (int index = 0; index < scanScopes.size(); ++index)
+          {
+            if (dedup::pathContains(scanScopes.at(index), candidatePath))
+            {
+              fallbackScopeIndices.insert(index);
+              addedFallbackScope = true;
+              break;
+            }
+          }
+        }
+        if (!addedFallbackScope && resolved.schedulerScopeIndex >= 0)
+        {
+          fallbackScopeIndices.insert(static_cast<int>(resolved.schedulerScopeIndex));
+        }
+        continue;
       }
 
       int provenScopeIndex = -1;
@@ -5985,6 +6037,24 @@ if (journalDeltaMode)
         fallbackScopeIndices.insert(static_cast<int>(resolved.schedulerScopeIndex));
       }
       continue;
+    }
+    if (hardLinkChange && resolved.indexedInScope)
+    {
+      if (!resolved.indexedIdentityPaths.isEmpty())
+      {
+        for (const QString& aliasPath : std::as_const(resolved.indexedIdentityPaths))
+        {
+          addFallbackScopesForPath(aliasPath);
+        }
+      }
+      else
+      {
+        addFallbackScopesForPath(resolved.indexedPath);
+      }
+    }
+    else if (reparsePointChange && resolved.indexedInScope && !resolved.currentMediaFile)
+    {
+      addFallbackScopesForPath(resolved.indexedPath);
     }
     if (!resolved.currentMediaFile)
     {

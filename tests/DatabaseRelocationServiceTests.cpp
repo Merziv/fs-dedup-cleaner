@@ -195,6 +195,7 @@ private slots:
   void validationRejectsCorruptInput();
   void rollbackRequiresExplicitConfirmation();
   void rollbackRejectsDestinationIdentitySubstitution();
+  void publishReusesVerifiedPreparedSnapshotAndFailsClosedOnInPlaceTampering();
 };
 
 void DatabaseRelocationServiceTests::candidateInspectionEnforcesVolumeAndReservePolicy()
@@ -683,6 +684,106 @@ void DatabaseRelocationServiceTests::rollbackRejectsDestinationIdentitySubstitut
     published, dedup::DatabaseRelocationService::RollbackConfirmation::Confirmed, &error));
   QVERIFY(error.contains(QStringLiteral("manifest-authorized"), Qt::CaseInsensitive));
   QVERIFY(QFileInfo::exists(published.destinationDatabasePath));
+}
+
+void DatabaseRelocationServiceTests::publishReusesVerifiedPreparedSnapshotAndFailsClosedOnInPlaceTampering()
+{
+  QTemporaryDir sourceDirectory;
+  QVERIFY(sourceDirectory.isValid());
+  const QString source = sourceDirectory.filePath(QStringLiteral("source.sqlite"));
+  QString error;
+  QVERIFY2(createCurrentFixture(source, &error), qPrintable(error));
+
+  // 1. Unmodified prepared snapshot publishes without re-running full DB scans.
+  {
+    QTemporaryDir destinationDirectory;
+    QVERIFY(destinationDirectory.isValid());
+    dedup::DatabaseRelocationService::PrepareRequest request;
+    request.destination = requestFor(source, destinationDirectory.path());
+    auto prepared = dedup::DatabaseRelocationService::prepare(request);
+    QVERIFY2(prepared.prepared, qPrintable(prepared.errorMessage));
+    QVERIFY(prepared.verifiedPreparedSnapshot.has_value());
+    QVERIFY(prepared.verifiedPreparedSnapshot->deleteJournalMode);
+    QVERIFY(prepared.verifiedPreparedSnapshot->trashJournalSchemaReady);
+
+    const auto published = dedup::DatabaseRelocationService::publish(&prepared);
+    QVERIFY2(published.published, qPrintable(published.errorMessage));
+    QCOMPARE(published.fullValidationCount, 0);
+    QVERIFY(published.validation.valid);
+    QCOMPARE(published.validation.schemaVersion, dedup::kCurrentDatabaseSchemaVersion);
+    QCOMPARE(published.validation.rowCounts.value(QStringLiteral("files")), qint64{1});
+    QCOMPARE(published.validation.rowCounts.value(QStringLiteral("trash_items")), qint64{1});
+  }
+
+  // 2. Reconstructed relocation without a cached snapshot runs pre-rename once
+  //    and skips the redundant post-rename full scan after handle rename.
+  {
+    QTemporaryDir destinationDirectory;
+    QVERIFY(destinationDirectory.isValid());
+    dedup::DatabaseRelocationService::PrepareRequest request;
+    request.destination = requestFor(source, destinationDirectory.path());
+    auto prepared = dedup::DatabaseRelocationService::prepare(request);
+    QVERIFY2(prepared.prepared, qPrintable(prepared.errorMessage));
+    prepared.verifiedPreparedSnapshot.reset();
+    prepared.validation = {};
+
+    const auto published = dedup::DatabaseRelocationService::publish(&prepared);
+    QVERIFY2(published.published, qPrintable(published.errorMessage));
+    QCOMPARE(published.fullValidationCount, 1);
+    QVERIFY(published.validation.valid);
+    QCOMPARE(published.validation.rowCounts.value(QStringLiteral("files")), qint64{1});
+  }
+
+  // 3. In-place tampering between prepare() and publish() invalidates the cached
+  //    snapshot, forces full validation, and fails closed without publishing.
+  {
+    QTemporaryDir destinationDirectory;
+    QVERIFY(destinationDirectory.isValid());
+    dedup::DatabaseRelocationService::PrepareRequest request;
+    request.destination = requestFor(source, destinationDirectory.path());
+    auto prepared = dedup::DatabaseRelocationService::prepare(request);
+    QVERIFY2(prepared.prepared, qPrintable(prepared.errorMessage));
+    QVERIFY(prepared.verifiedPreparedSnapshot.has_value());
+
+    // Advance Windows clock tick so NTFS ChangeTime reflects the same-size overwrite.
+    QTest::qSleep(20);
+    QFile tampered(prepared.temporaryDatabasePath);
+    QVERIFY(tampered.open(QIODevice::ReadWrite));
+    QVERIFY(tampered.size() >= 4096);
+    QVERIFY(tampered.seek(100));
+    QCOMPARE(tampered.write(QByteArray(256, '\xFF')), qint64{256});
+    QVERIFY(tampered.flush());
+    tampered.close();
+
+    const auto published = dedup::DatabaseRelocationService::publish(&prepared);
+    QVERIFY(!published.published);
+    QCOMPARE(published.fullValidationCount, 1);
+    QVERIFY(!QFileInfo::exists(prepared.destinationDatabasePath));
+  }
+
+  // 4. An unexpected SQLite sidecar appearing between prepare() and publish()
+  //    forces fallback to full validation instead of trusting the cached snapshot.
+  {
+    QTemporaryDir destinationDirectory;
+    QVERIFY(destinationDirectory.isValid());
+    dedup::DatabaseRelocationService::PrepareRequest request;
+    request.destination = requestFor(source, destinationDirectory.path());
+    auto prepared = dedup::DatabaseRelocationService::prepare(request);
+    QVERIFY2(prepared.prepared, qPrintable(prepared.errorMessage));
+
+    QFile strayWal(prepared.temporaryDatabasePath + QStringLiteral("-wal"));
+    QVERIFY(strayWal.open(QIODevice::WriteOnly));
+    strayWal.close();
+
+    const auto published = dedup::DatabaseRelocationService::publish(&prepared);
+    QVERIFY2(published.published, qPrintable(published.errorMessage));
+    QVERIFY(published.fullValidationCount >= 1);
+    for (const QString& sidecar :
+         dedup::DatabaseRelocationService::sqliteSidecarPaths(published.destinationDatabasePath))
+    {
+      QVERIFY(!QFileInfo::exists(sidecar));
+    }
+  }
 }
 
 QTEST_GUILESS_MAIN(DatabaseRelocationServiceTests)

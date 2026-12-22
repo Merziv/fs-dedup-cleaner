@@ -51,14 +51,7 @@ ApplicationWindow {
         || scanIssuesDialog.visible
         || cacheHealthDialog.visible
         || scanDetailsDialog.visible
-        || applicationExitGuardDialog.visible
-        || controlledShutdownDialog.visible
-        || forceApplicationExitDialog.visible
-        || restartScanConfirmDialog.visible
-        || scanIndexResetDialog.visible
-        || resetScanCacheDialog.visible
-        || trashConfirmDialog.visible
-        || unresolvedTrashHistoryDialog.visible
+        || appDialogs.anyModalDialogOpen
     property bool databaseCandidateSelectionPending: false
     readonly property string databaseCandidatePathForUi:
         controller.candidateDatabasePath
@@ -67,14 +60,13 @@ ApplicationWindow {
 
     function handleApplicationExitRequest() {
         if (controller.shutdownPhase !== 0) {
-            // Keep an already-running controlled shutdown visible and
-            // actionable when the user presses X/Alt+F4 again.
-            controlledShutdownDialog.open()
+            // controlledShutdownDialog.visible is bound declaratively to
+            // controller.shutdownPhase; calling open() would break that binding.
             return
         }
         tray.restoreWindow()
         if (controller.closeGuardRequired) {
-            applicationExitGuardDialog.open()
+            appDialogs.applicationExitGuardDialog.open()
             return
         }
         controller.beginControlledShutdown()
@@ -1561,7 +1553,6 @@ ApplicationWindow {
             return
         }
         if (root.controller.shutdownPhase !== 0) {
-            controlledShutdownDialog.open()
             return
         }
         if (root.tray.minimizeToTray && root.tray.hideToTray())
@@ -1651,11 +1642,11 @@ ApplicationWindow {
         }
         onRequestDatabaseFolderPicker: databaseFolderDialog.open()
         onRequestReturnDatabaseToDefault: root.requestReturnDatabaseToDefault()
-        onRequestResetScanCache: resetScanCacheDialog.open()
+        onRequestResetScanCache: appDialogs.resetScanCacheDialog.open()
         onRequestOpenScanIssues: function(scope) {
             scanIssuesDialog.openForRetainedScope(scope)
         }
-        onRequestOpenUnresolvedTrashHistory: unresolvedTrashHistoryDialog.open()
+        onRequestOpenUnresolvedTrashHistory: appDialogs.unresolvedTrashHistoryDialog.open()
         onRequestRejectDatabaseDecision: {
             if (databaseDecisionDialog.visible)
                 databaseDecisionDialog.reject()
@@ -1703,412 +1694,12 @@ ApplicationWindow {
                     ? root.liveScanVolumeRows : root.retainedScanVolumeRows
     }
 
-    Dialog {
-        id: applicationExitGuardDialog
-        objectName: "applicationExitGuardDialog"
-        parent: Overlay.overlay
-        modal: true
-        closePolicy: Popup.CloseOnEscape
-        standardButtons: Dialog.NoButton
-        width: Math.min(580, parent ? parent.width - 32 : 580)
-        x: parent ? Math.round((parent.width - width) / 2) : 0
-        y: parent ? Math.round((parent.height - height) / 2) : 0
-        title: qsTr("Quit while saving?")
-
-        footer: RowLayout {
-            spacing: FluentTheme.space8
-            Item { Layout.fillWidth: true }
-            FluentButton {
-                id: keepApplicationRunningButton
-                objectName: "keepApplicationRunningButton"
-                text: qsTr("Keep running")
-                kind: "primary"
-                focus: applicationExitGuardDialog.visible
-                accessibleDescription: qsTr("Keep the app running")
-                onClicked: applicationExitGuardDialog.close()
-            }
-            FluentButton {
-                objectName: "quitApplicationSafelyButton"
-                text: qsTr("Quit safely")
-                kind: "danger"
-                accessibleDescription: qsTr("Save progress, then quit")
-                onClicked: {
-                    applicationExitGuardDialog.close()
-                    root.controller.beginControlledShutdown()
-                }
-            }
-        }
-
-        contentItem: ColumnLayout {
-            width: applicationExitGuardDialog.width - FluentTheme.space16 * 2
-            spacing: FluentTheme.space12
-
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("The app is still saving your progress.")
-                color: FluentTheme.textPrimary
-                font.family: FluentTheme.strongFontFamily
-                font.pixelSize: 14
-                wrapMode: Text.Wrap
-                Accessible.name: text
-            }
-
-            Repeater {
-                model: root.controller.closeGuardReasons
-                delegate: Text {
-                    required property string modelData
-                    Layout.fillWidth: true
-                    text: qsTr("• %1").arg(modelData)
-                    color: FluentTheme.textSecondary
-                    font.family: FluentTheme.fontFamily
-                    wrapMode: Text.Wrap
-                    Accessible.name: modelData
-                }
-            }
-
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("Quit safely saves your progress first. Your files are not affected.")
-                color: FluentTheme.warning
-                font.family: FluentTheme.fontFamily
-                wrapMode: Text.Wrap
-                Accessible.name: text
-            }
-        }
-    }
-
-    Dialog {
-        id: controlledShutdownDialog
-        objectName: "controlledShutdownDialog"
-        parent: Overlay.overlay
-        modal: true
-        closePolicy: Popup.NoAutoClose
-        standardButtons: Dialog.NoButton
-        visible: root.controller.shutdownPhase === 1
-                 || root.controller.shutdownPhase === 2
-                 || root.controller.shutdownPhase === 4
-        width: Math.min(520, parent ? parent.width - 32 : 520)
-        x: parent ? Math.round((parent.width - width) / 2) : 0
-        y: parent ? Math.round((parent.height - height) / 2) : 0
-        title: qsTr("Stopping safely")
-
-        contentItem: ColumnLayout {
-            width: controlledShutdownDialog.width - FluentTheme.space16 * 2
-            spacing: FluentTheme.space12
-            BusyIndicator {
-                Layout.alignment: Qt.AlignHCenter
-                running: controlledShutdownDialog.visible
-                Accessible.name: qsTr("Stopping safely")
-            }
-            Text {
-                objectName: "controlledShutdownStatusText"
-                Layout.fillWidth: true
-                text: root.controller.shutdownStatus
-                color: FluentTheme.textPrimary
-                font.family: FluentTheme.fontFamily
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.Wrap
-                Accessible.name: text
-            }
-
-            Text {
-                objectName: "controlledShutdownWaitOwnerText"
-                Layout.fillWidth: true
-                visible: root.controller.shutdownWaitOwnerLabel !== undefined
-                         && String(root.controller.shutdownWaitOwnerLabel).length > 0
-                text: root.controller.shutdownWaitOwnerLabel === undefined
-                      ? "" : qsTr("Waiting for: %1").arg(root.controller.shutdownWaitOwnerLabel)
-                color: FluentTheme.textSecondary
-                font.family: FluentTheme.strongFontFamily
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.Wrap
-                Accessible.name: text
-            }
-
-            Text {
-                objectName: "controlledShutdownElapsedText"
-                Layout.fillWidth: true
-                text: root.controller.shutdownElapsedMs === undefined
-                      ? "" : qsTr("Elapsed: %1 s").arg(
-                                Math.floor(Number(root.controller.shutdownElapsedMs) / 1000))
-                color: FluentTheme.textSecondary
-                font.family: FluentTheme.fontFamily
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.Wrap
-                Accessible.name: text
-            }
-
-            ColumnLayout {
-                objectName: "controlledShutdownBlockerDetails"
-                Layout.fillWidth: true
-                spacing: FluentTheme.space4
-                visible: root.controller.shutdownBlockerDetails !== undefined
-                         && root.controller.shutdownBlockerDetails.length > 0
-
-                Repeater {
-                    model: root.controller.shutdownBlockerDetails === undefined
-                           ? [] : root.controller.shutdownBlockerDetails
-                    delegate: Text {
-                        required property string modelData
-                        Layout.fillWidth: true
-                        text: qsTr("• %1").arg(modelData)
-                        color: FluentTheme.textSecondary
-                        font.family: FluentTheme.fontFamily
-                        wrapMode: Text.Wrap
-                        Accessible.name: modelData
-                    }
-                }
-            }
-
-            Text {
-                objectName: "controlledShutdownForceHintText"
-                Layout.fillWidth: true
-                visible: root.controller.shutdownForceExitAvailable === true
-                text: qsTr("This is taking longer than usual. You can quit now; unfinished work is restored next time.")
-                color: FluentTheme.warning
-                font.family: FluentTheme.fontFamily
-                wrapMode: Text.Wrap
-                Accessible.name: text
-            }
-        }
-
-        footer: ColumnLayout {
-            width: controlledShutdownDialog.width - FluentTheme.space16 * 2
-            spacing: FluentTheme.space8
-
-            FluentButton {
-                id: keepAppOpenDuringShutdownButton
-                objectName: "keepAppOpenDuringShutdownButton"
-                Layout.fillWidth: true
-                text: qsTr("Keep app open")
-                kind: "primary"
-                enabled: root.controller.shutdownCancelAvailable === undefined
-                         ? false : root.controller.shutdownCancelAvailable
-                focus: controlledShutdownDialog.visible
-                       && root.controller.shutdownCancelAvailable === true
-                accessibleDescription: qsTr("Cancel quitting and keep the app open")
-                onClicked: {
-                    root.controller.cancelControlledShutdown()
-                    controlledShutdownDialog.close()
-                }
-            }
-
-            FluentButton {
-                id: forceApplicationExitButton
-                objectName: "forceApplicationExitButton"
-                Layout.fillWidth: true
-                visible: root.controller.shutdownForceExitAvailable === true
-                text: qsTr("Quit now")
-                kind: "danger"
-                accessibleDescription: qsTr("Quit without waiting")
-                onClicked: forceApplicationExitDialog.open()
-            }
-        }
-    }
-
-    Dialog {
-        id: forceApplicationExitDialog
-        objectName: "forceApplicationExitDialog"
-        parent: Overlay.overlay
-        modal: true
-        closePolicy: Popup.CloseOnEscape
-        standardButtons: Dialog.NoButton
-        width: Math.min(520, parent ? parent.width - 32 : 520)
-        x: parent ? Math.round((parent.width - width) / 2) : 0
-        y: parent ? Math.round((parent.height - height) / 2) : 0
-        title: qsTr("Quit without waiting?")
-
-        contentItem: ColumnLayout {
-            width: forceApplicationExitDialog.width - FluentTheme.space16 * 2
-            spacing: FluentTheme.space12
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("Still waiting for %1. If you quit now, unfinished work is restored next time you open the app.")
-                      .arg(root.controller.shutdownWaitOwnerLabel === undefined
-                           ? qsTr("current work") : root.controller.shutdownWaitOwnerLabel)
-                color: FluentTheme.textPrimary
-                font.family: FluentTheme.fontFamily
-                wrapMode: Text.Wrap
-                Accessible.name: text
-            }
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("Your files are not affected.")
-                color: FluentTheme.warning
-                font.family: FluentTheme.fontFamily
-                wrapMode: Text.Wrap
-                Accessible.name: text
-            }
-        }
-
-        footer: ColumnLayout {
-            width: forceApplicationExitDialog.width - FluentTheme.space16 * 2
-            spacing: FluentTheme.space8
-            FluentButton {
-                id: keepWaitingForSafeExitButton
-                objectName: "keepWaitingForSafeExitButton"
-                Layout.fillWidth: true
-                text: qsTr("Keep waiting")
-                kind: "primary"
-                focus: forceApplicationExitDialog.visible
-                accessibleDescription: qsTr("Keep waiting for the app to finish saving")
-                onClicked: forceApplicationExitDialog.close()
-            }
-            FluentButton {
-                id: confirmForceApplicationExitButton
-                objectName: "confirmForceApplicationExitButton"
-                Layout.fillWidth: true
-                text: qsTr("Quit now")
-                kind: "danger"
-                enabled: root.controller.shutdownForceExitAvailable === true
-                accessibleDescription: qsTr("Quit now. Unfinished work is restored next time.")
-                onClicked: {
-                    forceApplicationExitDialog.close()
-                    root.controller.forceControlledShutdown()
-                }
-            }
-        }
-    }
-
-    Dialog {
-        id: restartScanConfirmDialog
-        objectName: "restartScanConfirmDialog"
-        parent: Overlay.overlay
-        modal: true
-        closePolicy: Popup.CloseOnEscape
-        standardButtons: Dialog.NoButton
-        width: Math.min(520, parent ? parent.width - 32 : 520)
-        x: parent ? Math.round((parent.width - width) / 2) : 0
-        y: parent ? Math.round((parent.height - height) / 2) : 0
-        title: qsTr("Start the scan over?")
-
-        footer: RowLayout {
-            spacing: FluentTheme.space8
-            Item { Layout.fillWidth: true }
-            FluentButton {
-                id: keepScanProgressButton
-                objectName: "keepScanProgressButton"
-                text: qsTr("Keep progress")
-                kind: "primary"
-                focus: restartScanConfirmDialog.visible
-                accessibleDescription: qsTr("Keep the saved scan progress")
-                onClicked: restartScanConfirmDialog.close()
-            }
-            FluentButton {
-                objectName: "confirmRestartScanButton"
-                text: qsTr("Start over")
-                kind: "danger"
-                accessibleDescription: qsTr("Discard saved scan progress and scan every folder again")
-                onClicked: {
-                    restartScanConfirmDialog.close()
-                    root.controller.restartScan()
-                }
-            }
-        }
-
-        contentItem: ColumnLayout {
-            width: restartScanConfirmDialog.width - FluentTheme.space16 * 2
-            spacing: FluentTheme.space12
-
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("Saved scan progress is discarded and every folder is scanned again from the start.")
-                color: FluentTheme.textPrimary
-                font.family: FluentTheme.fontFamily
-                wrapMode: Text.Wrap
-                Accessible.name: text
-            }
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("Unchanged files are not read again. Your files are not affected.")
-                color: FluentTheme.warning
-                font.family: FluentTheme.fontFamily
-                wrapMode: Text.Wrap
-                Accessible.name: text
-            }
-        }
-    }
-
-    Dialog {
-        id: scanIndexResetDialog
-        objectName: "scanIndexResetDialog"
-        property bool automaticPromptSuppressed: false
-        parent: Overlay.overlay
-        implicitWidth: 540
-        x: Math.round((parent.width - width) / 2)
-        y: Math.round((parent.height - height) / 2)
-        title: qsTr("Clear saved scan data?")
-        modal: true
-        standardButtons: Dialog.Yes | Dialog.No
-        closePolicy: Popup.CloseOnEscape
-        onAccepted: {
-            automaticPromptSuppressed = true
-            root.controller.confirmScanIndexReset()
-        }
-        onRejected: {
-            automaticPromptSuppressed = true
-            root.controller.declineScanIndexReset()
-        }
-
-        contentItem: ColumnLayout {
-            width: 492
-            spacing: FluentTheme.space12
-
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("To keep scanning, %1 of saved scan data needs to be cleared once.")
-                      .arg(root.controller.formatBytesForUi(root.controller.scanIndexCacheBytes))
-                color: FluentTheme.textPrimary
-                font.family: FluentTheme.strongFontFamily
-                font.pixelSize: 14
-                wrapMode: Text.Wrap
-            }
-
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("Your files and settings are not affected. If you choose No, scanning and cleanup stay off until you clear it.")
-                color: FluentTheme.textSecondary
-                font.family: FluentTheme.fontFamily
-                font.pixelSize: 12
-                wrapMode: Text.Wrap
-            }
-        }
-    }
-
-    Dialog {
-        id: resetScanCacheDialog
-        objectName: "resetScanCacheDialog"
-        parent: Overlay.overlay
-        implicitWidth: 560
-        x: Math.round((parent.width - width) / 2)
-        y: Math.round((parent.height - height) / 2)
-        title: qsTr("Clear saved scan data?")
-        modal: true
-        standardButtons: Dialog.Yes | Dialog.No
-        closePolicy: Popup.CloseOnEscape
-        onAccepted: root.controller.resetScanCache()
-
-        contentItem: ColumnLayout {
-            width: 512
-            spacing: FluentTheme.space12
-
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("This clears saved scan results. Your files are not affected.")
-                color: FluentTheme.textPrimary
-                font.family: FluentTheme.strongFontFamily
-                font.pixelSize: 14
-                wrapMode: Text.Wrap
-            }
-
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("Your folders and settings are kept. Run a new scan to find duplicates again.")
-                color: FluentTheme.textSecondary
-                font.family: FluentTheme.fontFamily
-                font.pixelSize: 12
-                wrapMode: Text.Wrap
-            }
+    MainAppDialogs {
+        id: appDialogs
+        controller: root.controller
+        onTrashHistoryRecoveryAcknowledged: {
+            if (settingsDialog.visible)
+                settingsDialog.recoveryReviewRequested = true
         }
     }
 
@@ -2120,14 +1711,6 @@ ApplicationWindow {
         function onScanCommitSummaryChanged() {
             root.retainScanDiagnostics()
         }
-        function onScanIndexResetStateChanged() {
-            if (root.controller.scanIndexResetRequired
-                    && !root.controller.scanIndexResetInProgress
-                    && !scanIndexResetDialog.automaticPromptSuppressed)
-                scanIndexResetDialog.open()
-            else
-                scanIndexResetDialog.close()
-        }
         function onScanCacheResetReviewChanged() {
             if (root.controller.scanCacheResetReviewRequired === true) {
                 cacheHealthDialog.close()
@@ -2138,156 +1721,8 @@ ApplicationWindow {
 
     Component.onCompleted: {
         root.retainScanFailure()
-        if (root.controller.scanIndexResetRequired
-                && !root.controller.scanIndexResetInProgress
-                && !scanIndexResetDialog.automaticPromptSuppressed)
-            scanIndexResetDialog.open()
         if (root.controller.scanCacheResetReviewRequired === true)
             root.focusScanCacheLocationReview()
-    }
-
-    Dialog {
-        id: trashConfirmDialog
-        objectName: "trashConfirmDialog"
-        parent: Overlay.overlay
-        implicitWidth: 480
-        x: Math.round((parent.width - width) / 2)
-        y: Math.round((parent.height - height) / 2)
-        title: qsTr("Move marked files to Recycle Bin?")
-        modal: true
-        standardButtons: Dialog.Ok | Dialog.Cancel
-        closePolicy: Popup.CloseOnEscape
-        onAccepted: root.controller.moveMarkedToTrash()
-
-        contentItem: ColumnLayout {
-            width: 432
-            spacing: FluentTheme.space12
-
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("Move %1 file(s) to the Recycle Bin?")
-                      .arg(root.controller.formatCountForUi(
-                               root.controller.markedForTrashCount))
-                color: FluentTheme.textPrimary
-                font.family: FluentTheme.strongFontFamily
-                font.pixelSize: 14
-                wrapMode: Text.Wrap
-            }
-
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("Files go to the Recycle Bin. Each one is checked again first, and one copy is always kept.")
-                color: FluentTheme.textSecondary
-                font.family: FluentTheme.fontFamily
-                font.pixelSize: 12
-                wrapMode: Text.Wrap
-            }
-        }
-    }
-
-    Dialog {
-        id: unresolvedTrashHistoryDialog
-        objectName: "unresolvedTrashHistoryDialog"
-        parent: Overlay.overlay
-        implicitWidth: 560
-        x: Math.round((parent.width - width) / 2)
-        y: Math.round((parent.height - height) / 2)
-        modal: true
-        padding: FluentTheme.space16
-        standardButtons: Dialog.NoButton
-        closePolicy: Popup.CloseOnEscape
-
-        background: Rectangle {
-            color: FluentTheme.surface
-            radius: FluentTheme.surfaceRadius
-            border.color: FluentTheme.stroke
-            border.width: 1
-        }
-
-        header: Rectangle {
-            implicitHeight: 64
-            color: FluentTheme.surfaceSecondary
-            radius: FluentTheme.surfaceRadius
-
-            Text {
-                anchors.fill: parent
-                anchors.margins: FluentTheme.space16
-                text: qsTr("Review Recycle Bin history?")
-                color: FluentTheme.textPrimary
-                font.family: FluentTheme.strongFontFamily
-                font.pixelSize: 18
-                wrapMode: Text.Wrap
-                verticalAlignment: Text.AlignVCenter
-            }
-        }
-
-        footer: Rectangle {
-            implicitHeight: 68
-            color: FluentTheme.surfaceSecondary
-            radius: FluentTheme.surfaceRadius
-
-            RowLayout {
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                anchors.rightMargin: FluentTheme.space16
-                spacing: FluentTheme.space8
-
-                FluentButton {
-                    objectName: "cancelTrashHistoryButton"
-                    text: qsTr("Cancel")
-                    accessibleDescription: qsTr("Close without changes")
-                    onClicked: unresolvedTrashHistoryDialog.reject()
-                }
-
-                FluentButton {
-                    objectName: "confirmTrashHistoryButton"
-                    text: qsTr("Check and continue")
-                    kind: "danger"
-                    enabled: root.controller.canAcknowledgeUnresolvedTrashHistory
-                    accessibleDescription: qsTr("Check the history and continue")
-                    onClicked: {
-                        if (settingsDialog.visible)
-                            settingsDialog.recoveryReviewRequested = true
-                        unresolvedTrashHistoryDialog.accept()
-                        root.controller.acknowledgeUnresolvedTrashHistory()
-                    }
-                }
-            }
-        }
-
-        contentItem: ColumnLayout {
-            width: 512
-            spacing: FluentTheme.space12
-
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("The app isn't sure what happened to %1 file(s) sent to the Recycle Bin earlier. Continuing checks them again.")
-                      .arg(root.controller.formatCountForUi(
-                               root.controller.unresolvedTrashHistoryCount))
-                color: FluentTheme.textPrimary
-                font.family: FluentTheme.strongFontFamily
-                font.pixelSize: 14
-                wrapMode: Text.Wrap
-            }
-
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("No files are deleted. A file may be put back if it's still waiting to be moved.")
-                color: FluentTheme.textSecondary
-                font.family: FluentTheme.fontFamily
-                font.pixelSize: 12
-                wrapMode: Text.Wrap
-            }
-
-            Text {
-                Layout.fillWidth: true
-                text: qsTr("If something can't be checked, cleanup stays paused until it's resolved.")
-                color: FluentTheme.warning
-                font.family: FluentTheme.fontFamily
-                font.pixelSize: 12
-                wrapMode: Text.Wrap
-            }
-        }
     }
 
     ColumnLayout {
@@ -2302,14 +1737,11 @@ ApplicationWindow {
             chrome: root.chrome
             windowMaximized: root.visibility === Window.Maximized
             onStartScanRequested: root.controller.startScan()
-            onRestartScanRequested: restartScanConfirmDialog.open()
+            onRestartScanRequested: appDialogs.restartScanConfirmDialog.open()
             onPauseScanRequested: root.controller.pauseScan()
             onResumeScanRequested: root.controller.resumeScan()
             onCancelScanRequested: root.controller.cancelScan()
-            onResetScanIndexRequested: {
-                scanIndexResetDialog.automaticPromptSuppressed = false
-                scanIndexResetDialog.open()
-            }
+            onResetScanIndexRequested: appDialogs.openScanIndexResetPrompt()
             onSettingsRequested: settingsDialog.open()
             onSearchSubmitted: function(query) {
                 if (query.trim().length > 0 && root.activePageIndex !== 1)
@@ -2319,7 +1751,7 @@ ApplicationWindow {
                 if (Number(root.controller.directoryIssueActiveCount || 0) > 0)
                     scanIssuesDialog.open()
                 else if (Number(root.controller.unresolvedTrashHistoryCount || 0) > 0)
-                    unresolvedTrashHistoryDialog.open()
+                    appDialogs.unresolvedTrashHistoryDialog.open()
                 else if (Number(root.controller.cacheHealthUnavailableCount || 0) > 0
                          || Number(root.controller.cacheHealthUnresolvedCount || 0) > 0)
                     cacheHealthDialog.open()
@@ -2522,7 +1954,7 @@ ApplicationWindow {
                             onOpenScanIssuesRequested: scanIssuesDialog.open()
                             onOpenCacheHealthRequested: cacheHealthDialog.open()
                             onOpenScanDetailsRequested: scanDetailsDialog.open()
-                            onOpenTrashRecoveryRequested: unresolvedTrashHistoryDialog.open()
+                            onOpenTrashRecoveryRequested: appDialogs.unresolvedTrashHistoryDialog.open()
                         }
                     }
 
@@ -2534,8 +1966,8 @@ ApplicationWindow {
                         anchors.horizontalCenter: parent.horizontalCenter
                         controller: root.controller
                         canEditTrashMarks: root.canEditTrashMarks
-                        onConfirmTrashRequested: trashConfirmDialog.open()
-                        onResolveTrashHistoryRequested: unresolvedTrashHistoryDialog.open()
+                        onConfirmTrashRequested: appDialogs.trashConfirmDialog.open()
+                        onResolveTrashHistoryRequested: appDialogs.unresolvedTrashHistoryDialog.open()
                         onUnmarkAllRequested: {
                             reviewPage.preserveScrollPosition()
                             root.controller.clearMarkedForTrashEverywhere()

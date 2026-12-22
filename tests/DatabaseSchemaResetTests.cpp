@@ -1468,6 +1468,7 @@ private slots:
   void initializeEmptyDatabaseSchemaCreatesIntrinsicProtectedPruneState();
   void loadCacheValidationScopeSummariesReadsFindingDetailFallback();
   void applyCacheValidationPreservesCompleteStateOnTransientOfflineAndAdvancesLastStartedOnNewPass();
+  void applyCacheValidationSkipsConcurrentlyDeletedUnresolvedFindingRow();
 };
 
 void DatabaseSchemaResetTests::storageManifestRoutesCleanAndExistingInstalls()
@@ -8744,6 +8745,108 @@ void DatabaseSchemaResetTests::
   snap = readSweep();
   QCOMPARE(snap.state, static_cast<int>(DatabaseManager::CacheValidationSweepState::Idle));
   QCOMPARE(snap.availability, 2);
+}
+
+void DatabaseSchemaResetTests::applyCacheValidationSkipsConcurrentlyDeletedUnresolvedFindingRow()
+{
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  ScopedDatabase database(directory.filePath(QStringLiteral("concurrent_delete.sqlite")));
+  QVERIFY2(database.database.open(), qPrintable(database.database.lastError().text()));
+
+  QString error;
+  QVERIFY2(dedup::initializeEmptyDatabaseSchema(database.database, &error), qPrintable(error));
+  QSqlQuery runInsert(database.database);
+  QVERIFY2(
+    runInsert.exec(QStringLiteral(
+      "INSERT INTO scan_runs(id,started_ms,finished_ms,media_mode,is_partial) "
+      "VALUES(1,10,20,0,0)")),
+    qPrintable(runInsert.lastError().text()));
+
+  const QString firstPath = QStringLiteral("C:/concurrent/a.jpg");
+  const QString secondPath = QStringLiteral("C:/concurrent/b.jpg");
+  const QString deletedPath = QStringLiteral("C:/concurrent/deleted.jpg");
+  const auto firstKey = dedup::binaryPathKeyForDatabase(QStringView(firstPath));
+  const auto secondKey = dedup::binaryPathKeyForDatabase(QStringView(secondPath));
+  const auto deletedKey = dedup::binaryPathKeyForDatabase(QStringView(deletedPath));
+  QVERIFY(firstKey.has_value());
+  QVERIFY(secondKey.has_value());
+  QVERIFY(deletedKey.has_value());
+
+  const auto insertFile = [&](const QString& path, const qint64 rowId) {
+    qint64 dirId = 0;
+    QString leafName;
+    QString dirError;
+    QVERIFY2(
+      dedup::ensureFileDirectoryForPath(database.database, path, &dirId, &leafName, &dirError),
+      qPrintable(dirError));
+    QSqlQuery insert(database.database);
+    QVERIFY(insert.prepare(QStringLiteral(
+      "INSERT INTO files(file_id,dir_id,leaf_name,hash,size_bytes,media_type,width,height,"
+      "volume_serial,physical_file_id,change_time_100ns,link_count,reparse_tag,last_seen_run) "
+      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1)")));
+    insert.bindValue(0, rowId);
+    insert.bindValue(1, dirId);
+    insert.bindValue(2, leafName);
+    insert.bindValue(3, testSha256Digest(0xBB));
+    insert.bindValue(4, 42);
+    insert.bindValue(5, 1);
+    insert.bindValue(6, -1);
+    insert.bindValue(7, -1);
+    insert.bindValue(8, 9);
+    insert.bindValue(9, QByteArray(16, '\x02'));
+    insert.bindValue(10, 22);
+    insert.bindValue(11, 1);
+    insert.bindValue(12, 0);
+    QVERIFY2(insert.exec(), qPrintable(insert.lastError().text()));
+  };
+  insertFile(firstPath, 1);
+  insertFile(secondPath, 2);
+  insertFile(deletedPath, 3);
+
+  // Simulate a concurrent scan removing row 3 before the validation batch commits.
+  QSqlQuery removeRow(database.database);
+  QVERIFY2(
+    removeRow.exec(QStringLiteral("DELETE FROM files WHERE file_id = 3")),
+    qPrintable(removeRow.lastError().text()));
+
+  DatabaseManager::CacheCleanupResult applied;
+  applied.validationRunId = 88;
+  applied.verifiedPathKeys = {firstPath};
+  applied.unresolvedFindings.push_back({
+    *deletedKey,
+    deletedPath,
+    {},
+    {},
+    DatabaseManager::CacheCleanupResult::FindingReason::Unavailable,
+    QStringLiteral("concurrently removed row")});
+  applied.unresolvedFindings.push_back({
+    *secondKey,
+    secondPath,
+    {},
+    {},
+    DatabaseManager::CacheCleanupResult::FindingReason::Unavailable,
+    QStringLiteral("still present row")});
+
+  QVERIFY2(
+    DatabaseManager::applyCacheValidationResultToDatabase(
+      database.database, applied, &error, nullptr),
+    qPrintable(error));
+
+  const auto firstState = DatabaseManager::loadCacheValidationFileStateFromDatabase(
+    database.database, *firstKey, &error);
+  const auto secondState = DatabaseManager::loadCacheValidationFileStateFromDatabase(
+    database.database, *secondKey, &error);
+  const auto deletedState = DatabaseManager::loadCacheValidationFileStateFromDatabase(
+    database.database, *deletedKey, &error);
+  QVERIFY(firstState.has_value());
+  QCOMPARE(firstState->lastManualRunId, qint64{88});
+  QVERIFY(firstState->lastSuccessfulMs > 0);
+  QVERIFY(secondState.has_value());
+  QCOMPARE(secondState->lastManualRunId, qint64{88});
+  QVERIFY(secondState->lastAttemptMs > 0);
+  QCOMPARE(secondState->lastSuccessfulMs, qint64{0});
+  QVERIFY(!deletedState.has_value());
 }
 
 QTEST_GUILESS_MAIN(DatabaseSchemaResetTests)

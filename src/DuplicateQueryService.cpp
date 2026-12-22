@@ -416,13 +416,19 @@ struct GroupsLoad final
       }
       if (valid)
       {
+        if (request.beforeSummaryReadForTesting)
+          request.beforeSummaryReadForTesting();
         QString failure;
         result.groups = DatabaseManager::loadDuplicateGroupsSummaryFromDatabase(
           summary, request.maxGroups, request.offsetGroups, request.groupSort,
           &failure, request.context.cancellationToken.get(), request.minimumCopies,
           &result.matchingGroupCount, request.mediaMode, request.searchQuery);
-        valid = failure.isEmpty();
         result.cancelled = request.context.cancellationRequested();
+        valid = failure.isEmpty() && !result.cancelled;
+      }
+      else if (request.context.cancellationRequested())
+      {
+        result.cancelled = true;
       }
     }
     closeConnection(&summary, name);
@@ -436,6 +442,7 @@ struct GroupsLoad final
       result.groups.clear();
       result.totalGroupCount = 0;
       result.matchingGroupCount = 0;
+      result.totalGroupCountKnown = false;
       result.overviewMetrics = {};
     }
     return valid;
@@ -538,7 +545,8 @@ struct GroupsLoad final
                                          << result.totalGroupCount << "in" << elapsed.elapsed() << "ms";
       return true;
     }
-    DuplicateQueryService::removeGroupsSummary(request.groupsSummaryPath);
+    if (!built)
+      DuplicateQueryService::removeGroupsSummary(request.groupsSummaryPath);
     if (request.context.cancellationRequested())
     {
       closeConnection(&database, connectionName);
@@ -873,7 +881,10 @@ DuplicateQueryService::LocationIndexResult DuplicateQueryService::buildLocationI
         "UPDATE location_files SET oldest_rank=(SELECT rank_value FROM ranked "
         "WHERE ranked.path_key=location_files.path_key)"),
       QStringLiteral("CREATE INDEX location_files_loc_newest ON location_files(location_key,newest_ms DESC,name_folded,path_key)"),
-      QStringLiteral("CREATE INDEX location_files_loc_oldest ON location_files(location_key,oldest_ms,name_folded,path_key)"),
+      QStringLiteral(
+        "CREATE INDEX location_files_loc_oldest ON location_files("
+        "location_key,CASE WHEN oldest_ms>0 THEN oldest_ms ELSE 9223372036854775807 END,"
+        "name_folded,path_key)"),
       QStringLiteral("CREATE INDEX location_files_loc_name ON location_files(location_key,name_folded,path_key)"),
       QStringLiteral("CREATE INDEX location_files_loc_size ON location_files(location_key,size_bytes DESC,name_folded,path_key)"),
     };
@@ -915,20 +926,41 @@ DuplicateQueryService::LocationIndexResult DuplicateQueryService::buildLocationI
         summary.value(2).toLongLong(),
         summary.value(3).toLongLong()});
     }
-    QSqlQuery meta(manifest);
-    if (
-      failure.isEmpty()
-      && meta.exec(QStringLiteral("SELECT total_count FROM manifest_meta")) && meta.next())
+    if (failure.isEmpty() && summary.lastError().isValid())
     {
-      result.totalFileCount = meta.value(0).toLongLong();
+      failure = summary.lastError().text();
+    }
+    QSqlQuery meta(manifest);
+    if (failure.isEmpty())
+    {
+      if (!meta.exec(QStringLiteral("SELECT total_count FROM manifest_meta")))
+      {
+        failure = meta.lastError().text();
+      }
+      else if (meta.next())
+      {
+        result.totalFileCount = meta.value(0).toLongLong();
+      }
+      else if (meta.lastError().isValid())
+      {
+        failure = meta.lastError().text();
+      }
     }
     QSqlQuery keep(manifest);
-    if (
-      failure.isEmpty()
-      && keep.exec(QStringLiteral("SELECT path FROM location_files WHERE oldest_rank=1 LIMIT 1"))
-      && keep.next())
+    if (failure.isEmpty())
     {
-      result.recommendedKeepPath = keep.value(0).toString();
+      if (!keep.exec(QStringLiteral("SELECT path FROM location_files WHERE oldest_rank=1 LIMIT 1")))
+      {
+        failure = keep.lastError().text();
+      }
+      else if (keep.next())
+      {
+        result.recommendedKeepPath = keep.value(0).toString();
+      }
+      else if (keep.lastError().isValid())
+      {
+        failure = keep.lastError().text();
+      }
     }
   }
 
@@ -1088,10 +1120,18 @@ DuplicateQueryService::LocationPageResult DuplicateQueryService::loadLocationPag
   qint64 bestCreatedCount = 0;
   qint64 newest = 0;
   QSqlQuery meta(database);
-  if (meta.exec(QStringLiteral(
+  if (!meta.exec(QStringLiteral(
         "SELECT best_oldest,best_oldest_count,best_created,best_created_count,newest "
-        "FROM manifest_meta"))
-      && meta.next())
+        "FROM manifest_meta")))
+  {
+    result.error = queryError(
+      request.context, dedup::OperationErrorCode::QueryFailed, meta.lastError().text(), true);
+    meta.finish();
+    query.finish();
+    closeConnection(&database, connectionName);
+    return result;
+  }
+  if (meta.next())
   {
     bestOldest = meta.value(0).toLongLong();
     bestOldestCount = meta.value(1).toLongLong();
@@ -1099,6 +1139,16 @@ DuplicateQueryService::LocationPageResult DuplicateQueryService::loadLocationPag
     bestCreatedCount = meta.value(3).toLongLong();
     newest = meta.value(4).toLongLong();
   }
+  else if (meta.lastError().isValid())
+  {
+    result.error = queryError(
+      request.context, dedup::OperationErrorCode::QueryFailed, meta.lastError().text(), true);
+    meta.finish();
+    query.finish();
+    closeConnection(&database, connectionName);
+    return result;
+  }
+  meta.finish();
 
   while (query.next())
   {
@@ -1191,6 +1241,22 @@ DuplicateQueryService::LocationPageResult DuplicateQueryService::loadLocationPag
     result.next.valid = true;
     result.files.push_back(std::move(entry));
   }
+  if (request.context.cancellationRequested() || result.cancelled)
+  {
+    result.cancelled = true;
+    result.files.clear();
+    result.next = {};
+    result.hasMore = false;
+  }
+  else if (query.lastError().isValid())
+  {
+    result.files.clear();
+    result.next = {};
+    result.hasMore = false;
+    result.error = queryError(
+      request.context, dedup::OperationErrorCode::QueryFailed, query.lastError().text(), true);
+  }
+  query.finish();
   closeConnection(&database, connectionName);
   return result;
 }

@@ -3,7 +3,6 @@
 #include "FileIdentityQt.h"
 
 #include <QtCore/QDateTime>
-#include <QtCore/QHash>
 #include <QtCore/QSet>
 #include <QtCore/QStringList>
 #include <QtCore/QVariant>
@@ -1616,37 +1615,89 @@ Result<void> validateItemUpdateArguments(const TrashJournal::ItemUpdate& update)
   return {};
 }
 
-// Applies one validated item update inside the caller's open transaction.
-// Every failure rolls back that whole transaction.
-Result<ItemRecord>
-  applyItemUpdateInTransaction(QSqlDatabase& database, const TrashJournal::ItemUpdate& update)
+struct PreparedItemUpdateQueries
 {
-  QSqlQuery selectItem(database);
-  selectItem.setForwardOnly(true);
-  if (!selectItem.prepare(QStringLiteral(
+  QSqlQuery selectItem;
+  QSqlQuery updateItem;
+  QSqlQuery touchOperation;
+
+  void finishAll()
+  {
+    selectItem.finish();
+    updateItem.finish();
+    touchOperation.finish();
+  }
+};
+
+Result<void> prepareItemUpdateQueries(QSqlDatabase& database, PreparedItemUpdateQueries* queries)
+{
+  queries->selectItem = QSqlQuery(database);
+  queries->selectItem.setForwardOnly(true);
+  if (!queries->selectItem.prepare(QStringLiteral(
         "SELECT i.item_id, i.operation_id, i.ordinal, i.state, i.original_path, i.staged_path, "
         "i.path_key, i.volume_serial, i.file_id, i.expected_sha256, i.error, i.created_at_ms, "
         "i.updated_at_ms, o.finished_at_ms "
         "FROM trash_items i JOIN trash_operations o ON o.operation_id = i.operation_id "
         "WHERE i.item_id = ?")))
   {
-    return failAndRollback<ItemRecord>(
+    const QSqlError sqlError = queries->selectItem.lastError();
+    queries->finishAll();
+    return failAndRollback<void>(
+      database,
+      makeSqlError(
+        ErrorCode::PrepareFailed, QStringLiteral("Failed to prepare trash item lookup"), sqlError));
+  }
+
+  queries->updateItem = QSqlQuery(database);
+  if (!queries->updateItem.prepare(QStringLiteral(
+        "UPDATE trash_items SET staged_path = ?, file_id = ?, state = ?, error = ?, "
+        "updated_at_ms = ? "
+        "WHERE item_id = ? AND state = ?")))
+  {
+    const QSqlError sqlError = queries->updateItem.lastError();
+    queries->finishAll();
+    return failAndRollback<void>(
+      database,
+      makeSqlError(
+        ErrorCode::PrepareFailed, QStringLiteral("Failed to prepare trash item update"), sqlError));
+  }
+
+  queries->touchOperation = QSqlQuery(database);
+  if (!queries->touchOperation.prepare(QStringLiteral(
+        "UPDATE trash_operations SET updated_at_ms = ? "
+        "WHERE operation_id = ? AND finished_at_ms IS NULL")))
+  {
+    const QSqlError sqlError = queries->touchOperation.lastError();
+    queries->finishAll();
+    return failAndRollback<void>(
       database,
       makeSqlError(
         ErrorCode::PrepareFailed,
-        QStringLiteral("Failed to prepare trash item lookup"),
-        selectItem.lastError()));
+        QStringLiteral("Failed to prepare trash operation timestamp update"),
+        sqlError));
   }
 
+  return {};
+}
+
+// Applies one validated item update inside the caller's open transaction using
+// pre-prepared statements. Every failure finishes active cursors and rolls back
+// that whole transaction.
+Result<ItemRecord> applyItemUpdateInTransaction(
+  QSqlDatabase& database,
+  PreparedItemUpdateQueries& queries,
+  const TrashJournal::ItemUpdate& update)
+{
+  QSqlQuery& selectItem = queries.selectItem;
   selectItem.bindValue(0, update.itemId);
   if (!selectItem.exec())
   {
+    const QSqlError sqlError = selectItem.lastError();
+    selectItem.finish();
     return failAndRollback<ItemRecord>(
       database,
       makeSqlError(
-        ErrorCode::ExecutionFailed,
-        QStringLiteral("Failed to load trash item"),
-        selectItem.lastError()));
+        ErrorCode::ExecutionFailed, QStringLiteral("Failed to load trash item"), sqlError));
   }
   if (!selectItem.next())
   {
@@ -1729,20 +1780,7 @@ Result<ItemRecord>
   }
 
   const qint64 now = QDateTime::currentMSecsSinceEpoch();
-  QSqlQuery updateQuery(database);
-  if (!updateQuery.prepare(QStringLiteral(
-        "UPDATE trash_items SET staged_path = ?, file_id = ?, state = ?, error = ?, "
-        "updated_at_ms = ? "
-        "WHERE item_id = ? AND state = ?")))
-  {
-    return failAndRollback<ItemRecord>(
-      database,
-      makeSqlError(
-        ErrorCode::PrepareFailed,
-        QStringLiteral("Failed to prepare trash item update"),
-        updateQuery.lastError()));
-  }
-
+  QSqlQuery& updateQuery = queries.updateItem;
   updateQuery.bindValue(0, nonNullText(stagedPath));
   updateQuery.bindValue(1, fileId);
   updateQuery.bindValue(2, itemStateName(update.state));
@@ -1752,42 +1790,37 @@ Result<ItemRecord>
   updateQuery.bindValue(6, itemStateName(record.state));
   if (!updateQuery.exec())
   {
+    const QSqlError sqlError = updateQuery.lastError();
+    updateQuery.finish();
     return failAndRollback<ItemRecord>(
       database,
       makeSqlError(
-        ErrorCode::ExecutionFailed,
-        QStringLiteral("Failed to update trash item"),
-        updateQuery.lastError()));
+        ErrorCode::ExecutionFailed, QStringLiteral("Failed to update trash item"), sqlError));
   }
-  if (updateQuery.numRowsAffected() != 1)
+  const int updatedRows = updateQuery.numRowsAffected();
+  updateQuery.finish();
+  if (updatedRows != 1)
   {
     return failAndRollback<ItemRecord>(
       database,
       makeError(ErrorCode::InvalidState, QStringLiteral("Trash item was changed concurrently")));
   }
 
-  QSqlQuery touchOperation(database);
-  if (!touchOperation.prepare(QStringLiteral(
-        "UPDATE trash_operations SET updated_at_ms = ? "
-        "WHERE operation_id = ? AND finished_at_ms IS NULL")))
-  {
-    return failAndRollback<ItemRecord>(
-      database,
-      makeSqlError(
-        ErrorCode::PrepareFailed,
-        QStringLiteral("Failed to prepare trash operation timestamp update"),
-        touchOperation.lastError()));
-  }
+  QSqlQuery& touchOperation = queries.touchOperation;
   touchOperation.bindValue(0, now);
   touchOperation.bindValue(1, record.operationId);
-  if (!touchOperation.exec() || touchOperation.numRowsAffected() != 1)
+  const bool touched = touchOperation.exec();
+  const int touchedRows = touched ? touchOperation.numRowsAffected() : 0;
+  const QSqlError touchError = touchOperation.lastError();
+  touchOperation.finish();
+  if (!touched || touchedRows != 1)
   {
     return failAndRollback<ItemRecord>(
       database,
       makeSqlError(
         ErrorCode::ExecutionFailed,
         QStringLiteral("Failed to update trash operation timestamp"),
-        touchOperation.lastError()));
+        touchError));
   }
 
   record.state = update.state;
@@ -1813,7 +1846,14 @@ TrashJournal::Result<TrashJournal::ItemRecord>
   auto transaction =
     beginTransaction(database, QStringLiteral("Failed to begin trash item update"));
   if (!transaction) return std::unexpected(transaction.error());
-  auto applied = applyItemUpdateInTransaction(database, update);
+  Result<ItemRecord> applied;
+  {
+    PreparedItemUpdateQueries queries;
+    auto prepared = prepareItemUpdateQueries(database, &queries);
+    if (!prepared) return std::unexpected(prepared.error());
+    applied = applyItemUpdateInTransaction(database, queries, update);
+    queries.finishAll();
+  }
   if (!applied) return applied;
   auto committed =
     commitTransaction(database, QStringLiteral("Failed to commit trash item update"));
@@ -1840,11 +1880,21 @@ TrashJournal::Result<QVector<TrashJournal::ItemRecord>>
   auto transaction =
     beginTransaction(database, QStringLiteral("Failed to begin trash item batch update"));
   if (!transaction) return std::unexpected(transaction.error());
-  for (const ItemUpdate& update : updates)
   {
-    auto applied = applyItemUpdateInTransaction(database, update);
-    if (!applied) return std::unexpected(applied.error());
-    records.push_back(std::move(*applied));
+    PreparedItemUpdateQueries queries;
+    auto prepared = prepareItemUpdateQueries(database, &queries);
+    if (!prepared) return std::unexpected(prepared.error());
+    for (const ItemUpdate& update : updates)
+    {
+      auto applied = applyItemUpdateInTransaction(database, queries, update);
+      if (!applied)
+      {
+        queries.finishAll();
+        return std::unexpected(applied.error());
+      }
+      records.push_back(std::move(*applied));
+    }
+    queries.finishAll();
   }
   auto committed =
     commitTransaction(database, QStringLiteral("Failed to commit trash item batch update"));
@@ -2061,76 +2111,4 @@ TrashJournal::Result<TrashJournal::ItemUpdate>
   update.state = decision.state;
   update.error = std::move(decision.error);
   return update;
-}
-
-TrashJournal::Result<TrashJournal::ReconcileReport>
-  TrashJournal::reconcileStartup(QSqlDatabase& database, const ReconcileCallback& callback)
-{
-  if (!callback)
-  {
-    return std::unexpected(makeError(
-      ErrorCode::InvalidArgument,
-      QStringLiteral("A filesystem reconciliation callback is required")));
-  }
-
-  auto loaded = loadIncompleteItems(database);
-  if (!loaded) return std::unexpected(loaded.error());
-
-  ReconcileReport report;
-  report.itemsLoaded = loaded->size();
-
-  QVector<qint64> operationOrder;
-  QHash<qint64, QVector<ItemRecord>> itemsByOperation;
-  for (ItemRecord& item : *loaded)
-  {
-    if (!itemsByOperation.contains(item.operationId)) operationOrder.append(item.operationId);
-    itemsByOperation[item.operationId].append(std::move(item));
-  }
-
-  for (const qint64 operationId : operationOrder)
-  {
-    QVector<ItemRecord>& items = itemsByOperation[operationId];
-    for (ItemRecord& item : items)
-    {
-      if (isCompletedItemState(item.state)) continue;
-
-      ++report.callbacksInvoked;
-      auto update = decideItem(callback, item);
-      if (!update) return std::unexpected(update.error());
-      auto updated = updateItem(database, *update);
-      if (!updated) return std::unexpected(updated.error());
-      item = std::move(*updated);
-    }
-
-    bool anyFailed = false;
-    bool allCompleted = true;
-    bool allRolledBack = true;
-    for (const ItemRecord& item : items)
-    {
-      anyFailed = anyFailed || item.state == ItemState::Failed;
-      allCompleted = allCompleted && isCompletedItemState(item.state);
-      allRolledBack = allRolledBack && item.state == ItemState::RolledBack;
-
-      if (item.state == ItemState::Reconciled)
-        ++report.reconciled;
-      else if (item.state == ItemState::RolledBack)
-        ++report.rolledBack;
-      else if (item.state == ItemState::Failed)
-        ++report.failed;
-    }
-
-    if (anyFailed || !allCompleted)
-    {
-      ++report.operationsRemaining;
-      continue;
-    }
-
-    const OperationState finalState =
-      allRolledBack ? OperationState::RolledBack : OperationState::Reconciled;
-    auto finished = finishOperation(database, operationId, finalState);
-    if (!finished) return std::unexpected(finished.error());
-    ++report.operationsFinished;
-  }
-
-  return report;
 }

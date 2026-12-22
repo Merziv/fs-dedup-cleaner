@@ -436,7 +436,7 @@ Dialog {
                         objectName: "settingsThemeComboBox"
                         Layout.preferredWidth: 180
                         model: [qsTr("System"), qsTr("Light"), qsTr("Dark")]
-                        currentIndex: {
+                        readonly property int controllerThemeIndex: {
                             const mode = String(root.controllerValue("themeMode", "system"))
                             if (mode === "light")
                                 return 1
@@ -446,6 +446,8 @@ Dialog {
                         }
                         Accessible.name: qsTr("App theme")
                         Accessible.description: qsTr("Choose System, Light, or Dark appearance")
+                        Component.onCompleted: currentIndex = controllerThemeIndex
+                        onControllerThemeIndexChanged: currentIndex = controllerThemeIndex
                         onActivated: function(index) {
                             if (index === 1)
                                 root.controller.setThemeMode("light")
@@ -453,6 +455,13 @@ Dialog {
                                 root.controller.setThemeMode("dark")
                             else
                                 root.controller.setThemeMode("system")
+                            currentIndex = controllerThemeIndex
+                            Qt.callLater(function() {
+                                if (!settingsThemeComboBox)
+                                    return
+                                settingsThemeComboBox.currentIndex =
+                                    settingsThemeComboBox.controllerThemeIndex
+                            })
                         }
                     }
                 }
@@ -473,26 +482,56 @@ Dialog {
                 }
 
                 CheckBox {
+                    id: minimizeToTrayCheckBox
                     objectName: "minimizeToTrayCheckBox"
                     Layout.fillWidth: true
                     text: qsTr("Close window to tray")
-                    checked: root.minimizeToTray
                     enabled: root.trayAvailable || checked
                     Accessible.description: root.trayAvailable
                                             ? qsTr("Closing the window keeps the app running in the system tray")
                                             : qsTr("The system tray is unavailable")
-                    onToggled: root.minimizeToTrayToggled(checked)
+                    onToggled: {
+                        root.minimizeToTrayToggled(checked)
+                        Qt.callLater(function() {
+                            if (!minimizeToTrayCheckBox)
+                                return
+                            minimizeToTrayCheckBox.checked = Qt.binding(function() {
+                                return root.minimizeToTray
+                            })
+                        })
+                    }
                     ToolTip.visible: hovered && !root.trayAvailable
                     ToolTip.text: qsTr("System tray is not available.")
                 }
 
+                Binding {
+                    target: minimizeToTrayCheckBox
+                    property: "checked"
+                    value: root.minimizeToTray
+                }
+
                 CheckBox {
+                    id: recycleCompletionSoundCheckBox
                     objectName: "recycleCompletionSoundCheckBox"
                     Layout.fillWidth: true
                     text: qsTr("Play a sound when moving to Recycle Bin finishes")
-                    checked: root.controller.recycleCompletionSoundEnabled
                     Accessible.description: qsTr("Plays a short chime when files have been moved to the Recycle Bin")
-                    onToggled: root.controller.recycleCompletionSoundEnabled = checked
+                    onToggled: {
+                        root.controller.recycleCompletionSoundEnabled = checked
+                        Qt.callLater(function() {
+                            if (!recycleCompletionSoundCheckBox || !root.controller)
+                                return
+                            recycleCompletionSoundCheckBox.checked = Qt.binding(function() {
+                                return Boolean(root.controller.recycleCompletionSoundEnabled)
+                            })
+                        })
+                    }
+                }
+
+                Binding {
+                    target: recycleCompletionSoundCheckBox
+                    property: "checked"
+                    value: Boolean(root.controller.recycleCompletionSoundEnabled)
                 }
             }
 
@@ -515,11 +554,19 @@ Dialog {
                     objectName: "hashDuringDiscoveryCheckBox"
                     Layout.fillWidth: true
                     text: qsTr("Check files while still finding them")
-                    checked: Boolean(root.controllerValue("hashDuringDiscoveryEnabled", false))
                     // The running scan keeps the order it started with.
                     enabled: !root.controller.scanning && root.controller.scanPhase === 0
                     Accessible.description: qsTr("Start checking files before the whole scan has found every file, so duplicates show up sooner. Cleanup mode always finds every file first.")
-                    onToggled: root.controller.hashDuringDiscoveryEnabled = checked
+                    onToggled: {
+                        root.controller.hashDuringDiscoveryEnabled = checked
+                        Qt.callLater(function() {
+                            if (!hashDuringDiscoveryCheckBox || !root.controller)
+                                return
+                            hashDuringDiscoveryCheckBox.checked = Qt.binding(function() {
+                                return Boolean(root.controllerValue("hashDuringDiscoveryEnabled", false))
+                            })
+                        })
+                    }
                     ToolTip.visible: hovered
                     ToolTip.delay: 600
                     ToolTip.text: enabled
@@ -527,48 +574,23 @@ Dialog {
                                   : qsTr("Can be changed when no scan is running.")
                 }
 
-                CheckBox {
+                Binding {
+                    target: hashDuringDiscoveryCheckBox
+                    property: "checked"
+                    value: Boolean(root.controllerValue("hashDuringDiscoveryEnabled", false))
+                }
+
+                CleanupModeCheckBox {
                     id: settingsCleanupModeCheckBox
                     objectName: "settingsCleanupModeCheckBox"
+                    controller: root.controller
                     Layout.fillWidth: true
                     text: qsTr("Prioritize largest files first (Cleanup mode)")
                     enabled: !root.controller.scanning
                              && root.controller.scanPhase === 0
                              && !root.controller.scanIndexResetRequired
                              && !root.controller.scanIndexResetInProgress
-                    Accessible.role: Accessible.CheckBox
-                    Accessible.checkable: true
-                    Accessible.checked: checked
-                    Accessible.description: enabled
-                                            ? qsTr("Show the biggest duplicates first. Results stay the same.")
-                                            : qsTr("Can't be changed during a scan.")
-
-                    function requestCleanupMode(requested) {
-                        if (!enabled)
-                            return
-                        root.controller.cleanupModeEnabled = requested
-                        Qt.callLater(function() {
-                            settingsCleanupModeCheckBox.checked = Qt.binding(function() {
-                                return Boolean(root.controllerValue("cleanupModeEnabled", false))
-                            })
-                        })
-                    }
-
-                    onToggled: requestCleanupMode(checked)
-                    Keys.onReturnPressed: function(event) {
-                        requestCleanupMode(!checked)
-                        event.accepted = true
-                    }
-                    Keys.onEnterPressed: function(event) {
-                        requestCleanupMode(!checked)
-                        event.accepted = true
-                    }
-                }
-
-                Binding {
-                    target: settingsCleanupModeCheckBox
-                    property: "checked"
-                    value: Boolean(root.controllerValue("cleanupModeEnabled", false))
+                    enabledDescription: qsTr("Show the biggest duplicates first. Results stay the same.")
                 }
             }
 

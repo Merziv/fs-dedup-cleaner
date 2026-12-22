@@ -358,9 +358,12 @@ Client::Result Client::run(
     || input.operation == DatabaseQueryHelperOperation::VerifyDuplicateGroupPage;
   // A cancelled patch rolls back and a cancelled build removes its own partial
   // file; a leftover from a killed helper fails the summary-key check later.
-  // Only a genuine failure may discard the file.
+  // Only a genuine failure after request dispatch may discard the file.
+  // The helper blocks in readBoundedRequestFrames() until stdin closes, so it
+  // cannot touch groupsSummaryPath on any earlier error.
+  bool helperRequestSent = false;
   const auto removeIncompleteSummary = qScopeGuard([&]() {
-    if (!result.success && result.errorCode != ErrorCode::Cancelled
+    if (helperRequestSent && !result.success && result.errorCode != ErrorCode::Cancelled
         && !input.groupsSummaryPath.isEmpty())
       DuplicateQueryService::removeGroupsSummary(input.groupsSummaryPath);
   });
@@ -520,6 +523,7 @@ Client::Result Client::run(
     result.errorMessage = process.errorString();
     return result;
   }
+  helperRequestSent = true;
   process.closeWriteChannel();
 
   QByteArray output;

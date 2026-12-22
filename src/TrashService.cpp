@@ -948,6 +948,70 @@ BudgetedInspectionResult openPhysicalFileByIdBudgeted(
   return BudgetedInspectedFile{std::move(exactLease), std::move(*opened)};
 }
 
+// Opens a no-reparse directory anchor on the journaled volume for OpenFileById.
+// Prefers the original parent directory (so reparse-point parents fail closed),
+// and falls back to the drive root only when the parent folder itself was
+// deleted or renamed (PathNotFound), strictly enforcing expectedVolumeSerial.
+std::optional<BudgetedInspectedFile> openRecoveryVolumeAnchorBudgeted(
+  const QString& originalPath,
+  const quint64 expectedVolumeSerial,
+  dedup::OperationHandleBudget& handleBudget,
+  bool* handleBudgetExceeded)
+{
+  const auto normalized = dedup::parseWindowsAbsoluteLocator(QStringView(originalPath));
+  const QString parentPath =
+    normalized ? QFileInfo(normalized->lexical()).absolutePath()
+               : QFileInfo(originalPath).absolutePath();
+  if (handleBudgetExceeded != nullptr) *handleBudgetExceeded = false;
+  auto anchor = openPhysicalDirectoryBudgeted(parentPath, handleBudget, handleBudgetExceeded);
+  if (
+    !anchor && (handleBudgetExceeded == nullptr || !*handleBudgetExceeded)
+    && isMissingIdentityError(anchor.error()) && normalized
+    && normalized->kind() == dedup::NormalizedLocator::Kind::Drive
+    && normalized->lexical().size() >= 3)
+  {
+    const QString volumeRoot = normalized->lexical().left(3);
+    if (volumeRoot.compare(parentPath, Qt::CaseInsensitive) != 0)
+    {
+      if (handleBudgetExceeded != nullptr) *handleBudgetExceeded = false;
+      anchor = openPhysicalDirectoryBudgeted(volumeRoot, handleBudget, handleBudgetExceeded);
+    }
+  }
+  if (!anchor || anchor->file.identity.volumeSerial != expectedVolumeSerial)
+  {
+    return std::nullopt;
+  }
+  return std::move(*anchor);
+}
+
+QString trashCandidateBatchLookupSql(const int pairCount, const QString& identityColumns)
+{
+  if (pairCount <= 0)
+  {
+    return {};
+  }
+  QStringList valueTuples;
+  valueTuples.reserve(pairCount);
+  for (int index = 0; index < pairCount; ++index)
+  {
+    valueTuples.push_back(QStringLiteral("(?,?)"));
+  }
+  return QStringLiteral(
+           "WITH targets(dir_key, leaf_name) AS (VALUES %1) "
+           "SELECT dir.dir_key, files.leaf_name, "
+           "files.hash, files.size_bytes, files.media_type, files.width, files.height, %2 "
+           "FROM targets "
+           "CROSS JOIN file_directories AS dir ON dir.dir_key = targets.dir_key "
+           "CROSS JOIN files AS files ON files.dir_id = dir.dir_id "
+           "AND files.leaf_name = targets.leaf_name "
+           "WHERE %3 AND %4")
+    .arg(
+      valueTuples.join(QLatin1Char(',')),
+      identityColumns,
+      validPathIdentityWhereClause(),
+      completedRunWhereClause());
+}
+
 BudgetedInspectionResult renameBudgetedInspectedFile(
   BudgetedInspectedFile& openedFile,
   const QString& destination,
@@ -2663,27 +2727,27 @@ TrashService::Result TrashService::execute(const Request& request)
     return result;
   }
 
+  constexpr qsizetype kCandidateLookupBatchSize = 256;
   const QString identityColumns(kPersistedIdentityColumns);
-  QSqlQuery candidateQuery(readDatabase);
+  QSqlQuery fullBatchQuery(readDatabase);
+  bool fullBatchQueryPrepared = false;
   const auto closeReadConnection = [&]() {
-    candidateQuery.finish();
-    candidateQuery = QSqlQuery();
+    fullBatchQuery.finish();
+    fullBatchQuery = QSqlQuery();
     closeConnection(readDatabase, readConnectionName);
   };
-  const bool queriesReady =
-    candidateQuery.prepare(
-      QStringLiteral(
-        "SELECT files.hash, files.size_bytes, files.media_type, files.width, files.height, %1 "
-        "FROM file_directories AS dir "
-        "JOIN files AS files ON files.dir_id = dir.dir_id "
-        "WHERE dir.dir_key = ? AND files.leaf_name = ? AND %2 AND %3")
-        .arg(identityColumns, validPathIdentityWhereClause(), completedRunWhereClause()));
-  if (!queriesReady)
   {
-    result.verificationDbUnavailable = true;
-    result.strictUnsafePaths = request.candidatePaths;
-    closeReadConnection();
-    return result;
+    QSqlQuery schemaProbeQuery(readDatabase);
+    const bool queriesReady =
+      schemaProbeQuery.prepare(trashCandidateBatchLookupSql(1, identityColumns));
+    schemaProbeQuery.finish();
+    if (!queriesReady)
+    {
+      result.verificationDbUnavailable = true;
+      result.strictUnsafePaths = request.candidatePaths;
+      closeReadConnection();
+      return result;
+    }
   }
   logStage("db_open");
 
@@ -2743,136 +2807,225 @@ TrashService::Result TrashService::execute(const Request& request)
                                 const StrictFailure::Reason reason) {
     return StrictFailure{path, role, reason};
   };
+  struct CachedCandidateRow
+  {
+    PersistedFile persisted;
+    bool identityValid = false;
+  };
   int checked = 0;
   reportProgress(0, candidateCount, QStringLiteral("Checking duplicate groups"));
-  for (const QString& path : request.candidatePaths)
+  for (qsizetype chunkStart = 0; chunkStart < request.candidatePaths.size();
+       chunkStart += kCandidateLookupBatchSize)
   {
     if (cancellationRequested(request))
     {
       result.cancelled = true;
       break;
     }
-    ++checked;
-    reportProgress(checked, candidateCount, QStringLiteral("Checking duplicate groups"));
-    if (dedup::isIntrinsicProtectedRootPath(path.toStdWString()))
+    const qsizetype chunkEnd =
+      (std::min)(request.candidatePaths.size(), chunkStart + kCandidateLookupBatchSize);
+
+    QVector<dedup::SplitCanonicalFilePath> chunkLookupPairs;
+    chunkLookupPairs.reserve(chunkEnd - chunkStart);
+    QSet<QByteArray> chunkLookupSeen;
+    chunkLookupSeen.reserve(chunkEnd - chunkStart);
+    for (qsizetype index = chunkStart; index < chunkEnd; ++index)
     {
-      result.strictUnsafePaths.push_back(path);
-      result.strictVerificationFailures.push_back(strictFailure(
-        path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::AuthorizationFailed));
-      ++result.unsafeDuplicateCount;
-      continue;
-    }
-    const auto pathKey = dedup::binaryPathKeyForDatabase(QStringView(path));
-    if (!pathKey || pathKey->isEmpty())
-    {
-      result.strictUnsafePaths.push_back(path);
-      result.strictVerificationFailures.push_back(strictFailure(
-        path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::CachedRecordInvalid));
-      ++result.unsafeDuplicateCount;
-      continue;
+      const QString& path = request.candidatePaths.at(index);
+      if (dedup::isIntrinsicProtectedRootPath(path.toStdWString())) continue;
+      const auto pathKey = dedup::binaryPathKeyForDatabase(QStringView(path));
+      if (!pathKey || pathKey->isEmpty()) continue;
+      if (underLocatorOnlyExclusion(path) || unsafeKeys.contains(*pathKey)) continue;
+      if (chunkLookupSeen.contains(*pathKey)) continue;
+      const auto splitKey = dedup::splitCanonicalFilePath(QStringView(path));
+      if (!splitKey) continue;
+      chunkLookupSeen.insert(*pathKey);
+      chunkLookupPairs.push_back(*splitKey);
     }
 
-    if (underLocatorOnlyExclusion(path))
+    QHash<QByteArray, CachedCandidateRow> chunkRowsByPathKey;
+    if (!chunkLookupPairs.isEmpty())
     {
-      result.strictUnsafePaths.push_back(path);
-      result.strictVerificationFailures.push_back(strictFailure(
-        path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::AuthorizationFailed));
-      ++result.unsafeDuplicateCount;
-      continue;
-    }
-
-    if (unsafeKeys.contains(*pathKey))
-    {
-      captureUnresolvedMarkedPhysicalIdentity(path, *pathKey);
-      result.strictVerificationFailures.push_back(strictFailure(
-        path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::NoIndependentPeer));
-      ++result.unsafeDuplicateCount;
-      continue;
-    }
-
-    const auto splitKey = dedup::splitCanonicalFilePath(QStringView(path));
-    if (!splitKey)
-    {
-      result.strictUnsafePaths.push_back(path);
-      result.strictVerificationFailures.push_back(strictFailure(
-        path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::CachedRecordInvalid));
-      ++result.unsafeDuplicateCount;
-      continue;
-    }
-
-    candidateQuery.bindValue(0, splitKey->dirKey);
-    candidateQuery.bindValue(1, splitKey->leafName);
-    if (!candidateQuery.exec() || !candidateQuery.next())
-    {
-      unresolvedMarkedCandidate = true;
-      captureUnresolvedMarkedPhysicalIdentity(path, *pathKey);
-      result.strictUnsafePaths.push_back(path);
-      result.strictVerificationFailures.push_back(strictFailure(
-        path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::CachedRecordInvalid));
-      ++result.unsafeDuplicateCount;
-      candidateQuery.finish();
-      continue;
-    }
-    PersistedFile persisted;
-    persisted.path = path;
-    persisted.pathKey = *pathKey;
-    persisted.hash = candidateQuery.value(0).toByteArray();
-    persisted.sizeBytes = candidateQuery.value(1).toLongLong();
-    persisted.mediaType = candidateQuery.value(2).toInt();
-    persisted.width = candidateQuery.value(3).toInt();
-    persisted.height = candidateQuery.value(4).toInt();
-    const bool identityValid =
-      persistedIdentityFromQuery(candidateQuery, 5, persisted.sizeBytes, &persisted.identity);
-    candidateQuery.finish();
-    if (!identityValid || !validPersistedSignature(persisted))
-    {
-      result.strictUnsafePaths.push_back(path);
-      result.strictVerificationFailures.push_back(strictFailure(
-        path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::CachedRecordInvalid));
-      continue;
-    }
-    bool candidateMissing = false;
-    auto authorized = openAuthorizedFile(persisted, true, &candidateMissing);
-    if (!authorized)
-    {
-      if (candidateMissing)
+      chunkRowsByPathKey.reserve(chunkLookupPairs.size());
+      const bool useFullBatch = chunkLookupPairs.size() == kCandidateLookupBatchSize;
+      QSqlQuery tailQuery;
+      QSqlQuery* activeQuery = nullptr;
+      bool batchReady = true;
+      if (useFullBatch)
       {
-        appendUnique(&result.staleCachePaths, &staleSeen, path);
-        result.strictVerificationFailures.push_back(strictFailure(
-          path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::Missing));
+        if (!fullBatchQueryPrepared)
+        {
+          fullBatchQuery.setForwardOnly(true);
+          fullBatchQueryPrepared = fullBatchQuery.prepare(trashCandidateBatchLookupSql(
+            static_cast<int>(kCandidateLookupBatchSize), identityColumns));
+        }
+        batchReady = fullBatchQueryPrepared;
+        activeQuery = &fullBatchQuery;
       }
       else
       {
+        tailQuery = QSqlQuery(readDatabase);
+        tailQuery.setForwardOnly(true);
+        batchReady = tailQuery.prepare(trashCandidateBatchLookupSql(
+          static_cast<int>(chunkLookupPairs.size()), identityColumns));
+        activeQuery = &tailQuery;
+      }
+
+      if (batchReady && activeQuery != nullptr)
+      {
+        int bindIndex = 0;
+        for (const dedup::SplitCanonicalFilePath& splitKey : chunkLookupPairs)
+        {
+          activeQuery->bindValue(bindIndex++, splitKey.dirKey);
+          activeQuery->bindValue(bindIndex++, splitKey.leafName);
+        }
+        if (activeQuery->exec())
+        {
+          while (activeQuery->next())
+          {
+            const QByteArray rowPathKey = dedup::composeBinaryPathKey(
+              activeQuery->value(0).toByteArray(), activeQuery->value(1).toString());
+            CachedCandidateRow row;
+            row.persisted.pathKey = rowPathKey;
+            row.persisted.hash = activeQuery->value(2).toByteArray();
+            row.persisted.sizeBytes = activeQuery->value(3).toLongLong();
+            row.persisted.mediaType = activeQuery->value(4).toInt();
+            row.persisted.width = activeQuery->value(5).toInt();
+            row.persisted.height = activeQuery->value(6).toInt();
+            row.identityValid = persistedIdentityFromQuery(
+              *activeQuery, 7, row.persisted.sizeBytes, &row.persisted.identity);
+            chunkRowsByPathKey.insert(rowPathKey, std::move(row));
+          }
+        }
+        activeQuery->finish();
+      }
+    }
+
+    for (qsizetype index = chunkStart; index < chunkEnd; ++index)
+    {
+      const QString& path = request.candidatePaths.at(index);
+      if (cancellationRequested(request))
+      {
+        result.cancelled = true;
+        break;
+      }
+      ++checked;
+      reportProgress(checked, candidateCount, QStringLiteral("Checking duplicate groups"));
+      if (dedup::isIntrinsicProtectedRootPath(path.toStdWString()))
+      {
         result.strictUnsafePaths.push_back(path);
         result.strictVerificationFailures.push_back(strictFailure(
-          path,
-          StrictFailure::Role::MarkedFile,
-          StrictFailure::Reason::AuthorizationFailed));
+          path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::AuthorizationFailed));
+        ++result.unsafeDuplicateCount;
+        continue;
       }
-      continue;
+      const auto pathKey = dedup::binaryPathKeyForDatabase(QStringView(path));
+      if (!pathKey || pathKey->isEmpty())
+      {
+        result.strictUnsafePaths.push_back(path);
+        result.strictVerificationFailures.push_back(strictFailure(
+          path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::CachedRecordInvalid));
+        ++result.unsafeDuplicateCount;
+        continue;
+      }
+
+      if (underLocatorOnlyExclusion(path))
+      {
+        result.strictUnsafePaths.push_back(path);
+        result.strictVerificationFailures.push_back(strictFailure(
+          path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::AuthorizationFailed));
+        ++result.unsafeDuplicateCount;
+        continue;
+      }
+
+      if (unsafeKeys.contains(*pathKey))
+      {
+        captureUnresolvedMarkedPhysicalIdentity(path, *pathKey);
+        result.strictVerificationFailures.push_back(strictFailure(
+          path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::NoIndependentPeer));
+        ++result.unsafeDuplicateCount;
+        continue;
+      }
+
+      const auto splitKey = dedup::splitCanonicalFilePath(QStringView(path));
+      if (!splitKey)
+      {
+        result.strictUnsafePaths.push_back(path);
+        result.strictVerificationFailures.push_back(strictFailure(
+          path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::CachedRecordInvalid));
+        ++result.unsafeDuplicateCount;
+        continue;
+      }
+
+      const auto cachedIt = chunkRowsByPathKey.constFind(*pathKey);
+      if (cachedIt == chunkRowsByPathKey.cend())
+      {
+        unresolvedMarkedCandidate = true;
+        captureUnresolvedMarkedPhysicalIdentity(path, *pathKey);
+        result.strictUnsafePaths.push_back(path);
+        result.strictVerificationFailures.push_back(strictFailure(
+          path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::CachedRecordInvalid));
+        ++result.unsafeDuplicateCount;
+        continue;
+      }
+      PersistedFile persisted = cachedIt->persisted;
+      persisted.path = path;
+      persisted.pathKey = *pathKey;
+      const bool identityValid = cachedIt->identityValid;
+      if (!identityValid || !validPersistedSignature(persisted))
+      {
+        result.strictUnsafePaths.push_back(path);
+        result.strictVerificationFailures.push_back(strictFailure(
+          path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::CachedRecordInvalid));
+        continue;
+      }
+      bool candidateMissing = false;
+      auto authorized = openAuthorizedFile(persisted, true, &candidateMissing);
+      if (!authorized)
+      {
+        if (candidateMissing)
+        {
+          appendUnique(&result.staleCachePaths, &staleSeen, path);
+          result.strictVerificationFailures.push_back(strictFailure(
+            path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::Missing));
+        }
+        else
+        {
+          result.strictUnsafePaths.push_back(path);
+          result.strictVerificationFailures.push_back(strictFailure(
+            path,
+            StrictFailure::Role::MarkedFile,
+            StrictFailure::Reason::AuthorizationFailed));
+        }
+        continue;
+      }
+      if (!matchesPersistedHashAdmission(authorized->path.openedIdentity(), persisted.identity))
+      {
+        result.strictUnsafePaths.push_back(path);
+        result.strictVerificationFailures.push_back(strictFailure(
+          path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::MetadataChanged));
+        continue;
+      }
+      if (authorized->path.openedIdentity().linkCount > 1)
+      {
+        // A cache row represents only one locator for a physical file.  Moving
+        // a hard-linked candidate can therefore leave an unindexed alias that
+        // falsely appears to be an independent survivor (or can remove the
+        // last indexed copy when another marked path is processed).  Reject the
+        // candidate before peer selection; destructive hard-link handling is
+        // deliberately fail-closed.
+        result.strictUnsafePaths.push_back(path);
+        result.strictVerificationFailures.push_back(strictFailure(
+          path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::NoIndependentPeer));
+        ++result.unsafeDuplicateCount;
+        continue;
+      }
+      candidatesBySignature[signatureKey(persisted)].push_back(std::move(persisted));
     }
-    if (!matchesPersistedHashAdmission(authorized->path.openedIdentity(), persisted.identity))
+    if (result.cancelled)
     {
-      result.strictUnsafePaths.push_back(path);
-      result.strictVerificationFailures.push_back(strictFailure(
-        path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::MetadataChanged));
-      continue;
+      break;
     }
-    if (authorized->path.openedIdentity().linkCount > 1)
-    {
-      // A cache row represents only one locator for a physical file.  Moving
-      // a hard-linked candidate can therefore leave an unindexed alias that
-      // falsely appears to be an independent survivor (or can remove the
-      // last indexed copy when another marked path is processed).  Reject the
-      // candidate before peer selection; destructive hard-link handling is
-      // deliberately fail-closed.
-      result.strictUnsafePaths.push_back(path);
-      result.strictVerificationFailures.push_back(strictFailure(
-        path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::NoIndependentPeer));
-      ++result.unsafeDuplicateCount;
-      continue;
-    }
-    candidatesBySignature[signatureKey(persisted)].push_back(std::move(persisted));
   }
 
   QVector<VerificationJob> jobs;
@@ -3910,10 +4063,15 @@ TrashService::Result TrashService::execute(const Request& request)
       }
       continue;
     }
-    if (!updateJournal(
-          {journalItem.itemId, QString(), TrashJournal::ItemState::Pending, QString()},
-          &journalItem,
-          true))
+    const bool pendingJournalUpdateNeeded =
+      journalItem.state != TrashJournal::ItemState::Pending || !journalItem.stagedPath.isEmpty()
+      || !journalItem.error.isEmpty();
+    if (
+      pendingJournalUpdateNeeded
+      && !updateJournal(
+        {journalItem.itemId, QString(), TrashJournal::ItemState::Pending, QString()},
+        &journalItem,
+        true))
     {
       recordFailure(
         candidate.persisted.path,
@@ -4400,14 +4558,19 @@ TrashService::Result TrashService::execute(const Request& request)
     }
     else
     {
+      QHash<qint64, qsizetype> journalIndexByItemId;
+      journalIndexByItemId.reserve(journalOperation->items.size());
+      for (qsizetype index = 0; index < journalOperation->items.size(); ++index)
+      {
+        journalIndexByItemId.insert(journalOperation->items.at(index).itemId, index);
+      }
       for (TrashJournal::ItemRecord& record : **reconciledWrite)
       {
-        auto item = std::ranges::find_if(
-          journalOperation->items,
-          [&record](const TrashJournal::ItemRecord& existing) {
-            return existing.itemId == record.itemId;
-          });
-        if (item != journalOperation->items.end()) *item = std::move(record);
+        const auto itemIt = journalIndexByItemId.constFind(record.itemId);
+        if (itemIt != journalIndexByItemId.cend())
+        {
+          journalOperation->items[itemIt.value()] = std::move(record);
+        }
         if (request.journalItemWriteObserverForTesting)
         {
           request.journalItemWriteObserverForTesting(TrashJournal::ItemState::Reconciled);
@@ -4759,11 +4922,10 @@ TrashService::RecoveryResult TrashService::recoverIncompleteOperations(
       const dedup::PhysicalFileIdentity recycledSnapshot = stagedFile->file.identity;
       if (recycledSnapshot.source == dedup::PhysicalFileIdentity::Source::ExtendedFileId)
       {
-        const QString parentPath = QFileInfo(item.originalPath).absolutePath();
         recoveryBudgetExceeded = false;
-        auto parent =
-          openPhysicalDirectoryBudgeted(parentPath, *recoveryHandleBudget, &recoveryBudgetExceeded);
-        if (!parent || parent->file.identity.volumeSerial != item.volumeSerial)
+        auto volumeAnchor = openRecoveryVolumeAnchorBudgeted(
+          item.originalPath, item.volumeSerial, *recoveryHandleBudget, &recoveryBudgetExceeded);
+        if (!volumeAnchor)
         {
           return TrashJournal::ReconcileDecision{
             TrashJournal::ItemState::Failed,
@@ -4774,7 +4936,7 @@ TrashService::RecoveryResult TrashService::recoverIncompleteOperations(
         }
         recoveryBudgetExceeded = false;
         auto finalById = openPhysicalFileByIdBudgeted(
-          parent->file, expected.fileId, *recoveryHandleBudget, &recoveryBudgetExceeded);
+          volumeAnchor->file, expected.fileId, *recoveryHandleBudget, &recoveryBudgetExceeded);
         if (
           !finalById
           || finalById->file.identity.source != dedup::PhysicalFileIdentity::Source::ExtendedFileId
@@ -4927,11 +5089,10 @@ TrashService::RecoveryResult TrashService::recoverIncompleteOperations(
         std::nullopt,
         QStringLiteral("Recovery identity state is inconsistent.")};
     }
-    const QString parentPath = QFileInfo(item.originalPath).absolutePath();
     recoveryBudgetExceeded = false;
-    auto parent =
-      openPhysicalDirectoryBudgeted(parentPath, *recoveryHandleBudget, &recoveryBudgetExceeded);
-    if (!parent || parent->file.identity.volumeSerial != item.volumeSerial)
+    auto volumeAnchor = openRecoveryVolumeAnchorBudgeted(
+      item.originalPath, item.volumeSerial, *recoveryHandleBudget, &recoveryBudgetExceeded);
+    if (!volumeAnchor)
     {
       return TrashJournal::ReconcileDecision{
         TrashJournal::ItemState::Failed,
@@ -4943,7 +5104,7 @@ TrashService::RecoveryResult TrashService::recoverIncompleteOperations(
 
     recoveryBudgetExceeded = false;
     auto recycledIdentity = openPhysicalFileByIdBudgeted(
-      parent->file, expected.fileId, *recoveryHandleBudget, &recoveryBudgetExceeded);
+      volumeAnchor->file, expected.fileId, *recoveryHandleBudget, &recoveryBudgetExceeded);
     const bool durableIdentityAbsenceProven =
       !recycledIdentity && isMissingPhysicalIdError(recycledIdentity.error());
     const bool legacyIdentityCheckUnsupported =
@@ -4991,7 +5152,7 @@ TrashService::RecoveryResult TrashService::recoverIncompleteOperations(
     }
     recoveryBudgetExceeded = false;
     auto finalById = openPhysicalFileByIdBudgeted(
-      parent->file, expected.fileId, *recoveryHandleBudget, &recoveryBudgetExceeded);
+      volumeAnchor->file, expected.fileId, *recoveryHandleBudget, &recoveryBudgetExceeded);
     if (
       !finalById
       || !dedup::sameContentSnapshot(finalById->file.identity, recycledIdentity->file.identity)

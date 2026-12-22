@@ -136,18 +136,52 @@ public:
       }
       return true;
     };
+    constexpr quint64 ProgressEntryStride = static_cast<quint64>(CloudFileDirectoryBatchSize);
+    constexpr qint64 ProgressIntervalMs = 100;
+    QElapsedTimer progressTimer;
+    progressTimer.start();
+    quint64 lastReportedEntries = 0;
+    bool progressEmitted = false;
+    const auto reportProgressIfDue = [&](const bool force) {
+      if (force)
+      {
+        if (!progressEmitted || progress.directoryEntries != lastReportedEntries)
+        {
+          report();
+          lastReportedEntries = progress.directoryEntries;
+          progressEmitted = true;
+          progressTimer.restart();
+        }
+        return;
+      }
+      if (progress.directoryEntries - lastReportedEntries >= ProgressEntryStride
+          || progressTimer.elapsed() >= ProgressIntervalMs)
+      {
+        report();
+        lastReportedEntries = progress.directoryEntries;
+        progressEmitted = true;
+        progressTimer.restart();
+      }
+    };
     QJsonArray batch;
     const auto flush = [&] { if (!batch.isEmpty()) { send({{"type", "entries"}, {"values", batch}}); batch = {}; } };
     auto walk = NativeDirectoryWalker::walkAuthorizedRoot(directory->handle.get(),
       directory->identity.finalNormalizedPath,
       [&](const NativeDirectoryEntry& entry) {
         ++progress.directoryEntries;
-        report();
         // Entry paths remain relative to this directory, matching DirectoryDiscoveryStream.
         batch.append(cloudEntryToJson(entry));
-        if (batch.size() >= CloudFileDirectoryBatchSize) { report(); flush(); }
+        if (batch.size() >= CloudFileDirectoryBatchSize)
+        {
+          reportProgressIfDue(true);
+          flush();
+        }
+        else
+        {
+          reportProgressIfDue(false);
+        }
       }, [&] { return stop(); }, options, [](const NativeDirectoryEntry&) { return false; });
-    report(); flush();
+    reportProgressIfDue(true); flush();
     if (stop()) return failure(CloudFileStatus::Cancelled, QStringLiteral("Cloud directory enumeration cancelled."));
     const auto heldDirectory = queryPhysicalFileHandle(*directory);
     auto reboundDirectory = relative.empty()

@@ -26,6 +26,8 @@ constexpr std::uint32_t kFileCreate = 0x00000100U;
 constexpr std::uint32_t kFileDelete = 0x00000200U;
 constexpr std::uint32_t kRenameOldName = 0x00001000U;
 constexpr std::uint32_t kRenameNewName = 0x00002000U;
+constexpr std::uint32_t kHardLinkChange = 0x00010000U;
+constexpr std::uint32_t kReparsePointChange = 0x00100000U;
 
 void expect(const bool condition, const std::string_view message)
 {
@@ -331,6 +333,47 @@ void testMalformedAndFuzzLikeBuffers()
   }
 }
 
+void testHardLinkAndReparsePointReasons()
+{
+  expect(
+    UsnJournal::classifyReasons(kHardLinkChange) == UsnChangeKind::HardLinkChange,
+    "hard-link change classified");
+  expect(
+    UsnJournal::classifyReasons(kReparsePointChange) == UsnChangeKind::ReparsePointChange,
+    "reparse-point change classified");
+  const UsnChangeKind combined =
+    UsnJournal::classifyReasons(kHardLinkChange | kReparsePointChange | kFileCreate);
+  expect(dedup::hasUsnChangeKind(combined, UsnChangeKind::Create), "combined create kept");
+  expect(
+    dedup::hasUsnChangeKind(combined, UsnChangeKind::HardLinkChange),
+    "combined hard-link kept");
+  expect(
+    dedup::hasUsnChangeKind(combined, UsnChangeKind::ReparsePointChange),
+    "combined reparse-point kept");
+  expect(
+    UsnJournal::classifyReasons(0x02000000U) == UsnChangeKind::None,
+    "undefined reason bit remains None");
+
+  constexpr dedup::VolumeSerial volume = 0x123456789ABCDEF0ULL;
+  const auto buffer = makeReadBuffer(
+    300,
+    {makeV2Record(10U, 20U, 100, kHardLinkChange, u"linked.jpg"),
+     makeV3Record(
+       sequentialId(0x30U),
+       sequentialId(0x40U),
+       200,
+       kReparsePointChange,
+       u"reparse-dir")});
+  auto parsed = UsnJournal::parseReadBuffer(buffer, volume, 8U);
+  expect(parsed.has_value() && parsed->changes.size() == 2U, "hard-link/reparse buffer parses");
+  expect(
+    dedup::hasUsnChangeKind(parsed->changes[0].kinds, UsnChangeKind::HardLinkChange),
+    "V2 hard-link record classified");
+  expect(
+    dedup::hasUsnChangeKind(parsed->changes[1].kinds, UsnChangeKind::ReparsePointChange),
+    "V3 reparse-point record classified");
+}
+
 void testLiveCapabilityFallback()
 {
   auto unc = UsnJournal::query(L"\\\\localhost\\C$\\");
@@ -357,8 +400,9 @@ using TestFunction = void (*)();
 
 int main()
 {
-  const std::array<std::pair<std::string_view, TestFunction>, 5U> tests{{
+  const std::array<std::pair<std::string_view, TestFunction>, 6U> tests{{
     {"mixed V2/V3 parsing", testParsesMixedV2V3AndReasons},
+    {"hard-link and reparse-point reasons", testHardLinkAndReparsePointReasons},
     {"checkpoint fallback", testCheckpointFallbackDecisions},
     {"bounds and cancellation", testBoundedParsingAndCancellation},
     {"malformed fuzz-like buffers", testMalformedAndFuzzLikeBuffers},

@@ -2506,7 +2506,6 @@ private slots:
   void trashJournalRejectsUnknownSchemaVersion();
   void trashJournalIdempotentFinishRejectsIncompleteChildren();
   void trashJournalCrashBoundariesRemainRecoverable();
-  void trashJournalCancellationAtReconcileBoundaryPreservesCommittedPrefix();
   void trashVerificationBatchesTenThousandCandidatesWithinHandleBudget();
   void trashServiceExecutesTenThousandCandidatePipelineWithoutHandleLeaks();
   void trashServiceStreamsLargePeerGroupWithoutUnboundedMaterialization();
@@ -2544,6 +2543,12 @@ private slots:
   void trashRecoveryCancellationDuringHashLeavesJournalStateUnchanged();
   void trashRecoveryFailsManualForOriginalAndStagingHardLinkAliases();
   void trashRecoveryHashingDoesNotHoldTheWriter();
+  void trashRecoveryCancellationBetweenItemsPreservesCommittedPrefix();
+  void trashRecoveryReconcilesWhenOriginalParentDeletedOrRenamed();
+  void trashServiceBatchesCandidateLookupsAcrossChunkBoundaryAndJournalUpdateItems();
+  void trashServiceRejectsHardLinkedCandidateFailClosed();
+  void trashServiceHandlesLongPathOverMaxPathSafely();
+  void trashServiceRecyclesNonAsciiUnicodePathEndToEnd();
   void cloudPlaceholderHelperReturnsFalseForNormalFile();
   void scanGroupsDuplicatesAcrossIncludedScopes();
   void scanReportsLiveProgressInsideCurrentDirectory();
@@ -2745,6 +2750,8 @@ private slots:
   void scanJournalTombstoneAndRenamePreserveSameGenerationMembership();
   void scanJournalCoalescesSameCanonicalPathFromDifferentPhysicalIdentities();
   void scanJournalDirectoryRenamePreservesMixedFileTombstones();
+  void scanJournalDoubleRenameCoalescesEarliestRenameFrom();
+  void scanJournalHardLinkAndReparsePointChangesTriggerFallback();
   void scanRetiresDirectoryDeletedBeforeLease();
   void scanRequeuesDirectoryReplacedBeforeLease();
   void scanJournalExcludedDirectoryBoundaryIsRespected();
@@ -2780,6 +2787,7 @@ private slots:
   void scanPublishesLateDuplicateBeforePeriodicSnapshotInBothModes();
   void scanCleanupSchedulingPreservesFinalRows();
   void scanCleanupScheduleCorruptionPreservesPublishedIndex();
+  void scanCleanupScheduleCapacityOverflowSetsFlagAndRaisesPageCap();
   void scanPhysicalIdentitySpoolStopsAtExactBoundAndRollsBack();
   void scanPhysicalIdentitySpoolEnforcesBlobAndPageCaps();
   void scanPrivateSpoolsUseProtectedNamesAndKeepLocatorsOutOfNumericIndexes();
@@ -19801,6 +19809,442 @@ void CoreLogicTests::scanJournalCoalescesSameCanonicalPathFromDifferentPhysicalI
 #endif
 }
 
+void CoreLogicTests::scanJournalDoubleRenameCoalescesEarliestRenameFrom()
+{
+#ifdef Q_OS_WIN
+  QTemporaryDir tempDir;
+  QVERIFY(tempDir.isValid());
+  QDir root(tempDir.path());
+  const QString scope = root.filePath(QStringLiteral("scope"));
+  const QString aFile = QDir(scope).filePath(QStringLiteral("a.jpg"));
+  const QString bFile = QDir(scope).filePath(QStringLiteral("b.jpg"));
+  const QString cFile = QDir(scope).filePath(QStringLiteral("c.jpg"));
+  QVERIFY(root.mkpath(QStringLiteral("scope")));
+  QVERIFY(writeTestFile(aFile, QByteArrayLiteral("double rename payload")));
+
+  const auto fileIdentity = dedup::inspectPhysicalFile(dedup::nativePath(aFile));
+  QVERIFY(fileIdentity.has_value());
+  const dedup::VolumeSerial volumeSerial = fileIdentity->identity.volumeSerial;
+  const dedup::VolumeFileId fileKey{volumeSerial, fileIdentity->identity.fileId};
+  dedup::VolumeFileId parentKey;
+  parentKey.volumeSerial = volumeSerial;
+  parentKey.fileId[0] = std::byte{0x74};
+  constexpr std::uint64_t kJournalId = 0x7712U;
+  std::atomic<qint64> nextUsn = 100;
+
+  ScanRequest request;
+  request.databasePath = root.filePath(QStringLiteral("scan.sqlite"));
+  request.scopes = {scope};
+  request.usnQueryOverrideForTesting =
+    [volumeSerial, &nextUsn](const std::filesystem::path&, const std::atomic_bool*) {
+      return dedup::UsnJournalResult<dedup::UsnJournalState>{
+        dedup::UsnJournalState{
+          .volumeSerial = volumeSerial,
+          .journalId = kJournalId,
+          .firstUsn = 1,
+          .nextUsn = nextUsn.load(),
+          .lowestValidUsn = 1,
+          .minSupportedMajorVersion = 2,
+          .maxSupportedMajorVersion = 4}};
+    };
+  request.usnReadOverrideForTesting =
+    [volumeSerial, fileKey, parentKey](
+      const std::filesystem::path&,
+      const dedup::UsnCheckpoint&,
+      const dedup::UsnReadOptions&) {
+      dedup::UsnChangeRecord fromA;
+      fromA.key = fileKey;
+      fromA.parentKey = parentKey;
+      fromA.usn = 120;
+      fromA.nativeReasons = 0x00001000U;
+      fromA.kinds = dedup::UsnJournal::classifyReasons(fromA.nativeReasons);
+      fromA.fileName = u"a.jpg";
+
+      dedup::UsnChangeRecord toB = fromA;
+      toB.usn = 121;
+      toB.nativeReasons = 0x00002000U;
+      toB.kinds = dedup::UsnJournal::classifyReasons(toB.nativeReasons);
+      toB.fileName = u"b.jpg";
+
+      dedup::UsnChangeRecord fromB = fromA;
+      fromB.usn = 122;
+      fromB.nativeReasons = 0x00001000U;
+      fromB.kinds = dedup::UsnJournal::classifyReasons(fromB.nativeReasons);
+      fromB.fileName = u"b.jpg";
+
+      dedup::UsnChangeRecord toC = fromA;
+      toC.usn = 123;
+      toC.nativeReasons = 0x00002000U;
+      toC.kinds = dedup::UsnJournal::classifyReasons(toC.nativeReasons);
+      toC.fileName = u"c.jpg";
+
+      dedup::UsnReadPage page;
+      page.journal = dedup::UsnJournalState{
+        .volumeSerial = volumeSerial,
+        .journalId = kJournalId,
+        .firstUsn = 1,
+        .nextUsn = 200,
+        .lowestValidUsn = 1,
+        .minSupportedMajorVersion = 2,
+        .maxSupportedMajorVersion = 4};
+      page.checkpoint = {kJournalId, 200};
+      page.changes = {fromA, toB, fromB, toC};
+      page.recordsRead = 4;
+      page.complete = true;
+      return dedup::UsnJournalResult<dedup::UsnReadPage>{page};
+    };
+  request.usnResolveOverrideForTesting =
+    [fileKey, parentKey, scope, cFile](
+      const std::filesystem::path&,
+      const dedup::VolumeFileId& key,
+      const std::atomic_bool*) -> dedup::UsnJournalResult<std::filesystem::path> {
+      if (key == fileKey) return dedup::nativePath(cFile);
+      if (key == parentKey) return dedup::nativePath(scope);
+      return std::unexpected(
+        dedup::UsnJournalError{dedup::UsnJournalErrorCode::IdentityUnavailable, 0});
+    };
+
+  ScanResult baseline = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+  QVERIFY2(baseline.errorMessage.isEmpty(), qPrintable(baseline.errorMessage));
+  if (!baseline.baselineCoverageComplete)
+  {
+    baseline = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+    QVERIFY2(baseline.errorMessage.isEmpty(), qPrintable(baseline.errorMessage));
+  }
+  QVERIFY(baseline.baselineCoverageComplete);
+
+  QVERIFY(QFile::rename(aFile, cFile));
+  nextUsn.store(200);
+  const ScanResult renamed = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+  QVERIFY2(renamed.errorMessage.isEmpty(), qPrintable(renamed.errorMessage));
+  QString cacheError;
+  const QStringList cached = cachedPathsFromDatabase(request.databasePath, &cacheError);
+  QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
+  QVERIFY(!cached.contains(aFile));
+  QVERIFY(!cached.contains(bFile));
+  QVERIFY(cached.contains(cFile));
+#else
+  QSKIP("USN double-rename coalescing integration is Windows-only.");
+#endif
+}
+
+void CoreLogicTests::scanJournalHardLinkAndReparsePointChangesTriggerFallback()
+{
+#ifdef Q_OS_WIN
+  constexpr std::uint32_t kReasonHardLinkChange = 0x00010000U;
+  constexpr std::uint32_t kReasonReparsePointChange = 0x00100000U;
+  constexpr std::uint64_t kJournalId = 0x7713U;
+
+  // Case 1: file HARD_LINK_CHANGE revalidates and replaces stale link name.
+  {
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    QDir root(tempDir.path());
+    const QString scope = root.filePath(QStringLiteral("scope"));
+    const QString aFile = QDir(scope).filePath(QStringLiteral("a.jpg"));
+    const QString bFile = QDir(scope).filePath(QStringLiteral("b.jpg"));
+    QVERIFY(root.mkpath(QStringLiteral("scope")));
+    QVERIFY(writeTestFile(aFile, QByteArrayLiteral("hard-link payload")));
+
+    const auto fileIdentity = dedup::inspectPhysicalFile(dedup::nativePath(aFile));
+    QVERIFY(fileIdentity.has_value());
+    const dedup::VolumeSerial volumeSerial = fileIdentity->identity.volumeSerial;
+    const dedup::VolumeFileId fileKey{volumeSerial, fileIdentity->identity.fileId};
+    dedup::VolumeFileId parentKey;
+    parentKey.volumeSerial = volumeSerial;
+    parentKey.fileId[0] = std::byte{0x75};
+    std::atomic<qint64> nextUsn = 100;
+
+    ScanRequest request;
+    request.databasePath = root.filePath(QStringLiteral("hardlink.sqlite"));
+    request.scopes = {scope};
+    request.usnQueryOverrideForTesting =
+      [volumeSerial, &nextUsn](const std::filesystem::path&, const std::atomic_bool*) {
+        return dedup::UsnJournalResult<dedup::UsnJournalState>{
+          dedup::UsnJournalState{
+            .volumeSerial = volumeSerial,
+            .journalId = kJournalId,
+            .firstUsn = 1,
+            .nextUsn = nextUsn.load(),
+            .lowestValidUsn = 1,
+            .minSupportedMajorVersion = 2,
+            .maxSupportedMajorVersion = 4}};
+      };
+    request.usnReadOverrideForTesting =
+      [volumeSerial, fileKey, parentKey](
+        const std::filesystem::path&,
+        const dedup::UsnCheckpoint&,
+        const dedup::UsnReadOptions&) {
+        dedup::UsnChangeRecord change;
+        change.key = fileKey;
+        change.parentKey = parentKey;
+        change.usn = 120;
+        change.nativeReasons = kReasonHardLinkChange;
+        change.kinds = dedup::UsnJournal::classifyReasons(change.nativeReasons);
+        change.fileName = u"b.jpg";
+        dedup::UsnReadPage page;
+        page.journal = dedup::UsnJournalState{
+          .volumeSerial = volumeSerial,
+          .journalId = kJournalId,
+          .firstUsn = 1,
+          .nextUsn = 200,
+          .lowestValidUsn = 1,
+          .minSupportedMajorVersion = 2,
+          .maxSupportedMajorVersion = 4};
+        page.checkpoint = {kJournalId, 200};
+        page.changes = {change};
+        page.recordsRead = 1;
+        page.complete = true;
+        return dedup::UsnJournalResult<dedup::UsnReadPage>{page};
+      };
+    request.usnResolveOverrideForTesting =
+      [fileKey, parentKey, scope, bFile](
+        const std::filesystem::path&,
+        const dedup::VolumeFileId& key,
+        const std::atomic_bool*) -> dedup::UsnJournalResult<std::filesystem::path> {
+        if (key == fileKey) return dedup::nativePath(bFile);
+        if (key == parentKey) return dedup::nativePath(scope);
+        return std::unexpected(
+          dedup::UsnJournalError{dedup::UsnJournalErrorCode::IdentityUnavailable, 0});
+      };
+
+    ScanResult baseline = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+    QVERIFY2(baseline.errorMessage.isEmpty(), qPrintable(baseline.errorMessage));
+    if (!baseline.baselineCoverageComplete)
+    {
+      baseline = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+      QVERIFY2(baseline.errorMessage.isEmpty(), qPrintable(baseline.errorMessage));
+    }
+    QVERIFY(baseline.baselineCoverageComplete);
+
+    const std::wstring nativeA = QDir::toNativeSeparators(aFile).toStdWString();
+    const std::wstring nativeB = QDir::toNativeSeparators(bFile).toStdWString();
+    QVERIFY(CreateHardLinkW(nativeB.c_str(), nativeA.c_str(), nullptr) != FALSE);
+    QVERIFY(QFile::remove(aFile));
+    nextUsn.store(200);
+    const ScanResult replayed = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+    QVERIFY2(replayed.errorMessage.isEmpty(), qPrintable(replayed.errorMessage));
+    QCOMPARE(replayed.kind, dedup::ScanKind::FallbackTraversal);
+    QString cacheError;
+    const QStringList cached = cachedPathsFromDatabase(request.databasePath, &cacheError);
+    QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
+    QVERIFY(!cached.contains(aFile));
+    QVERIFY(cached.contains(bFile));
+  }
+
+  // Case 2: file REPARSE_POINT_CHANGE re-inspects and does not retain stale entry.
+  {
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    QDir root(tempDir.path());
+    const QString scope = root.filePath(QStringLiteral("scope"));
+    const QString targetFile = QDir(scope).filePath(QStringLiteral("target.jpg"));
+    const QString keepFile = QDir(scope).filePath(QStringLiteral("keep.jpg"));
+    QVERIFY(root.mkpath(QStringLiteral("scope")));
+    QVERIFY(writeTestFile(targetFile, QByteArrayLiteral("reparse file payload")));
+    QVERIFY(writeTestFile(keepFile, QByteArrayLiteral("kept regular file")));
+
+    const auto fileIdentity = dedup::inspectPhysicalFile(dedup::nativePath(targetFile));
+    QVERIFY(fileIdentity.has_value());
+    const dedup::VolumeSerial volumeSerial = fileIdentity->identity.volumeSerial;
+    const dedup::VolumeFileId fileKey{volumeSerial, fileIdentity->identity.fileId};
+    dedup::VolumeFileId parentKey;
+    parentKey.volumeSerial = volumeSerial;
+    parentKey.fileId[0] = std::byte{0x76};
+    std::atomic<qint64> nextUsn = 100;
+
+    ScanRequest request;
+    request.databasePath = root.filePath(QStringLiteral("file_reparse.sqlite"));
+    request.scopes = {scope};
+    request.usnQueryOverrideForTesting =
+      [volumeSerial, &nextUsn](const std::filesystem::path&, const std::atomic_bool*) {
+        return dedup::UsnJournalResult<dedup::UsnJournalState>{
+          dedup::UsnJournalState{
+            .volumeSerial = volumeSerial,
+            .journalId = kJournalId,
+            .firstUsn = 1,
+            .nextUsn = nextUsn.load(),
+            .lowestValidUsn = 1,
+            .minSupportedMajorVersion = 2,
+            .maxSupportedMajorVersion = 4}};
+      };
+    request.usnReadOverrideForTesting =
+      [volumeSerial, fileKey, parentKey](
+        const std::filesystem::path&,
+        const dedup::UsnCheckpoint&,
+        const dedup::UsnReadOptions&) {
+        dedup::UsnChangeRecord change;
+        change.key = fileKey;
+        change.parentKey = parentKey;
+        change.usn = 120;
+        change.nativeReasons = kReasonReparsePointChange;
+        change.kinds = dedup::UsnJournal::classifyReasons(change.nativeReasons);
+        change.fileAttributes = FILE_ATTRIBUTE_ARCHIVE | dedup::kFileAttributeReparsePoint;
+        change.fileName = u"target.jpg";
+        dedup::UsnReadPage page;
+        page.journal = dedup::UsnJournalState{
+          .volumeSerial = volumeSerial,
+          .journalId = kJournalId,
+          .firstUsn = 1,
+          .nextUsn = 200,
+          .lowestValidUsn = 1,
+          .minSupportedMajorVersion = 2,
+          .maxSupportedMajorVersion = 4};
+        page.checkpoint = {kJournalId, 200};
+        page.changes = {change};
+        page.recordsRead = 1;
+        page.complete = true;
+        return dedup::UsnJournalResult<dedup::UsnReadPage>{page};
+      };
+    request.usnResolveOverrideForTesting =
+      [fileKey, parentKey, scope, targetFile](
+        const std::filesystem::path&,
+        const dedup::VolumeFileId& key,
+        const std::atomic_bool*) -> dedup::UsnJournalResult<std::filesystem::path> {
+        if (key == fileKey) return dedup::nativePath(targetFile);
+        if (key == parentKey) return dedup::nativePath(scope);
+        return std::unexpected(
+          dedup::UsnJournalError{dedup::UsnJournalErrorCode::IdentityUnavailable, 0});
+      };
+
+    ScanResult baseline = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+    QVERIFY2(baseline.errorMessage.isEmpty(), qPrintable(baseline.errorMessage));
+    if (!baseline.baselineCoverageComplete)
+    {
+      baseline = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+      QVERIFY2(baseline.errorMessage.isEmpty(), qPrintable(baseline.errorMessage));
+    }
+    QVERIFY(baseline.baselineCoverageComplete);
+
+    QVERIFY(QFile::remove(targetFile));
+    nextUsn.store(200);
+    const ScanResult replayed = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+    QVERIFY2(replayed.errorMessage.isEmpty(), qPrintable(replayed.errorMessage));
+    QCOMPARE(replayed.kind, dedup::ScanKind::FallbackTraversal);
+    QString cacheError;
+    const QStringList cached = cachedPathsFromDatabase(request.databasePath, &cacheError);
+    QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
+    QVERIFY(!cached.contains(targetFile));
+    QVERIFY(cached.contains(keepFile));
+  }
+
+  // Case 3: directory REPARSE_POINT_CHANGE falls back conservatively and drops old subtree.
+  {
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    QDir root(tempDir.path());
+    const QString scope = root.filePath(QStringLiteral("scope"));
+    const QString dirPath = QDir(scope).filePath(QStringLiteral("album"));
+    const QString insideFile = QDir(dirPath).filePath(QStringLiteral("inside.jpg"));
+    const QString keepFile = QDir(scope).filePath(QStringLiteral("keep.jpg"));
+    const QString outsideDir = root.filePath(QStringLiteral("outside"));
+    const QString outsideFile = QDir(outsideDir).filePath(QStringLiteral("secret.jpg"));
+    QVERIFY(root.mkpath(QStringLiteral("scope/album")));
+    QVERIFY(root.mkpath(QStringLiteral("outside")));
+    QVERIFY(writeTestFile(insideFile, QByteArrayLiteral("inside directory payload")));
+    QVERIFY(writeTestFile(keepFile, QByteArrayLiteral("kept root sibling")));
+    QVERIFY(writeTestFile(outsideFile, QByteArrayLiteral("outside junction target")));
+
+    const auto dirIdentity =
+      dedup::inspectPhysicalDirectoryForTraversal(dedup::nativePath(dirPath));
+    QVERIFY(dirIdentity.has_value());
+    const dedup::VolumeSerial volumeSerial = dirIdentity->identity.volumeSerial;
+    const dedup::VolumeFileId dirKey{volumeSerial, dirIdentity->identity.fileId};
+    dedup::VolumeFileId parentKey;
+    parentKey.volumeSerial = volumeSerial;
+    parentKey.fileId[0] = std::byte{0x77};
+    std::atomic<qint64> nextUsn = 100;
+
+    ScanRequest request;
+    request.databasePath = root.filePath(QStringLiteral("dir_reparse.sqlite"));
+    request.scopes = {scope};
+    request.usnQueryOverrideForTesting =
+      [volumeSerial, &nextUsn](const std::filesystem::path&, const std::atomic_bool*) {
+        return dedup::UsnJournalResult<dedup::UsnJournalState>{
+          dedup::UsnJournalState{
+            .volumeSerial = volumeSerial,
+            .journalId = kJournalId,
+            .firstUsn = 1,
+            .nextUsn = nextUsn.load(),
+            .lowestValidUsn = 1,
+            .minSupportedMajorVersion = 2,
+            .maxSupportedMajorVersion = 4}};
+      };
+    request.usnReadOverrideForTesting =
+      [volumeSerial, dirKey, parentKey](
+        const std::filesystem::path&,
+        const dedup::UsnCheckpoint&,
+        const dedup::UsnReadOptions&) {
+        dedup::UsnChangeRecord change;
+        change.key = dirKey;
+        change.parentKey = parentKey;
+        change.usn = 120;
+        change.nativeReasons = kReasonReparsePointChange;
+        change.kinds = dedup::UsnJournal::classifyReasons(change.nativeReasons);
+        change.fileAttributes =
+          dedup::kNativeFileAttributeDirectory | dedup::kFileAttributeReparsePoint;
+        change.fileName = u"album";
+        dedup::UsnReadPage page;
+        page.journal = dedup::UsnJournalState{
+          .volumeSerial = volumeSerial,
+          .journalId = kJournalId,
+          .firstUsn = 1,
+          .nextUsn = 200,
+          .lowestValidUsn = 1,
+          .minSupportedMajorVersion = 2,
+          .maxSupportedMajorVersion = 4};
+        page.checkpoint = {kJournalId, 200};
+        page.changes = {change};
+        page.recordsRead = 1;
+        page.complete = true;
+        return dedup::UsnJournalResult<dedup::UsnReadPage>{page};
+      };
+    request.usnResolveOverrideForTesting =
+      [dirKey, parentKey, scope, dirPath](
+        const std::filesystem::path&,
+        const dedup::VolumeFileId& key,
+        const std::atomic_bool*) -> dedup::UsnJournalResult<std::filesystem::path> {
+        if (key == dirKey) return dedup::nativePath(dirPath);
+        if (key == parentKey) return dedup::nativePath(scope);
+        return std::unexpected(
+          dedup::UsnJournalError{dedup::UsnJournalErrorCode::IdentityUnavailable, 0});
+      };
+
+    ScanResult baseline = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+    QVERIFY2(baseline.errorMessage.isEmpty(), qPrintable(baseline.errorMessage));
+    if (!baseline.baselineCoverageComplete)
+    {
+      baseline = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+      QVERIFY2(baseline.errorMessage.isEmpty(), qPrintable(baseline.errorMessage));
+    }
+    QVERIFY(baseline.baselineCoverageComplete);
+
+    QVERIFY(QDir(dirPath).removeRecursively());
+    DWORD junctionError = ERROR_SUCCESS;
+    QVERIFY2(
+      createMandatoryDirectoryJunction(outsideDir, dirPath, &junctionError),
+      qPrintable(QStringLiteral("junction failed: %1").arg(junctionError)));
+    const auto removeJunction = qScopeGuard([&dirPath]() {
+      const std::wstring nativeDir = QDir::toNativeSeparators(dirPath).toStdWString();
+      RemoveDirectoryW(nativeDir.c_str());
+    });
+    nextUsn.store(200);
+    const ScanResult replayed = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+    QVERIFY2(replayed.errorMessage.isEmpty(), qPrintable(replayed.errorMessage));
+    QCOMPARE(replayed.kind, dedup::ScanKind::FallbackTraversal);
+    QString cacheError;
+    const QStringList cached = cachedPathsFromDatabase(request.databasePath, &cacheError);
+    QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
+    QVERIFY(!cached.contains(insideFile));
+    QVERIFY(!cached.contains(QDir(dirPath).filePath(QStringLiteral("secret.jpg"))));
+    QVERIFY(!cached.contains(outsideFile));
+    QVERIFY(cached.contains(keepFile));
+  }
+#else
+  QSKIP("USN hard-link and reparse-point integration is Windows-only.");
+#endif
+}
+
 void CoreLogicTests::scanJournalDirectoryRenamePreservesMixedFileTombstones()
 {
 #ifdef Q_OS_WIN
@@ -24185,6 +24629,64 @@ void CoreLogicTests::scanCleanupScheduleCorruptionPreservesPublishedIndex()
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
 #else
   QSKIP("Cleanup schedule corruption regression is Windows-only.");
+#endif
+}
+
+void CoreLogicTests::scanCleanupScheduleCapacityOverflowSetsFlagAndRaisesPageCap()
+{
+#ifdef Q_OS_WIN
+  const auto handleBudget = std::make_shared<dedup::OperationHandleBudget>();
+  QString error;
+
+  {
+    scan_internal::CleanupScheduleIndex defaultIndex;
+    QVERIFY2(defaultIndex.open(handleBudget, nullptr, &error), qPrintable(error));
+    QCOMPARE(defaultIndex.effectiveMaxPageCount(), qint64{1'048'576});
+    QVERIFY(!defaultIndex.capacityLimitExceeded());
+
+    // Non-capacity validation error must never trigger Deduplicate fallback.
+    QVERIFY(!defaultIndex.appendCompleted(
+      999, 0, 0, dedup::MediaType::Photo, 1024, true, &error));
+    QVERIFY(!defaultIndex.capacityLimitExceeded());
+  }
+
+  {
+    scan_internal::CleanupScheduleIndex pageCapIndex;
+    pageCapIndex.setMaxPageCountForTesting(16);
+    QVERIFY2(pageCapIndex.open(handleBudget, nullptr, &error), qPrintable(error));
+    QCOMPARE(pageCapIndex.effectiveMaxPageCount(), qint64{16});
+    bool hitCapacity = false;
+    for (qint64 seq = 0; seq < 5'000; ++seq)
+    {
+      if (!pageCapIndex.appendCompleted(
+            seq, seq * 16, 0, dedup::MediaType::Photo, 4096 + seq, true, &error))
+      {
+        hitCapacity = pageCapIndex.capacityLimitExceeded();
+        break;
+      }
+    }
+    QVERIFY2(hitCapacity, qPrintable(error));
+  }
+
+  {
+    scan_internal::CleanupScheduleIndex cohortCapIndex;
+    cohortCapIndex.setMaxTransientEntriesForTesting(2);
+    QVERIFY2(cohortCapIndex.open(handleBudget, nullptr, &error), qPrintable(error));
+    for (qint64 seq = 0; seq < 3; ++seq)
+    {
+      QVERIFY2(
+        cohortCapIndex.appendCompleted(
+          seq, seq * 16, 0, dedup::MediaType::Photo, 1000 + seq, true, &error),
+        qPrintable(error));
+    }
+    QVERIFY(!cohortCapIndex.seal({}, {}, {}, &error));
+    QVERIFY(cohortCapIndex.capacityLimitExceeded());
+    QVERIFY2(
+      error.contains(QStringLiteral("Cleanup cohort metadata exceeds its memory bound.")),
+      qPrintable(error));
+  }
+#else
+  QSKIP("Cleanup schedule capacity regression is Windows-only.");
 #endif
 }
 
@@ -49126,61 +49628,6 @@ void CoreLogicTests::trashJournalCrashBoundariesRemainRecoverable()
   QSqlDatabase::removeDatabase(connectionName);
 }
 
-void CoreLogicTests::trashJournalCancellationAtReconcileBoundaryPreservesCommittedPrefix()
-{
-  QTemporaryDir databaseDirectory;
-  QVERIFY(databaseDirectory.isValid());
-  const QString connectionName =
-    QStringLiteral("journal_cancel_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
-  QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
-  database.setDatabaseName(
-    QDir(databaseDirectory.path()).filePath(QStringLiteral("trash-journal.sqlite")));
-  QVERIFY(database.open());
-  QVERIFY(TrashJournal::ensureSchema(database).has_value());
-
-  QVector<TrashJournal::ItemInput> inputs;
-  for (int index = 0; index < 2; ++index)
-  {
-    TrashJournal::ItemInput item;
-    item.originalPath = QStringLiteral("C:/journal/cancel-%1.jpg").arg(index);
-    item.pathKey = QStringLiteral("C:\\journal\\cancel-%1.jpg").arg(index);
-    item.volumeSerial = static_cast<quint64>(index) + 1U;
-    item.fileId = QByteArray(16, static_cast<char>(index + 1));
-    item.expectedSha256 = QByteArray(32, static_cast<char>(index + 2));
-    inputs.push_back(item);
-  }
-  const auto begun = TrashJournal::beginOperation(database, inputs);
-  QVERIFY(begun.has_value());
-
-  int callbackCount = 0;
-  const auto reconciled = TrashJournal::reconcileStartup(
-    database,
-    [&callbackCount](
-      const TrashJournal::ItemRecord&) -> TrashJournal::Result<TrashJournal::ReconcileDecision> {
-      ++callbackCount;
-      if (callbackCount == 2)
-      {
-        return std::unexpected(
-          TrashJournal::Error{
-            TrashJournal::ErrorCode::Cancelled, QStringLiteral("cancelled at boundary")});
-      }
-      return TrashJournal::ReconcileDecision{
-        TrashJournal::ItemState::RolledBack, QString(), QString()};
-    });
-  QVERIFY(!reconciled.has_value());
-  QCOMPARE(reconciled.error().code, TrashJournal::ErrorCode::Cancelled);
-
-  const auto incomplete = TrashJournal::loadIncompleteItems(database);
-  QVERIFY(incomplete.has_value());
-  QCOMPARE(incomplete->size(), 2);
-  QCOMPARE(incomplete->at(0).state, TrashJournal::ItemState::RolledBack);
-  QCOMPARE(incomplete->at(1).state, TrashJournal::ItemState::Pending);
-
-  database.close();
-  database = QSqlDatabase();
-  QSqlDatabase::removeDatabase(connectionName);
-}
-
 void CoreLogicTests::trashVerificationBatchesTenThousandCandidatesWithinHandleBudget()
 {
   constexpr qsizetype kCandidateCount = 10'000;
@@ -50993,7 +51440,7 @@ void CoreLogicTests::trashServiceLocksSurvivorAndHashesItOncePerGroup()
   QCOMPARE(survivorHashes, 1);
   QCOMPARE(destinationHashes, 0);
   const qsizetype candidateCount = candidates.size();
-  QCOMPARE(journalWrites.value(TrashJournal::ItemState::Pending), candidateCount);
+  QCOMPARE(journalWrites.value(TrashJournal::ItemState::Pending), 0);
   QCOMPARE(journalWrites.value(TrashJournal::ItemState::Staged), 0);
   QCOMPARE(journalWrites.value(TrashJournal::ItemState::Moved), candidateCount);
   QCOMPARE(journalWrites.value(TrashJournal::ItemState::Reconciled), candidateCount);
@@ -52494,6 +52941,739 @@ void CoreLogicTests::trashRecoveryMissingFilesRequireNoReparseMatchingVolumePare
   QCOMPARE(reparseRecovery.failedItems, qint64{1});
 #else
   QSKIP("Windows recovery volume and reparse validation is Windows-only.");
+#endif
+}
+
+void CoreLogicTests::trashRecoveryCancellationBetweenItemsPreservesCommittedPrefix()
+{
+#ifdef Q_OS_WIN
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const QString databasePath = QDir(directory.path()).filePath(QStringLiteral("recovery.sqlite"));
+  const QString firstPath = QDir(directory.path()).filePath(QStringLiteral("cancel-0.jpg"));
+  const QString secondPath = QDir(directory.path()).filePath(QStringLiteral("cancel-1.jpg"));
+  const QByteArray firstBytes("prefix-recovery-item-0");
+  const QByteArray secondBytes("prefix-recovery-item-1");
+  QVERIFY(writeTestFile(firstPath, firstBytes));
+  QVERIFY(writeTestFile(secondPath, secondBytes));
+
+  auto firstInspected = dedup::inspectPhysicalFile(dedup::nativePath(firstPath));
+  auto secondInspected = dedup::inspectPhysicalFile(dedup::nativePath(secondPath));
+  QVERIFY(firstInspected.has_value());
+  QVERIFY(secondInspected.has_value());
+  const dedup::PhysicalFileIdentity firstIdentity = firstInspected->identity;
+  const dedup::PhysicalFileIdentity secondIdentity = secondInspected->identity;
+  firstInspected->handle.reset();
+  secondInspected->handle.reset();
+
+  const QString connectionName =
+    QStringLiteral("recovery_cancel_prefix_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+  {
+    QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+    database.setDatabaseName(databasePath);
+    QVERIFY(database.open());
+    QString schemaError;
+    QVERIFY2(dedup::ensureDatabaseSchema(database, &schemaError), qPrintable(schemaError));
+    QVERIFY(TrashJournal::ensureSchema(database).has_value());
+
+    QVector<TrashJournal::ItemInput> inputs;
+    inputs.push_back(
+      TrashJournal::ItemInput{
+        firstPath,
+        dedup::pathKeyForDatabase(firstPath),
+        firstIdentity.volumeSerial,
+        dedup::fileIdBytes(firstIdentity.fileId),
+        QCryptographicHash::hash(firstBytes, QCryptographicHash::Sha256)});
+    inputs.push_back(
+      TrashJournal::ItemInput{
+        secondPath,
+        dedup::pathKeyForDatabase(secondPath),
+        secondIdentity.volumeSerial,
+        dedup::fileIdBytes(secondIdentity.fileId),
+        QCryptographicHash::hash(secondBytes, QCryptographicHash::Sha256)});
+    const auto begun = TrashJournal::beginOperation(database, inputs);
+    QVERIFY(begun.has_value());
+    QCOMPARE(begun->items.size(), qsizetype{2});
+    database.close();
+  }
+  QSqlDatabase::removeDatabase(connectionName);
+
+  std::atomic_bool cancellationToken{false};
+  const TrashService::RecoveryResult cancelled = TrashService::recoverIncompleteOperations(
+    databasePath, &cancellationToken, {}, {}, [&](const QString& locator) {
+      if (locator == secondPath)
+      {
+        cancellationToken.store(true, std::memory_order_release);
+      }
+    });
+  QVERIFY(cancelled.cancelled);
+  QVERIFY(!cancelled.success);
+
+  const QString inspectConnection =
+    QStringLiteral("recovery_cancel_inspect_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+  {
+    QSqlDatabase database =
+      QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), inspectConnection);
+    database.setDatabaseName(databasePath);
+    QVERIFY(database.open());
+    const auto incomplete = TrashJournal::loadIncompleteItems(database);
+    QVERIFY(incomplete.has_value());
+    QCOMPARE(incomplete->size(), qsizetype{2});
+    QCOMPARE(incomplete->at(0).state, TrashJournal::ItemState::RolledBack);
+    QCOMPARE(incomplete->at(1).state, TrashJournal::ItemState::Pending);
+    database.close();
+  }
+  QSqlDatabase::removeDatabase(inspectConnection);
+
+  const TrashService::RecoveryResult resumed =
+    TrashService::recoverIncompleteOperations(databasePath);
+  QVERIFY2(resumed.success, qPrintable(resumed.errorMessage));
+  QVERIFY(!resumed.cancelled);
+  QCOMPARE(resumed.rolledBackItems, qint64{2});
+  QVERIFY(QFileInfo::exists(firstPath));
+  QVERIFY(QFileInfo::exists(secondPath));
+
+  const QString afterConnection =
+    QStringLiteral("recovery_cancel_after_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+  {
+    QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), afterConnection);
+    database.setDatabaseName(databasePath);
+    QVERIFY(database.open());
+    const auto incomplete = TrashJournal::loadIncompleteItems(database);
+    QVERIFY(incomplete.has_value());
+    QVERIFY(incomplete->isEmpty());
+    database.close();
+  }
+  QSqlDatabase::removeDatabase(afterConnection);
+#else
+  QSKIP("Trash recovery identity checks are currently implemented for Windows.");
+#endif
+}
+
+void CoreLogicTests::trashRecoveryReconcilesWhenOriginalParentDeletedOrRenamed()
+{
+#ifdef Q_OS_WIN
+  const QByteArray bytes("deleted-or-renamed-parent-recovery-bytes");
+  const auto cleanupRecycledPath = [](const QString& recycledPath) {
+    if (recycledPath.isEmpty()) return;
+    QFile::remove(recycledPath);
+    const QFileInfo recycledInfo(recycledPath);
+    QString metadataName = recycledInfo.fileName();
+    if (metadataName.startsWith(QLatin1StringView("$R"), Qt::CaseInsensitive))
+    {
+      metadataName.replace(0, 2, QStringLiteral("$I"));
+      const QString metadataPath = recycledInfo.dir().filePath(metadataName);
+      if (QFileInfo::exists(metadataPath))
+      {
+        QFile::remove(metadataPath);
+      }
+    }
+  };
+
+  // Subcase 1: Parent folder deleted before recovery while stagedPath is stale/missing
+  // (exercises volume-root fallback when locating the recycled object by extended file ID).
+  {
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    const QString databasePath = QDir(root.path()).filePath(QStringLiteral("deleted-parent.sqlite"));
+    const QString parentDir = QDir(root.path()).filePath(QStringLiteral("ephemeral_parent"));
+    const QString originalPath = QDir(parentDir).filePath(QStringLiteral("candidate.jpg"));
+    const QString staleStaged = QDir(parentDir).filePath(QStringLiteral(".fsdc-trash-stale"));
+    QVERIFY(writeTestFile(originalPath, bytes));
+
+    auto inspected = dedup::inspectPhysicalFile(dedup::nativePath(originalPath));
+    QVERIFY(inspected.has_value());
+    if (inspected->identity.source != dedup::PhysicalFileIdentity::Source::ExtendedFileId)
+    {
+      QSKIP("The temporary directory is not on an extended-file-ID volume.");
+    }
+    const dedup::PhysicalFileIdentity expectedIdentity = inspected->identity;
+    inspected->handle.reset();
+
+    QString journalError;
+    QVERIFY2(
+      createTrashRecoveryFixture(
+        databasePath,
+        originalPath,
+        expectedIdentity,
+        QCryptographicHash::hash(bytes, QCryptographicHash::Sha256),
+        TrashJournal::ItemState::Moved,
+        staleStaged,
+        &journalError)
+        .has_value(),
+      qPrintable(journalError));
+    QVERIFY2(recycleTestFile(originalPath), "Could not recycle test file.");
+
+    QString recycledPathForCleanup;
+    const auto cleanup = qScopeGuard([&]() { cleanupRecycledPath(recycledPathForCleanup); });
+    {
+      auto parentHandle = dedup::inspectPhysicalDirectoryForTraversal(dedup::nativePath(parentDir));
+      QVERIFY(parentHandle.has_value());
+      auto recycled = dedup::inspectPhysicalFileById(*parentHandle, expectedIdentity.fileId);
+      QVERIFY(recycled.has_value());
+      recycledPathForCleanup = dedup::finalPathString(recycled->identity);
+      recycled->handle.reset();
+      recycled->ancestorHandles.clear();
+      parentHandle->handle.reset();
+      parentHandle->ancestorHandles.clear();
+    }
+
+    QVERIFY(QDir().rmdir(parentDir));
+    QVERIFY(!QFileInfo::exists(parentDir));
+
+    const TrashService::RecoveryResult recovery =
+      TrashService::recoverIncompleteOperations(databasePath);
+    QVERIFY2(recovery.success, qPrintable(recovery.errorMessage));
+    QCOMPARE(recovery.reconciledItems, qint64{1});
+    QCOMPARE(recovery.failedItems, qint64{0});
+  }
+
+  // Subcase 2: Parent folder renamed before recovery while stagedPath already points to
+  // the real $Recycle.Bin payload (exercises extended-ID revalidation volume-root fallback).
+  {
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    const QString databasePath = QDir(root.path()).filePath(QStringLiteral("renamed-parent.sqlite"));
+    const QString parentDir = QDir(root.path()).filePath(QStringLiteral("original_parent"));
+    const QString renamedParentDir = QDir(root.path()).filePath(QStringLiteral("renamed_parent"));
+    const QString originalPath = QDir(parentDir).filePath(QStringLiteral("candidate.jpg"));
+    QVERIFY(writeTestFile(originalPath, bytes));
+
+    auto inspected = dedup::inspectPhysicalFile(dedup::nativePath(originalPath));
+    QVERIFY(inspected.has_value());
+    const dedup::PhysicalFileIdentity expectedIdentity = inspected->identity;
+    inspected->handle.reset();
+
+    QVERIFY2(recycleTestFile(originalPath), "Could not recycle test file.");
+    QString actualRecycledPath;
+    const auto cleanup = qScopeGuard([&]() { cleanupRecycledPath(actualRecycledPath); });
+    {
+      auto parentHandle = dedup::inspectPhysicalDirectoryForTraversal(dedup::nativePath(parentDir));
+      QVERIFY(parentHandle.has_value());
+      auto recycled = dedup::inspectPhysicalFileById(*parentHandle, expectedIdentity.fileId);
+      QVERIFY(recycled.has_value());
+      actualRecycledPath = dedup::finalPathString(recycled->identity);
+      recycled->handle.reset();
+      recycled->ancestorHandles.clear();
+      parentHandle->handle.reset();
+      parentHandle->ancestorHandles.clear();
+    }
+    QVERIFY(actualRecycledPath.contains(QStringLiteral("$Recycle.Bin"), Qt::CaseInsensitive));
+
+    QString journalError;
+    QVERIFY2(
+      createTrashRecoveryFixture(
+        databasePath,
+        originalPath,
+        expectedIdentity,
+        QCryptographicHash::hash(bytes, QCryptographicHash::Sha256),
+        TrashJournal::ItemState::Moved,
+        actualRecycledPath,
+        &journalError)
+        .has_value(),
+      qPrintable(journalError));
+
+    QVERIFY(QDir().rename(parentDir, renamedParentDir));
+    QVERIFY(!QFileInfo::exists(parentDir));
+
+    const TrashService::RecoveryResult recovery =
+      TrashService::recoverIncompleteOperations(databasePath);
+    QVERIFY2(recovery.success, qPrintable(recovery.errorMessage));
+    QCOMPARE(recovery.reconciledItems, qint64{1});
+    QCOMPARE(recovery.failedItems, qint64{0});
+  }
+
+  // Subcase 3: Even when falling back to the drive root after parent deletion,
+  // a mismatched volumeSerial must still fail closed.
+  {
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    const QString databasePath =
+      QDir(root.path()).filePath(QStringLiteral("deleted-parent-wrong-volume.sqlite"));
+    const QString parentDir = QDir(root.path()).filePath(QStringLiteral("wrong_vol_parent"));
+    const QString originalPath = QDir(parentDir).filePath(QStringLiteral("candidate.jpg"));
+    const QString staleStaged = QDir(parentDir).filePath(QStringLiteral(".fsdc-trash-stale"));
+    QVERIFY(writeTestFile(originalPath, bytes));
+
+    auto inspected = dedup::inspectPhysicalFile(dedup::nativePath(originalPath));
+    QVERIFY(inspected.has_value());
+    dedup::PhysicalFileIdentity mismatchedIdentity = inspected->identity;
+    mismatchedIdentity.volumeSerial ^= 1U;
+    inspected->handle.reset();
+
+    QString journalError;
+    QVERIFY2(
+      createTrashRecoveryFixture(
+        databasePath,
+        originalPath,
+        mismatchedIdentity,
+        QCryptographicHash::hash(bytes, QCryptographicHash::Sha256),
+        TrashJournal::ItemState::Moved,
+        staleStaged,
+        &journalError)
+        .has_value(),
+      qPrintable(journalError));
+    QVERIFY(QFile::remove(originalPath));
+    QVERIFY(QDir().rmdir(parentDir));
+    QVERIFY(!QFileInfo::exists(parentDir));
+
+    const TrashService::RecoveryResult recovery =
+      TrashService::recoverIncompleteOperations(databasePath);
+    QVERIFY(!recovery.success);
+    QCOMPARE(recovery.reconciledItems, qint64{0});
+    QCOMPARE(recovery.failedItems, qint64{1});
+  }
+#else
+  QSKIP("Windows recovery volume-root fallback validation is Windows-only.");
+#endif
+}
+
+void CoreLogicTests::trashServiceBatchesCandidateLookupsAcrossChunkBoundaryAndJournalUpdateItems()
+{
+  // Part 1: TrashJournal::updateItems reuses prepared statements cleanly across
+  // multi-item batches and preserves all-or-nothing rollback on invalid transitions.
+  {
+    QTemporaryDir journalDir;
+    QVERIFY(journalDir.isValid());
+    const QString connectionName =
+      QStringLiteral("journal_batch_update_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+    {
+      QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+      database.setDatabaseName(
+        QDir(journalDir.path()).filePath(QStringLiteral("batch-journal.sqlite")));
+      QVERIFY(database.open());
+      QVERIFY(TrashJournal::ensureSchema(database).has_value());
+
+      constexpr qsizetype kJournalItemCount = 10;
+      QVector<TrashJournal::ItemInput> inputs;
+      inputs.reserve(kJournalItemCount);
+      for (qsizetype index = 0; index < kJournalItemCount; ++index)
+      {
+        TrashJournal::ItemInput item;
+        item.originalPath = QStringLiteral("C:/journal/batch-%1.jpg").arg(index);
+        item.pathKey = QStringLiteral("C:\\journal\\batch-%1.jpg").arg(index);
+        item.volumeSerial = 42U;
+        item.fileId = QByteArray(16, static_cast<char>(index + 1));
+        item.expectedSha256 = QByteArray(32, static_cast<char>(index + 10));
+        inputs.push_back(item);
+      }
+      const auto begun = TrashJournal::beginOperation(database, inputs);
+      QVERIFY(begun.has_value());
+      QCOMPARE(begun->items.size(), kJournalItemCount);
+
+      QVector<TrashJournal::ItemUpdate> moveUpdates;
+      moveUpdates.reserve(kJournalItemCount);
+      for (qsizetype index = 0; index < kJournalItemCount; ++index)
+      {
+        moveUpdates.push_back(
+          TrashJournal::ItemUpdate{
+            begun->items.at(index).itemId,
+            QStringLiteral("C:/$Recycle.Bin/S-1-5-21-0/$Rbatch%1.jpg").arg(index),
+            TrashJournal::ItemState::Moved,
+            QString()});
+      }
+      const auto moved = TrashJournal::updateItems(database, moveUpdates);
+      QVERIFY(moved.has_value());
+      QCOMPARE(moved->size(), kJournalItemCount);
+      for (qsizetype index = 0; index < kJournalItemCount; ++index)
+      {
+        QCOMPARE(moved->at(index).state, TrashJournal::ItemState::Moved);
+        QCOMPARE(moved->at(index).stagedPath, moveUpdates.at(index).stagedPath.value());
+      }
+
+      // A batch with one valid transition followed by an invalid transition must roll back
+      // the entire batch so item 0 stays in Moved.
+      QVector<TrashJournal::ItemUpdate> badBatch;
+      badBatch.push_back(
+        TrashJournal::ItemUpdate{
+          begun->items.at(0).itemId,
+          std::nullopt,
+          TrashJournal::ItemState::Reconciled,
+          QString()});
+      badBatch.push_back(
+        TrashJournal::ItemUpdate{
+          begun->items.at(1).itemId,
+          QStringLiteral("C:/journal/invalid-back-to-staged.jpg"),
+          TrashJournal::ItemState::Staged,
+          QString()});
+      const auto rejected = TrashJournal::updateItems(database, badBatch);
+      QVERIFY(!rejected.has_value());
+      QCOMPARE(rejected.error().code, TrashJournal::ErrorCode::InvalidState);
+
+      const auto afterRollback = TrashJournal::loadIncompleteItems(database);
+      QVERIFY(afterRollback.has_value());
+      QCOMPARE(afterRollback->size(), kJournalItemCount);
+      QCOMPARE(afterRollback->at(0).state, TrashJournal::ItemState::Moved);
+      QCOMPARE(afterRollback->at(1).state, TrashJournal::ItemState::Moved);
+
+      QVector<TrashJournal::ItemUpdate> reconcileUpdates;
+      reconcileUpdates.reserve(kJournalItemCount);
+      for (qsizetype index = 0; index < kJournalItemCount; ++index)
+      {
+        reconcileUpdates.push_back(
+          TrashJournal::ItemUpdate{
+            begun->items.at(index).itemId,
+            std::nullopt,
+            TrashJournal::ItemState::Reconciled,
+            QString()});
+      }
+      const auto reconciled = TrashJournal::updateItems(database, reconcileUpdates);
+      QVERIFY(reconciled.has_value());
+      QCOMPARE(reconciled->size(), kJournalItemCount);
+      QVERIFY(
+        TrashJournal::finishOperation(
+          database, begun->operation.operationId, TrashJournal::OperationState::Reconciled)
+          .has_value());
+      database.close();
+    }
+    QSqlDatabase::removeDatabase(connectionName);
+  }
+
+  // Part 2: TrashService::execute batches SQLite candidate lookups across >256 rows,
+  // skips no-op Pending -> Pending journal commits, and reconciles all 300 items.
+#ifdef Q_OS_WIN
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+  const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
+  QVERIFY(QDir().mkpath(scopePath));
+  constexpr qsizetype kCandidateCount = 300;
+  const QByteArray bytes("batched-candidate-chunk-boundary-payload");
+  const QString survivor = QDir(scopePath).filePath(QStringLiteral("survivor.jpg"));
+  QVERIFY(writeTestFile(survivor, bytes));
+
+  QVector<QPair<QString, QByteArray>> rows;
+  rows.reserve(kCandidateCount + 1);
+  rows.push_back({survivor, bytes});
+  QStringList candidates;
+  candidates.reserve(kCandidateCount);
+  for (qsizetype index = 0; index < kCandidateCount; ++index)
+  {
+    const QString path = QDir(scopePath).filePath(
+      QStringLiteral("candidate-%1.jpg").arg(index, 3, 10, QLatin1Char('0')));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    QCOMPARE(file.write(bytes), bytes.size());
+    file.close();
+    candidates.push_back(path);
+    rows.push_back({path, bytes});
+  }
+
+  const QString databasePath = QDir(root.path()).filePath(QStringLiteral("trash-batch.sqlite"));
+  QString fixtureError;
+  QVERIFY2(createTrashCacheRows(databasePath, rows, &fixtureError), qPrintable(fixtureError));
+
+  QMap<TrashJournal::ItemState, qsizetype> journalWrites;
+  TrashService::Request request;
+  request.databasePath = databasePath;
+  request.candidatePaths = candidates;
+  request.includedScopes = {scopePath};
+  request.context.operationId = QStringLiteral("trash-batch-300");
+  request.context.dataEpoch = 1;
+  request.recycleOverrideForTesting = [](const QString& path, QString* errorMessage) {
+    if (QFile::remove(path)) return true;
+    if (errorMessage != nullptr) *errorMessage = QStringLiteral("Failed to remove test candidate.");
+    return false;
+  };
+  request.journalItemWriteObserverForTesting = [&](const TrashJournal::ItemState state) {
+    ++journalWrites[state];
+  };
+
+  const TrashService::Result result = TrashService::execute(request);
+  QVERIFY2(
+    result.firstFailureError.isEmpty(),
+    qPrintable(QStringLiteral("Batch execute failed: %1 (journal=%2, prune=%3)")
+                 .arg(result.firstFailureError, result.journalError, result.cachePruneError)));
+  QCOMPARE(result.movedPaths.size(), kCandidateCount);
+  QVERIFY(result.failedPaths.isEmpty());
+  QVERIFY(result.strictUnsafePaths.isEmpty());
+  QVERIFY(result.journalComplete);
+  QVERIFY(result.cachePruned);
+  QCOMPARE(journalWrites.value(TrashJournal::ItemState::Pending), qsizetype{0});
+  QCOMPARE(journalWrites.value(TrashJournal::ItemState::Staged), qsizetype{0});
+  QCOMPARE(journalWrites.value(TrashJournal::ItemState::Moved), kCandidateCount);
+  QCOMPARE(journalWrites.value(TrashJournal::ItemState::Reconciled), kCandidateCount);
+  QVERIFY(QFileInfo::exists(survivor));
+  for (const QString& candidate : candidates)
+  {
+    QVERIFY(!QFileInfo::exists(candidate));
+  }
+  QString queryError;
+  QCOMPARE(
+    integerScalarFromDatabase(
+      databasePath,
+      QStringLiteral("SELECT COUNT(*) FROM trash_operations WHERE finished_at_ms IS NULL"),
+      &queryError),
+    qint64{0});
+  QVERIFY2(queryError.isEmpty(), qPrintable(queryError));
+#endif
+}
+
+void CoreLogicTests::trashServiceRejectsHardLinkedCandidateFailClosed()
+{
+#ifdef Q_OS_WIN
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+  const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
+  QVERIFY(QDir().mkpath(scopePath));
+  const QByteArray bytes("hard-linked-candidate-safety-payload");
+  const QString survivor = QDir(scopePath).filePath(QStringLiteral("survivor.jpg"));
+  const QString candidate = QDir(scopePath).filePath(QStringLiteral("candidate.jpg"));
+  const QString candidateAlias = QDir(scopePath).filePath(QStringLiteral("candidate_alias.jpg"));
+  QVERIFY(writeTestFile(survivor, bytes));
+  QVERIFY(writeTestFile(candidate, bytes));
+
+  const QString nativeCandidate = QDir::toNativeSeparators(candidate);
+  const QString nativeAlias = QDir::toNativeSeparators(candidateAlias);
+  QVERIFY2(
+    CreateHardLinkW(
+      reinterpret_cast<LPCWSTR>(nativeAlias.utf16()),
+      reinterpret_cast<LPCWSTR>(nativeCandidate.utf16()),
+      nullptr)
+      != FALSE,
+    qPrintable(QStringLiteral("CreateHardLinkW failed: %1").arg(GetLastError())));
+
+  auto inspected = dedup::inspectPhysicalFile(dedup::nativePath(candidate));
+  QVERIFY(inspected.has_value());
+  QVERIFY(inspected->identity.linkCount >= 2);
+  inspected->handle.reset();
+
+  const QString databasePath = QDir(root.path()).filePath(QStringLiteral("trash-hardlink.sqlite"));
+  QString fixtureError;
+  QVERIFY2(
+    createTrashCacheRows(databasePath, {{survivor, bytes}, {candidate, bytes}}, &fixtureError),
+    qPrintable(fixtureError));
+
+  TrashService::Request request;
+  request.databasePath = databasePath;
+  request.candidatePaths = {candidate};
+  request.includedScopes = {scopePath};
+  request.context.operationId = QStringLiteral("trash-reject-hardlink");
+  request.context.dataEpoch = 1;
+
+  const TrashService::Result result = TrashService::execute(request);
+  QVERIFY(result.movedPaths.isEmpty());
+  QCOMPARE(result.strictUnsafePaths, QStringList{candidate});
+  QCOMPARE(result.unsafeDuplicateCount, 1);
+  QVERIFY(std::ranges::any_of(
+    result.strictVerificationFailures,
+    [&](const TrashService::Result::StrictVerificationFailure& failure) {
+      return failure.path == candidate
+             && failure.role == TrashService::Result::StrictVerificationFailure::Role::MarkedFile
+             && failure.reason
+                  == TrashService::Result::StrictVerificationFailure::Reason::NoIndependentPeer;
+    }));
+  QVERIFY(QFileInfo::exists(candidate));
+  QVERIFY(QFileInfo::exists(candidateAlias));
+  QVERIFY(QFileInfo::exists(survivor));
+#else
+  QSKIP("Windows hard-link rejection test is Windows-only.");
+#endif
+}
+
+void CoreLogicTests::trashServiceHandlesLongPathOverMaxPathSafely()
+{
+#ifdef Q_OS_WIN
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+  const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
+  QVERIFY(QDir().mkpath(scopePath));
+
+  const auto toExtendedNative = [](const QString& path) {
+    const QString native = QDir::toNativeSeparators(path);
+    return native.startsWith(QStringLiteral("\\\\?\\")) ? native
+                                                        : QStringLiteral("\\\\?\\") + native;
+  };
+  QStringList createdSubdirs;
+  QString deepDir = scopePath;
+  for (int level = 0; level < 7 && deepDir.size() < 265; ++level)
+  {
+    deepDir = QDir(deepDir).filePath(
+      QStringLiteral("long_segment_%1_0123456789abcdef0123456789").arg(level));
+    const QString extendedDir = toExtendedNative(deepDir);
+    QVERIFY2(
+      CreateDirectoryW(reinterpret_cast<LPCWSTR>(extendedDir.utf16()), nullptr) != FALSE
+        || GetLastError() == ERROR_ALREADY_EXISTS,
+      qPrintable(QStringLiteral("CreateDirectoryW failed: %1").arg(GetLastError())));
+    createdSubdirs.push_back(deepDir);
+  }
+
+  const QByteArray bytes("long-path-over-max-path-trash-safety-payload");
+  const QString candidate = QDir(deepDir).filePath(QStringLiteral("candidate_long_name.jpg"));
+  const QString survivor = QDir(deepDir).filePath(QStringLiteral("survivor_long_name.jpg"));
+  QVERIFY2(
+    candidate.size() > 260 && survivor.size() > 260,
+    qPrintable(QStringLiteral("Expected >260 char paths, got %1 and %2")
+                 .arg(candidate.size())
+                 .arg(survivor.size())));
+
+  const auto writeExtendedFile = [&](const QString& path, const QByteArray& payload) {
+    const QString extendedPath = toExtendedNative(path);
+    const HANDLE handle = CreateFileW(
+      reinterpret_cast<LPCWSTR>(extendedPath.utf16()),
+      GENERIC_WRITE,
+      0,
+      nullptr,
+      CREATE_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL,
+      nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const BOOL ok = WriteFile(
+      handle, payload.constData(), static_cast<DWORD>(payload.size()), &written, nullptr);
+    CloseHandle(handle);
+    return ok != FALSE && written == static_cast<DWORD>(payload.size());
+  };
+  QVERIFY(writeExtendedFile(candidate, bytes));
+  QVERIFY(writeExtendedFile(survivor, bytes));
+
+  const QString databasePath = QDir(root.path()).filePath(QStringLiteral("trash-longpath.sqlite"));
+  const auto cleanup = qScopeGuard([&]() {
+    QString dbErr;
+    const QStringList recycledPaths = textRowsFromDatabase(
+      databasePath, QStringLiteral("SELECT staged_path FROM trash_items"), &dbErr);
+    for (const QString& recycledPath : recycledPaths)
+    {
+      const QFileInfo info(recycledPath);
+      if (!info.fileName().startsWith(QLatin1StringView("$R"), Qt::CaseInsensitive)) continue;
+      QFile::remove(recycledPath);
+      QFile::remove(info.dir().filePath(QStringLiteral("$I") + info.fileName().mid(2)));
+    }
+    DeleteFileW(reinterpret_cast<LPCWSTR>(toExtendedNative(candidate).utf16()));
+    DeleteFileW(reinterpret_cast<LPCWSTR>(toExtendedNative(survivor).utf16()));
+    for (qsizetype index = createdSubdirs.size() - 1; index >= 0; --index)
+    {
+      RemoveDirectoryW(
+        reinterpret_cast<LPCWSTR>(toExtendedNative(createdSubdirs.at(index)).utf16()));
+    }
+  });
+
+  QString fixtureError;
+  QVERIFY2(
+    createTrashCacheRows(databasePath, {{candidate, bytes}, {survivor, bytes}}, &fixtureError),
+    qPrintable(fixtureError));
+
+  TrashService::Request request;
+  request.databasePath = databasePath;
+  request.candidatePaths = {candidate};
+  request.includedScopes = {scopePath};
+  request.context.operationId = QStringLiteral("trash-long-path-260");
+  request.context.dataEpoch = 1;
+
+  const TrashService::Result result = TrashService::execute(request);
+  QVERIFY(!result.authorizationInvalid);
+  QVERIFY(!result.verificationDbUnavailable);
+  QVERIFY(!result.cancelled);
+  QVERIFY(result.strictUnsafePaths.isEmpty());
+  QVERIFY2(result.journalError.isEmpty(), qPrintable(result.journalError));
+  QVERIFY(result.journalComplete);
+
+  // Survivor must remain intact regardless of whether Windows Shell accepts or rejects >MAX_PATH.
+  auto survivorAfter = dedup::inspectPhysicalFile(dedup::nativePath(survivor));
+  QVERIFY(survivorAfter.has_value());
+  QCOMPARE(survivorAfter->identity.sizeBytes, static_cast<dedup::FileSize>(bytes.size()));
+  survivorAfter->handle.reset();
+
+  if (!result.movedPaths.isEmpty())
+  {
+    QCOMPARE(result.movedPaths, QStringList{candidate});
+    QVERIFY(result.failedPaths.isEmpty());
+    QVERIFY(!dedup::inspectPhysicalFile(dedup::nativePath(candidate)).has_value());
+  }
+  else
+  {
+    QCOMPARE(result.failedPaths, QStringList{candidate});
+    QVERIFY(!result.firstFailureError.isEmpty());
+    auto candidateAfter = dedup::inspectPhysicalFile(dedup::nativePath(candidate));
+    QVERIFY(candidateAfter.has_value());
+    QCOMPARE(candidateAfter->identity.sizeBytes, static_cast<dedup::FileSize>(bytes.size()));
+    candidateAfter->handle.reset();
+  }
+
+  QString queryError;
+  QCOMPARE(
+    integerScalarFromDatabase(
+      databasePath,
+      QStringLiteral("SELECT COUNT(*) FROM trash_operations WHERE finished_at_ms IS NULL"),
+      &queryError),
+    qint64{0});
+  QVERIFY2(queryError.isEmpty(), qPrintable(queryError));
+#else
+  QSKIP("Windows >MAX_PATH trash handling test is Windows-only.");
+#endif
+}
+
+void CoreLogicTests::trashServiceRecyclesNonAsciiUnicodePathEndToEnd()
+{
+#ifdef Q_OS_WIN
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+  const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
+  const QString unicodeSubdir = QDir(scopePath).filePath(QStringLiteral("\u0141\u00F3d\u017A"));
+  QVERIFY(QDir().mkpath(unicodeSubdir));
+
+  const QByteArray bytes("unicode-polish-german-trash-payload");
+  const QString candidate =
+    QDir(unicodeSubdir).filePath(QStringLiteral("zdj\u0119cie_Stra\u00DFe.jpg"));
+  const QString survivor =
+    QDir(unicodeSubdir).filePath(QStringLiteral("kopia_\u00FCber_\u017C\u00F3\u0142\u0107.jpg"));
+  QVERIFY(writeTestFile(candidate, bytes));
+  QVERIFY(writeTestFile(survivor, bytes));
+
+  const QString databasePath = QDir(root.path()).filePath(QStringLiteral("trash-unicode.sqlite"));
+  const auto cleanup = qScopeGuard([&]() {
+    QString dbErr;
+    const QStringList recycledPaths = textRowsFromDatabase(
+      databasePath, QStringLiteral("SELECT staged_path FROM trash_items"), &dbErr);
+    for (const QString& recycledPath : recycledPaths)
+    {
+      const QFileInfo info(recycledPath);
+      if (!info.fileName().startsWith(QLatin1StringView("$R"), Qt::CaseInsensitive)) continue;
+      QFile::remove(recycledPath);
+      QFile::remove(info.dir().filePath(QStringLiteral("$I") + info.fileName().mid(2)));
+    }
+  });
+
+  QString fixtureError;
+  QVERIFY2(
+    createTrashCacheRows(databasePath, {{candidate, bytes}, {survivor, bytes}}, &fixtureError),
+    qPrintable(fixtureError));
+
+  TrashService::Request request;
+  request.databasePath = databasePath;
+  request.candidatePaths = {candidate};
+  request.includedScopes = {scopePath};
+  request.context.operationId = QStringLiteral("trash-unicode-e2e");
+  request.context.dataEpoch = 1;
+
+  const TrashService::Result result = TrashService::execute(request);
+  QVERIFY2(
+    result.firstFailureError.isEmpty(),
+    qPrintable(QStringLiteral("Unicode recycle failed: %1 (journal=%2, prune=%3)")
+                 .arg(result.firstFailureError, result.journalError, result.cachePruneError)));
+  QCOMPARE(result.movedPaths, QStringList{candidate});
+  QVERIFY(result.failedPaths.isEmpty());
+  QVERIFY(result.strictUnsafePaths.isEmpty());
+  QVERIFY(result.journalComplete);
+  QVERIFY(result.cachePruned);
+  QVERIFY(!QFileInfo::exists(candidate));
+  QVERIFY(QFileInfo::exists(survivor));
+  QFile survivorFile(survivor);
+  QVERIFY(survivorFile.open(QIODevice::ReadOnly));
+  QCOMPARE(survivorFile.readAll(), bytes);
+  survivorFile.close();
+
+  QString queryError;
+  const QStringList recycledPaths = textRowsFromDatabase(
+    databasePath, QStringLiteral("SELECT staged_path FROM trash_items"), &queryError);
+  QVERIFY2(queryError.isEmpty(), qPrintable(queryError));
+  QCOMPARE(recycledPaths.size(), qsizetype{1});
+  QVERIFY(recycledPaths.constFirst().contains(QStringLiteral("$Recycle.Bin"), Qt::CaseInsensitive));
+  QVERIFY(cachedHashForPath(databasePath, candidate, &queryError).isEmpty());
+  QVERIFY2(queryError.isEmpty(), qPrintable(queryError));
+  QVERIFY(!cachedHashForPath(databasePath, survivor, &queryError).isEmpty());
+  QVERIFY2(queryError.isEmpty(), qPrintable(queryError));
+#else
+  QSKIP("Windows Recycle Bin Unicode path test is Windows-only.");
 #endif
 }
 
