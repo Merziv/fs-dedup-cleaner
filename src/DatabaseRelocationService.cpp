@@ -2697,13 +2697,14 @@ bool Service::validateCompatibilityGuard(
   // createFutureSchemaGuard writes one empty SQLite b-tree page. Checking
   // its complete empty payload through the held handle avoids a second path
   // open and excludes populated, deleted-content, and arbitrary invalid DBs.
+  // The guard keeps the schema version of the build that wrote it.
   if (page.first(16) != QByteArray("SQLite format 3\0", 16)
       || static_cast<unsigned char>(page[16]) != 16 || page[17] != 0
       || page[18] != 1 || page[19] != 1 || page[20] != 0
       || page[21] != 64 || page[22] != 32 || page[23] != 32
       || u32(28) != 1 || u32(32) != 0 || u32(36) != 0 || u32(40) != 0
       || (u32(44) != 0 && u32(44) != 4) || u32(48) != 0 || u32(52) != 0
-      || (u32(56) != 0 && u32(56) != 1) || u32(60) != kCurrentDatabaseSchemaVersion
+      || (u32(56) != 0 && u32(56) != 1) || u32(60) < 1 || u32(60) > kCurrentDatabaseSchemaVersion
       || u32(64) != 0 || u32(68) != 0 || u32(24) != u32(92)
       || page[100] != 13 || page[101] != 0 || page[102] != 0
       || page[103] != 0 || page[104] != 0 || page[105] != 16

@@ -1,5 +1,6 @@
 #include "DatabaseRelocationService.h"
 #include "DatabaseSchema.h"
+#include "DatabaseStorageLocation.h"
 #include "TrashJournal.h"
 
 #include <QtCore/QCryptographicHash>
@@ -196,6 +197,7 @@ private slots:
   void rollbackRequiresExplicitConfirmation();
   void rollbackRejectsDestinationIdentitySubstitution();
   void publishReusesVerifiedPreparedSnapshotAndFailsClosedOnInPlaceTampering();
+  void compatibilityGuardFromEarlierSchemaVersionIsAccepted();
 };
 
 void DatabaseRelocationServiceTests::candidateInspectionEnforcesVolumeAndReservePolicy()
@@ -784,6 +786,36 @@ void DatabaseRelocationServiceTests::publishReusesVerifiedPreparedSnapshotAndFai
       QVERIFY(!QFileInfo::exists(sidecar));
     }
   }
+}
+
+void DatabaseRelocationServiceTests::compatibilityGuardFromEarlierSchemaVersionIsAccepted()
+{
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const auto accepts = [&](const int version, QString* error) {
+    // Relocation writes the same file: one empty page stamped with the schema version.
+    const QString path = directory.filePath(QStringLiteral("guard-%1.sqlite").arg(version));
+    {
+      ScopedDatabase guard(path);
+      if (!guard.database.open()
+          || !execute(guard.database, QStringLiteral("PRAGMA user_version=%1").arg(version), error))
+      {
+        return false;
+      }
+    }
+    const auto identity = dedup::DatabaseStorageManifest::capturePhysicalIdentity(path, false);
+    return identity.has_value()
+           && dedup::DatabaseRelocationService::validateCompatibilityGuard(path, *identity, error);
+  };
+
+  for (int version = dedup::kCurrentDatabaseSchemaVersion; version >= 1; --version)
+  {
+    QString error;
+    QVERIFY2(
+      accepts(version, &error), qPrintable(QStringLiteral("v%1: %2").arg(version).arg(error)));
+  }
+  QString error;
+  QVERIFY(!accepts(dedup::kCurrentDatabaseSchemaVersion + 1, &error));
 }
 
 QTEST_GUILESS_MAIN(DatabaseRelocationServiceTests)

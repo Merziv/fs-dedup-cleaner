@@ -567,6 +567,7 @@ private slots:
   void authorizationEpochRejectsMixedSnapshots();
   void derivesLocatorAndRejectsUnrelatedAbsolutePath();
   void rejectsUnsafeAbsoluteAndRelativeIdentitySyntax();
+  void trailingSeparatorRequiresDirectory();
   void unsupportedCaseInfoFallsBackOnlyOnInsensitiveVolume();
   void legacyMetadataFallbackUsesFixedDriveCapabilityAndCannotOpenById();
   void localFixedDriveWithoutReparseSupportIsRecycleCapable();
@@ -3081,7 +3082,7 @@ void ScopeAuthorizationTests::rejectsUnsafeAbsoluteAndRelativeIdentitySyntax()
   const auto relativeAbsoluteApi = dedup::inspectPhysicalFile(dedup::nativePath("relative.bin"));
   QVERIFY(!relativeAbsoluteApi.has_value());
   QCOMPARE(relativeAbsoluteApi.error().code, dedup::FileIdentityErrorCode::UnsupportedPathSyntax);
-  const auto device = dedup::detectReparsePoint(dedup::nativePath(QStringLiteral("\\\\.\\NUL")));
+  const auto device = dedup::inspectPhysicalFile(dedup::nativePath(QStringLiteral("\\\\.\\NUL")));
   QVERIFY(!device.has_value());
   QCOMPARE(device.error().code, dedup::FileIdentityErrorCode::UnsupportedPathSyntax);
   const auto mutation = dedup::openPhysicalFileForMutation(
@@ -3108,6 +3109,28 @@ void ScopeAuthorizationTests::rejectsUnsafeAbsoluteAndRelativeIdentitySyntax()
     QVERIFY(!opened.has_value());
     QCOMPARE(opened.error().code, dedup::FileIdentityErrorCode::UnsupportedPathSyntax);
   }
+#else
+  QSKIP("Physical scope authorization is currently implemented for Windows.");
+#endif
+}
+
+void ScopeAuthorizationTests::trailingSeparatorRequiresDirectory()
+{
+#ifdef Q_OS_WIN
+  QTemporaryDir temporary;
+  QVERIFY(temporary.isValid());
+  const QString filePath = QDir(temporary.path()).filePath(QStringLiteral("file.bin"));
+  QVERIFY(writeFile(filePath));
+  QVERIFY(dedup::inspectPhysicalFile(dedup::nativePath(filePath)).has_value());
+
+  const auto fileAsDirectory =
+    dedup::inspectPhysicalFile(dedup::nativePath(filePath + QLatin1Char('/')));
+  QVERIFY(!fileAsDirectory.has_value());
+  QCOMPARE(fileAsDirectory.error().code, dedup::FileIdentityErrorCode::UnexpectedObjectType);
+
+  QVERIFY(dedup::inspectPhysicalDirectoryForTraversal(
+            dedup::nativePath(temporary.path() + QLatin1Char('/')))
+            .has_value());
 #else
   QSKIP("Physical scope authorization is currently implemented for Windows.");
 #endif

@@ -389,11 +389,10 @@ constexpr ULONG kCaseSensitiveDirectoryFlag = 0x00000001U;
     absolutePath += component;
   }
 
+  // Read before the move below: a braced list evaluates left to right.
+  const bool requireDirectory = hadTrailingSeparator && !components.empty();
   return NormalizedPath{
-    std::move(absolutePath),
-    std::move(rootPath),
-    std::move(components),
-    hadTrailingSeparator && !components.empty()};
+    std::move(absolutePath), std::move(rootPath), std::move(components), requireDirectory};
 }
 
 [[nodiscard]] std::wstring extendedRootPath(const std::wstring_view rootPath)
