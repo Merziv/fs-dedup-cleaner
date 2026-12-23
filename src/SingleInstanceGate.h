@@ -24,6 +24,9 @@ public:
   ~SingleInstanceGate() override;
 
   [[nodiscard]] Role initialize(const QString& instanceNamespace, QString* errorMessage = nullptr);
+  // initialize() can't see an instance at another integrity level, such as one started as
+  // administrator. Both use the same data folder, so the second one gets false here.
+  [[nodiscard]] bool claimDataDirectory(const QString& directory);
   void setActivationHandler(std::function<void()> handler);
 
   [[nodiscard]] static QByteArray activationMessage();

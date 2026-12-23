@@ -1,4 +1,5 @@
 #include "AppController.h"
+#include "AppDataPaths.h"
 #include "ApplicationIcon.h"
 #include "Diagnostics.h"
 #include "QtPluginPolicy.h"
@@ -217,6 +218,19 @@ int main(int argc, char* argv[])
     std::fputc('\n', stderr);
     return 3;
   }
+#ifdef Q_OS_WIN
+  if (!singleInstanceGate.claimDataDirectory(
+        dedup::appDataLocation(QStandardPaths::AppLocalDataLocation)))
+  {
+    MessageBoxW(
+      nullptr,
+      L"FS Dedup Cleaner is already running with different permissions, for example as "
+      L"administrator. Close it first, then start the app again.",
+      L"FS Dedup Cleaner",
+      MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+    return 0;
+  }
+#endif
 
   QString diagnosticsError;
   if (!dedup::diagnostics::initialize({}, &diagnosticsError))

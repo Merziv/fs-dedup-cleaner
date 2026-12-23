@@ -1,6 +1,7 @@
 #include "SingleInstanceGate.h"
 
 #include <QtCore/QCryptographicHash>
+#include <QtCore/QDir>
 #include <QtCore/QMetaObject>
 #include <QtCore/QUuid>
 #include <QtCore/QScopeGuard>
@@ -1098,6 +1099,7 @@ public:
   ScopedHandle mutex;
   ScopedHandle rendezvousMapping;
   ScopedHandle stopEvent;
+  ScopedHandle dataDirectoryLock;
   std::jthread server;
 #endif
 };
@@ -1208,6 +1210,45 @@ SingleInstanceGate::Role
 #else
   Q_UNUSED(errorMessage)
   return Role::Primary;
+#endif
+}
+
+bool SingleInstanceGate::claimDataDirectory(const QString& directory)
+{
+#ifdef Q_OS_WIN
+  if (!QDir().mkpath(directory))
+  {
+    return true;  // Startup reports an unusable data folder itself.
+  }
+  const QString lockPath =
+    QDir::toNativeSeparators(QDir(directory).filePath(QStringLiteral("instance.lock")));
+  // Another instance may still be closing.
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (true)
+  {
+    // Sharing reads keeps antivirus and backup tools from looking like a second instance.
+    const HANDLE lock = CreateFileW(
+      reinterpret_cast<LPCWSTR>(lockPath.utf16()),
+      GENERIC_WRITE,
+      FILE_SHARE_READ,
+      nullptr,
+      OPEN_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL,
+      nullptr);
+    if (lock != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION)
+    {
+      m_impl->dataDirectoryLock.reset(lock);
+      return true;
+    }
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      return false;
+    }
+    std::this_thread::sleep_for(50ms);
+  }
+#else
+  Q_UNUSED(directory)
+  return true;
 #endif
 }
 

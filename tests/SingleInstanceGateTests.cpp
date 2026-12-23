@@ -5,6 +5,7 @@
 #include <QtCore/QDebug>
 #include <QtCore/QProcess>
 #include <QtCore/QScopeGuard>
+#include <QtCore/QTemporaryDir>
 #include <QtCore/QTextStream>
 #include <QtCore/QUuid>
 #include <QtTest/QTest>
@@ -14,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -34,7 +36,35 @@ private slots:
   void secondaryActivatesPrimary();
   void separateProcessSecondaryActivatesPrimary();
   void competingSecondariesActivateOnePrimary();
+  void dataDirectoryHasOneOwnerAcrossNamespaces();
 };
+
+void SingleInstanceGateTests::dataDirectoryHasOneOwnerAcrossNamespaces()
+{
+#ifndef Q_OS_WIN
+  QSKIP("The native instance gate is Windows-only.");
+#else
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const QString dataDirectory = directory.filePath(QStringLiteral("data"));
+  const auto uniqueNamespace = []() {
+    return QStringLiteral("single-instance-data-%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+  };
+
+  // Two namespaces stand in for two integrity levels, which one test process can't have.
+  auto first = std::make_unique<SingleInstanceGate>();
+  QCOMPARE(first->initialize(uniqueNamespace()), SingleInstanceGate::Role::Primary);
+  QVERIFY(first->claimDataDirectory(dataDirectory));
+
+  SingleInstanceGate second;
+  QCOMPARE(second.initialize(uniqueNamespace()), SingleInstanceGate::Role::Primary);
+  QVERIFY(!second.claimDataDirectory(dataDirectory));
+  QVERIFY(second.claimDataDirectory(directory.filePath(QStringLiteral("other"))));
+
+  first.reset();
+  QVERIFY(second.claimDataDirectory(dataDirectory));
+#endif
+}
 
 void SingleInstanceGateTests::activationProtocolIsExactAndVersioned()
 {
