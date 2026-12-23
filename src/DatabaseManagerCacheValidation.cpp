@@ -438,6 +438,10 @@ DatabaseManager::CacheCleanupResult DatabaseManager::verifyStaleCacheRowsFromDat
         rows.push_back(std::move(row));
       }
     }
+    if (query.lastError().isValid())
+    {
+      result.errorMessage = query.lastError().text();
+    }
     query.finish();
   };
 
@@ -641,7 +645,7 @@ DatabaseManager::CacheCleanupResult DatabaseManager::verifyStaleCacheRowsFromDat
         consumeValidationRows(sameDirQuery, rows);
       }
 
-      if (rows.size() < remainingLimit)
+      if (result.errorMessage.isEmpty() && rows.size() < remainingLimit)
       {
         const int remaining = remainingLimit - static_cast<int>(rows.size());
         const bool hasDirLower = cursorSplit.has_value() || !cursorKey.isEmpty();
@@ -697,7 +701,7 @@ DatabaseManager::CacheCleanupResult DatabaseManager::verifyStaleCacheRowsFromDat
         consumeValidationRows(nextDirQuery, rows);
       }
     }
-    if (rows.isEmpty())
+    if (rows.isEmpty() || !result.errorMessage.isEmpty())
     {
       break;
     }
@@ -1224,10 +1228,15 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
     rechecksByPath.insert(expected.pathKey, &proof);
     if (sameContent)
     {
+      // Without a change time, a stale modified_ms would send this row through a full read again.
+      const bool refreshModified = observed.changeTime == 0 && observed.lastWriteMs != 0;
       QSqlQuery refresh(db);
-      if (!refresh.prepare(QStringLiteral(
-            "UPDATE files SET volume_serial=?,physical_file_id=?,change_time_100ns=?,"
-            "link_count=?,reparse_tag=?,attributes=? WHERE ") + recheckGuard))
+      if (!refresh.prepare(
+            QStringLiteral(
+              "UPDATE files SET volume_serial=?,physical_file_id=?,change_time_100ns=?,"
+              "link_count=?,reparse_tag=?,attributes=?")
+            + (refreshModified ? QStringLiteral(",modified_ms=?") : QString{})
+            + QStringLiteral(" WHERE ") + recheckGuard))
       {
         return rollback(refresh.lastError().text());
       }
@@ -1237,7 +1246,11 @@ bool DatabaseManager::applyCacheValidationResultToDatabase(
       refresh.bindValue(3, static_cast<qulonglong>(observed.linkCount));
       refresh.bindValue(4, static_cast<quint32>(observed.reparseTag));
       refresh.bindValue(5, static_cast<quint32>(observed.attributes));
-      bindRecheckGuard(refresh, 6, proof, *splitExpected);
+      if (refreshModified)
+      {
+        refresh.bindValue(6, static_cast<qint64>(observed.lastWriteMs));
+      }
+      bindRecheckGuard(refresh, refreshModified ? 7 : 6, proof, *splitExpected);
       if (!refresh.exec())
       {
         return rollback(refresh.lastError().text());

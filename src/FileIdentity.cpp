@@ -1288,6 +1288,19 @@ template<typename Info>
          && left.attributes == right.attributes;
 }
 
+[[nodiscard]] constexpr std::int64_t unixMsFromFileTime(const std::int64_t ticks) noexcept
+{
+  constexpr std::int64_t kUnixEpochTicks = 116'444'736'000'000'000;
+  constexpr std::int64_t kTicksPerMs = 10'000;
+  if (ticks == 0)
+  {
+    return 0;
+  }
+  const std::int64_t sinceEpoch = ticks - kUnixEpochTicks;
+  // Rounds down before 1970 too, like the directory walker that fills files.modified_ms.
+  return sinceEpoch / kTicksPerMs - (sinceEpoch % kTicksPerMs < 0 ? 1 : 0);
+}
+
 [[nodiscard]] PhysicalFileIdentity
   identityFromMetadata(const RequiredMetadata& metadata, FinalNormalizedPath finalPath)
 {
@@ -1304,7 +1317,8 @@ template<typename Info>
     std::move(finalPath),
     metadata.attributes.attributes,
     metadata.attributes.tag,
-    metadata.attributes.source};
+    metadata.attributes.source,
+    unixMsFromFileTime(metadata.basic.LastWriteTime.QuadPart)};
 }
 
 [[nodiscard]] std::expected<std::vector<PhysicalFileIdentity>, FileIdentityError>
@@ -2732,8 +2746,9 @@ FileInspectionResult renamePhysicalFileByHandle(
     // authorized handle, still without replacing.
     const std::wstring absoluteDestination = destination.native();
     const std::size_t absoluteBytes = absoluteDestination.size() * sizeof(wchar_t);
+    // SetFileInformationByHandle ignores FileNameLength and reads the name up to a NUL.
     std::vector<std::byte> absoluteRenameBuffer(
-      offsetof(FILE_RENAME_INFO, FileName) + absoluteBytes);
+      offsetof(FILE_RENAME_INFO, FileName) + absoluteBytes + sizeof(wchar_t));
     auto* absoluteRename =
       reinterpret_cast<FILE_RENAME_INFO*>(absoluteRenameBuffer.data());
     absoluteRename->ReplaceIfExists = FALSE;

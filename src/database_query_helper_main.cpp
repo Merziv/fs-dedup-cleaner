@@ -760,8 +760,9 @@ std::expected<DatabaseManager::CacheCleanupResult, QString> verifyCachePage(
     observation.metadataMatches =
       identityMatches
       && identity.sizeBytes == static_cast<dedup::FileSize>(qMax<qint64>(0, row.sizeBytes))
-      && identity.changeTime == row.changeTime100ns && identity.linkCount == row.linkCount
-      && identity.reparseTag == row.reparseTag && attributesMatch;
+      && dedup::matchesStoredFileTimes(identity, row.changeTime100ns, row.modifiedMs)
+      && identity.linkCount == row.linkCount && identity.reparseTag == row.reparseTag
+      && attributesMatch;
     if (!observation.metadataMatches)
     {
       if (targeted || request.preserveUncertainRows)

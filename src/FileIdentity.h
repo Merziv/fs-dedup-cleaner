@@ -202,6 +202,8 @@ struct PhysicalFileIdentity
     ExtendedFileId,
     LegacyFileIndex,
   } source{Source::Unknown};
+  // Zero when unknown. samePhysicalFile() and sameContentSnapshot() ignore it.
+  std::int64_t lastWriteMs{};
 };
 
 // The default handle lets others write, rename and delete. Stronger modes block new opens for write
@@ -428,6 +430,18 @@ struct HandleRenameTestingHooks final
          && left.sizeBytes == right.sizeBytes && left.linkCount == right.linkCount
          && !left.deletePending && !right.deletePending && left.attributes == right.attributes
          && left.reparseTag == right.reparseTag;
+}
+
+// FAT and exFAT report no change time. There only the last write time, kept in 2 s steps, shows an
+// edit that left the size alone.
+[[nodiscard]] constexpr bool matchesStoredFileTimes(
+  const PhysicalFileIdentity& current,
+  const ChangeTime storedChangeTime,
+  const std::int64_t storedModifiedMs) noexcept
+{
+  return current.changeTime == storedChangeTime
+         && (storedChangeTime != 0 || storedModifiedMs == 0
+             || current.lastWriteMs == storedModifiedMs);
 }
 
 // Checks that the anchor handle still names the same live object. A missing child counts as deleted

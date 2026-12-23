@@ -5,6 +5,7 @@
 #include "PathUtils.h"
 
 #include <QtCore/QCoreApplication>
+#include <QtCore/QCryptographicHash>
 #include <QtCore/QDateTime>
 #include <QtCore/QDir>
 #include <QtCore/QElapsedTimer>
@@ -29,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -3586,6 +3588,135 @@ private slots:
     QVERIFY(groupResult.cacheCleanup.contentRechecks.isEmpty());
     QVERIFY(groupAnnouncedPaths.contains(keptPath));
     QVERIFY(!groupAnnouncedPaths.contains(skippedPath));
+  }
+
+  void clientSeesEditsOnVolumesWithoutChangeTime()
+  {
+#ifdef Q_OS_WIN
+    std::unique_ptr<QTemporaryDir> root;
+    QString cachedPath;
+    const QByteArray contents("sixteen byte txt");
+    for (wchar_t letter = L'A'; letter <= L'Z' && !root; ++letter)
+    {
+      const wchar_t volumeRoot[] = {letter, L':', L'\\', L'\0'};
+      if (GetDriveTypeW(volumeRoot) != DRIVE_FIXED) continue;
+      auto candidate = std::make_unique<QTemporaryDir>(
+        QStringLiteral("%1:/fsdc-write-time-XXXXXX").arg(QChar(letter)));
+      if (!candidate->isValid()) continue;
+      cachedPath = QDir(candidate->path()).filePath(QStringLiteral("photo.jpg"));
+      QFile file(cachedPath);
+      if (!file.open(QIODevice::WriteOnly) || file.write(contents) != contents.size()) continue;
+      file.close();
+      const auto inspected = dedup::inspectPhysicalFile(dedup::nativePath(cachedPath));
+      if (inspected && inspected->identity.changeTime == 0) root = std::move(candidate);
+    }
+    if (!root) QSKIP("No writable local volume without change times is mounted.");
+
+    dedup::PhysicalFileIdentity identity;
+    {
+      const auto inspected = dedup::inspectPhysicalFile(dedup::nativePath(cachedPath));
+      QVERIFY(inspected.has_value());
+      identity = inspected->identity;
+    }
+    const qint64 storedModifiedMs = QFileInfo(cachedPath).lastModified().toMSecsSinceEpoch();
+    QCOMPARE(identity.lastWriteMs, storedModifiedMs);
+
+    dedup::DuplicateGroup group;
+    group.hashHex = QString::fromLatin1(
+      QCryptographicHash::hash(contents, QCryptographicHash::Sha256).toHex());
+    group.sizeBytes = contents.size();
+    group.mediaType = dedup::MediaType::Photo;
+    group.width = -1;
+    group.height = -1;
+    group.occurrences = 1;
+    group.key = dedup::buildGroupKey(
+      group.hashHex, group.sizeBytes, group.mediaType, group.width, group.height);
+
+    QTemporaryDir databaseDirectory;
+    QVERIFY(databaseDirectory.isValid());
+    const QString path = QDir(databaseDirectory.path()).filePath(QStringLiteral("write-time.sqlite"));
+    const QString connection = QStringLiteral("write_time_fixture_%1")
+                                 .arg(QUuid::createUuid().toString(QUuid::Id128));
+    const auto closeFixture = qScopeGuard([&] { QSqlDatabase::removeDatabase(connection); });
+    QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+    database.setDatabaseName(path);
+    QVERIFY2(database.open(), qPrintable(database.lastError().text()));
+    QString error;
+    QVERIFY2(enableForeignKeys(database, &error), qPrintable(error));
+    QVERIFY2(dedup::ensureDatabaseSchema(database, &error), qPrintable(error));
+    {
+      QSqlQuery query(database);
+      QVERIFY(query.exec(QStringLiteral(
+        "INSERT INTO scan_runs(id,started_ms,finished_ms,media_mode) VALUES(1,0,1,0)")));
+      qint64 dirId = 0;
+      QString leafName;
+      QVERIFY2(
+        dedup::ensureFileDirectoryForPath(database, cachedPath, &dirId, &leafName, &error),
+        qPrintable(error));
+      QVERIFY2(query.prepare(QStringLiteral(
+        "INSERT INTO files(file_id,dir_id,leaf_name,hash,size_bytes,media_type,width,height,"
+        "volume_serial,physical_file_id,change_time_100ns,link_count,modified_ms,attributes,"
+        "last_seen_run) VALUES(1,?,?,?,?,1,-1,-1,?,?,0,?,?,?,1)")),
+        qPrintable(query.lastError().text()));
+      query.addBindValue(dirId);
+      query.addBindValue(leafName);
+      query.addBindValue(QByteArray::fromHex(group.hashHex.toLatin1()));
+      query.addBindValue(group.sizeBytes);
+      query.addBindValue(dedup::unsignedIdentityValueToSqlInteger(identity.volumeSerial));
+      query.addBindValue(dedup::fileIdBytes(identity.fileId));
+      query.addBindValue(static_cast<qulonglong>(identity.linkCount));
+      query.addBindValue(storedModifiedMs);
+      query.addBindValue(static_cast<qulonglong>(identity.attributes));
+      QVERIFY2(query.exec(), qPrintable(query.lastError().text()));
+    }
+
+    dedup::DatabaseQueryHelperClient client;
+    auto pageRequest = makeRequest(path);
+    pageRequest.operation = dedup::DatabaseQueryHelperOperation::VerifyCachePage;
+    pageRequest.group = {};
+    pageRequest.excludedScopes.clear();
+    pageRequest.lexicalExcludedScopes.clear();
+    pageRequest.cacheScope = QDir(root->path()).absolutePath();
+    pageRequest.cacheScopePathKey =
+      dedup::binaryPathKeyForDatabase(QStringView(pageRequest.cacheScope)).value_or(QByteArray{});
+    pageRequest.cacheMaxRows = 64;
+    pageRequest.cacheMaxElapsedMs = 500;
+    const auto untouched = client.run(pageRequest);
+    QVERIFY2(untouched.success, qPrintable(untouched.errorMessage));
+    QCOMPARE(untouched.cacheCleanup.verifiedPathKeys, QStringList{cachedPath});
+
+    // The bytes stay the same, so the group check below can prove the row and refresh it.
+    QFile edited(cachedPath);
+    QVERIFY(edited.open(QIODevice::ReadWrite));
+    QVERIFY(edited.setFileTime(
+      QDateTime::fromMSecsSinceEpoch(storedModifiedMs + 10'000), QFileDevice::FileModificationTime));
+    edited.close();
+    const auto changed = client.run(pageRequest);
+    QVERIFY2(changed.success, qPrintable(changed.errorMessage));
+    QCOMPARE(changed.cacheCleanup.changedPathKeys, QStringList{cachedPath});
+
+    auto groupRequest = pageRequest;
+    groupRequest.operation = dedup::DatabaseQueryHelperOperation::VerifyDuplicateGroupPage;
+    groupRequest.group = group;
+    groupRequest.verificationGeneration = 1;
+    groupRequest.recheckChangedContent = true;
+    const auto rechecked = client.run(groupRequest);
+    QVERIFY2(rechecked.success, qPrintable(rechecked.errorMessage));
+    QCOMPARE(rechecked.cacheCleanup.contentRechecks.size(), 1);
+    QVERIFY2(
+      DatabaseManager::applyCacheValidationResultToDatabase(
+        database, rechecked.cacheCleanup, &error),
+      qPrintable(error));
+    {
+      QSqlQuery stored(database);
+      QVERIFY(stored.exec(QStringLiteral("SELECT modified_ms FROM files")) && stored.next());
+      QCOMPARE(stored.value(0).toLongLong(), storedModifiedMs + 10'000);
+    }
+    database.close();
+    database = {};
+#else
+    QSKIP("Native file identities are Windows-only.");
+#endif
   }
 
   void clientAllowsInitialManualScopeIdentityBindingAndRejectsReplacement()

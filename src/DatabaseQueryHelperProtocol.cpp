@@ -1031,6 +1031,7 @@ QJsonObject encodeContentRecheck(const DatabaseManager::CacheCleanupResult::Cont
       {QStringLiteral("volumeSerial"), QString::number(observed.volumeSerial)},
       {QStringLiteral("sizeBytes"), QString::number(observed.sizeBytes)},
       {QStringLiteral("changeTime"), integer(observed.changeTime)},
+      {QStringLiteral("lastWriteMs"), integer(observed.lastWriteMs)},
       {QStringLiteral("linkCount"), QString::number(observed.linkCount)},
       {QStringLiteral("attributes"), integer(observed.attributes)},
       {QStringLiteral("reparseTag"), integer(observed.reparseTag)},
@@ -1061,6 +1062,7 @@ decodeContentRecheck(const QJsonValue& value)
   const auto oldSize = parseInteger(expected, QStringLiteral("sizeBytes"), true);
   const auto oldChange = parseInteger(expected, QStringLiteral("changeTime"), true);
   const auto newChange = parseInteger(observed, QStringLiteral("changeTime"), true);
+  const auto newLastWrite = parseInteger(observed, QStringLiteral("lastWriteMs"), true);
   const auto oldAttributes = parseInteger(expected, QStringLiteral("attributes"), true);
   const auto newAttributes = parseInteger(observed, QStringLiteral("attributes"), true);
   const auto oldReparse = parseInteger(expected, QStringLiteral("reparseTag"), true);
@@ -1095,7 +1097,8 @@ decodeContentRecheck(const QJsonValue& value)
       || !fileId || *fileId <= 0 || *rowId != *fileId || !path || path->size() > 32768
       || !pathKey || pathKey->size() > 131072 || !oldPhysical || oldPhysical->size() != 32
       || !newPhysical || newPhysical->size() != 32 || !oldSize || *oldSize < 0
-      || !oldChange || !newChange || !validU32(oldAttributes) || !validU32(newAttributes)
+      || !oldChange || !newChange || !newLastWrite
+      || !validU32(oldAttributes) || !validU32(newAttributes)
       || !validU32(oldReparse) || !validU32(newReparse) || !created || !modified || !accessed
       || !media || *media < 1 || *media > 2 || !run || *run <= 0 || !source
       || *source < 1 || *source > 2 || !finalPath || finalPath->size() > 32768
@@ -1123,6 +1126,7 @@ decodeContentRecheck(const QJsonValue& value)
       || QByteArray::fromHex(group->hashHex.toLatin1()).size() != 32)
     return std::unexpected(QStringLiteral("A content-recheck proof has invalid binary fields."));
   identity.volumeSerial = *newVolume; identity.sizeBytes = *newSize; identity.changeTime = *newChange;
+  identity.lastWriteMs = *newLastWrite;
   identity.linkCount = *newLinks; identity.attributes = static_cast<quint32>(*newAttributes);
   identity.reparseTag = static_cast<quint32>(*newReparse);
   identity.source = static_cast<PhysicalFileIdentity::Source>(*source);

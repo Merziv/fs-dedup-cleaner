@@ -1544,12 +1544,13 @@ bool DatabaseManager::deleteFilesUnderScopesChunkFromDatabase(
     return false;
   }
   QSqlQuery query(db);
+  // CROSS JOIN makes SQLite read the directories first. Otherwise each chunk scans all of files.
   if (!query.prepare(
         QStringLiteral(
           "DELETE FROM files WHERE file_id IN ("
-          "SELECT files.file_id FROM files "
-          "JOIN file_directories AS dir ON dir.dir_id = files.dir_id WHERE ")
-        + scopeFilter.clause + QStringLiteral(" ORDER BY files.file_id LIMIT ?)")))
+          "SELECT files.file_id FROM file_directories AS dir "
+          "CROSS JOIN files ON files.dir_id = dir.dir_id WHERE ")
+        + scopeFilter.clause + QStringLiteral(" LIMIT ?)")))
   {
     if (errorMessage != nullptr)
     {

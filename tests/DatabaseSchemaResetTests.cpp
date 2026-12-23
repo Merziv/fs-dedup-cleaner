@@ -1529,6 +1529,7 @@ private slots:
   void loadCacheValidationScopeSummariesReadsFindingDetailFallback();
   void applyCacheValidationPreservesCompleteStateOnTransientOfflineAndAdvancesLastStartedOnNewPass();
   void applyCacheValidationSkipsConcurrentlyDeletedUnresolvedFindingRow();
+  void cacheValidationReportsReadErrorInsideAPage();
 };
 
 void DatabaseSchemaResetTests::storageManifestRoutesCleanAndExistingInstalls()
@@ -5273,6 +5274,72 @@ void DatabaseSchemaResetTests::discoverySessionUniqueCheckedDefaultsUnknownForLe
         "SELECT unique_checked_count_valid FROM scan_discovery_sessions WHERE id=%1")
         .arg(sessionId)),
     0);
+}
+
+void DatabaseSchemaResetTests::cacheValidationReportsReadErrorInsideAPage()
+{
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const QString databasePath = directory.filePath(QStringLiteral("damaged-page.sqlite"));
+  const QByteArray needle("b-needle-row-in-a-later-page.jpg");
+  {
+    ScopedDatabase database(databasePath);
+    QVERIFY(database.database.open());
+    QString error;
+    QVERIFY2(dedup::initializeEmptyDatabaseSchema(database.database, &error), qPrintable(error));
+    QSqlQuery run(database.database);
+    QVERIFY(run.exec(QStringLiteral(
+      "INSERT INTO scan_runs(started_ms,finished_ms,media_mode,is_partial) VALUES(1,2,0,0)")));
+    qint64 dirId = 0;
+    QString leafName;
+    QVERIFY2(
+      dedup::ensureFileDirectoryForPath(
+        database.database, QStringLiteral("C:/damaged/any.jpg"), &dirId, &leafName, &error),
+      qPrintable(error));
+    QVERIFY(database.database.transaction());
+    QSqlQuery insert(database.database);
+    QVERIFY(insert.prepare(QStringLiteral(
+      "INSERT INTO files(dir_id,leaf_name,hash,size_bytes,media_type,last_seen_run) "
+      "VALUES(?,?,?,10,1,1)")));
+    for (int index = 0; index < 400; ++index)
+    {
+      insert.bindValue(0, dirId);
+      insert.bindValue(
+        1, index == 399 ? QString::fromLatin1(needle)
+                        : QStringLiteral("a-%1.jpg").arg(index, 5, 10, QLatin1Char('0')));
+      insert.bindValue(2, QByteArray(32, static_cast<char>(0x23)));
+      QVERIFY2(insert.exec(), qPrintable(insert.lastError().text()));
+    }
+    QVERIFY(database.database.commit());
+    QSqlQuery checkpoint(database.database);
+    QVERIFY(checkpoint.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")));
+  }
+
+  QFile file(databasePath);
+  QVERIFY(file.open(QIODevice::ReadWrite));
+  const QByteArray bytes = file.readAll();
+  const qsizetype pageSize =
+    (static_cast<uchar>(bytes.at(16)) << 8) | static_cast<uchar>(bytes.at(17));
+  QVERIFY(pageSize >= 512);
+  int damagedPages = 0;
+  for (qsizetype at = bytes.indexOf(needle); at >= 0; at = bytes.indexOf(needle, at + 1))
+  {
+    QVERIFY(file.seek(at / pageSize * pageSize));
+    QCOMPARE(file.write(QByteArray(pageSize, '\0')), qint64{pageSize});
+    ++damagedPages;
+  }
+  file.close();
+  QVERIFY(damagedPages > 0);
+
+  ScopedDatabase database(databasePath);
+  QVERIFY(database.database.open());
+  DatabaseManager::CacheCleanupOptions options;
+  options.maxCheckedPaths = 1'000;
+  const auto page = DatabaseManager::verifyStaleCacheRowsFromDatabase(
+    database.database, nullptr, {}, {}, options);
+  QVERIFY2(
+    !page.errorMessage.isEmpty(),
+    qPrintable(QStringLiteral("checked=%1 more=%2").arg(page.checkedPaths).arg(page.moreRemaining)));
 }
 
 void DatabaseSchemaResetTests::cacheValidationFileStateAndRunPersistence()
