@@ -3401,38 +3401,7 @@ ScanResult ScanWorker::runPipelineSlot(
   OperationResources* const operationResources,
   const ScanPassRole role)
 {
-  // Slot guards run after the return value has been moved, so cleanup failures are kept outside it.
-  // Inspect this only after all workers and stage writers have drained, for both Head and Prepared
-  // callers.
-  QString journalCleanupError;
-  ScanResult result = runPipelineSlotOwned(
-    request, progressCallback, scanControl, operationResources, role, journalCleanupError);
-  if (!journalCleanupError.isEmpty())
-  {
-    result.cancelled = false;
-    result.terminationReason = dedup::ScanTerminationReason::Error;
-    result.waitDetail = journalCleanupError;
-    if (result.errorMessage.isEmpty())
-    {
-      result.errorMessage = journalCleanupError;
-    }
-    else if (result.errorMessage != journalCleanupError)
-    {
-      result.errorMessage += QStringLiteral("\n") + journalCleanupError;
-    }
-  }
-  return result;
-}
-
-ScanResult ScanWorker::runPipelineSlotOwned(
-  const ScanRequest& request,
-  const std::function<void(const ScanProgress&)>& progressCallback,
-  const std::shared_ptr<ScanControl>& scanControl,
-  OperationResources* const operationResources,
-  const ScanPassRole role,
-  QString& journalCleanupError)
-{
   PipelineSlotRunner runner(
-    request, progressCallback, scanControl, operationResources, role, journalCleanupError);
+    request, progressCallback, scanControl, operationResources, role);
   return runner.run();
 }

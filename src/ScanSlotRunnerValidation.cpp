@@ -245,7 +245,7 @@ std::uint64_t candidateValidationDescriptorBytes(const CandidateValidationTask& 
   return heldRelative + revalidationPeak;
 }
 
-std::function<void(const dedup::DirectoryCompletionDrainResult&, const dedup::CandidateMembershipCheckDelta*)> PipelineSlotRunner::makeDurableCompletionPublisher(const QVector<qint64>& accepted, const QVector<qint64>& rejected, const bool includeJournal)
+std::function<void(const dedup::DirectoryCompletionDrainResult&, const dedup::CandidateMembershipCheckDelta*)> PipelineSlotRunner::makeDurableCompletionPublisher(const QVector<qint64>& accepted, const QVector<qint64>& rejected)
 {
     QHash<int, qint64> counts;
     QVector<QByteArray> committedKeys;
@@ -266,21 +266,6 @@ std::function<void(const dedup::DirectoryCompletionDrainResult&, const dedup::Ca
     };
     collect(accepted);
     collect(rejected);
-    if (includeJournal)
-    {
-      const auto collectJournal = [&](const QVector<qint64>& ids) {
-        for (const qint64 id : ids)
-        {
-          const QByteArray key = uniqueJournalKeysById.value(id);
-          if (!key.isEmpty())
-          {
-            committedKeys.push_back(key);
-          }
-        }
-      };
-      collectJournal(journalAcceptedIds);
-      collectJournal(journalRejectedIds);
-    }
     return [summary = operationResources ? operationResources->durableBreakdown : nullptr,
             successfulFilePruner = this->successfulFilePruner,
             session = durableSession.sessionId, epoch = request.context.dataEpoch,
@@ -479,16 +464,6 @@ bool PipelineSlotRunner::finishCandidate(const qint64 durableJobId, const bool r
   }
   const bool uniqueEligible = uniqueRecorded == dedup::ScanUniqueCheckedRecordResult::Recorded
     || uniqueRecorded == dedup::ScanUniqueCheckedRecordResult::Duplicate;
-  if (const auto journalId = journalCandidateIdsByPathKey.constFind(candidatePathKey);
-      journalId != journalCandidateIdsByPathKey.cend())
-  {
-    if (uniqueEligible)
-    {
-      uniqueJournalKeysById.insert(journalId.value(), candidatePathKey);
-    }
-    (rejected ? journalRejectedIds : journalAcceptedIds).push_back(journalId.value());
-    journalCandidateIdsByPathKey.remove(candidatePathKey);
-  }
   if (durableJobId > 0)
   {
     if (uniqueEligible && !candidatePathKey.isEmpty())
@@ -527,7 +502,7 @@ bool PipelineSlotRunner::finishCandidate(const qint64 durableJobId, const bool r
   // the reserved run at the usual row/time threshold and then staging more rows makes the next
   // publication fail as "no longer unfinished". So only Head commits progressively.
   if (
-    !preparedRollingPass && journalLeaseIds.isEmpty()
+    !preparedRollingPass
     && (rowsSinceProgressiveCommit >= progressiveCommitRowThreshold
         || (rowsSinceProgressiveCommit > 0
             && progressiveCommitTimer.elapsed() >= progressiveCommitIntervalMs)))

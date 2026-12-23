@@ -1417,9 +1417,7 @@ void logDatabaseWarningNoexcept(const QString& message) noexcept
   }
   const qint64 changedFrontierRows =
     static_cast<qint64>(envelope.validation.acceptedIds.size())
-    + static_cast<qint64>(envelope.validation.rejectedIds.size())
-    + static_cast<qint64>(envelope.validation.acceptedJournalIds.size())
-    + static_cast<qint64>(envelope.validation.rejectedJournalIds.size());
+    + static_cast<qint64>(envelope.validation.rejectedIds.size());
   const qint64 journalPageTarget = qBound<qint64>(
     qint64{1},
     qMax<qint64>(qint64{1}, qMax(queueRows, changedFrontierRows)),
@@ -1586,26 +1584,11 @@ void logDatabaseWarningNoexcept(const QString& message) noexcept
   {
     return rollbackDelta(frontierError);
   }
-  if ((!envelope.validation.acceptedJournalIds.isEmpty()
-       || !envelope.validation.rejectedJournalIds.isEmpty())
-      && !dedup::DurableScanState::finishJournalCandidates(
-        writeDatabase, envelope.sessionId, envelope.validation.journalIdentity,
-        envelope.validation.runId, envelope.validation.journalLeaseToken,
-        envelope.validation.acceptedJournalIds, envelope.validation.rejectedJournalIds,
-        QStringLiteral("The journal candidate could not be validated safely."),
-        nullptr, &frontierError, false,
-        &deltaResult.membershipCheck))
-  {
-    return rollbackDelta(frontierError);
-  }
-  membershipCheckAttempted = membershipCheckAttempted
-    || !envelope.validation.acceptedJournalIds.isEmpty()
-    || !envelope.validation.rejectedJournalIds.isEmpty();
   if (!deltaResult.candidatePlanInvalidated)
   {
-    // A native journal page can validate files without a frontier row or a journal-candidate lease.
-    // Count only the membership this page proved, in the same transaction. A queue row alone
-    // doesn't mean a file was checked, since many are ignored metadata.
+    // A native journal page can validate files without a frontier row. Count only the
+    // membership this page proved, in the same transaction. A queue row alone doesn't mean a file
+    // was checked, since many are ignored metadata.
     QSet<QByteArray> checkedKeys(
       envelope.upsertPathKeys.cbegin(), envelope.upsertPathKeys.cend());
     for (const QByteArray& pathKey : envelope.deletePathKeys)

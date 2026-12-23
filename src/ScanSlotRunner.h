@@ -1712,8 +1712,7 @@ public:
     const std::function<void(const ScanProgress&)>& progressCallbackArg,
     const std::shared_ptr<ScanControl>& scanControlArg,
     ScanWorker::OperationResources* operationResourcesArg,
-    ScanWorker::ScanPassRole roleArg,
-    QString& journalCleanupErrorArg);
+    ScanWorker::ScanPassRole roleArg);
 
   ~PipelineSlotRunner();
 
@@ -1774,7 +1773,6 @@ private:
   void onDurableLeaseReturnExit();
   void onJournalContinuationStateExit();
   void onUniqueSlotExit();
-  void onJournalLeaseReturnExit() noexcept;
   void onPreparedLeaseRecoveryExit();
   void onCacheValidationLeaseReturnExit();
   void onSchedulerRunExit();
@@ -1860,9 +1858,7 @@ private:
   [[nodiscard]] std::function<void(
     const dedup::DirectoryCompletionDrainResult&, const dedup::CandidateMembershipCheckDelta*)>
     makeDurableCompletionPublisher(
-      const QVector<qint64>& accepted,
-      const QVector<qint64>& rejected,
-      bool includeJournal = false);
+      const QVector<qint64>& accepted, const QVector<qint64>& rejected);
   [[nodiscard]] bool flushDurableFileStates();
   void applyCommittedDurableFileDelta(
     const QVector<qint64>& acceptedIds,
@@ -2021,7 +2017,6 @@ private:
   const std::shared_ptr<ScanControl>& scanControl;
   OperationResources* const operationResources = nullptr;
   const ScanPassRole role = ScanPassRole::Foreground;
-  QString& journalCleanupError;
   ScanResult result;
   std::optional<ScanResult> alternateReturnResult;
 
@@ -2055,7 +2050,6 @@ private:
   std::function<void()> beforePreparedWorkStart;
   int progressiveCommitRowThreshold = 50'000;
   qint64 progressiveCommitIntervalMs = 30'000;
-  QByteArray journalLeaseToken;
   const std::atomic_bool* operationCancelPtr = nullptr;
   std::stop_token scanStopToken;
   std::stop_token preparedSlotStopToken;
@@ -2151,21 +2145,12 @@ private:
   bool completedPreparedDiscoveryServiced = false;
   std::optional<dedup::ScanUniqueCheckedSlotToken> uniqueSlot;
   QHash<qint64, QByteArray> uniqueFileKeysById;
-  QHash<qint64, QByteArray> uniqueJournalKeysById;
 
   QHash<qint64, int> durableJobScopeIndexById;
   QVector<qint64> durableAcceptedIds;
   QVector<qint64> durableRejectedIds;
   QSet<qint64> durableLeasedJobIds;
   QVector<qint64> preparedDeferredReturnIds;
-  QHash<QByteArray, qint64> journalCandidateIdsByPathKey;
-  QHash<QByteArray, std::pair<qint64, dedup::JournalMaterializationOperation>>
-    journalCandidateEvents;
-  QVector<qint64> journalAcceptedIds;
-  QVector<qint64> journalRejectedIds;
-  QVector<qint64> journalLeaseIds;
-  qint64 journalLeaseRunId = 0;
-  dedup::DiscoveryCandidatePlanIdentity journalLeaseIdentity;
   QVector<qint64> preparedLeaseRecoveryIds;
   QSet<QByteArray> cacheValidationRequeueLeasedKeys;
   QVector<QByteArray> cacheValidationRequeueAcceptedKeys;

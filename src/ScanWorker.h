@@ -609,9 +609,6 @@ struct ScanRequest
   // bool marks a Prepared successor. Tests throw once here to prove that Prepared keeps its IDs for
   // an outer retry after the slot future finishes.
   std::function<void(bool)> beforeReturnCurrentTakeFileLeasesForTesting;
-  // Runs on the writer thread before each journal-stage/lease cleanup attempt (1 or 2). Tests
-  // inject one-off and lasting failures without weakening the saved recovery marker.
-  std::function<void(int)> beforeReturnJournalPageLeasesForTesting;
   // Runs on the scan thread right before a Prepared lease/run cleanup is submitted to the writer.
   // Receives the abandoned reserved run id. Use only a separate test connection here and never
   // submit work to the writer.
@@ -1432,11 +1429,4 @@ private:
     const std::shared_ptr<ScanControl>& scanControl,
     OperationResources* operationResources,
     ScanPassRole role);
-  static ScanResult runPipelineSlotOwned(
-    const ScanRequest& request,
-    const std::function<void(const ScanProgress&)>& progressCallback,
-    const std::shared_ptr<ScanControl>& scanControl,
-    OperationResources* operationResources,
-    ScanPassRole role,
-    QString& journalCleanupError);
 };

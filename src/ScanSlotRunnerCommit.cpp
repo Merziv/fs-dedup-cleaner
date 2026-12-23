@@ -1133,26 +1133,6 @@ ScanResult PipelineSlotRunner::commitCancelledRun()
   // the partial save takes over. A stage upsert that is still running is idempotent and runs before
   // the save task.
   static_cast<void>(reapInFlightStageWrite());
-  if (!journalLeaseIds.isEmpty())
-  {
-    // A journal page is saved whole: cache rows, leases and cursor together. Earlier committed
-    // pages stay, but this page's stage rows can't go through the generic partial merge. The
-    // journal guard discards them, including any in-flight writes, before returning the lease.
-    clearAllBufferedStageRecords();
-    if (returnCurrentTakeFileLeases())
-    {
-      durableLeaseReturnGuardDismissed = true;
-      durableLeasedJobIds.clear();
-      durableAcceptedIds.clear();
-      durableRejectedIds.clear();
-    }
-    result.cancellationStep = dedup::ScanCancellationStep::StoppingAdmissions;
-    result.waitDetail = QStringLiteral("Returning the uncommitted journal page for retry.");
-    emitProgress(
-      QStringLiteral("Cancelled. Previously committed progress was preserved."),
-      result.processed, result.total);
-    return result;
-  }
   const bool epochStillAuthorized = authorizationEpochMatches();
   const bool ownsPartialCommit = result.errorMessage.isEmpty() && epochStillAuthorized
                                  && scanControl != nullptr
@@ -4763,18 +4743,7 @@ void PipelineSlotRunner::settleAsSlowVolumeDeferred()
   // Table-swap hooks keep validated rows in staging until the final publication, so they aren't
   // visible in the cache yet. Don't report them as committed just because this take moved the
   // discovery frontier. Production commits signal visible results as usual.
-  if (!journalLeaseIds.isEmpty())
-  {
-    // Don't publish just the healthy part of an incomplete journal page, because the cursor covers
-    // every event in it. The lease guard discards the staging and returns the page's leases.
-    // Earlier committed pages stay available.
-    clearAllBufferedStageRecords();
-    result.committedResultsAvailable = result.committedFileResults > 0;
-  }
-  else
-  {
-    result.committedResultsAvailable = !tableSwapPublicationRequiredForTesting;
-  }
+  result.committedResultsAvailable = !tableSwapPublicationRequiredForTesting;
   if (const auto deferredProgress = durableProgress(true))
   {
     result.directoriesCompleted = deferredProgress->directoriesCompleted;
@@ -4783,9 +4752,7 @@ void PipelineSlotRunner::settleAsSlowVolumeDeferred()
     applyDetailedDurableProgress(*deferredProgress);
   }
   emitProgress(
-    !journalLeaseIds.isEmpty()
-      ? QStringLiteral("Slow scope deferred; the uncommitted journal page will be retried.")
-      : QStringLiteral("Slow scope deferred; healthy scope results were committed."),
+    QStringLiteral("Slow scope deferred; healthy scope results were committed."),
     result.processed,
     result.total);
   durableFrontierHandedToContinuation = false;

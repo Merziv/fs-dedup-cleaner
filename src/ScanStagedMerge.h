@@ -111,10 +111,6 @@ struct JournalPageValidationPayload final
   qint64 runId = 0;
   QVector<qint64> acceptedIds;
   QVector<qint64> rejectedIds;
-  dedup::DiscoveryCandidatePlanIdentity journalIdentity;
-  QByteArray journalLeaseToken;
-  QVector<qint64> acceptedJournalIds;
-  QVector<qint64> rejectedJournalIds;
   QVector<QByteArray> acceptedCacheRequeueKeys;
   QVector<QByteArray> rejectedCacheRequeueKeys;
   QStringList deletePaths;

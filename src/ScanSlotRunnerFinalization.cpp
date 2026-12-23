@@ -247,14 +247,12 @@ PipelineSlotRunner::PipelineSlotRunner(
   const std::function<void(const ScanProgress&)>& progressCallbackArg,
   const std::shared_ptr<ScanControl>& scanControlArg,
   OperationResources* const operationResourcesArg,
-  const ScanPassRole roleArg,
-  QString& journalCleanupErrorArg)
+  const ScanPassRole roleArg)
   : request(requestArg)
   , progressCallback(progressCallbackArg)
   , scanControl(scanControlArg)
   , operationResources(operationResourcesArg)
   , role(roleArg)
-  , journalCleanupError(journalCleanupErrorArg)
   , completionPulse(std::make_shared<ScanCompletionPulse>())
   , validationStageMetrics(std::make_shared<CandidateValidationStageMetrics>())
   , preparedRollingPass(roleArg == ScanPassRole::PreparedSlot)
@@ -290,7 +288,6 @@ PipelineSlotRunner::PipelineSlotRunner(
       requestArg.progressiveCommitIntervalMsOverrideForTesting > 0
         ? requestArg.progressiveCommitIntervalMsOverrideForTesting
         : 30'000)
-  , journalLeaseToken(QUuid::createUuid().toRfc4122())
   , eligibilitySpool(
       requestArg.maxEligibilitySpoolSegmentBytesOverrideForTesting,
       requestArg.schedulingMode == dedup::ScanSchedulingMode::Cleanup,
@@ -384,9 +381,6 @@ void PipelineSlotRunner::executePhases()
   }
   [[maybe_unused]] const auto uniqueSlotGuard = qScopeGuard([this]() {
     onUniqueSlotExit();
-  });
-  [[maybe_unused]] const auto journalLeaseReturnGuard = qScopeGuard([this]() noexcept {
-    onJournalLeaseReturnExit();
   });
   [[maybe_unused]] const auto preparedLeaseRecoveryGuard = qScopeGuard([this]() {
     onPreparedLeaseRecoveryExit();
@@ -525,83 +519,6 @@ void PipelineSlotRunner::onUniqueSlotExit()
   {
     summary->abandonUniqueSlot(*uniqueSlot);
   }
-}
-
-void PipelineSlotRunner::onJournalLeaseReturnExit() noexcept
-{
-  if (journalLeaseIds.isEmpty())
-  {
-    return;
-  }
-  QString lastFailure;
-  for (int attempt = 1; attempt <= 2; ++attempt)
-  {
-    try
-    {
-      lastFailure = writeCoordinator->submitCancellable(
-        [sessionId = durableSession.sessionId, generation = journalLeaseIdentity.generation,
-         leaseRunId = journalLeaseRunId, token = journalLeaseToken,
-         ids = journalLeaseIds, beforeCleanup = request.beforeReturnJournalPageLeasesForTesting,
-         attempt](QSqlDatabase& database) {
-          if (beforeCleanup)
-          {
-            beforeCleanup(attempt);
-          }
-          QString failure;
-          // The recovery marker stays in place during discard and lease return. Each discard
-          // transaction is limited, and retrying is safe even if earlier rows are already gone.
-          StagedRunCleanupBatchState cleanup;
-          do
-          {
-            cleanup = deleteStagedRunBatch(database, leaseRunId, 256);
-          } while (cleanup == StagedRunCleanupBatchState::More);
-          if (cleanup == StagedRunCleanupBatchState::Error)
-          {
-            return QStringLiteral("The uncommitted journal page could not be discarded safely.");
-          }
-          const auto returned = dedup::DurableScanState::returnJournalCandidates(
-            database, sessionId, generation, leaseRunId, token, ids, &failure);
-          if (!returned && failure.isEmpty())
-          {
-            failure = QStringLiteral("The journal page lease could not be returned.");
-          }
-          if (returned && failure.isEmpty()
-              && !dedup::DurableScanState::clearJournalStageRunMarker(
-                database, leaseRunId, sessionId, generation, leaseRunId, token, &failure))
-          {
-            if (failure.isEmpty())
-            {
-              failure = QStringLiteral("The discarded journal page owner could not be cleared.");
-            }
-          }
-          return failure;
-        }, std::stop_token{},
-        DbWriteCoordinator::RunningCancellationPolicy::WaitForCompletion).get();
-    }
-    catch (const std::exception& error)
-    {
-      lastFailure = QString::fromUtf8(error.what());
-    }
-    catch (...)
-    {
-      lastFailure = QStringLiteral("An unknown writer failure interrupted journal page recovery.");
-    }
-    if (lastFailure.isEmpty())
-    {
-      journalLeaseIds.clear();
-      return;
-    }
-    qCWarning(dedup::diagnostics::scan).noquote()
-      << QStringLiteral("journal_page_cleanup_failed run=%1 attempt=%2 detail=%3")
-           .arg(journalLeaseRunId).arg(attempt).arg(lastFailure);
-  }
-  durableLeaseRecoveryRequested = true;
-  // The wrapper keeps this error after the result is moved and the scope guards are gone. A
-  // persistent writer failure must not look like a clean cancel. Startup or the next scan still
-  // recovers from the kept marker.
-  journalCleanupError = QStringLiteral(
-    "Journal page recovery could not finish; retry the scan to recover its saved boundary. %1")
-    .arg(lastFailure);
 }
 
 void PipelineSlotRunner::onPreparedLeaseRecoveryExit()
@@ -2898,14 +2815,6 @@ if (!journalDeltaMode && durableFrontierDrained && !candidatePlanClosed)
 if (journalDeltaMode)
 {
   result.phase = dedup::ScanPhase::Finalizing;
-  if (!journalCandidateIdsByPathKey.isEmpty()
-      || (!journalLeaseIds.isEmpty() && (journalLeaseRunId != runId
-        || journalAcceptedIds.size() + journalRejectedIds.size() != journalLeaseIds.size())))
-  {
-    result.errorMessage = QStringLiteral(
-      "The journal page still owns unfinished validation work; its cursor was not advanced.");
-    return result;
-  }
   if (!flushStageWriteBatch())
   {
     return commitCancelledOrRollback();
@@ -2917,7 +2826,7 @@ if (journalDeltaMode)
   try
   {
     JournalPageCommitEnvelope envelope;
-    envelope.afterCommitted = makeDurableCompletionPublisher(durableAcceptedIds, durableRejectedIds, true);
+    envelope.afterCommitted = makeDurableCompletionPublisher(durableAcceptedIds, durableRejectedIds);
     envelope.sessionId = durableSession.sessionId;
     envelope.candidatePlanIdentity = {
       .generation = durableSession.generation,
@@ -2937,10 +2846,6 @@ if (journalDeltaMode)
     envelope.validation.runId = runId;
     envelope.validation.acceptedIds = durableAcceptedIds;
     envelope.validation.rejectedIds = durableRejectedIds;
-    envelope.validation.journalIdentity = journalLeaseIdentity;
-    envelope.validation.journalLeaseToken = journalLeaseToken;
-    envelope.validation.acceptedJournalIds = journalAcceptedIds;
-    envelope.validation.rejectedJournalIds = journalRejectedIds;
     envelope.validation.acceptedCacheRequeueKeys = cacheValidationRequeueAcceptedKeys;
     envelope.validation.rejectedCacheRequeueKeys = cacheValidationRequeueRejectedKeys;
     envelope.validation.deletePaths = journalDeltaDeletePaths;
@@ -2979,12 +2884,6 @@ if (journalDeltaMode)
       result.errorMessage = committed.errorMessage;
       return result;
     }
-    // Cache rows, lanes and the journal cursor were committed together. A later diagnostic or
-    // pruning failure can't return this saved page to Pending.
-    journalLeaseIds.clear();
-    uniqueJournalKeysById.clear();
-    journalAcceptedIds.clear();
-    journalRejectedIds.clear();
     if (committed.candidatePlanInvalidated)
     {
       clearInvalidatedCandidatePlanProgress();
