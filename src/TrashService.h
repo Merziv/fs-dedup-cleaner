@@ -49,6 +49,13 @@ public:
     RecycleDestination,
   };
 
+  // maxFileBytes is empty when Windows has no stored value for the volume.
+  struct RecycleBinLimit
+  {
+    bool disabled = false;
+    std::optional<qint64> maxFileBytes;
+  };
+
   struct Request
   {
     QString databasePath;
@@ -70,6 +77,7 @@ public:
     // its captures must own their state.
     std::function<dedup::TrashCapability(const QString&)> scopeCapabilityResolver;
     std::function<bool(const QString&, QString*)> recycleOverrideForTesting;
+    std::function<RecycleBinLimit(const QString&)> recycleBinLimitOverrideForTesting;
     // For tests that replace the file right after IFileOperation's PreDeleteItem accepts it.
     // Production leaves this empty. A replacement seen here must stop the operation before the
     // shell changes anything.
@@ -105,6 +113,8 @@ public:
         ReadFailed,
         UnstableSnapshot,
         NoIndependentPeer,
+        TooLargeForRecycleBin,
+        RecycleBinDisabled,
       };
 
       QString path;
@@ -126,6 +136,7 @@ public:
     QStringList changedSurvivorPaths;
     QStringList unstableSurvivorPaths;
     QStringList noVerifiedSurvivorPaths;
+    QStringList notRecyclablePaths;
     QVector<StrictVerificationFailure> strictVerificationFailures;
     QString firstFailurePath;
     QString firstFailureError;
@@ -234,7 +245,8 @@ public:
     const QString& shellLocator,
     const dedup::InspectedFile& heldFile,
     const std::atomic_bool* cancellationToken = nullptr,
-    std::function<void()> afterPreDeleteAcceptanceForTesting = {});
+    std::function<void()> afterPreDeleteAcceptanceForTesting = {},
+    bool shellWillRecycle = true);
   [[nodiscard]] static bool
     recyclePostconditionMatchesHeldIdentityForTesting(const dedup::InspectedFile& heldFile);
   [[nodiscard]] static QString peerLookupSqlForTesting();

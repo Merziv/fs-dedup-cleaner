@@ -2411,6 +2411,7 @@ private slots:
   void moveMarkedToTrashMovesMarkedDuplicateAndKeepsPeer();
   void trashAuthorizationFailureIsReportedExplicitly();
   void trashStrictFailureNamesRoleFileAndReason();
+  void trashNamesTheFileTheRecycleBinCannotHold();
   void moveMarkedToTrashVerifiesIndependentGroupsSeparately();
   void moveMarkedToTrashPrunesMissingMarkedCacheEntry();
   void moveMarkedToTrashPrunesMissingMarkedCacheEntryWithoutConfirmedPeer();
@@ -23188,6 +23189,55 @@ void AppControllerStartupTests::trashStrictFailureNamesRoleFileAndReason()
   QVERIFY2(status.contains(QStringLiteral("SHA-256 hash no longer matches")), qPrintable(status));
   QVERIFY(QFileInfo::exists(candidate));
   QVERIFY(QFileInfo::exists(survivor));
+}
+
+void AppControllerStartupTests::trashNamesTheFileTheRecycleBinCannotHold()
+{
+  resetAppDataDirectoryOrFail();
+
+  QTemporaryDir scopeDir;
+  QVERIFY(scopeDir.isValid());
+  const QString candidate = scopeDir.filePath(QStringLiteral("big.jpg"));
+  QVERIFY(writeTestFile(candidate, QByteArray("payload")));
+  QVERIFY(writeTestFile(scopeDir.filePath(QStringLiteral("copy.jpg")), QByteArray("payload")));
+
+  AppController::ServiceOverrides services;
+  services.trashExecutor = [candidate](const TrashService::Request& request) {
+    TrashService::Result result;
+    result.operationId = request.context.operationId;
+    result.dataEpoch = request.context.dataEpoch;
+    result.strictUnsafePaths = request.candidatePaths;
+    result.notRecyclablePaths = request.candidatePaths;
+    result.strictVerificationFailures.push_back(
+      {candidate,
+       TrashService::Result::StrictVerificationFailure::Role::MarkedFile,
+       TrashService::Result::StrictVerificationFailure::Reason::TooLargeForRecycleBin});
+    return result;
+  };
+
+  AppController controller(nullptr, std::move(services));
+  controller.startApplicationServices();
+  QTRY_VERIFY_WITH_TIMEOUT(controller.statusMessage().startsWith(QStringLiteral("Ready.")), 10000);
+  controller.addScope(scopeDir.path());
+  controller.startScan();
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.scanning(), 200000);
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.duplicateGroups().isEmpty(), 10000);
+  QTRY_VERIFY_WITH_TIMEOUT(controller.canEditTrashMarks(), 10000);
+  controller.setFileMarkedForTrash(candidate, true);
+  QTRY_COMPARE_WITH_TIMEOUT(controller.markedForTrashCount(), 1, 5000);
+
+  controller.moveMarkedToTrash();
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.trashOperationInProgress(), 30000);
+
+  const QString status = controller.statusMessage();
+  QVERIFY2(
+    status.startsWith(
+      QStringLiteral("No files moved, 1 skipped (can't go to the Recycle Bin). ")),
+    qPrintable(status));
+  QVERIFY2(
+    status.contains(QStringLiteral("\"big.jpg\": it is larger than the Recycle Bin limit of %1")
+                      .arg(candidate.left(2))),
+    qPrintable(status));
 }
 
 void AppControllerStartupTests::moveMarkedToTrashVerifiesIndependentGroupsSeparately()

@@ -28,6 +28,7 @@
 #include <QtSql/QSqlError>
 #include <QtSql/QSqlQuery>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -39,6 +40,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <tuple>
@@ -1032,6 +1034,52 @@ QString signatureKey(const PersistedFile& file)
     file.height);
 }
 
+// Windows deletes a file that is over the limit of its volume, or any file when NukeOnDelete is set,
+// instead of moving it to the Recycle Bin. A missing value stays unknown, and then only the question
+// from FOF_WANTNUKEWARNING protects the file.
+TrashService::RecycleBinLimit recycleBinLimitForPath([[maybe_unused]] const QString& path)
+{
+  TrashService::RecycleBinLimit limit;
+#ifdef Q_OS_WIN
+  std::vector<wchar_t> volumeRoot(32'768);
+  std::array<wchar_t, 64> volumeName{};
+  if (
+    !GetVolumePathNameW(
+      dedup::nativePath(path).c_str(), volumeRoot.data(), static_cast<DWORD>(volumeRoot.size()))
+    || !GetVolumeNameForVolumeMountPointW(
+      volumeRoot.data(), volumeName.data(), static_cast<DWORD>(volumeName.size())))
+  {
+    return limit;
+  }
+  // The name has the form \\?\Volume{guid}\ and the registry key is {guid}.
+  const QString guid =
+    QString::fromWCharArray(volumeName.data()).mid(QLatin1StringView("\\\\?\\Volume").size()).chopped(1);
+  const std::wstring key =
+    (QStringLiteral(
+       "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\")
+     + guid)
+      .toStdWString();
+  const auto readValue = [&key](const wchar_t* name) -> std::optional<DWORD> {
+    DWORD value = 0;
+    DWORD bytes = sizeof(value);
+    if (
+      RegGetValueW(
+        HKEY_CURRENT_USER, key.c_str(), name, RRF_RT_REG_DWORD, nullptr, &value, &bytes)
+      != ERROR_SUCCESS)
+    {
+      return std::nullopt;
+    }
+    return value;
+  };
+  limit.disabled = readValue(L"NukeOnDelete").value_or(0) != 0;
+  if (const std::optional<DWORD> maxCapacityMiB = readValue(L"MaxCapacity"))
+  {
+    limit.maxFileBytes = static_cast<qint64>(*maxCapacityMiB) * 1'024 * 1'024;
+  }
+#endif
+  return limit;
+}
+
 bool validPersistedSignature(const PersistedFile& file)
 {
   return dedup::isSha256Digest(QByteArrayView(file.hash))
@@ -1162,9 +1210,16 @@ public:
   {
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD, IShellItem* item) override
+  HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD flags, IShellItem* item) override
   {
     m_sawPreDelete = true;
+    // Without this flag the shell deletes the file for good and FOF_WANTNUKEWARNING doesn't ask.
+    // Seen for paths over MAX_PATH on volumes without 8.3 names.
+    m_shellWillRecycle = (flags & TSF_DELETE_RECYCLE_IF_POSSIBLE) != 0;
+    if (!m_shellWillRecycle)
+    {
+      return E_ABORT;
+    }
     if (m_cancellationToken != nullptr && m_cancellationToken->load(std::memory_order_acquire))
     {
       m_preDeleteAccepted = false;
@@ -1272,6 +1327,10 @@ public:
   {
     return m_sawPreDelete && m_preDeleteAccepted;
   }
+  [[nodiscard]] bool shellWillRecycle() const
+  {
+    return m_shellWillRecycle;
+  }
   [[nodiscard]] std::optional<QString> newlyCreatedPath() const
   {
     if (m_newlyCreatedItem == nullptr)
@@ -1301,6 +1360,7 @@ private:
   std::function<void()> m_peakHandleObserver;
   std::function<void()> m_afterPreDeleteAcceptanceForTesting;
   bool m_sawPreDelete = false;
+  bool m_shellWillRecycle = true;
   bool m_preDeleteAccepted = false;
   bool m_sawDelete = false;
   bool m_ambiguousDeleteCallback = false;
@@ -1607,8 +1667,10 @@ bool recycleVerifiedFile(
   }
   if (SUCCEEDED(result))
   {
+    // Without FOF_WANTNUKEWARNING Windows deletes a file it can't recycle for good and doesn't ask.
     const DWORD flags =
-      FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOFX_RECYCLEONDELETE;
+      FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOFX_RECYCLEONDELETE
+      | FOF_WANTNUKEWARNING;
     result = operation->SetOperationFlags(flags);
   }
   if (SUCCEEDED(result))
@@ -1631,6 +1693,7 @@ bool recycleVerifiedFile(
   }
   const bool itemSucceeded = sink->itemSucceeded();
   const bool preDeleteAccepted = sink->preDeleteAccepted();
+  const bool shellWillRecycle = sink->shellWillRecycle();
   const std::optional<QString> newlyCreatedPath = sink->newlyCreatedPath();
   sink->Release();
   candidateLocatorLease.release();
@@ -1703,7 +1766,12 @@ bool recycleVerifiedFile(
     if (recycledIdentity != nullptr) *recycledIdentity = *movedHeldIdentity;
     return true;
   }
-  if (aborted != FALSE)
+  if (!shellWillRecycle)
+  {
+    *errorMessage = QStringLiteral(
+      "Windows can't move this file to the Recycle Bin. Its path may be too long.");
+  }
+  else if (aborted != FALSE)
   {
     *errorMessage = QStringLiteral("Windows recycle operation was aborted.");
   }
@@ -1857,7 +1925,8 @@ bool TrashService::exercisePreDeleteItemForTesting(
   const QString& shellLocator,
   const dedup::InspectedFile& heldFile,
   const std::atomic_bool* cancellationToken,
-  std::function<void()> afterPreDeleteAcceptanceForTesting)
+  std::function<void()> afterPreDeleteAcceptanceForTesting,
+  [[maybe_unused]] const bool shellWillRecycle)
 {
 #ifdef Q_OS_WIN
   const ScopedComInitialization com;
@@ -1872,7 +1941,8 @@ bool TrashService::exercisePreDeleteItemForTesting(
     cancellationToken,
     {},
     std::move(afterPreDeleteAcceptanceForTesting));
-  const HRESULT callbackResult = sink->PreDeleteItem(0U, item);
+  const HRESULT callbackResult =
+    sink->PreDeleteItem(shellWillRecycle ? TSF_DELETE_RECYCLE_IF_POSSIBLE : TSF_NORMAL, item);
   const bool accepted = SUCCEEDED(callbackResult) && sink->preDeleteAccepted();
   sink->Release();
   item->Release();
@@ -2750,6 +2820,7 @@ TrashService::Result TrashService::execute(const Request& request)
 
   QHash<QString, QVector<PersistedFile>> candidatesBySignature;
   QSet<QString> staleSeen;
+  QHash<quint64, RecycleBinLimit> recycleBinLimitByVolume;
   bool unresolvedMarkedCandidate = false;
   using StrictFailure = TrashService::Result::StrictVerificationFailure;
   const auto strictFailure = [](const QString& path,
@@ -2966,6 +3037,27 @@ TrashService::Result TrashService::execute(const Request& request)
         result.strictVerificationFailures.push_back(strictFailure(
           path, StrictFailure::Role::MarkedFile, StrictFailure::Reason::NoIndependentPeer));
         ++result.unsafeDuplicateCount;
+        continue;
+      }
+      const quint64 volumeSerial = persisted.identity.volumeSerial;
+      auto limit = recycleBinLimitByVolume.constFind(volumeSerial);
+      if (limit == recycleBinLimitByVolume.cend())
+      {
+        limit = recycleBinLimitByVolume.insert(
+          volumeSerial,
+          request.recycleBinLimitOverrideForTesting
+            ? request.recycleBinLimitOverrideForTesting(path)
+            : recycleBinLimitForPath(path));
+      }
+      if (limit->disabled || (limit->maxFileBytes && persisted.sizeBytes > *limit->maxFileBytes))
+      {
+        result.strictUnsafePaths.push_back(path);
+        result.notRecyclablePaths.push_back(path);
+        result.strictVerificationFailures.push_back(strictFailure(
+          path,
+          StrictFailure::Role::MarkedFile,
+          limit->disabled ? StrictFailure::Reason::RecycleBinDisabled
+                          : StrictFailure::Reason::TooLargeForRecycleBin));
         continue;
       }
       candidatesBySignature[signatureKey(persisted)].push_back(std::move(persisted));

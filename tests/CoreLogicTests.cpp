@@ -59,6 +59,7 @@
 #define NOMINMAX
 #endif
 #include <aclapi.h>
+#include <io.h>
 #include <qt_windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -2544,6 +2545,9 @@ private slots:
   void trashRecoveryReconcilesWhenOriginalParentDeletedOrRenamed();
   void trashServiceBatchesCandidateLookupsAcrossChunkBoundaryAndJournalUpdateItems();
   void trashServiceRejectsHardLinkedCandidateFailClosed();
+  void trashServiceKeepsFilesTheRecycleBinCannotHold_data();
+  void trashServiceKeepsFilesTheRecycleBinCannotHold();
+  void trashServiceReadsTheRecycleBinLimitOfTheVolume();
   void trashServiceHandlesLongPathOverMaxPathSafely();
   void trashServiceRecyclesNonAsciiUnicodePathEndToEnd();
   void cloudPlaceholderHelperReturnsFalseForNormalFile();
@@ -47637,6 +47641,7 @@ void CoreLogicTests::trashShellIdentityValidationRejectsLocatorReplacement()
   auto held = dedup::inspectPhysicalFile(dedup::nativePath(shellPath));
   QVERIFY(held.has_value());
   QVERIFY(TrashService::exercisePreDeleteItemForTesting(shellPath, *held));
+  QVERIFY(!TrashService::exercisePreDeleteItemForTesting(shellPath, *held, nullptr, {}, false));
   QVERIFY2(
     QFile::rename(shellPath, displacedPath),
     "Windows 11 must permit the mandatory shell-item replacement fixture.");
@@ -52757,6 +52762,183 @@ void CoreLogicTests::trashServiceBatchesCandidateLookupsAcrossChunkBoundaryAndJo
 #endif
 }
 
+void CoreLogicTests::trashServiceKeepsFilesTheRecycleBinCannotHold_data()
+{
+  using Reason = TrashService::Result::StrictVerificationFailure::Reason;
+  QTest::addColumn<bool>("disabled");
+  QTest::addColumn<QStringList>("keptNames");
+  QTest::addColumn<int>("reason");
+  QTest::newRow("over the limit") << false << QStringList{QStringLiteral("big.jpg")}
+                                  << static_cast<int>(Reason::TooLargeForRecycleBin);
+  QTest::newRow("turned off") << true
+                              << QStringList{QStringLiteral("big.jpg"), QStringLiteral("small.jpg")}
+                              << static_cast<int>(Reason::RecycleBinDisabled);
+}
+
+void CoreLogicTests::trashServiceKeepsFilesTheRecycleBinCannotHold()
+{
+#ifdef Q_OS_WIN
+  QFETCH(bool, disabled);
+  QFETCH(QStringList, keptNames);
+  QFETCH(int, reason);
+
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+  const QDir scope(QDir(root.path()).filePath(QStringLiteral("scope")));
+  QVERIFY(scope.mkpath(QStringLiteral(".")));
+  const QByteArray smallBytes(1'024, 's');
+  const QByteArray bigBytes(1'025, 'b');
+  const QString smallFile = scope.filePath(QStringLiteral("small.jpg"));
+  const QString smallCopy = scope.filePath(QStringLiteral("small-copy.jpg"));
+  const QString bigFile = scope.filePath(QStringLiteral("big.jpg"));
+  const QString bigCopy = scope.filePath(QStringLiteral("big-copy.jpg"));
+  const QList<QPair<QString, QByteArray>> files{
+    {smallFile, smallBytes}, {smallCopy, smallBytes}, {bigFile, bigBytes}, {bigCopy, bigBytes}};
+  for (const auto& [path, bytes] : files) QVERIFY(writeTestFile(path, bytes));
+  const QString databasePath = QDir(root.path()).filePath(QStringLiteral("trash.sqlite"));
+  QString fixtureError;
+  QVERIFY2(createTrashCacheRows(databasePath, files, &fixtureError), qPrintable(fixtureError));
+
+  int shellCalls = 0;
+  TrashService::Request request;
+  request.databasePath = databasePath;
+  request.candidatePaths = {bigFile, smallFile};
+  request.includedScopes = {scope.path()};
+  request.context.operationId = QStringLiteral("recycle-bin-limit");
+  request.context.dataEpoch = 1;
+  request.recycleBinLimitOverrideForTesting = [&](const QString&) {
+    return TrashService::RecycleBinLimit{disabled, smallBytes.size()};
+  };
+  request.recycleOverrideForTesting = [&](const QString&, QString* errorMessage) {
+    ++shellCalls;
+    *errorMessage = QStringLiteral("Stopped by the test before the move.");
+    return false;
+  };
+
+  const TrashService::Result result = TrashService::execute(request);
+
+  QStringList kept;
+  QStringList tried{smallFile};
+  for (const QString& name : std::as_const(keptNames))
+  {
+    kept.push_back(scope.filePath(name));
+    tried.removeAll(scope.filePath(name));
+  }
+  QCOMPARE(result.notRecyclablePaths, kept);
+  QCOMPARE(result.strictUnsafePaths, kept);
+  QCOMPARE(result.failedPaths, tried);
+  QCOMPARE(shellCalls, tried.size());
+  QCOMPARE(result.unsafeDuplicateCount, 0);
+  QCOMPARE(result.strictVerificationFailures.size(), kept.size());
+  for (qsizetype index = 0; index < kept.size(); ++index)
+  {
+    QCOMPARE(result.strictVerificationFailures.at(index).path, kept.at(index));
+    QCOMPARE(static_cast<int>(result.strictVerificationFailures.at(index).reason), reason);
+  }
+  for (const auto& [path, bytes] : files) QVERIFY2(QFileInfo::exists(path), qPrintable(path));
+#else
+  QSKIP("The Recycle Bin limit is Windows-only.");
+#endif
+}
+
+void CoreLogicTests::trashServiceReadsTheRecycleBinLimitOfTheVolume()
+{
+#ifdef Q_OS_WIN
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+  const QDir scope(QDir(root.path()).filePath(QStringLiteral("scope")));
+  QVERIFY(scope.mkpath(QStringLiteral(".")));
+
+  std::array<wchar_t, MAX_PATH> volumeRoot{};
+  std::array<wchar_t, MAX_PATH> volumeName{};
+  const QString nativeRoot = QDir::toNativeSeparators(root.path());
+  QVERIFY(GetVolumePathNameW(
+    reinterpret_cast<LPCWSTR>(nativeRoot.utf16()),
+    volumeRoot.data(),
+    static_cast<DWORD>(volumeRoot.size())));
+  QVERIFY(GetVolumeNameForVolumeMountPointW(
+    volumeRoot.data(), volumeName.data(), static_cast<DWORD>(volumeName.size())));
+  const QString volumeGuid = QString::fromWCharArray(volumeName.data()).section(u'\\', 3, 3).mid(6);
+  const QString key =
+    QStringLiteral(
+      "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\")
+    + volumeGuid;
+  DWORD limitMiB = 0;
+  DWORD valueBytes = sizeof(limitMiB);
+  if (
+    RegGetValueW(
+      HKEY_CURRENT_USER,
+      reinterpret_cast<LPCWSTR>(key.utf16()),
+      L"MaxCapacity",
+      RRF_RT_REG_DWORD,
+      nullptr,
+      &limitMiB,
+      &valueBytes)
+    != ERROR_SUCCESS)
+  {
+    QSKIP("Windows has no stored Recycle Bin limit for the volume of the temporary folder.");
+  }
+
+  // Sparse, so the size costs no disk space.
+  const qint64 sizeBytes = (static_cast<qint64>(limitMiB) + 1) * 1'024 * 1'024;
+  const QString candidate = scope.filePath(QStringLiteral("candidate.jpg"));
+  const QString survivor = scope.filePath(QStringLiteral("survivor.jpg"));
+  for (const QString& path : {candidate, survivor})
+  {
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    DWORD returned = 0;
+    QVERIFY(DeviceIoControl(
+      reinterpret_cast<HANDLE>(_get_osfhandle(file.handle())),
+      FSCTL_SET_SPARSE,
+      nullptr,
+      0,
+      nullptr,
+      0,
+      &returned,
+      nullptr));
+    QVERIFY(file.resize(sizeBytes));
+  }
+  const QString databasePath = QDir(root.path()).filePath(QStringLiteral("trash.sqlite"));
+  QString fixtureError;
+  QVERIFY2(
+    createTrashCacheRows(databasePath, {{candidate, {}}, {survivor, {}}}, &fixtureError),
+    qPrintable(fixtureError));
+  {
+    const QString connectionName = QStringLiteral("recycle-bin-limit-sizes");
+    const auto removeConnection =
+      qScopeGuard([&] { QSqlDatabase::removeDatabase(connectionName); });
+    QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+    database.setDatabaseName(databasePath);
+    QVERIFY(database.open());
+    QSqlQuery update(database);
+    QVERIFY(update.exec(QStringLiteral("UPDATE files SET size_bytes = %1").arg(sizeBytes)));
+  }
+
+  TrashService::Request request;
+  request.databasePath = databasePath;
+  request.candidatePaths = {candidate};
+  request.includedScopes = {scope.path()};
+  request.context.operationId = QStringLiteral("recycle-bin-volume-limit");
+  request.context.dataEpoch = 1;
+  request.context.cancellationToken = std::make_shared<std::atomic_bool>(false);
+  // Without the check the service would hash the whole file.
+  request.progressCallback = [token = request.context.cancellationToken](
+                               int, int, const QString& stage) {
+    if (stage.startsWith(QStringLiteral("Verifying"))) token->store(true);
+  };
+  request.recycleOverrideForTesting = [](const QString&, QString*) { return false; };
+
+  const TrashService::Result result = TrashService::execute(request);
+
+  QVERIFY(!result.cancelled);
+  QCOMPARE(result.notRecyclablePaths, QStringList{candidate});
+  QVERIFY(QFileInfo::exists(candidate));
+#else
+  QSKIP("The Recycle Bin limit is Windows-only.");
+#endif
+}
+
 void CoreLogicTests::trashServiceRejectsHardLinkedCandidateFailClosed()
 {
 #ifdef Q_OS_WIN
@@ -52914,7 +53096,7 @@ void CoreLogicTests::trashServiceHandlesLongPathOverMaxPathSafely()
   QVERIFY(!result.cancelled);
   QVERIFY(result.strictUnsafePaths.isEmpty());
   QVERIFY2(result.journalError.isEmpty(), qPrintable(result.journalError));
-  QVERIFY(result.journalComplete);
+  QVERIFY2(result.journalComplete, qPrintable(result.firstFailureError));
 
   // Survivor must remain intact regardless of whether Windows Shell accepts or rejects >MAX_PATH.
   auto survivorAfter = dedup::inspectPhysicalFile(dedup::nativePath(survivor));

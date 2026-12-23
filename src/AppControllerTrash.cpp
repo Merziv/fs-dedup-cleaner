@@ -1042,6 +1042,12 @@ void AppController::onMoveMarkedToTrashFinished()
     case Failure::Reason::NoIndependentPeer:
       reason = QStringLiteral("no independent verified copy would remain");
       break;
+    case Failure::Reason::TooLargeForRecycleBin:
+      reason = QStringLiteral("it is larger than the Recycle Bin limit of %1").arg(failure.path.left(2));
+      break;
+    case Failure::Reason::RecycleBinDisabled:
+      reason = QStringLiteral("the Recycle Bin of %1 is turned off").arg(failure.path.left(2));
+      break;
     }
     return QStringLiteral("%1 \"%2\": %3")
       .arg(role, fileNameFromPath(failure.path), reason);
@@ -1166,6 +1172,10 @@ void AppController::onMoveMarkedToTrashFinished()
     {
       explicitlyClassifiedStrictPaths.insert(path);
     }
+    for (const QString& path : operationResult.notRecyclablePaths)
+    {
+      explicitlyClassifiedStrictPaths.insert(path);
+    }
 
     if (!matchingOperation)
     {
@@ -1251,6 +1261,10 @@ void AppController::onMoveMarkedToTrashFinished()
           "Aborted. A marked file could not be read and verified consistently. "
           "No files were moved; retry after the file is available");
       }
+      else if (!operationResult.notRecyclablePaths.isEmpty())
+      {
+        status = QStringLiteral("No files moved");
+      }
       else
       {
         status =
@@ -1308,6 +1322,11 @@ void AppController::onMoveMarkedToTrashFinished()
     {
       status += QStringLiteral(", %1 skipped (no independently verified surviving copy)")
                   .arg(operationResult.noVerifiedSurvivorPaths.size());
+    }
+    if (!operationResult.notRecyclablePaths.isEmpty())
+    {
+      status += QStringLiteral(", %1 skipped (can't go to the Recycle Bin)")
+                  .arg(operationResult.notRecyclablePaths.size());
     }
     if (!operationResult.staleCachePaths.isEmpty())
     {
