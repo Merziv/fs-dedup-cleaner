@@ -3259,6 +3259,12 @@ void AppController::applyCacheValidationGroupChanges(
     for (const QString& path : paths)
     {
       const QString markKey = markKeyForPath(path);
+      // The location view may still show this row, but it no longer proves membership.
+      for (ReconciledMark& request : m_pendingReconciledMarks)
+      {
+        if (markKeyForPath(request.path) == markKey)
+          request.shownByLocation = false;
+      }
       if (markKey.isEmpty() || !m_markedForTrash.contains(markKey))
       {
         continue;
@@ -3281,10 +3287,10 @@ void AppController::applyCacheValidationGroupChanges(
         cleanupResult.deferredReason.isEmpty()
           ? QStringLiteral("Files need content verification. Use Keep best to recheck the group.")
           : cleanupResult.deferredReason);
-      removeInvalidatedMarks(loadGroupPathsByKey(impact.groupKey));
+      removeInvalidatedMarks(markablePathsForGroup(impact.groupKey));
     }
     if (impact.occurrencesAfter < 2)
-      removeInvalidatedMarks(loadGroupPathsByKey(impact.groupKey));
+      removeInvalidatedMarks(markablePathsForGroup(impact.groupKey));
   }
 
   if (!silent && !m_markedForTrash.isEmpty() && !m_staleMarkProbeInFlight)

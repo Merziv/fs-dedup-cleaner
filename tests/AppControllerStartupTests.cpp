@@ -2098,6 +2098,8 @@ private:
   // application then run.
   [[nodiscard]] static bool completeForegroundVerification(
     AppController& controller, const QString& groupKey);
+  static void openGroupPastFirstPage(
+    AppController& controller, const QString& scope, QString* groupKey);
 
 private slots:
   void initTestCase();
@@ -2423,6 +2425,9 @@ private slots:
   void bulkCompletionPreservesNewerStatus();
   void bulkMarkingNonselectedGroupUpdatesCurrentResultAndRejectsStaleCompletion();
   void bulkMarkingUsesOverflowProbeForGroupsWithinSafeLimit();
+  void unmarkGroupClearsMarksPastLoadedRows();
+  void locationViewMarksFilesPastLoadedRows();
+  void unmarkGroupUpdatesLocationRowsOnce();
   void oversizedBulkMarkResultIsRejectedBeforeMutation();
   void markedForTrashTotalSaturatesAndTracksDirectLifecycle();
   void openFileIgnoresInvalidPathsAndOpensRegularFile();
@@ -2481,6 +2486,43 @@ bool AppControllerStartupTests::completeForegroundVerification(
   verified->completedAtMs = QDateTime::currentMSecsSinceEpoch();
   controller.applyReconciledMarks();
   return true;
+}
+
+void AppControllerStartupTests::openGroupPastFirstPage(
+  AppController& controller, const QString& scope, QString* groupKey)
+{
+  // The controller caches 300 rows of a group.
+  constexpr int kFileCount = 320;
+  for (int index = 0; index < kFileCount; ++index)
+  {
+    QVERIFY(writeTestFile(
+      QDir(scope).filePath(QStringLiteral("%1.jpg").arg(index, 5, 10, QLatin1Char('0'))),
+      QByteArray(64, 'x')));
+  }
+  {
+    DatabaseManager manager;
+    QString errorMessage;
+    QVERIFY2(manager.initialize(&errorMessage), qPrintable(errorMessage));
+    QVERIFY2(saveProfileScopesForTest({scope}, &errorMessage), qPrintable(errorMessage));
+  }
+  controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+  controller.startApplicationServices();
+  QTRY_VERIFY_WITH_TIMEOUT(controller.m_databaseReady && controller.databaseReadersIdle(), 10000);
+  QSignalSpy scanningChanges(&controller, &AppController::scanningChanged);
+  controller.startScan();
+  QTRY_VERIFY_WITH_TIMEOUT(controller.scanning() || scanningChanges.count() > 0, 10000);
+  QVERIFY2(
+    !controller.statusMessage().startsWith(QStringLiteral("Couldn't start the scan")),
+    qPrintable(controller.statusMessage()));
+  QTRY_VERIFY_WITH_TIMEOUT(
+    !controller.scanning() && !controller.m_scanFinishing && !controller.m_scanResultsReloadPending
+      && controller.databaseReadersIdle() && !controller.m_duplicateGroupData.isEmpty(),
+    30000);
+  QCOMPARE(controller.m_duplicateGroupData.constFirst().occurrences, kFileCount);
+  *groupKey = controller.m_duplicateGroupData.constFirst().key;
+  controller.selectGroup(*groupKey);
+  QTRY_COMPARE_WITH_TIMEOUT(controller.selectedGroupFilesFromCache().size(), 300, 10000);
+  QTRY_VERIFY_WITH_TIMEOUT(controller.canEditTrashMarks(), 10000);
 }
 
 void AppControllerStartupTests::initTestCase()
@@ -24039,6 +24081,122 @@ void AppControllerStartupTests::bulkMarkingUsesOverflowProbeForGroupsWithinSafeL
   controller.clearMarkedForTrashInSelection();
   QCOMPARE(controller.markedForTrashCount(), 0);
   QCOMPARE(controller.markedForTrashBytes(), qint64{0});
+}
+
+void AppControllerStartupTests::unmarkGroupClearsMarksPastLoadedRows()
+{
+  resetAppDataDirectoryOrFail();
+  QTemporaryDir scope;
+  QVERIFY(scope.isValid());
+  AppController::ServiceOverrides services;
+  services.trashCapabilityResolver = [](const QString&) {
+    return dedup::TrashCapability::RecycleBin;
+  };
+  AppController controller(nullptr, std::move(services));
+  QString key;
+  openGroupPastFirstPage(controller, scope.path(), &key);
+  if (QTest::currentTestFailed()) return;
+
+  controller.setGroupMarkedForTrash(key, true);
+  QVERIFY(completeForegroundVerification(controller, key));
+  QTRY_COMPARE_WITH_TIMEOUT(controller.markedForTrashCount(), 319, 10000);
+
+  const auto files = controller.selectedGroupFilesFromCache();
+  const auto marked = std::ranges::find_if(files, [&](const dedup::DuplicateFile& file) {
+    return controller.isPathMarkedForTrash(file.path);
+  });
+  QVERIFY(marked != files.cend());
+  const QString path = marked->path;
+  controller.setFileMarkedForTrash(path, false);
+  QTRY_VERIFY_WITH_TIMEOUT(controller.canEditTrashMarks(), 10000);
+  controller.setFileMarkedForTrash(path, true);
+  // A real verification drops the full path list of the group. The faked one doesn't.
+  controller.m_fullFilesByGroup.remove(key);
+  controller.m_groupPathsByKey.remove(key);
+  QVERIFY(completeForegroundVerification(controller, key));
+  QTRY_COMPARE_WITH_TIMEOUT(controller.markedForTrashCount(), 319, 10000);
+
+  controller.clearMarkedForTrashInSelection();
+  QCOMPARE(controller.markedForTrashCount(), 0);
+}
+
+void AppControllerStartupTests::locationViewMarksFilesPastLoadedRows()
+{
+  resetAppDataDirectoryOrFail();
+  QTemporaryDir scope;
+  QVERIFY(scope.isValid());
+  AppController::ServiceOverrides services;
+  services.trashCapabilityResolver = [](const QString&) {
+    return dedup::TrashCapability::RecycleBin;
+  };
+  AppController controller(nullptr, std::move(services));
+  QString key;
+  openGroupPastFirstPage(controller, scope.path(), &key);
+  if (QTest::currentTestFailed()) return;
+
+  controller.setSelectedGroupByLocationEnabled(true);
+  QTRY_COMPARE_WITH_TIMEOUT(controller.m_selectedLocationBuckets.size(), std::size_t{1}, 10000);
+  const auto& bucket = *controller.m_selectedLocationBuckets.begin()->second;
+  const QString locationKey = QString::fromLatin1(bucket.summary.locationKey.toHex());
+  controller.setSelectedLocationExpanded(locationKey, true);
+  while (bucket.loadedFiles.size() < 320)
+  {
+    const auto loaded = bucket.loadedFiles.size();
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.m_selectedLocationPageCompletionPending, 10000);
+    if (bucket.loadedFiles.size() == loaded) controller.loadNextSelectedLocationPage(locationKey);
+    QTRY_VERIFY_WITH_TIMEOUT(bucket.loadedFiles.size() > loaded, 10000);
+  }
+  const auto cached = controller.selectedGroupFilesFromCache();
+  const auto hidden = std::ranges::find_if(bucket.loadedFiles, [&](const auto& row) {
+    return std::ranges::none_of(cached, [&](const dedup::DuplicateFile& file) {
+      return file.path == row.file.path;
+    });
+  });
+  QVERIFY(hidden != bucket.loadedFiles.cend());
+  const QString path = hidden->file.path;
+
+  controller.setFileMarkedForTrash(path, true);
+  QVERIFY(completeForegroundVerification(controller, key));
+  QTRY_VERIFY2_WITH_TIMEOUT(
+    controller.isPathMarkedForTrash(path), qPrintable(controller.statusMessage()), 10000);
+  controller.clearMarkedForTrashInSelection();
+  QCOMPARE(controller.markedForTrashCount(), 0);
+}
+
+void AppControllerStartupTests::unmarkGroupUpdatesLocationRowsOnce()
+{
+  resetAppDataDirectoryOrFail();
+  QTemporaryDir scope;
+  QVERIFY(scope.isValid());
+  AppController::ServiceOverrides services;
+  services.trashCapabilityResolver = [](const QString&) {
+    return dedup::TrashCapability::RecycleBin;
+  };
+  AppController controller(nullptr, std::move(services));
+  QString key;
+  openGroupPastFirstPage(controller, scope.path(), &key);
+  if (QTest::currentTestFailed()) return;
+
+  controller.setGroupMarkedForTrash(key, true);
+  QVERIFY(completeForegroundVerification(controller, key));
+  QTRY_COMPARE_WITH_TIMEOUT(controller.markedForTrashCount(), 319, 10000);
+
+  controller.setSelectedGroupByLocationEnabled(true);
+  QTRY_COMPARE_WITH_TIMEOUT(controller.m_selectedLocationBuckets.size(), std::size_t{1}, 10000);
+  const auto& bucket = *controller.m_selectedLocationBuckets.begin()->second;
+  controller.setSelectedLocationExpanded(
+    QString::fromLatin1(bucket.summary.locationKey.toHex()), true);
+  QTRY_VERIFY_WITH_TIMEOUT(!bucket.loadedFiles.isEmpty(), 10000);
+  QCOMPARE(bucket.summary.markedCount, qint64{319});
+
+  QSignalSpy bucketUpdates(
+    controller.m_selectedLocationBucketModel.get(), &QAbstractItemModel::dataChanged);
+  controller.clearMarkedForTrashInSelection();
+  QCOMPARE(controller.markedForTrashCount(), 0);
+  QCOMPARE(bucket.summary.markedCount, qint64{0});
+  QCOMPARE(bucketUpdates.count(), 1);
+  for (int row = 0; row < bucket.filePageModel->count(); ++row)
+    QVERIFY(!bucket.filePageModel->rowAt(row).value(QStringLiteral("markedForTrash")).toBool());
 }
 
 void AppControllerStartupTests::oversizedBulkMarkResultIsRejectedBeforeMutation()

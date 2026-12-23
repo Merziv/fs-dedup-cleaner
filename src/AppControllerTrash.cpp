@@ -360,7 +360,7 @@ void AppController::setFileMarkedForTrash(const QString& path, bool marked)
     // The UI always marks from a loaded row. Internal callers may pass only a path, which counts as
     // zero bytes until the mark is refreshed from a loaded row.
     const qint64 sizeBytes = cachedFileSizeForMark(path).value_or(0);
-    if (!upsertMarkedForTrash(path, sizeBytes))
+    if (!upsertMarkedForTrash(path, sizeBytes, m_selectedGroupKey))
     {
       return;
     }
@@ -380,6 +380,7 @@ void AppController::setFileMarkedForTrash(const QString& path, bool marked)
 
   notifyMarkedForTrashChanged();
   refreshMarkedStateInSelectedVariants();
+  rebuildSelectedLocationBucketRows();
   if (!m_selectedGroupKey.isEmpty())
   {
     refreshMarkedStateForGroup(m_selectedGroupKey);
@@ -423,103 +424,8 @@ void AppController::setGroupMarkedForTrash(const QString& groupKey, bool marked)
   if (!marked) cancelReconciledMarks(groupKey);
   if (marked && deferMarkForReconciliation(groupKey, ReconciledMarkKind::Group))
     return;
-  if (marked)
-  {
-    requestBulkMarkLoad(*group, BulkMarkMode::AutoKeepOldest, true);
-    return;
-  }
-  if (!m_scanning)
-  {
-    requestBulkMarkLoad(*group, BulkMarkMode::SetGroupMarked, marked);
-    return;
-  }
-
-  const QStringList groupPaths = loadGroupPathsByKey(groupKey);
-  if (groupPaths.isEmpty())
-  {
-    if (m_selectedGroupKey != groupKey)
-    {
-      selectGroup(groupKey);
-    }
-    setStatus(QStringLiteral("Loading files. Try again when the list appears."));
-    return;
-  }
-  if (groupPaths.size() < 2)
-  {
-    setStatus(QStringLiteral("This group has fewer than 2 files. Nothing to mark."));
-    return;
-  }
-  if (group != nullptr && groupPaths.size() < group->occurrences)
-  {
-    if (!m_scanning && groupPaths.size() < qMin(group->occurrences, kMaxVisibleFilesPerGroup))
-    {
-      requestSelectedFilesLoadFromDatabase(*group);
-      setStatus(QStringLiteral("Refreshing files. Try again when the list appears."));
-    }
-    else
-    {
-      setStatus(QStringLiteral("This group is too large to mark at once. Mark files in the list."));
-    }
-    return;
-  }
-
-  int changed = 0;
-  for (const QString& path : groupPaths)
-  {
-    const QString markKey = markKeyForPath(path);
-    if (markKey.isEmpty())
-    {
-      continue;
-    }
-
-    if (marked)
-    {
-      if (!canTrashPath(path))
-      {
-        continue;
-      }
-      if (upsertMarkedForTrash(path, group->sizeBytes))
-      {
-        changed += 1;
-      }
-    }
-    else if (removeMarkedForTrashByKey(markKey))
-    {
-      changed += 1;
-    }
-  }
-
-  if (changed == 0)
-  {
-    if (marked)
-    {
-      setStatus(QStringLiteral("All files in this group are already marked."));
-    }
-    else
-    {
-      setStatus(QStringLiteral("No marked files in this group."));
-    }
-    return;
-  }
-
-  refreshMarkedStateForGroup(groupKey);
-  refreshGroupVariantForKey(groupKey);
-
-  notifyMarkedForTrashChanged();
-  if (groupKey == m_selectedGroupKey)
-  {
-    refreshMarkedStateInSelectedVariants();
-  }
-
-  if (marked)
-  {
-    setStatus(QStringLiteral("Marked %1 for the Recycle Bin.")
-                .arg(countPhraseForStatus(changed, QStringLiteral("file"), QStringLiteral("files"))));
-  }
-  else
-  {
-    setStatus(QStringLiteral("Unmarked %1.").arg(countPhraseForStatus(changed, QStringLiteral("file"), QStringLiteral("files"))));
-  }
+  requestBulkMarkLoad(
+    *group, marked ? BulkMarkMode::AutoKeepOldest : BulkMarkMode::SetGroupMarked, marked);
 }
 
 void AppController::clearMarkedForTrashEverywhere()
@@ -600,10 +506,8 @@ void AppController::clearMarkedForTrashInSelection()
     return;
   }
 
-  // The visible page stops at 300 rows, but bulk marking caches every path of the group (up to
-  // 10,000 files). Unmark against that full list so no mark outside the page stays hidden and
-  // active.
-  QStringList selectedPaths = loadGroupPathsByKey(m_selectedGroupKey);
+  // The visible page stops at 300 rows, but marks can lie past it.
+  QStringList selectedPaths = markablePathsForGroup(m_selectedGroupKey);
   if (selectedPaths.isEmpty())
   {
     const QVector<dedup::DuplicateFile> selectedFiles = selectedGroupFilesFromCache();
@@ -646,6 +550,7 @@ void AppController::clearMarkedForTrashInSelection()
 
   notifyMarkedForTrashChanged();
   refreshMarkedStateInSelectedVariants();
+  rebuildSelectedLocationBucketRows();
   refreshMarkedStateForGroup(m_selectedGroupKey);
   refreshGroupVariantForKey(m_selectedGroupKey);
   setStatus(
@@ -1754,7 +1659,8 @@ std::optional<qint64> AppController::cachedFileSizeForMark(const QString& path) 
   return findInCache(m_fullFilesByGroup);
 }
 
-bool AppController::upsertMarkedForTrash(const QString& path, const qint64 sizeBytes)
+bool AppController::upsertMarkedForTrash(
+  const QString& path, const qint64 sizeBytes, const QString& groupKey)
 {
   const QString markKey = markKeyForPath(path);
   if (markKey.isEmpty() || sizeBytes < 0)
@@ -1769,6 +1675,10 @@ bool AppController::upsertMarkedForTrash(const QString& path, const qint64 sizeB
                        || existingSize.value() != sizeBytes;
   m_markedForTrash.insert(markKey, path);
   m_markedForTrashBytesByKey.insert(markKey, sizeBytes);
+  if (!groupKey.isEmpty())
+  {
+    m_markedPathsByGroup[groupKey].insert(path);
+  }
   return changed;
 }
 
@@ -1793,6 +1703,7 @@ void AppController::clearAllMarkedForTrash()
   m_pendingReconciledMarks.clear();
   m_markedForTrash.clear();
   m_markedForTrashBytesByKey.clear();
+  m_markedPathsByGroup.clear();
 }
 
 bool AppController::pruneNonTrashableMarks(
@@ -1851,7 +1762,10 @@ QStringList AppController::loadGroupPathsByKey(const QString& groupKey)
   else
   {
     const auto finalIt = m_finalFilesByGroup.constFind(groupKey);
-    if (finalIt != m_finalFilesByGroup.cend())
+    const dedup::DuplicateGroup* group = findGroupByKey(groupKey);
+    // A large group loads only its first rows. They must not pass for the whole group.
+    if (finalIt != m_finalFilesByGroup.cend() && group != nullptr
+        && finalIt->size() >= group->occurrences)
     {
       files = &finalIt.value();
     }
@@ -1875,6 +1789,11 @@ QStringList AppController::loadGroupPathsByKey(const QString& groupKey)
   return paths;
 }
 
+QStringList AppController::markablePathsForGroup(const QString& groupKey)
+{
+  return loadGroupPathsByKey(groupKey) + m_markedPathsByGroup.value(groupKey).values();
+}
+
 int AppController::groupMarkStateForKey(
   const QString& groupKey, TrashCapabilityMemo* capabilityMemo)
 {
@@ -1883,7 +1802,21 @@ int AppController::groupMarkStateForKey(
     return static_cast<int>(Qt::Unchecked);
   }
 
-  const QStringList groupPaths = loadGroupPathsByKey(groupKey);
+  QStringList groupPaths = loadGroupPathsByKey(groupKey);
+  const bool wholeGroup = !groupPaths.isEmpty();
+  if (!wholeGroup)
+  {
+    // Only part of the group is loaded. Count its rows and the marks outside them.
+    QSet<QString> knownPaths = m_markedPathsByGroup.value(groupKey);
+    for (const dedup::DuplicateFile& file : m_finalFilesByGroup.value(groupKey))
+    {
+      if (!file.path.isEmpty())
+      {
+        knownPaths.insert(file.path);
+      }
+    }
+    groupPaths = knownPaths.values();
+  }
   if (groupPaths.isEmpty())
   {
     m_groupMarkStateByKey.remove(groupKey);
@@ -1917,7 +1850,7 @@ int AppController::groupMarkStateForKey(
   if (markedCount > 0)
   {
     const bool autoKeepSurvivorPresent = m_recommendedKeepPathByGroupKey.contains(groupKey);
-    state = markedCount == trashableCount && !autoKeepSurvivorPresent
+    state = wholeGroup && markedCount == trashableCount && !autoKeepSurvivorPresent
               ? static_cast<int>(Qt::Checked)
               : static_cast<int>(Qt::PartiallyChecked);
   }
@@ -2360,7 +2293,7 @@ void AppController::applyBulkMarkResult(const BulkMarkResult& result, const bool
     if (shouldMark)
     {
       // Both callers already checked canTrashPath.
-      return upsertMarkedForTrash(path, file.sizeBytes) ? 1 : 0;
+      return upsertMarkedForTrash(path, file.sizeBytes, result.groupKey) ? 1 : 0;
     }
 
     return removeMarkedForTrashByKey(pathKey) ? 1 : 0;

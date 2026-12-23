@@ -1735,8 +1735,6 @@ void AppController::adjustSelectedLocationMarkedCount(const QString& path, const
   }
   bucket->second->summary.markedCount =
     qBound<qint64>(0, bucket->second->summary.markedCount + delta, bucket->second->summary.totalCount);
-  rebuildSelectedLocationFileRows(*bucket->second);
-  rebuildSelectedLocationBucketRows();
 }
 
 void AppController::rebuildSelectedFiles(const bool preserveLoadStatus)

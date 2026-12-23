@@ -109,7 +109,7 @@ void AppController::finishReconciledMarks(const QString& groupKey, quint64 gener
 void AppController::invalidateReconciledGroupActions(const QString& groupKey)
 {
   bool changed = false;
-  for (const QString& path : loadGroupPathsByKey(groupKey))
+  for (const QString& path : markablePathsForGroup(groupKey))
     changed = removeMarkedForTrashByKey(markKeyForPath(path)) || changed;
   m_fullFilesByGroup.remove(groupKey);
   m_groupPathsByKey.remove(groupKey);
@@ -258,8 +258,17 @@ bool AppController::deferMarkForReconciliation(const QString& groupKey,
     cursor.generation = ++m_duplicateReconciliationGeneration;
     cursor.operationId = dedup::diagnostics::createOperationId(QStringLiteral("keep-best-verification"));
   }
+  // The location rows reload while the group is checked, so look before that.
+  const QString markKey = markKeyForPath(path);
+  const bool shownByLocation = kind == ReconciledMarkKind::File
+    && std::ranges::any_of(m_selectedLocationBuckets, [&](const auto& entry) {
+      return std::ranges::any_of(entry.second->loadedFiles, [&](const auto& row) {
+        return markKeyForPath(row.file.path) == markKey;
+      });
+    });
   m_pendingReconciledMarks.push_back({groupKey, path, kind, cursor.generation,
-                                     m_selectedGroupSelectionRevision, false});
+                                     m_selectedGroupSelectionRevision, false,
+                                     shownByLocation});
   m_groupVerificationStatus = QStringLiteral("Checking files before marking...");
   setStatus(m_groupVerificationStatus);
   emit groupVerificationStateChanged();
@@ -667,9 +676,10 @@ void AppController::applyReconciledMarks()
     if (request.kind == ReconciledMarkKind::File)
     {
       const auto files = selectedGroupFilesFromCache();
-      const bool present = std::any_of(files.cbegin(), files.cend(), [&](const dedup::DuplicateFile& file) {
-        return markKeyForPath(file.path) == markKeyForPath(request.path);
-      });
+      const bool present = request.shownByLocation
+        || std::any_of(files.cbegin(), files.cend(), [&](const dedup::DuplicateFile& file) {
+          return markKeyForPath(file.path) == markKeyForPath(request.path);
+        });
       if (present) setFileMarkedForTrash(request.path, true);
       m_pendingReconciledMarks.removeAt(index);
       if (!present)

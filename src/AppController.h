@@ -2008,14 +2008,18 @@ private:
   void notifyCanMoveMarkedToTrashDependencyChanged();
   void notifyMarkedForTrashChanged();
   std::optional<qint64> cachedFileSizeForMark(const QString& path) const;
-  bool upsertMarkedForTrash(const QString& path, qint64 sizeBytes);
+  bool upsertMarkedForTrash(
+    const QString& path, qint64 sizeBytes, const QString& groupKey = {});
   bool removeMarkedForTrashByKey(const QString& markKey);
   bool removeMarkedForTrashPath(const QString& path);
   void clearAllMarkedForTrash();
   bool pruneNonTrashableMarks(
     const QStringList& paths, TrashCapabilityMemo* capabilityMemo = nullptr);
   bool isPathMarkedForTrash(const QString& path) const;
+  // Empty unless every file of the group is loaded.
   QStringList loadGroupPathsByKey(const QString& groupKey);
+  // Every known path that may carry a mark of this group, loaded or not.
+  QStringList markablePathsForGroup(const QString& groupKey);
   int groupMarkStateForKey(
     const QString& groupKey, TrashCapabilityMemo* capabilityMemo = nullptr);
   QVector<dedup::DuplicateFile> selectedGroupFilesFromCache() const;
@@ -2069,6 +2073,8 @@ private:
     quint64 generation = 0;
     quint64 selectionRevision = 0;
     bool bulkStarted = false;
+    // The location view showed the file. It pages past the rows cached for the group.
+    bool shownByLocation = false;
   };
   struct DuplicateReconciliationResult
   {
@@ -2497,6 +2503,8 @@ private:
   QHash<QString, QVector<dedup::DuplicateFile>> m_fullFilesByGroup;
   QHash<QString, QString> m_markedForTrash;
   QHash<QString, qint64> m_markedForTrashBytesByKey;
+  // Paths marked since all marks were last cleared, by group. Unmarking one leaves it here.
+  QHash<QString, QSet<QString>> m_markedPathsByGroup;
   quint64 m_trashMarksResetGeneration = 0;
   bool m_staleMarkProbeInFlight = false;
   QHash<QString, QStringList> m_groupPathsByKey;
