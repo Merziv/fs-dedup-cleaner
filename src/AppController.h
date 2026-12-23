@@ -1391,6 +1391,7 @@ private:
   {
     bool success = false;
     bool cancelled = false;
+    bool cacheOpenFailed = false;
     QString initErrorMessage;
     dedup::ProfileStateHealth profileStateHealth;
     qint64 profileStateRevision = 0;
@@ -1462,6 +1463,8 @@ private:
     bool cancelled = false;
     bool destinationActivated = false;
     bool startupRecovery = false;
+    // The saved location is unusable, so there is no source to return to on failure.
+    bool recoverySelection = false;
     DatabaseStorageAction action = DatabaseStorageAction::Migrate;
     QString operationId;
     QString sourceDatabasePath;
@@ -2555,6 +2558,8 @@ private:
   bool m_showingPreviousResults = false;
   bool m_databaseReady = false;
   bool m_databaseInitializing = false;
+  // The cache file exists but did not open, so a reset is allowed without a ready database.
+  bool m_cacheOpenFailed = false;
   DatabaseStoragePhase m_databaseStoragePhase = DatabaseStoragePhase::Idle;
   QString m_databaseStorageStage;
   double m_databaseStorageProgress = -1.0;

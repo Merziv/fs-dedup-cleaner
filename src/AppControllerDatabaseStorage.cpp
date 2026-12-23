@@ -1054,7 +1054,9 @@ QString AppController::resetScanCacheBlockReason() const
       common == QStringLiteral("Wait for the active scan or scan preparation to finish.")
       || common == QStringLiteral("Wait for cache verification to finish.")
       || common == QStringLiteral("Wait for database maintenance to finish.")
-      || common == QStringLiteral("Wait for active database readers to finish."))
+      || common == QStringLiteral("Wait for active database readers to finish.")
+      || (m_cacheOpenFailed
+          && common == QStringLiteral("Wait for database initialization or recovery to finish.")))
     {
       return {};
     }
@@ -2731,30 +2733,29 @@ void AppController::beginDatabaseStorageOperation(const DatabaseStorageAction ac
       request.mode = dedup::DatabaseRelocationService::PrepareMode::ExistingDatabaseSnapshot;
       request.sourceDatabasePath = m_database.databasePath();
       request.destinationDatabasePath = m_candidateDatabasePath;
-      const auto validation = dedup::DatabaseRelocationHelperClient().run(request);
-      if (!validation.success)
-      {
-        m_databaseStorageError = validation.errorMessage;
-        emit databaseStorageChanged();
-        return;
-      }
-      const auto recovered =
-        dedup::DatabaseStorageManifest::selectActiveForRecovery(m_candidateDatabasePath);
-      QString rebindError;
-      if (
-        !recovered
-        || !m_database.rebindDatabasePath(
-          m_candidateDatabasePath, &rebindError))
-      {
-        m_databaseStorageError = recovered ? rebindError : recovered.error();
-        emit databaseStorageChanged();
-        return;
-      }
+      m_backgroundMaintenanceIdleTimer.stop();
       m_databaseStorageError.clear();
-      dismissDatabaseCandidate();
-      dismissCandidateOnExit.dismiss();
+      m_databaseStoragePhase = DatabaseStoragePhase::Validating;
+      m_databaseStorageStage = QStringLiteral("Validating the selected existing database...");
+      m_databaseStorageProgress = -1.0;
+      m_databaseStorageCancellable = true;
+      auto cancellation = std::make_shared<std::atomic_bool>(false);
+      m_databaseStorageCancelToken = cancellation;
+      m_databaseStorageWatcher.setFuture(QtConcurrent::run([request, cancellation]() {
+        const auto validation =
+          dedup::DatabaseRelocationHelperClient().run(request, cancellation.get());
+        DatabaseStorageOperationResult result;
+        result.recoverySelection = true;
+        result.action = DatabaseStorageAction::UseExisting;
+        result.destinationDatabasePath = request.destinationDatabasePath;
+        result.cancelled = cancellation->load(std::memory_order_acquire);
+        result.success = validation.success && !result.cancelled;
+        result.errorMessage = result.cancelled
+                                ? QStringLiteral("Database relocation was cancelled.")
+                                : validation.errorMessage;
+        return result;
+      }));
       emit databaseStorageChanged();
-      startDatabaseInitialization();
       return;
     }
   }
@@ -3204,6 +3205,32 @@ void AppController::onDatabaseStorageOperationFinished()
   }
 
   QString rebindError;
+  if (result.recoverySelection)
+  {
+    if (result.success)
+    {
+      const auto recovered =
+        dedup::DatabaseStorageManifest::selectActiveForRecovery(result.destinationDatabasePath);
+      result.success =
+        recovered && m_database.rebindDatabasePath(result.destinationDatabasePath, &rebindError);
+      result.errorMessage = recovered ? rebindError : recovered.error();
+    }
+    m_databaseStoragePhase = DatabaseStoragePhase::Idle;
+    m_databaseStorageStage.clear();
+    m_databaseStorageCancellable = false;
+    if (result.success)
+    {
+      startDatabaseInitialization();
+    }
+    else
+    {
+      m_databaseStorageError = result.errorMessage.isEmpty()
+                                 ? QStringLiteral("Database relocation failed.")
+                                 : result.errorMessage;
+    }
+    emit databaseStorageChanged();
+    return;
+  }
   if (!result.success)
   {
     m_databaseStoragePhase = DatabaseStoragePhase::Idle;
@@ -3381,11 +3408,14 @@ void AppController::confirmScanIndexReset()
     return;
   }
   const QString storageBlockReason = storageMaintenanceCommonBlockReason();
-  const auto isTransientStorageBlock = [](const QString& reason) {
+  const auto isTransientStorageBlock = [this](const QString& reason) {
     return reason == QStringLiteral("Wait for active database readers to finish.")
            || reason == QStringLiteral("Wait for the active scan or scan preparation to finish.")
            || reason == QStringLiteral("Wait for cache verification to finish.")
-           || reason == QStringLiteral("Wait for database maintenance to finish.");
+           || reason == QStringLiteral("Wait for database maintenance to finish.")
+           || (m_cacheOpenFailed
+               && reason
+                    == QStringLiteral("Wait for database initialization or recovery to finish."));
   };
   const bool candidateValidationOnly =
     m_databaseCandidateWatcher.isRunning() && !databaseStorageOperationInProgress();
@@ -3548,6 +3578,9 @@ void AppController::confirmScanIndexReset()
   m_scanCacheResetReinitializationPending = true;
   m_databaseReady = false;
   m_resultsReadyForTrash = false;
+  // The recovery dialog shows this error and would stay open during the reset.
+  m_databaseStorageError.clear();
+  emit databaseStorageChanged();
   emit scanIndexResetStateChanged();
   notifyCanMoveMarkedToTrashDependencyChanged();
   setScanPhase(ScanPhase::Finalizing);
@@ -3619,7 +3652,13 @@ void AppController::onScanIndexResetFinished()
   {
     m_scanIndexCacheBytes = 0;
     m_scanIndexSourceSchemaVersion = dedup::kCurrentDatabaseSchemaVersion;
-    m_pendingScanIndexResetStatus = m_scanCacheResetRequested
+    m_pendingScanIndexResetStatus = !result.resetResult.damagedDatabasePath.isEmpty()
+                                      ? QStringLiteral(
+                                        "Saved scan data was damaged and is now empty. The "
+                                        "damaged file is kept here: %1")
+                                          .arg(QDir::toNativeSeparators(
+                                            result.resetResult.damagedDatabasePath))
+                                      : m_scanCacheResetRequested
                                       ? QStringLiteral(
                                         "Scan cache reset completed. Review the storage location "
                                         "in Settings; no scan was started. The separate profile "

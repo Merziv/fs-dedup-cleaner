@@ -2560,6 +2560,7 @@ void AppController::startDatabaseInitialization()
   }
 
   m_databaseInitializing = true;
+  m_cacheOpenFailed = false;
   emit databaseInitializingChanged();
   setStatus(QStringLiteral("Loading saved scan data..."));
 
@@ -2647,6 +2648,7 @@ void AppController::startDatabaseInitialization()
         }
         bootstrapStage.fail(initError);
         initResult.initErrorMessage = initError;
+        initResult.cacheOpenFailed = true;
         return initResult;
       }
       bootstrapStage.complete();
@@ -3302,6 +3304,17 @@ void AppController::onDatabaseInitializationFinished()
     return;
   }
 
+  const auto reportCacheOpenFailure = [this](const QString& error) {
+    m_cacheOpenFailed = QFileInfo::exists(m_database.databasePath());
+    setStatus(
+      m_cacheOpenFailed
+        ? QStringLiteral("Couldn't open saved scan data. Try again, or clear saved data.")
+        : QStringLiteral("Couldn't find saved scan data. Try again, or choose another folder."));
+    // A failed reset ends here too, and its reason says more than the unchanged open error.
+    m_databaseStorageError = m_pendingScanIndexResetStatus.isEmpty()
+                               ? error
+                               : std::exchange(m_pendingScanIndexResetStatus, {});
+  };
   if (!initResult.success)
   {
     ShutdownCoordinator::stopWriter(&initResult.writeCoordinator);
@@ -3319,8 +3332,18 @@ void AppController::onDatabaseInitializationFinished()
     settlePendingScanStartAfterDatabaseFailure(initResult.initErrorMessage);
     qCWarning(dedup::diagnostics::database).noquote()
       << "Database initialization failed:" << initResult.initErrorMessage;
-    setStatus(QStringLiteral("Couldn't open saved scan data. Try Clear saved data in Settings."));
-    m_databaseStorageError = initResult.initErrorMessage;
+    if (initResult.cacheOpenFailed)
+    {
+      reportCacheOpenFailure(initResult.initErrorMessage);
+    }
+    else
+    {
+      setStatus(
+        initResult.profileStateHealth.errorMessage.isEmpty()
+          ? QStringLiteral("Couldn't open saved scan data. Restart the app.")
+          : QStringLiteral("Couldn't open your saved settings. Restart the app."));
+      m_databaseStorageError = initResult.initErrorMessage;
+    }
     emit databaseStorageChanged();
     settleStorageMaintenanceAfterReinitialize(false, initResult.initErrorMessage);
     settleScanCacheResetAfterReinitialize();
@@ -3338,8 +3361,7 @@ void AppController::onDatabaseInitializationFinished()
     settlePendingScanStartAfterDatabaseFailure(initError);
     qCWarning(dedup::diagnostics::database).noquote()
       << "Database initialization failed:" << initError;
-    setStatus(QStringLiteral("Couldn't open saved scan data. Try Clear saved data in Settings."));
-    m_databaseStorageError = initError;
+    reportCacheOpenFailure(initError);
     emit databaseStorageChanged();
     settleStorageMaintenanceAfterReinitialize(false, initError);
     settleScanCacheResetAfterReinitialize();

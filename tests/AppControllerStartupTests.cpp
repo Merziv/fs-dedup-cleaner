@@ -2110,6 +2110,7 @@ private slots:
   void initializedEmptyProfileDoesNotImportLegacyCacheConfiguration();
   void detachedV8CacheUsesSafeEmptyProfileRecovery();
   void corruptProfileStateBlocksStartupWithoutMutatingScanCache();
+  void unreadableScanCacheCanBeCleared();
   void databaseLocationChangeIsGatedUntilReadyAndDuringForegroundWork();
   void databaseCandidateValidationDistinguishesEmptyAndExistingDestinations();
   void freshScanCacheRelocationKeepsSeparateProfileConfiguration();
@@ -2690,7 +2691,61 @@ void AppControllerStartupTests::corruptProfileStateBlocksStartupWithoutMutatingS
   QVERIFY(!controller.m_databaseReady);
   QVERIFY(!controller.profileStateReady());
   QVERIFY(!controller.profileStateError().isEmpty());
+  QVERIFY(!controller.canResetScanCache());
   QCOMPARE(QFileInfo(profilePath).size(), qint64{10});
+}
+
+void AppControllerStartupTests::unreadableScanCacheCanBeCleared()
+{
+  resetAppDataDirectoryOrFail();
+  QString cachePath;
+  {
+    DatabaseManager healthy;
+    QString error;
+    QVERIFY2(healthy.initialize(&error), qPrintable(error));
+    cachePath = healthy.databasePath();
+  }
+  const QByteArray garbage(8192, 'x');
+  {
+    QFile cache(cachePath);
+    QVERIFY(cache.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    QCOMPARE(cache.write(garbage), garbage.size());
+  }
+
+  AppController controller;
+  controller.startApplicationServices();
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.m_databaseInitializing, 10000);
+  QVERIFY(!controller.m_databaseReady);
+  QVERIFY(!controller.databaseLocationAvailable());
+  QVERIFY2(controller.canResetScanCache(), qPrintable(controller.resetScanCacheBlockReason()));
+
+  // Another program holding the file is the one failure a user can meet here.
+  {
+    QFile holder(cachePath);
+    QVERIFY(holder.open(QIODevice::ReadOnly));
+    controller.resetScanCache();
+    QTRY_VERIFY_WITH_TIMEOUT(
+      !controller.m_scanIndexResetInProgress && !controller.m_databaseInitializing
+        && !controller.m_scanCacheResetReinitializationPending,
+      20000);
+    QVERIFY(!controller.m_databaseReady);
+    QVERIFY2(
+      controller.databaseStorageError().contains(QStringLiteral("reset failed")),
+      qPrintable(controller.databaseStorageError()));
+    QVERIFY(controller.canResetScanCache());
+  }
+
+  controller.resetScanCache();
+  QTRY_VERIFY_WITH_TIMEOUT(controller.m_databaseReady, 20000);
+  QVERIFY(controller.databaseStorageError().isEmpty());
+  const QStringList kept =
+    QFileInfo(cachePath).dir().entryList({QStringLiteral("*.damaged-*")}, QDir::Files);
+  QCOMPARE(kept.size(), 1);
+  QVERIFY2(
+    controller.statusMessage().contains(kept.constFirst()), qPrintable(controller.statusMessage()));
+  QFile keptFile(QFileInfo(cachePath).dir().filePath(kept.constFirst()));
+  QVERIFY(keptFile.open(QIODevice::ReadOnly));
+  QCOMPARE(keptFile.readAll(), garbage);
 }
 
 void AppControllerStartupTests::closeGuardCoversDurableWorkAndIgnoresHarmlessTasks()
@@ -3645,6 +3700,8 @@ void AppControllerStartupTests::startupMissingManifestSelectedDatabaseFailsClose
 
   QTemporaryDir customDirectory;
   QVERIFY(customDirectory.isValid());
+  QTemporaryDir replacementDirectory;
+  QVERIFY(replacementDirectory.isValid());
   const QString customDatabasePath =
     QDir(customDirectory.path()).filePath(QStringLiteral("dedup_cache_safe.sqlite"));
   {
@@ -3718,6 +3775,52 @@ void AppControllerStartupTests::startupMissingManifestSelectedDatabaseFailsClose
     startupError.contains(QStringLiteral("does not exist"), Qt::CaseInsensitive),
     qPrintable(startupError));
   QVERIFY(!QFileInfo::exists(customDatabasePath));
+
+  const QString replacementPath =
+    QDir(replacementDirectory.path()).filePath(QStringLiteral("dedup_cache_safe.sqlite"));
+  {
+    DatabaseManager replacement(replacementPath);
+    QString initializationError;
+    QVERIFY2(replacement.initialize(&initializationError), qPrintable(initializationError));
+  }
+  {
+    const QString connectionName = QStringLiteral("recovery_replacement_journal");
+    QSqlDatabase replacement = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+    replacement.setDatabaseName(replacementPath);
+    QVERIFY(replacement.open());
+    QVERIFY(TrashJournal::ensureSchema(replacement).has_value());
+    replacement.close();
+    replacement = QSqlDatabase();
+    QSqlDatabase::removeDatabase(connectionName);
+  }
+  const auto pickReplacement = [&]() {
+    controller.validateDatabaseDirectoryUrl(QUrl::fromLocalFile(replacementDirectory.path()));
+    return QTest::qWaitFor(
+      [&]() {
+        return !controller.m_databaseCandidateWatcher.isRunning()
+               && controller.candidateDatabaseValid();
+      },
+      15000);
+  };
+
+  QVERIFY2(pickReplacement(), qPrintable(controller.candidateDatabaseWarning()));
+  controller.activateExistingDatabaseCandidate();
+  QVERIFY(controller.databaseStorageOperationInProgress());
+  QVERIFY(controller.databaseStorageCancellable());
+  controller.cancelDatabaseStorageOperation();
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.databaseStorageOperationInProgress(), 30000);
+  QVERIFY(!controller.databaseStorageError().isEmpty());
+  QVERIFY(!controller.databaseLocationAvailable());
+  QCOMPARE(QDir::cleanPath(controller.databasePath()), QDir::cleanPath(customDatabasePath));
+
+  QVERIFY2(pickReplacement(), qPrintable(controller.candidateDatabaseWarning()));
+  controller.activateExistingDatabaseCandidate();
+  QVERIFY(controller.databaseStorageOperationInProgress());
+  QTRY_VERIFY2_WITH_TIMEOUT(
+    controller.m_databaseReady, qPrintable(controller.databaseStorageError()), 30000);
+  QCOMPARE(QDir::cleanPath(controller.databasePath()), QDir::cleanPath(replacementPath));
+  QVERIFY(controller.databaseStorageError().isEmpty());
+  QVERIFY(!controller.databaseStorageOperationInProgress());
 }
 
 void AppControllerStartupTests::startupCopyReadyPublishesTemporaryAndRetainsMigrateIntent()
@@ -24878,7 +24981,7 @@ void AppControllerStartupTests::failedDatabaseInitializationSettlesPendingScanSt
   QVERIFY(!reason.contains(QStringLiteral("still in progress"), Qt::CaseInsensitive));
   QCOMPARE(
     controller.statusMessage(),
-    QStringLiteral("Couldn't open saved scan data. Try Clear saved data in Settings."));
+    QStringLiteral("Couldn't open your saved settings. Restart the app."));
   QVERIFY(!controller.canRequestScanStart());
 }
 

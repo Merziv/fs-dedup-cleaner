@@ -8,9 +8,12 @@ Dialog {
     id: root
 
     required property var controller
+    // True here only when the file is in place and can't be opened.
+    readonly property bool canClearSavedData: root.controller.canResetScanCache
 
     signal requestDatabaseFolderPicker()
     signal requestReturnDatabaseToDefault()
+    signal requestResetScanCache()
 
     objectName: "databaseLocationRecoveryDialog"
     parent: Overlay.overlay
@@ -28,7 +31,8 @@ Dialog {
                      parent ? Math.max(0, parent.height - 32) : implicitHeight)
     x: parent ? Math.max(0, Math.round((parent.width - width) / 2)) : 0
     y: parent ? Math.max(0, Math.round((parent.height - height) / 2)) : 0
-    title: qsTr("Can't find saved scan data")
+    title: root.canClearSavedData ? qsTr("Can't open saved scan data")
+                                  : qsTr("Can't find saved scan data")
 
     background: Rectangle {
         color: FluentTheme.surface
@@ -46,7 +50,10 @@ Dialog {
 
         Text {
             Layout.fillWidth: true
-            text: qsTr("The folder for saved scan data can't be reached. Your files are not affected.")
+            objectName: "databaseRecoveryExplanationText"
+            text: root.canClearSavedData
+                  ? qsTr("The saved scan data can't be read. Your files are not affected.")
+                  : qsTr("The folder for saved scan data can't be reached. Your files are not affected.")
             color: FluentTheme.textPrimary
             font.family: FluentTheme.strongFontFamily
             wrapMode: Text.Wrap
@@ -106,6 +113,14 @@ Dialog {
             }
 
             Item { Layout.fillWidth: true }
+
+            FluentButton {
+                objectName: "clearSavedDataRecoveryButton"
+                visible: root.canClearSavedData
+                text: qsTr("Clear saved data…")
+                accessibleDescription: qsTr("Clear saved scan results. Your settings and files are not affected.")
+                onClicked: root.requestResetScanCache()
+            }
 
             FluentButton {
                 objectName: "chooseAnotherDatabaseRecoveryButton"

@@ -4267,6 +4267,7 @@ private slots:
       0.0,
       QStringLiteral("The configured custom database path is unavailable."),
       {});
+    fixture.controller.setStorageMaintenanceAvailability(false, QStringLiteral("Wait"), false, {});
     fixture.controller.setDatabaseLocationAvailable(false);
     QTRY_VERIFY(findRequired(window, "databaseUnavailableCard")->property("visible").toBool());
     QVERIFY(findRequired(window, "retryDatabaseLocationButton")->property("visible").toBool());
@@ -4285,6 +4286,39 @@ private slots:
         ->property("text")
         .toString()
         .contains(QStringLiteral("custom database path")));
+    QObject* clearSavedData = findRequired(window, "clearSavedDataRecoveryButton");
+    QVERIFY(!clearSavedData->property("visible").toBool());
+    QCOMPARE(
+      recoveryDialog->property("title").toString(), QStringLiteral("Can't find saved scan data"));
+
+    window->setWidth(1024);
+    fixture.controller.setStorageMaintenanceAvailability(true, {}, false, {});
+    QTRY_VERIFY(clearSavedData->property("visible").toBool());
+    QCOMPARE(
+      recoveryDialog->property("title").toString(), QStringLiteral("Can't open saved scan data"));
+    const auto* exitButton =
+      qobject_cast<QQuickItem*>(findRequired(window, "exitDatabaseRecoveryButton"));
+    const auto* clearButton = qobject_cast<QQuickItem*>(clearSavedData);
+    const auto* retryButton =
+      qobject_cast<QQuickItem*>(findRequired(window, "retryDatabaseRecoveryButton"));
+    QVERIFY(exitButton != nullptr && clearButton != nullptr && retryButton != nullptr);
+    QTRY_VERIFY2(
+      exitButton->x() >= 0 && clearButton->x() >= exitButton->x() + exitButton->width()
+        && retryButton->x() + retryButton->width() <= retryButton->parentItem()->width(),
+      qPrintable(QStringLiteral("exit %1+%2, clear %3+%4, retry %5+%6, row %7")
+                   .arg(exitButton->x())
+                   .arg(exitButton->width())
+                   .arg(clearButton->x())
+                   .arg(clearButton->width())
+                   .arg(retryButton->x())
+                   .arg(retryButton->width())
+                   .arg(retryButton->parentItem()->width())));
+    QVERIFY(QMetaObject::invokeMethod(clearSavedData, "clicked"));
+    QObject* resetDialog = findRequired(window, "resetScanCacheDialog");
+    QTRY_VERIFY(resetDialog->property("visible").toBool());
+    QVERIFY(QMetaObject::invokeMethod(resetDialog, "reject"));
+    QTRY_VERIFY(!resetDialog->property("visible").toBool());
+    window->setWidth(520);
 
     fixture.controller.setDatabaseStorageState(
       true, false, QStringLiteral("Validating copied database"), 0.45, {}, {}, true);

@@ -51,6 +51,8 @@ public:
     qint64 removedScanCacheBytes = 0;
     int preservedTrashOperations = 0;
     int preservedTrashItems = 0;
+    // Set when SQLite could not read the old cache. The file stays here, journal included.
+    QString damagedDatabasePath;
   };
 
   struct StorageObjectFootprint

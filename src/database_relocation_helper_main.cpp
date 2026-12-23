@@ -73,6 +73,11 @@ QByteArray readBoundedRequest()
 std::expected<void, QString>
   validateTargetDoesNotAliasSource(const QString& source, const QString& target)
 {
+  // The user picks another database when the current one is missing.
+  if (!QFileInfo::exists(source))
+  {
+    return {};
+  }
   auto sourceIdentity = dedup::DatabaseStorageManifest::capturePhysicalIdentity(source, false);
   if (!sourceIdentity)
   {

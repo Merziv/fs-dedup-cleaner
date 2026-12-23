@@ -1508,6 +1508,9 @@ private slots:
   void confirmedResetPreservesConfigurationAndTrashJournal();
   void detachedV8ResetPreservesOnlyTrashJournal();
   void detachedPhysicalV8ResetPreservesOnlyTrashJournal();
+  void resetKeepsUnreadableCacheUnderAnotherName_data();
+  void resetKeepsUnreadableCacheUnderAnotherName();
+  void resetLeavesLockedCacheInPlace();
   void currentCacheResetRequiresConfirmationAndResetsCache();
   void activeTrashRecoveryRejectsReset();
   void resetRollbackPreservesUnrelatedCurrentOnIdentityMismatch();
@@ -6516,6 +6519,79 @@ void DatabaseSchemaResetTests::detachedPhysicalV8ResetPreservesOnlyTrashJournal(
         "('scopes','excluded_scopes','scope_preferences','scope_locator_exclusions')")),
     0);
   QCOMPARE(scalarInt(database.database, QStringLiteral("SELECT COUNT(*) FROM files")), 0);
+}
+
+void DatabaseSchemaResetTests::resetKeepsUnreadableCacheUnderAnotherName_data()
+{
+  QTest::addColumn<int>("intactBytes");
+  QTest::newRow("not a database") << 0;
+  QTest::newRow("header only") << 100;
+}
+
+void DatabaseSchemaResetTests::resetKeepsUnreadableCacheUnderAnotherName()
+{
+  QFETCH(int, intactBytes);
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const QString path = directory.filePath(QStringLiteral("cache.sqlite"));
+  QString error;
+  {
+    DatabaseManager healthy(path);
+    QVERIFY2(healthy.initialize(&error), qPrintable(error));
+  }
+  {
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadWrite));
+    QVERIFY(file.seek(intactBytes));
+    const QByteArray damage(16'384 - intactBytes, 'x');
+    QCOMPARE(file.write(damage), damage.size());
+  }
+  const QByteArray damaged = fileHash(path);
+  {
+    DatabaseManager unreadable(path);
+    QVERIFY(!unreadable.initialize(&error));
+  }
+
+  DatabaseManager::CleanResetResult result;
+  QVERIFY2(
+    DatabaseManager::resetScanCacheAtPath(
+      path, DatabaseManager::CleanResetConfirmation::Confirmed, &result, &error),
+    qPrintable(error));
+  QVERIFY(result.resetPerformed);
+  QCOMPARE(QFileInfo(result.damagedDatabasePath).absolutePath(), QFileInfo(path).absolutePath());
+  QCOMPARE(fileHash(result.damagedDatabasePath), damaged);
+
+  DatabaseManager fresh(path);
+  QVERIFY2(fresh.initialize(&error), qPrintable(error));
+  QVERIFY(!fresh.schemaUpgradeInfo().resetRequired);
+}
+
+void DatabaseSchemaResetTests::resetLeavesLockedCacheInPlace()
+{
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const QString path = directory.filePath(QStringLiteral("cache.sqlite"));
+  QString error;
+  {
+    DatabaseManager healthy(path);
+    QVERIFY2(healthy.initialize(&error), qPrintable(error));
+  }
+  {
+    ScopedDatabase other(path);
+    QVERIFY(other.database.open());
+    QSqlQuery lock(other.database);
+    QVERIFY(lock.exec(QStringLiteral("PRAGMA locking_mode = EXCLUSIVE")));
+    QVERIFY(lock.exec(QStringLiteral("BEGIN EXCLUSIVE")));
+    DatabaseManager::CleanResetResult result;
+    QVERIFY(!DatabaseManager::resetScanCacheAtPath(
+      path, DatabaseManager::CleanResetConfirmation::Confirmed, &result, &error));
+    QVERIFY(!error.isEmpty());
+    QVERIFY(result.damagedDatabasePath.isEmpty());
+  }
+  QCOMPARE(
+    QDir(directory.path()).entryList({QStringLiteral("*.damaged-*")}, QDir::Files), QStringList{});
+  DatabaseManager reopened(path);
+  QVERIFY2(reopened.initialize(&error), qPrintable(error));
 }
 
 void DatabaseSchemaResetTests::currentCacheResetRequiresConfirmationAndResetsCache()

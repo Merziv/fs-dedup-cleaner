@@ -1600,6 +1600,7 @@ ApplicationWindow {
         controller: root.controller
         onRequestDatabaseFolderPicker: databaseFolderDialog.open()
         onRequestReturnDatabaseToDefault: root.requestReturnDatabaseToDefault()
+        onRequestResetScanCache: appDialogs.resetScanCacheDialog.open()
     }
 
     DatabaseDecisionDialog {
