@@ -2100,6 +2100,8 @@ private:
     AppController& controller, const QString& groupKey);
   static void openGroupPastFirstPage(
     AppController& controller, const QString& scope, QString* groupKey);
+  static void holdGroupSearchPastFirstSlice(
+    AppController& controller, const QTemporaryDir& scope, std::atomic_bool& hold);
 
 private slots:
   void initTestCase();
@@ -2112,6 +2114,8 @@ private slots:
   void databaseCandidateValidationDistinguishesEmptyAndExistingDestinations();
   void freshScanCacheRelocationKeepsSeparateProfileConfiguration();
   void startupRollsBackInterruptedUncommittedDatabaseCopy();
+  void startupClearsRelocationAfterSourceReactivation();
+  void startupFinishesRelocationWhoseSourceIsAlreadyTheGuard();
   void startupMissingManifestSelectedDatabaseFailsClosedWithoutCreatingIt();
   void startupCopyReadyPublishesTemporaryAndRetainsMigrateIntent();
   void startupCopyReadyAcceptsRenameCompletedPhysicalDestination();
@@ -2170,6 +2174,7 @@ private slots:
   void databaseInitializationInvalidatesChangedStorageDiagnostics();
   void storageMaintenanceBlockReasonsFailClosedAtSafetyBoundaries();
   void storageMaintenanceBlocksTrashAdmissionAndCompactionRace();
+  void shutdownFinishesWhileCacheReopensAfterCompaction();
   void resetReadBarrierReleasesAfterInitializationFailure();
   void failedOptionalResetPreservesTheExistingScanGateState();
   void scanCacheResetReviewSurvivesRestartUntilAcknowledged();
@@ -2355,6 +2360,8 @@ private slots:
   void manualCacheVerificationResourceBlockRemainsResumable();
   void cacheVerificationCanStartNotifiesWhenDatabaseBecomesReady();
   void manualVerificationPreemptsAutomaticSliceBeforeReservingRun();
+  void manualVerificationContinuesAfterGroupSearch();
+  void manualVerificationPausesWhenClosedDuringGroupSearch();
   void manualVerificationRestartDuringAutomaticHandoffReservesFreshRun();
   void manualVerificationPauseForScanDispatchesAtDurableBoundary();
   void scanStartResumesAfterAutomaticSliceFinishesWhileVerificationIsPaused();
@@ -2523,6 +2530,34 @@ void AppControllerStartupTests::openGroupPastFirstPage(
   controller.selectGroup(*groupKey);
   QTRY_COMPARE_WITH_TIMEOUT(controller.selectedGroupFilesFromCache().size(), 300, 10000);
   QTRY_VERIFY_WITH_TIMEOUT(controller.canEditTrashMarks(), 10000);
+}
+
+void AppControllerStartupTests::holdGroupSearchPastFirstSlice(
+  AppController& controller, const QTemporaryDir& scope, std::atomic_bool& hold)
+{
+  QVERIFY(scope.isValid());
+  QVector<QStringList> missingFiles;
+  for (int index = 0; index < 4096; ++index)
+    missingFiles.push_back({QDir(scope.path()).filePath(QStringLiteral("%1.jpg").arg(index))});
+  {
+    DatabaseManager manager;
+    QString errorMessage;
+    QVERIFY2(manager.initialize(&errorMessage), qPrintable(errorMessage));
+    QVERIFY2(saveProfileScopesForTest({scope.path()}, &errorMessage), qPrintable(errorMessage));
+    QVERIFY2(
+      seedCompletedDuplicateGroups(manager.databasePath(), missingFiles, &errorMessage),
+      qPrintable(errorMessage));
+  }
+  controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+  controller.startApplicationServices();
+  QTRY_VERIFY_WITH_TIMEOUT(controller.cacheVerificationCanStart(), 10000);
+  controller.startFullCacheVerification();
+  controller.m_automaticBackgroundMaintenanceEnabledForTesting = true;
+  QTRY_VERIFY_WITH_TIMEOUT(controller.m_backgroundCleanupWatcher.isRunning(), 10000);
+  hold.store(true);
+  controller.setGroupSearchQuery(QStringLiteral("holiday"));
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.m_backgroundCleanupInProgress, 15000);
+  QVERIFY(controller.cacheVerificationChecked() < controller.cacheVerificationTotal());
 }
 
 void AppControllerStartupTests::initTestCase()
@@ -3489,6 +3524,111 @@ void AppControllerStartupTests::startupRollsBackInterruptedUncommittedDatabaseCo
   QVERIFY(!recoveredLocation->pendingRelocation.has_value());
   QCOMPARE(
     QDir::cleanPath(recoveredLocation->databasePath), QDir::cleanPath(sourceDatabasePath));
+}
+
+void AppControllerStartupTests::startupClearsRelocationAfterSourceReactivation()
+{
+  using Manifest = dedup::DatabaseStorageManifest;
+  resetAppDataDirectoryOrFail();
+  QTemporaryDir destination;
+  QVERIFY(destination.isValid());
+  auto location = Manifest::resolve();
+  if (!location) QFAIL(qPrintable(location.error()));
+  const QString sourcePath = location->databasePath;
+  dedup::PendingDatabaseRelocation pending;
+  pending.operationId = QStringLiteral("reactivated");
+  pending.sourceDatabasePath = sourcePath;
+  pending.destinationDatabasePath =
+    QDir(destination.path()).filePath(QStringLiteral("dedup_cache_safe.sqlite"));
+  pending.temporaryDatabasePath =
+    pending.destinationDatabasePath + QStringLiteral(".relocation-reactivated.tmp");
+  pending.intent = dedup::DatabaseRelocationIntent::UseExisting;
+  pending.intentRecorded = true;
+  QString fixtureError;
+  for (const QString& path : {sourcePath, pending.destinationDatabasePath})
+    QVERIFY2(initializeRelocatableDatabase(path, &fixtureError), qPrintable(fixtureError));
+  location = Manifest::beginRelocation(*location, pending);
+  if (!location) QFAIL(qPrintable(location.error()));
+  for (const auto advance :
+       {&Manifest::markCopyReady, &Manifest::markDestinationPublished,
+        &Manifest::activateDestination, &Manifest::reactivateSourceAfterActivationFailure})
+  {
+    location = advance(*location, pending.operationId);
+    if (!location) QFAIL(qPrintable(location.error()));
+  }
+
+  AppController controller;
+  controller.startApplicationServices();
+  QTRY_VERIFY2_WITH_TIMEOUT(
+    controller.m_databaseReady, qPrintable(controller.databaseStorageError()), 10000);
+  QCOMPARE(QDir::cleanPath(controller.databasePath()), QDir::cleanPath(sourcePath));
+  location = Manifest::resolve();
+  if (!location) QFAIL(qPrintable(location.error()));
+  QVERIFY(!location->pendingRelocation.has_value());
+  QVERIFY(QFileInfo::exists(pending.destinationDatabasePath));
+}
+
+void AppControllerStartupTests::startupFinishesRelocationWhoseSourceIsAlreadyTheGuard()
+{
+  using Manifest = dedup::DatabaseStorageManifest;
+  resetAppDataDirectoryOrFail();
+  QTemporaryDir destination;
+  QVERIFY(destination.isValid());
+  auto location = Manifest::resolve();
+  if (!location) QFAIL(qPrintable(location.error()));
+  const QString manifestPath = location->manifestPath;
+  dedup::PendingDatabaseRelocation pending;
+  pending.operationId = QStringLiteral("guarded");
+  pending.sourceDatabasePath = location->databasePath;
+  pending.destinationDatabasePath =
+    QDir(destination.path()).filePath(QStringLiteral("dedup_cache_safe.sqlite"));
+  pending.temporaryDatabasePath =
+    pending.destinationDatabasePath + QStringLiteral(".relocation-guarded.tmp");
+  pending.intent = dedup::DatabaseRelocationIntent::Migrate;
+  pending.intentRecorded = true;
+  QString fixtureError;
+  QVERIFY2(
+    initializeRelocatableDatabase(pending.sourceDatabasePath, &fixtureError),
+    qPrintable(fixtureError));
+  location = Manifest::beginRelocation(*location, pending);
+  if (!location) QFAIL(qPrintable(location.error()));
+  QVERIFY(QFile::copy(pending.sourceDatabasePath, pending.temporaryDatabasePath));
+  location = Manifest::markCopyReady(*location, pending.operationId);
+  if (!location) QFAIL(qPrintable(location.error()));
+  QVERIFY(QFile::rename(pending.temporaryDatabasePath, pending.destinationDatabasePath));
+  for (const auto advance :
+       {&Manifest::markDestinationPublished, &Manifest::activateDestination})
+  {
+    location = advance(*location, pending.operationId);
+    if (!location) QFAIL(qPrintable(location.error()));
+  }
+  QFile manifest(manifestPath);
+  QVERIFY(manifest.open(QIODevice::ReadOnly));
+  const QByteArray beforeCleanup = manifest.readAll();
+  manifest.close();
+
+  // The second start sees the record as it was before the first start replaced the source. A crash
+  // between the two steps leaves the same state.
+  for (int start = 0; start < 2; ++start)
+  {
+    {
+      AppController controller;
+      controller.startApplicationServices();
+      QTRY_VERIFY2_WITH_TIMEOUT(
+        controller.m_databaseReady, qPrintable(controller.databaseStorageError()), 10000);
+      QCOMPARE(
+        QDir::cleanPath(controller.databasePath()),
+        QDir::cleanPath(pending.destinationDatabasePath));
+      QTRY_VERIFY_WITH_TIMEOUT(!Manifest::resolve()->pendingRelocation.has_value(), 10000);
+    }
+    QVERIFY(QFileInfo::exists(pending.sourceDatabasePath));
+    if (start == 0)
+    {
+      QVERIFY(manifest.open(QIODevice::WriteOnly | QIODevice::Truncate));
+      QCOMPARE(manifest.write(beforeCleanup), beforeCleanup.size());
+      manifest.close();
+    }
+  }
 }
 
 void AppControllerStartupTests::startupMissingManifestSelectedDatabaseFailsClosedWithoutCreatingIt()
@@ -6324,6 +6464,34 @@ void AppControllerStartupTests::storageMaintenanceBlockReasonsFailClosedAtSafety
     QStringLiteral(
       "Free-space information is unavailable; storage optimization is disabled until it can be measured."));
   QCOMPARE(controller.formatBytesForUi(-1), QStringLiteral("Unknown"));
+}
+
+void AppControllerStartupTests::shutdownFinishesWhileCacheReopensAfterCompaction()
+{
+  resetAppDataDirectoryOrFail();
+  AppController controller;
+  controller.m_automaticBackgroundMaintenanceEnabledForTesting = false;
+  controller.startApplicationServices();
+  QTRY_VERIFY_WITH_TIMEOUT(controller.canOptimizeStorage(), 10000);
+
+  controller.m_storageMaintenanceInProgress = true;
+  controller.m_storageMaintenanceDatabasePath = controller.databasePath();
+  controller.m_storageMaintenanceDataEpoch = controller.m_dataEpoch;
+  controller.m_storageMaintenanceCancelToken = std::make_shared<std::atomic_bool>(false);
+  bool closedDuringReopen = false;
+  connect(
+    &controller, &AppController::databaseInitializingChanged, &controller,
+    [&] {
+      if (!controller.databaseInitializing()) return;
+      closedDuringReopen = true;
+      controller.beginControlledShutdown();
+    },
+    Qt::QueuedConnection);
+  controller.startStorageCompaction({});
+  QTRY_VERIFY_WITH_TIMEOUT(closedDuringReopen, 10000);
+  QTRY_VERIFY2_WITH_TIMEOUT(
+    controller.shutdownPhase() == static_cast<int>(AppController::ShutdownPhase::Ready),
+    qPrintable(controller.shutdownWaitOwnerLabel()), 5000);
 }
 
 void AppControllerStartupTests::storageMaintenanceBlocksTrashAdmissionAndCompactionRace()
@@ -19086,6 +19254,50 @@ void AppControllerStartupTests::manualVerificationPreemptsAutomaticSliceBeforeRe
            == static_cast<int>(AppController::CacheVerificationState::CompletedWithIssues),
     15000);
   QVERIFY(!controller.backgroundCleanupInProgress());
+}
+
+void AppControllerStartupTests::manualVerificationContinuesAfterGroupSearch()
+{
+  resetAppDataDirectoryOrFail();
+  std::atomic_bool hold = false;
+  AppController::ServiceOverrides services;
+  services.duplicateGroupsResolver = [&hold](const DuplicateQueryService::GroupsRequest&) {
+    while (hold.load()) QThread::msleep(1);
+    return DuplicateQueryService::GroupsResult{};
+  };
+  AppController controller(nullptr, std::move(services));
+  const auto release = qScopeGuard([&] { hold.store(false); });
+  const QTemporaryDir scope;
+  holdGroupSearchPastFirstSlice(controller, scope, hold);
+  if (QTest::currentTestFailed()) return;
+
+  hold.store(false);
+  QTRY_COMPARE_WITH_TIMEOUT(
+    controller.cacheVerificationChecked(), controller.cacheVerificationTotal(), 15000);
+}
+
+void AppControllerStartupTests::manualVerificationPausesWhenClosedDuringGroupSearch()
+{
+  resetAppDataDirectoryOrFail();
+  std::atomic_bool hold = false;
+  AppController::ServiceOverrides services;
+  services.duplicateGroupsResolver = [&hold](const DuplicateQueryService::GroupsRequest&) {
+    while (hold.load()) QThread::msleep(1);
+    return DuplicateQueryService::GroupsResult{};
+  };
+  AppController controller(nullptr, std::move(services));
+  const auto release = qScopeGuard([&] { hold.store(false); });
+  const QTemporaryDir scope;
+  holdGroupSearchPastFirstSlice(controller, scope, hold);
+  if (QTest::currentTestFailed()) return;
+
+  controller.beginControlledShutdown();
+  hold.store(false);
+  QTRY_COMPARE_WITH_TIMEOUT(
+    controller.shutdownPhase(), static_cast<int>(AppController::ShutdownPhase::Ready), 5000);
+  QCOMPARE(
+    controller.cacheVerificationState(),
+    static_cast<int>(AppController::CacheVerificationState::Paused));
 }
 
 void AppControllerStartupTests::

@@ -1217,7 +1217,17 @@ bool ProfileStateStore::bindOrVerifyPhysicalIdentity(QString* errorMessage)
   }
   if (storedIdentity.isEmpty() && storedParentIdentity.isEmpty() && storedLocator.isEmpty())
   {
-    if (!m_createdOnOpen)
+    // A start that died before this binding leaves an unbound file that was never initialized. It
+    // has no configuration to protect, so bind it like a new one.
+    QSqlQuery unused(m_database);
+    const bool neverInitialized =
+      unused.exec(QStringLiteral(
+        "SELECT 1 FROM profile_metadata WHERE singleton=1 AND revision=0 AND initialization_state=0 "
+        "AND NOT EXISTS(SELECT 1 FROM profile_scopes) "
+        "AND NOT EXISTS(SELECT 1 FROM profile_locator_exclusions)"))
+      && unused.next();
+    unused.finish();
+    if (!m_createdOnOpen && !neverInitialized)
     {
       setError(
         errorMessage,

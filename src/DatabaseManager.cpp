@@ -3886,8 +3886,13 @@ DatabaseManager::CompactResult DatabaseManager::compactScanCacheAtPath(
       }
       if (ready)
       {
+        // On a WAL database the assignment writes the header page even when the mode stays the
+        // same. The checkpoint on close would then change the file after the snapshot below.
         QSqlQuery mode(source);
-        if (!mode.exec(QStringLiteral("PRAGMA auto_vacuum = INCREMENTAL")))
+        const bool incremental = mode.exec(QStringLiteral("PRAGMA auto_vacuum"))
+                                 && mode.next() && mode.value(0).toInt() == 2;
+        mode.finish();
+        if (!incremental && !mode.exec(QStringLiteral("PRAGMA auto_vacuum = INCREMENTAL")))
         {
           ready = false;
           result.errorMessage = mode.lastError().isValid()

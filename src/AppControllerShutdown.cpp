@@ -376,6 +376,12 @@ void AppController::requestControlledShutdownCancellations()
     setCacheVerificationState(
       CacheVerificationState::Pausing,
       QStringLiteral("Saving a resumable verification boundary for application exit."));
+    if (!m_backgroundCleanupWatcher.isRunning() && !m_backgroundCleanupInProgress
+        && !m_manualCacheVerificationRunWatcher.isRunning())
+    {
+      // No worker is left to report the boundary, so settle the pause here.
+      QTimer::singleShot(0, this, &AppController::dispatchNextManualCacheVerificationSlice);
+    }
   }
   cancelDatabaseReaders();
   cancel(m_backgroundCleanupCancelToken);

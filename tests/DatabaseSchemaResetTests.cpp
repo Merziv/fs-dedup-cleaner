@@ -1463,6 +1463,7 @@ private slots:
   void incrementalVacuumCapsPagesAndRejectsNonIncremental();
   void compactScanCacheRequiresConfirmationAndValidatesReplacement();
   void compactScanCacheUpgradesLegacyAutoVacuumMode();
+  void compactScanCacheReclaimsWalDatabase();
   void compactScanCacheRejectsDroppedValidationTrigger();
   void compactScanCacheRejectsWrongPublicationIndexDefinition();
   void compactScanCacheRejectsIdenticallyCorruptedPublicationIndexes();
@@ -1493,6 +1494,7 @@ private slots:
   void storageManifestRejectsPhysicalSubstitutionAndUnboundPendingRecords();
   void storageManifestRejectsOversizedInputBeforeJsonMaterialization();
   void storageManifestSourceCleanupFailsClosedOnIdentityMismatch();
+  void storageManifestClearsRelocationAfterSourceReactivation();
   void explicitDatabaseManagerPathRebindRequiresClosedConnection();
   void activeDatabaseRetainsIdentityLeaseAgainstPathReplacement();
   void activeDatabaseRejectsMultiplyLinkedLeafBeforeOpen();
@@ -1834,6 +1836,62 @@ void DatabaseSchemaResetTests::storageManifestSourceCleanupFailsClosedOnIdentity
   QVERIFY(cleanup.error().contains(QStringLiteral("different physical object")));
   QVERIFY(QFileInfo::exists(pending.sourceDatabasePath));
   QVERIFY(QFileInfo::exists(original));
+}
+
+void DatabaseSchemaResetTests::storageManifestClearsRelocationAfterSourceReactivation()
+{
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const dedup::DatabaseStorageRoots roots{
+    directory.filePath(QStringLiteral("roaming")), directory.filePath(QStringLiteral("local"))};
+  const QString destinationDirectory = directory.filePath(QStringLiteral("destination"));
+  for (const QString& path :
+       {roots.roamingAppDataDirectory, roots.localAppDataDirectory, destinationDirectory})
+    QVERIFY(QDir().mkpath(path));
+
+  auto location = dedup::DatabaseStorageManifest::resolve(roots);
+  if (!location) QFAIL(qPrintable(location.error()));
+  const QString sourcePath = location->databasePath;
+  QFile source(sourcePath);
+  QVERIFY(source.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+  QCOMPARE(source.write("source"), qint64{6});
+  source.close();
+
+  dedup::PendingDatabaseRelocation pending;
+  pending.operationId = QStringLiteral("reactivated");
+  pending.sourceDatabasePath = sourcePath;
+  pending.destinationDatabasePath =
+    QDir(destinationDirectory).filePath(QStringLiteral("dedup_cache_safe.sqlite"));
+  pending.temporaryDatabasePath =
+    pending.destinationDatabasePath + QStringLiteral(".relocation-reactivated.tmp");
+  pending.intent = dedup::DatabaseRelocationIntent::UseExisting;
+  pending.intentRecorded = true;
+  QVERIFY(QFile::copy(sourcePath, pending.destinationDatabasePath));
+  location = dedup::DatabaseStorageManifest::beginRelocation(*location, pending);
+  if (!location) QFAIL(qPrintable(location.error()));
+  for (const auto advance :
+       {&dedup::DatabaseStorageManifest::markCopyReady,
+        &dedup::DatabaseStorageManifest::markDestinationPublished,
+        &dedup::DatabaseStorageManifest::activateDestination,
+        &dedup::DatabaseStorageManifest::reactivateSourceAfterActivationFailure})
+  {
+    location = advance(*location, pending.operationId);
+    if (!location) QFAIL(qPrintable(location.error()));
+  }
+
+  const auto cleanup =
+    dedup::DatabaseStorageManifest::validateTemporaryCleanup(*location, pending.operationId);
+  QVERIFY2(cleanup.has_value(), cleanup ? "" : qPrintable(cleanup.error()));
+  location = dedup::DatabaseStorageManifest::clearPendingRelocation(*location, pending.operationId);
+  if (!location) QFAIL(qPrintable(location.error()));
+  QCOMPARE(location->databasePath, sourcePath);
+  QCOMPARE(location->inactiveBackupDatabasePath, QString());
+
+  pending.operationId = QStringLiteral("next");
+  pending.temporaryDatabasePath =
+    pending.destinationDatabasePath + QStringLiteral(".relocation-next.tmp");
+  location = dedup::DatabaseStorageManifest::beginRelocation(*location, pending);
+  if (!location) QFAIL(qPrintable(location.error()));
 }
 
 void DatabaseSchemaResetTests::explicitDatabaseManagerPathRebindRequiresClosedConnection()
@@ -3471,6 +3529,33 @@ void DatabaseSchemaResetTests::compactScanCacheUpgradesLegacyAutoVacuumMode()
     QVERIFY(quickCheck.next());
     QCOMPARE(quickCheck.value(0).toString(), QStringLiteral("ok"));
   }
+}
+
+void DatabaseSchemaResetTests::compactScanCacheReclaimsWalDatabase()
+{
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const QString path = directory.filePath(QStringLiteral("compact-wal.sqlite"));
+  QString error;
+  {
+    DatabaseManager manager(path);
+    QVERIFY2(manager.initialize(&error), qPrintable(error));
+  }
+  {
+    ScopedDatabase database(path);
+    QVERIFY(database.database.open());
+    QSqlQuery query(database.database);
+    QVERIFY(query.exec(QStringLiteral("PRAGMA journal_mode")) && query.next());
+    QCOMPARE(query.value(0).toString(), QStringLiteral("wal"));
+    for (const char* sql :
+         {"CREATE TABLE filler(payload BLOB)", "INSERT INTO filler VALUES(zeroblob(8388608))",
+          "DROP TABLE filler", "PRAGMA wal_checkpoint(TRUNCATE)"})
+      QVERIFY2(query.exec(QLatin1StringView(sql)), qPrintable(query.lastError().text()));
+  }
+  const DatabaseManager::CompactResult compacted = DatabaseManager::compactScanCacheAtPath(
+    path, DatabaseManager::CleanResetConfirmation::Confirmed, 0);
+  QVERIFY2(compacted.compacted, qPrintable(compacted.errorMessage));
+  QVERIFY(compacted.reclaimedBytes >= 8'388'608);
 }
 
 void DatabaseSchemaResetTests::compactScanCacheRejectsDroppedValidationTrigger()

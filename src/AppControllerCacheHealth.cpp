@@ -4059,6 +4059,15 @@ AppController::BackgroundMaintenanceDispatch AppController::dispatchBackgroundMa
     setBackgroundCleanupInfo(
       QStringLiteral("Cache cleanup queued until foreground work finishes."));
     updateCacheHealthPhase(CacheHealthPhase::Queued);
+    if (m_manualCacheVerification)
+    {
+      // Foreground work that ends calls scheduleBackgroundMaintenance(), which skips a manual
+      // run. Look again until the next slice can start.
+      QTimer::singleShot(
+        kManualVerificationReaderRetryMs,
+        this,
+        &AppController::dispatchNextManualCacheVerificationSlice);
+    }
     return BackgroundMaintenanceDispatch::Queued;
   }
 

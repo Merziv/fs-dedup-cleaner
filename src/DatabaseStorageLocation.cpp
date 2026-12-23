@@ -1,6 +1,7 @@
 #include "DatabaseStorageLocation.h"
 
 #include "AppDataPaths.h"
+#include "DatabaseRelocationService.h"
 #include "FileIdentityQt.h"
 
 #include <QtCore/QDir>
@@ -1180,13 +1181,10 @@ std::expected<void, QString> DatabaseStorageManifest::validateSourceCleanup(
   auto source = validateRecordedSource(pending);
   if (!source)
   {
-    // A guard restore may have deleted the old source before the last manifest commit failed.
-    // Confirm it is gone under the recorded parent. On access errors or a replaced object, keep the
-    // recovery state.
-    if (!pending.destinationGuardIdentity || !pending.sourceParentIdentity
-        || pending.intent == DatabaseRelocationIntent::UseExisting
-        || samePath(pending.sourceDatabasePath, current->defaultDatabasePath)
-        || samePath(pending.sourceDatabasePath, current->roamingDatabasePath))
+    // An interrupted cleanup may have deleted the old source, or put the compatibility guard in its
+    // place, before the record was cleared. Accept only a name confirmed missing under the recorded
+    // parent, or that exact guard. On access errors or any other object, keep the recovery state.
+    if (!pending.sourceParentIdentity || pending.intent == DatabaseRelocationIntent::UseExisting)
       return std::unexpected(source.error());
     auto parent = inspectPhysicalDirectoryForNamespaceLease(
       nativePath(QFileInfo(pending.sourceDatabasePath).absolutePath()));
@@ -1198,7 +1196,16 @@ std::expected<void, QString> DatabaseStorageManifest::validateSourceCleanup(
       return std::unexpected(source.error());
     auto child = inspectPhysicalChildForMetadata(
       *parent, nativePath(QFileInfo(pending.sourceDatabasePath).fileName()));
-    if (child || !isAuthoritativeMissingComponent(child.error()))
+    if (child)
+    {
+      const auto guard = capturePhysicalIdentity(pending.sourceDatabasePath, false);
+      if ((!samePath(pending.sourceDatabasePath, current->defaultDatabasePath)
+           && !samePath(pending.sourceDatabasePath, current->roamingDatabasePath))
+          || !guard
+          || !DatabaseRelocationService::validateCompatibilityGuard(pending.sourceDatabasePath, *guard))
+        return std::unexpected(source.error());
+    }
+    else if (!isAuthoritativeMissingComponent(child.error()))
       return std::unexpected(source.error());
     auto destination = validatePublishedDestination(pending);
     if (destination && sourceAlreadyRemoved != nullptr) *sourceAlreadyRemoved = true;
@@ -1220,9 +1227,8 @@ std::expected<void, QString> DatabaseStorageManifest::validateTemporaryCleanup(
     || current->pendingRelocation->operationId != operationId
     || (current->pendingRelocation->phase != DatabaseRelocationPhase::Copying
         && current->pendingRelocation->phase != DatabaseRelocationPhase::CopyReady
-        && !(current->pendingRelocation->destinationGuardIdentity
-             && current->pendingRelocation->phase
-                  == DatabaseRelocationPhase::SourceReactivatedAfterActivationFailure)))
+        && current->pendingRelocation->phase
+             != DatabaseRelocationPhase::SourceReactivatedAfterActivationFailure))
   {
     return std::unexpected(
       QStringLiteral("Temporary cleanup does not match an unpublished relocation."));
@@ -1237,7 +1243,8 @@ std::expected<void, QString> DatabaseStorageManifest::validateTemporaryCleanup(
   {
     return std::unexpected(parent.error());
   }
-  if (pending.phase == DatabaseRelocationPhase::SourceReactivatedAfterActivationFailure)
+  if (pending.destinationGuardIdentity
+      && pending.phase == DatabaseRelocationPhase::SourceReactivatedAfterActivationFailure)
   {
     if (QFileInfo::exists(pending.temporaryDatabasePath + QStringLiteral(".guard")))
       return std::unexpected(QStringLiteral("The compatibility guard must be restored before temporary cleanup."));
@@ -1281,6 +1288,10 @@ std::expected<DatabaseStorageLocation, QString> DatabaseStorageManifest::clearPe
     return std::unexpected(QStringLiteral("The compatibility guard recovery record cannot be cleared before its backup is settled."));
   current->pendingRelocation.reset();
   current->pendingRecoveryAction = DatabaseRelocationRecoveryAction::None;
+  // Activating an existing database records the source as the old copy. After a rollback that source
+  // is the active database again.
+  if (samePath(current->inactiveBackupDatabasePath, current->databasePath))
+    current->inactiveBackupDatabasePath.clear();
   const auto written = writeManifest(*current);
   if (!written)
   {

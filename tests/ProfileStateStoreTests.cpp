@@ -73,6 +73,8 @@ private slots:
   void corruptAndFutureProfilesFailClosed();
   void rejectsSilentlyReplacedProfileFile();
   void rejectsPreexistingUnboundProfileFile();
+  void opensUnusedProfileLeftByInterruptedFirstStart();
+  void rejectsUnboundProfileWithRows();
   void rejectsOversizedProfileTablesBeforeLoading();
 };
 
@@ -479,6 +481,76 @@ void ProfileStateStoreTests::rejectsPreexistingUnboundProfileFile()
   QVERIFY(!replacement.open(&error));
   QVERIFY(error.contains(QStringLiteral("no trusted physical identity"), Qt::CaseInsensitive));
   QVERIFY(!replacement.isOpen());
+}
+
+void ProfileStateStoreTests::opensUnusedProfileLeftByInterruptedFirstStart()
+{
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  QString error;
+
+  // The process died right after SQLite created the file.
+  const QString emptyPath = directory.filePath(QStringLiteral("empty.sqlite"));
+  QFile empty(emptyPath);
+  QVERIFY(empty.open(QIODevice::WriteOnly));
+  empty.close();
+  {
+    dedup::ProfileStateStore store(emptyPath);
+    QVERIFY2(store.open(&error), qPrintable(error));
+  }
+
+  // The process died between the schema commit and the identity binding.
+  const QString schemaPath = directory.filePath(QStringLiteral("schema.sqlite"));
+  {
+    dedup::ProfileStateStore store(schemaPath);
+    QVERIFY2(store.open(&error), qPrintable(error));
+  }
+  {
+    ScopedDatabase profile(schemaPath);
+    QVERIFY(profile.database.open());
+    QSqlQuery query(profile.database);
+    QVERIFY(query.exec(QStringLiteral(
+      "UPDATE profile_metadata SET database_locator='',database_identity=X'',parent_identity=X''")));
+    QCOMPARE(query.numRowsAffected(), 1);
+  }
+  for (int start = 0; start < 2; ++start)
+  {
+    dedup::ProfileStateStore store(schemaPath);
+    QVERIFY2(store.open(&error), qPrintable(error));
+    QVERIFY(store.health().identityBound);
+    if (start == 0)
+    {
+      QVERIFY2(
+        store.replaceConfiguration({{QStringLiteral("D:/Photos"), true}}, {}, {}, &error),
+        qPrintable(error));
+    }
+  }
+}
+
+void ProfileStateStoreTests::rejectsUnboundProfileWithRows()
+{
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const QString path = directory.filePath(QStringLiteral("rows.sqlite"));
+  QString error;
+  {
+    dedup::ProfileStateStore store(path);
+    QVERIFY2(store.open(&error), qPrintable(error));
+    QVERIFY2(
+      store.replaceConfiguration({{QStringLiteral("D:/Photos"), true}}, {}, {}, &error),
+      qPrintable(error));
+  }
+  {
+    ScopedDatabase profile(path);
+    QVERIFY(profile.database.open());
+    QSqlQuery query(profile.database);
+    QVERIFY(query.exec(QStringLiteral(
+      "UPDATE profile_metadata SET database_locator='',database_identity=X'',parent_identity=X'',"
+      "revision=0,initialization_state=0")));
+  }
+  dedup::ProfileStateStore store(path);
+  QVERIFY(!store.open(&error));
+  QVERIFY2(error.contains(QStringLiteral("no trusted physical identity")), qPrintable(error));
 }
 
 void ProfileStateStoreTests::rejectsOversizedProfileTablesBeforeLoading()

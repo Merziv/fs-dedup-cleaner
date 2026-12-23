@@ -3291,6 +3291,13 @@ void AppController::onDatabaseInitializationFinished()
         QStringLiteral("Database initialization was cancelled before scanning could start."));
     }
     ShutdownCoordinator::stopWriter(&initResult.writeCoordinator);
+    // Nothing reopens the database now, so release the work that waits for it, or shutdown never
+    // ends. The manifest still records an activated relocation and the next start finishes it.
+    m_pendingDatabaseStorageActivation.reset();
+    m_databaseStoragePhase = DatabaseStoragePhase::Idle;
+    m_databaseStorageStage.clear();
+    settleStorageMaintenanceAfterReinitialize(
+      false, QStringLiteral("Database initialization was cancelled."));
     settleScanCacheResetAfterReinitialize();
     return;
   }
@@ -3477,6 +3484,8 @@ void AppController::onDatabaseInitializationFinished()
       }
       else if (
         canonicalOldPath
+        // A file at the path of a removed source is the guard from an interrupted cleanup.
+        && !(sourceAlreadyRemoved && QFileInfo::exists(operation.sourceDatabasePath))
         && !createFutureSchemaGuard(
           operation.sourceDatabasePath,
           *operation.location.pendingRelocation->sourceDatabaseIdentity,
