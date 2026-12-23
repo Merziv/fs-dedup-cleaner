@@ -14,12 +14,10 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
-#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -486,7 +484,30 @@ private:
 #endif
 }
 
-void entryMetadataAndLargeFetch()
+[[nodiscard]] dedup::NativeDirectoryWalkResult walkDirectory(
+  const std::filesystem::path& root,
+  const dedup::NativeDirectoryWalker::EntryCallback& onEntry,
+  const dedup::NativeDirectoryWalker::CancellationCallback& isCancelled = {},
+  const dedup::NativeDirectoryWalkOptions& options = {},
+  const dedup::NativeDirectoryWalker::DescendCallback& shouldDescend = {})
+{
+#ifdef _WIN32
+  const ScopedHandle handle = openDirectoryHandle(root);
+  REQUIRE(handle.valid());
+  return dedup::NativeDirectoryWalker::walkAuthorizedRoot(
+    reinterpret_cast<std::uintptr_t>(handle.get()),
+    extendedPath(root),
+    onEntry,
+    isCancelled,
+    options,
+    shouldDescend);
+#else
+  return dedup::NativeDirectoryWalker::walkAuthorizedRoot(
+    0U, root, onEntry, isCancelled, options, shouldDescend);
+#endif
+}
+
+void entryMetadata()
 {
   TemporaryDirectory temporary;
   const std::filesystem::path child = temporary.path() / "child";
@@ -497,7 +518,7 @@ void entryMetadataAndLargeFetch()
 
   std::optional<dedup::NativeDirectoryEntry> fileEntry;
   std::optional<dedup::NativeDirectoryEntry> directoryEntry;
-  const auto result = dedup::NativeDirectoryWalker::walk(
+  const auto result = walkDirectory(
     temporary.path(), [&](const dedup::NativeDirectoryEntry& entry) {
       if (entry.name == std::filesystem::path("sample.bin"))
       {
@@ -522,8 +543,6 @@ void entryMetadataAndLargeFetch()
   REQUIRE(result.statistics.directoriesOpened == 2U);
 #ifdef _WIN32
   REQUIRE(startsWith(fileEntry->path.native(), L"\\\\?\\"));
-  REQUIRE(result.statistics.largeFetchAttempted);
-  REQUIRE(result.statistics.largeFetchUsed || result.statistics.largeFetchFallbackUsed);
 #endif
 }
 
@@ -541,7 +560,7 @@ void supportsLongPaths()
   writeFile(leaf, "long path");
 
   std::optional<dedup::NativeDirectoryEntry> found;
-  const auto result = dedup::NativeDirectoryWalker::walk(
+  const auto result = walkDirectory(
     temporary.path(), [&](const dedup::NativeDirectoryEntry& entry) {
       if (entry.name == std::filesystem::path("long-path-leaf.bin"))
       {
@@ -564,7 +583,7 @@ void cancellationStopsBetweenEntries()
 
   bool cancel = false;
   std::uint64_t callbacks = 0U;
-  const auto result = dedup::NativeDirectoryWalker::walk(
+  const auto result = walkDirectory(
     temporary.path(),
     [&](const dedup::NativeDirectoryEntry&) {
       ++callbacks;
@@ -672,7 +691,7 @@ void applicationDirectoryAliasesRemainProtectedAndJunctionsAreNotFollowed()
       QDir::toNativeSeparators(aliasExecutable).toStdWString()),
     true));
   bool followedIntoApplicationDirectory = false;
-  const auto parentResult = dedup::NativeDirectoryWalker::walk(
+  const auto parentResult = walkDirectory(
     parent,
     [&](const dedup::NativeDirectoryEntry& entry) {
       if (entry.name == executableName)
@@ -682,7 +701,7 @@ void applicationDirectoryAliasesRemainProtectedAndJunctionsAreNotFollowed()
     });
 
   bool followedFromDirectJunction = false;
-  const auto directResult = dedup::NativeDirectoryWalker::walk(
+  const auto directResult = walkDirectory(
     junction,
     [&](const dedup::NativeDirectoryEntry& entry) {
       if (entry.name == executableName)
@@ -730,46 +749,6 @@ void workDequeUsesOwnerLifoAndThiefFifo()
   REQUIRE(zeroBound.empty());
 }
 
-void pendingBoundUsesInlineFallback()
-{
-  TemporaryDirectory temporary;
-  constexpr std::uint32_t kBranches = 5U;
-  for (std::uint32_t branch = 0U; branch < kBranches; ++branch)
-  {
-    const std::filesystem::path branchPath =
-      temporary.path() / ("branch-" + std::to_string(branch));
-    const std::filesystem::path nestedPath = branchPath / "nested";
-    createDirectory(branchPath);
-    createDirectory(nestedPath);
-    writeFile(nestedPath / ("leaf-" + std::to_string(branch) + ".bin"), "leaf");
-  }
-
-  const auto runWithBound = [&](const std::size_t bound) {
-    std::uint32_t files = 0U;
-    const auto result = dedup::NativeDirectoryWalker::walk(
-      temporary.path(),
-      [&](const dedup::NativeDirectoryEntry& entry) {
-        if (!entry.isDirectory())
-        {
-          ++files;
-        }
-      },
-      {},
-      dedup::NativeDirectoryWalkOptions{bound});
-    REQUIRE(result.completed());
-    REQUIRE(files == kBranches);
-    REQUIRE(result.statistics.peakPendingDirectories <= bound);
-    REQUIRE(result.statistics.inlineDirectoryFallbacks > 0U);
-    return result.statistics;
-  };
-
-  const auto oneBound = runWithBound(1U);
-  REQUIRE(oneBound.peakPendingDirectories == 1U);
-  const auto zeroBound = runWithBound(0U);
-  REQUIRE(zeroBound.peakPendingDirectories == 0U);
-  REQUIRE(zeroBound.inlineDirectoryFallbacks >= kBranches);
-}
-
 void doesNotTraverseDirectoryReparsePoints()
 {
   TemporaryDirectory temporary;
@@ -789,7 +768,7 @@ void doesNotTraverseDirectoryReparsePoints()
   bool sawLink = false;
   bool sawSentinel = false;
   const auto result =
-    dedup::NativeDirectoryWalker::walk(walkRoot, [&](const dedup::NativeDirectoryEntry& entry) {
+    walkDirectory(walkRoot, [&](const dedup::NativeDirectoryEntry& entry) {
       if (entry.name == std::filesystem::path("directory-link"))
       {
         sawLink = true;
@@ -809,7 +788,7 @@ void doesNotTraverseDirectoryReparsePoints()
   dedup::NativeDirectoryWalkOptions cloudReadOptions;
   cloudReadOptions.reparseAccess = dedup::ReparseAccessPolicy::AllowCloudReadTraversal;
   bool cloudEscaped = false;
-  const auto cloudResult = dedup::NativeDirectoryWalker::walk(
+  const auto cloudResult = walkDirectory(
     walkRoot, [&](const dedup::NativeDirectoryEntry& entry) {
       cloudEscaped = cloudEscaped || entry.name == std::filesystem::path("outside-sentinel.bin");
     }, {}, cloudReadOptions);
@@ -818,49 +797,10 @@ void doesNotTraverseDirectoryReparsePoints()
   REQUIRE(cloudResult.statistics.reparseDirectoriesSkipped == 1U);
 
   const auto rootResult =
-    dedup::NativeDirectoryWalker::walk(link, [](const dedup::NativeDirectoryEntry&) {});
+    walkDirectory(link, [](const dedup::NativeDirectoryEntry&) {});
   REQUIRE(rootResult.status == dedup::NativeDirectoryWalkStatus::Failed);
   REQUIRE(rootResult.error.has_value());
   REQUIRE(rootResult.error->operation == dedup::NativeDirectoryWalkOperation::InspectRoot);
-}
-
-void parallelTraversalStaysBoundedAndUsesWorkers()
-{
-  TemporaryDirectory temporary;
-  constexpr std::uint32_t kBranches = 32U;
-  for (std::uint32_t branch = 0U; branch < kBranches; ++branch)
-  {
-    const std::filesystem::path branchPath =
-      temporary.path() / ("parallel-" + std::to_string(branch));
-    createDirectory(branchPath);
-    writeFile(branchPath / "leaf.bin", "parallel");
-  }
-
-  std::atomic_uint32_t files = 0U;
-  std::mutex threadMutex;
-  std::set<std::thread::id> callbackThreads;
-  const auto result = dedup::NativeDirectoryWalker::walk(
-    temporary.path(),
-    [&](const dedup::NativeDirectoryEntry& entry) {
-      {
-        const std::scoped_lock lock(threadMutex);
-        callbackThreads.insert(std::this_thread::get_id());
-      }
-      if (!entry.isDirectory())
-      {
-        files.fetch_add(1U);
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    },
-    {},
-    dedup::NativeDirectoryWalkOptions{.maxPendingDirectories = 8U, .workerCount = 4U});
-
-  REQUIRE(result.completed());
-  REQUIRE(files.load() == kBranches);
-  REQUIRE(result.statistics.peakPendingDirectories <= 8U);
-#ifdef _WIN32
-  REQUIRE(callbackThreads.size() >= 2U);
-#endif
 }
 
 void descendFilterPrunesSubtreeBeforeOpeningIt()
@@ -873,29 +813,29 @@ void descendFilterPrunesSubtreeBeforeOpeningIt()
   writeFile(included / "visible.bin", "visible");
   writeFile(excluded / "hidden.bin", "hidden");
 
-  std::atomic_bool sawVisible = false;
-  std::atomic_bool sawHidden = false;
-  const auto result = dedup::NativeDirectoryWalker::walk(
+  bool sawVisible = false;
+  bool sawHidden = false;
+  const auto result = walkDirectory(
     temporary.path(),
     [&](const dedup::NativeDirectoryEntry& entry) {
       if (entry.name == std::filesystem::path("visible.bin"))
       {
-        sawVisible.store(true);
+        sawVisible = true;
       }
       if (entry.name == std::filesystem::path("hidden.bin"))
       {
-        sawHidden.store(true);
+        sawHidden = true;
       }
     },
     {},
-    dedup::NativeDirectoryWalkOptions{.maxPendingDirectories = 8U, .workerCount = 4U},
+    {},
     [](const dedup::NativeDirectoryEntry& entry) {
       return entry.name != std::filesystem::path("excluded");
     });
 
   REQUIRE(result.completed());
-  REQUIRE(sawVisible.load());
-  REQUIRE(!sawHidden.load());
+  REQUIRE(sawVisible);
+  REQUIRE(!sawHidden);
 }
 
 void authorizedHandleSurvivesRootReplacement()
@@ -979,7 +919,7 @@ void authorizedHandlePinsOpenedParentBeforeCallbackReplacement()
       }
     },
     {},
-    dedup::NativeDirectoryWalkOptions{.maxPendingDirectories = 0U, .workerCount = 1U});
+    dedup::NativeDirectoryWalkOptions{.maxPendingDirectories = 0U});
 
   REQUIRE(result.completed());
   REQUIRE(replacementAttempted);
@@ -1506,7 +1446,7 @@ void authorizedTraversalBoundsOpenHandlesAndCancels()
       }
     },
     [&]() { return cancel.load(); },
-    dedup::NativeDirectoryWalkOptions{.maxPendingDirectories = 4096U, .workerCount = 1U});
+    dedup::NativeDirectoryWalkOptions{.maxPendingDirectories = 4096U});
 
   REQUIRE(result.status == dedup::NativeDirectoryWalkStatus::Cancelled);
   REQUIRE(peakHandles <= baselineHandles + 80U);
@@ -1554,13 +1494,12 @@ void authorizedTraversalUsesDiskFrontierBeyondHandleDepth()
       }
     },
     {},
-    dedup::NativeDirectoryWalkOptions{.maxPendingDirectories = 0U, .workerCount = 1U});
+    dedup::NativeDirectoryWalkOptions{.maxPendingDirectories = 0U});
 
   REQUIRE(result.completed());
   REQUIRE(!result.error.has_value());
   REQUIRE(leafCount == 1U);
   REQUIRE(result.statistics.directoriesOpened == 50U);
-  REQUIRE(result.statistics.inlineDirectoryFallbacks == 0U);
   REQUIRE(result.statistics.spilledDirectories == 49U);
   REQUIRE(result.statistics.peakSpilledDirectories == 1U);
   REQUIRE(result.statistics.frontierSpoolPeakBytes > 0U);
@@ -1607,12 +1546,11 @@ void authorizedTraversalSpillsWideFrontierWithoutDroppingSubtrees()
       }
     },
     {},
-    dedup::NativeDirectoryWalkOptions{.maxPendingDirectories = 2U, .workerCount = 1U});
+    dedup::NativeDirectoryWalkOptions{.maxPendingDirectories = 2U});
 
   REQUIRE(result.completed());
   REQUIRE(!result.error.has_value());
   REQUIRE(leaves == kBranches);
-  REQUIRE(result.statistics.inlineDirectoryFallbacks == 0U);
   REQUIRE(result.statistics.spilledDirectories >= kBranches - 2U);
   REQUIRE(result.statistics.peakSpilledDirectories > 0U);
   REQUIRE(result.statistics.frontierSpoolPeakBytes > 0U);
@@ -1646,7 +1584,6 @@ void authorizedTraversalPreservesLifoAcrossHotAndColdFrontier()
   std::vector<std::filesystem::path> visited;
   dedup::NativeDirectoryWalkOptions options;
   options.maxPendingDirectories = 2U;
-  options.workerCount = 1U;
   const auto result = dedup::NativeDirectoryWalker::walkAuthorizedRoot(
     reinterpret_cast<std::uintptr_t>(rootHandle.get()),
     extendedPath(authorizedRoot),
@@ -1696,7 +1633,6 @@ void authorizedTraversalCancelsDuringDeferredReopen()
   std::uint32_t callbacks = 0U;
   dedup::NativeDirectoryWalkOptions options;
   options.maxPendingDirectories = 0U;
-  options.workerCount = 1U;
   options.childOpenErrorOverrideForTesting =
     [&](
       const std::uintptr_t,
@@ -1755,7 +1691,6 @@ void authorizedTraversalSpillsAtPendingByteAdmissionLimit()
   dedup::NativeDirectoryWalkOptions options;
   options.maxPendingDirectories = 64U;
   options.maxPendingDirectoryBytes = 1U;
-  options.workerCount = 1U;
   const auto result = dedup::NativeDirectoryWalker::walkAuthorizedRoot(
     reinterpret_cast<std::uintptr_t>(rootHandle.get()),
     extendedPath(authorizedRoot),
@@ -1838,7 +1773,6 @@ void authorizedTraversalRollsBackEvictedHotRecordsAfterFinalMetadataFailure()
   std::uint32_t rolledBackLeavesVisited = 0U;
   dedup::NativeDirectoryWalkOptions options;
   options.maxPendingDirectories = 2U;
-  options.workerCount = 1U;
   options.caseSensitivityQueryOverride =
     [&](const std::uintptr_t handleValue, bool& enabled, std::error_code& error) {
       BY_HANDLE_FILE_INFORMATION information{};
@@ -2095,13 +2029,11 @@ int main()
     {"intrinsic protected root policy", intrinsicProtectedRootPolicyMatchesExactRootComponents},
     {"application directory junction aliases",
      applicationDirectoryAliasesRemainProtectedAndJunctionsAreNotFollowed},
-    {"entry metadata and large fetch", entryMetadataAndLargeFetch},
+    {"entry metadata", entryMetadata},
     {"long paths", supportsLongPaths},
     {"cancellation", cancellationStopsBetweenEntries},
     {"work deque", workDequeUsesOwnerLifoAndThiefFifo},
-    {"pending bound", pendingBoundUsesInlineFallback},
     {"reparse traversal", doesNotTraverseDirectoryReparsePoints},
-    {"parallel traversal", parallelTraversalStaysBoundedAndUsesWorkers},
     {"descend filter", descendFilterPrunesSubtreeBeforeOpeningIt},
     {"authorized root replacement", authorizedHandleSurvivesRootReplacement},
     {"authorized parent replacement", authorizedHandlePinsOpenedParentBeforeCallbackReplacement},

@@ -6,9 +6,7 @@
 #include "DbWriteCoordinator.h"
 #include "Diagnostics.h"
 #include "DurableScanState.h"
-#include "FileIdentityQt.h"
 #include "PathUtils.h"
-#include "ScopeAuthorization.h"
 
 #include <QtCore/QDateTime>
 #include <QtCore/QDir>
@@ -26,7 +24,6 @@
 #include <exception>
 #include <iterator>
 #include <limits>
-#include <tuple>
 #include <utility>
 
 namespace {

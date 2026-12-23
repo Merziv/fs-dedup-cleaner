@@ -114,15 +114,11 @@ struct NativeDirectoryWalkStatistics final
   std::uint64_t invalidNameEntriesSkipped = 0;
   std::uint64_t caseSensitiveDirectoriesObserved = 0;
   std::uint64_t caseSensitiveDirectoriesSkipped = 0;
-  std::uint64_t inlineDirectoryFallbacks = 0;
   std::uint64_t spilledDirectories = 0;
   std::size_t peakSpilledDirectories = 0;
   std::uint64_t frontierSpoolPeakBytes = 0;
   std::size_t peakPendingDirectories = 0;
   std::uint64_t peakPendingDirectoryBytes = 0;
-  bool largeFetchAttempted = false;
-  bool largeFetchUsed = false;
-  bool largeFetchFallbackUsed = false;
 };
 
 struct NativeDirectoryWalkOptions final
@@ -137,17 +133,14 @@ struct NativeDirectoryWalkOptions final
   // Windows policy always runs first and this callback can't turn it off.
   using DirectoryAdmissionCallback = std::function<bool(const NativeDirectoryEntry&)>;
 
-  // Hard limit on directories queued in memory. Past it, generic traversal continues inline.
-  // Authorized traversal spills identity-bound work to a delete-on-close file and reopens it
-  // no-follow from the root handle, so wide or deep trees don't need more handles.
+  // Hard limit on directories queued in memory. Past it, traversal spills identity-bound work to a
+  // delete-on-close file and reopens it no-follow from the root handle, so wide or deep trees
+  // don't need more handles.
   std::size_t maxPendingDirectories = 4096;
   std::size_t maxPendingDirectoryBytes = std::size_t{8U} * 1024U * 1024U;
   // The spill file is delete-on-close and not shared, but it still needs a size limit so a very
   // wide tree can't fill up temporary storage.
   std::uint64_t maxFrontierSpoolBytes = 256ULL * 1024ULL * 1024ULL;
-  // Number of cooperative workers for Windows traversal. One keeps the deterministic single-reader
-  // path for rotational and network storage.
-  std::size_t workerCount = 1;
   // Text keys in the current cache are case-folded. Production scans must refuse a tree that can
   // hold names differing only in case before publishing it.
   bool rejectCaseSensitiveDirectories = false;
@@ -320,16 +313,8 @@ public:
     AuthorizedHandleLease handleLease,
     const NativeDirectoryWalkOptions& options = {});
 
-  [[nodiscard]] static NativeDirectoryWalkResult walk(
-    const std::filesystem::path& root,
-    const EntryCallback& onEntry,
-    const CancellationCallback& isCancelled = {},
-    const NativeDirectoryWalkOptions& options = {},
-    const DescendCallback& shouldDescend = {});
-
-  // Windows traversal for production. The borrowed root handle is duplicated on entry, and every
-  // child directory is opened no-follow relative to a held parent handle before callbacks can race
-  // with a rename or replacement.
+  // The borrowed root handle is duplicated on entry, and every child directory is opened no-follow
+  // relative to a held parent handle before callbacks can race with a rename or replacement.
   [[nodiscard]] static NativeDirectoryWalkResult walkAuthorizedRoot(
     std::uintptr_t authorizedRootHandle,
     const std::filesystem::path& lexicalRoot,

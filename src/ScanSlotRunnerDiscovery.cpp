@@ -31,7 +31,6 @@
 #include <QtCore/QScopeGuard>
 #include <QtCore/QSet>
 #include <QtCore/QStorageInfo>
-#include <QtCore/QUuid>
 #include <QtSql/QSqlDatabase>
 #include <QtSql/QSqlError>
 #include <QtSql/QSqlQuery>
@@ -6684,9 +6683,9 @@ if (request.afterTraversalCompleteForTesting)
 }
 
 // The first discovery hand-off yields before queuing the directory-finalization transaction, so the
-// file lease gets into the writer FIFO first. Once the scheduled tasks have
-// joined, apply that completion before asking the plan fence for an exact count. Otherwise the
-// query sees a stale pending directory and the exact total waits until validation has drained.
+// file lease gets into the writer FIFO first. Once the scheduled tasks have joined, apply that
+// completion before asking the plan fence for an exact count. Otherwise the query sees a stale
+// pending directory and the exact total waits until validation has drained.
 const DurableDiscoveryProducer::ProducerSnapshot terminalProducerSnapshot =
   durableDiscoveryProducerOwner->snapshot();
 if (

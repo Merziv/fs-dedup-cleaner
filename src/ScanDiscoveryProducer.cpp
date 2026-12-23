@@ -3958,7 +3958,6 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
         ? admission.openedDirectory->handle.get()
         : authorizedScope.openedScope().handle.get();
       dedup::NativeDirectoryWalkOptions options;
-      options.workerCount = 1;
       options.maxPendingDirectories = 1;
       options.rejectCaseSensitiveDirectories = false;
       if (inputs.directoryWalkErrorOverride)

@@ -125,7 +125,6 @@ public:
     options.reparseAccess = ReparseAccessPolicy::AllowCloudReadTraversal;
     options.metadataOnlyChildren = true;
     options.rejectCaseSensitiveDirectories = true;
-    options.workerCount = 1;
     options.directoryAdmissionCallback = [&](const NativeDirectoryEntry& entry) {
       const QString child = QString::fromStdWString((relative / entry.relativePath).wstring()).replace('\\', '/');
       for (const auto& excluded : request.excludedRelativePaths)
