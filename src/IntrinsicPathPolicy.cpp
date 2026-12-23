@@ -15,7 +15,6 @@
 #include <optional>
 #include <string>
 
-#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -25,7 +24,6 @@
 #include <windows.h>
 #include <knownfolders.h>
 #include <shlobj.h>
-#endif
 
 namespace dedup {
 
@@ -51,7 +49,6 @@ constexpr std::array<std::wstring_view, 10> kStaticProtectedNames{
 
 [[nodiscard]] bool equalInsensitive(std::wstring_view left, std::wstring_view right) noexcept
 {
-#ifdef _WIN32
   if (left.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())
       || right.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
   {
@@ -61,20 +58,6 @@ constexpr std::array<std::wstring_view, 10> kStaticProtectedNames{
            left.data(), static_cast<int>(left.size()), right.data(),
            static_cast<int>(right.size()), TRUE)
          == CSTR_EQUAL;
-#else
-  if (left.size() != right.size())
-  {
-    return false;
-  }
-  for (std::size_t index = 0U; index < left.size(); ++index)
-  {
-    if (std::towlower(left[index]) != std::towlower(right[index]))
-    {
-      return false;
-    }
-  }
-  return true;
-#endif
 }
 
 [[nodiscard]] bool startsWithInsensitive(
@@ -110,7 +93,6 @@ constexpr std::array<std::wstring_view, 10> kStaticProtectedNames{
     QString::fromWCharArray(path.data(), static_cast<qsizetype>(path.size())));
 }
 
-#ifdef _WIN32
 [[nodiscard]] QString finalApplicationDirectoryPath(const QString& path)
 {
   const std::wstring native = QDir::toNativeSeparators(path).toStdWString();
@@ -234,7 +216,6 @@ constexpr std::array<std::wstring_view, 10> kStaticProtectedNames{
   }
   return path.find(L'~') != std::wstring_view::npos;
 }
-#endif
 
 [[nodiscard]] bool isApplicationDirectoryOrDescendant(
   const std::wstring_view path,
@@ -253,7 +234,6 @@ constexpr std::array<std::wstring_view, 10> kStaticProtectedNames{
   {
     return true;
   }
-#ifdef _WIN32
   if (resolveApplicationAliases || pathMayBeApplicationAlias(path))
   {
     const QString finalPath = finalPathForApplicationAlias(path);
@@ -262,11 +242,9 @@ constexpr std::array<std::wstring_view, 10> kStaticProtectedNames{
       return true;
     }
   }
-#endif
   return false;
 }
 
-#ifdef _WIN32
 [[nodiscard]] QByteArray applicationDirectoryPhysicalIdentity()
 {
   const QStringList& directories = intrinsicApplicationDirectoryPrefixes();
@@ -308,7 +286,6 @@ constexpr std::array<std::wstring_view, 10> kStaticProtectedNames{
     static_cast<qsizetype>(sizeof(identity.FileId.Identifier)));
   return result;
 }
-#endif
 
 [[nodiscard]] bool isVolumeRootParent(const std::filesystem::path& path)
 {
@@ -317,7 +294,6 @@ constexpr std::array<std::wstring_view, 10> kStaticProtectedNames{
   return !parent.empty() && !root.empty() && parent.lexically_normal() == root.lexically_normal();
 }
 
-#ifdef _WIN32
 void appendKnownFolderBasenames(std::vector<std::wstring>& names)
 {
   const std::array<KNOWNFOLDERID, 4> ids{
@@ -350,7 +326,6 @@ void appendKnownFolderBasenames(std::vector<std::wstring>& names)
     names.push_back(basename);
   }
 }
-#endif
 
 [[nodiscard]] std::vector<std::wstring> makeProtectedNames()
 {
@@ -360,9 +335,7 @@ void appendKnownFolderBasenames(std::vector<std::wstring>& names)
   {
     names.emplace_back(name);
   }
-#ifdef _WIN32
   appendKnownFolderBasenames(names);
-#endif
   return names;
 }
 
@@ -529,7 +502,6 @@ const QStringList& intrinsicApplicationDirectoryPrefixes()
     };
     appendUnique(applicationDirectory.absoluteFilePath());
     appendUnique(applicationDirectory.canonicalFilePath());
-#ifdef _WIN32
     appendUnique(finalApplicationDirectoryPath(applicationDirectory.absoluteFilePath()));
     // A saved scope can use a DOS 8.3 path even when the application path is long-form. Add the
     // short aliases so mixed slash, case and short-path spellings are hidden without asking
@@ -538,7 +510,6 @@ const QStringList& intrinsicApplicationDirectoryPrefixes()
     appendUnique(shortApplicationDirectoryPath(applicationDirectory.canonicalFilePath()));
     appendUnique(shortApplicationDirectoryPath(
       finalApplicationDirectoryPath(applicationDirectory.absoluteFilePath())));
-#endif
     directories = std::move(result);
   });
   return directories;
@@ -557,10 +528,8 @@ QByteArray intrinsicPathPolicyCompatibilityIdentity()
     identity += directory.toCaseFolded().toUtf8();
     identity += '\0';
   }
-#ifdef _WIN32
   identity += QByteArrayLiteral("\0physical=");
   identity += applicationDirectoryPhysicalIdentity().toHex();
-#endif
   return identity;
 }
 
@@ -755,11 +724,7 @@ bool isIntrinsicProtectedRootFilesystemPath(
 {
   try
   {
-#ifdef _WIN32
     return isIntrinsicProtectedRootPath(absolutePath.native(), resolveApplicationAliases);
-#else
-    return isIntrinsicProtectedRootPath(absolutePath.wstring(), resolveApplicationAliases);
-#endif
   }
   catch (...)
   {

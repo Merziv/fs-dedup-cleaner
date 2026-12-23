@@ -16,12 +16,10 @@
 
 #include <QtCore/QScopeGuard>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <qt_windows.h>
-#endif
 
 namespace dedup {
 namespace {
@@ -202,9 +200,7 @@ DirectoryDiscoveryStream::DirectoryDiscoveryStream(
      paused = std::move(paused),
      afterNonTerminalAdvanceForTesting = std::move(afterNonTerminalAdvanceForTesting)](
       const std::stop_token stopToken) mutable {
-#ifdef Q_OS_WIN
       static_cast<void>(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL));
-#endif
       DirectoryDiscoveryStream::runProducer(
         state,
         std::move(ownedSession),
@@ -388,11 +384,9 @@ void DirectoryDiscoveryStream::requestStop() noexcept
   if (m_worker.joinable())
   {
     m_worker.request_stop();
-#ifdef Q_OS_WIN
     // Also interrupt a native directory read that is blocking. The thread stays joinable until the
     // read returns. Never detach a producer that owns a cursor or release its lease under it.
     static_cast<void>(CancelSynchronousIo(m_worker.native_handle()));
-#endif
   }
 }
 
@@ -801,9 +795,6 @@ void DirectoryDiscoveryStream::runProducer(
         setActivity(State::ProducerActivity::Idle);
       });
 
-      // Both native implementations publish from this callback. Windows can yield from
-      // AuthorizedSession::advance, but the portable one cannot, so publishing here is what limits
-      // its memory and lets it see a cancel.
       const std::size_t requestedBatchLimit = std::min(
         kEntriesPerQuantum, std::min(entryCapacity, state->maxBufferedEntries));
       const std::size_t batchBaseBytes = saturatingAdd(
@@ -1074,9 +1065,7 @@ void DirectoryDiscoveryStream::runProducer(
         advance.status = NativeDirectoryWalker::AuthorizedAdvanceStatus::Failed;
         advance.error.reset();
       }
-      // Batches published from the callback already counted their own entries. Keep the final
-      // status, error and statistics, but count only what is pending so a portable traversal is not
-      // counted twice.
+      // Batches published from the callback already counted their own entries.
       advance.quantumEntries = static_cast<std::size_t>(pending.entries.size());
       advance.quantumDirectories = 0U;
       if (!pending.entries.isEmpty())

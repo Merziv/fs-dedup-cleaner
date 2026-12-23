@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.21)
 project(fs_dedup_cleaner VERSION 1.0.0 LANGUAGES CXX)
 
+if(NOT WIN32)
+    message(FATAL_ERROR "FS Dedup Cleaner builds only for Windows.")
+endif()
+
 include(cmake/Hardening.cmake)
 include(cmake/Packaging.cmake)
 
@@ -165,9 +169,7 @@ add_library(fs_dedup_volume_health_ipc STATIC
 )
 target_include_directories(fs_dedup_volume_health_ipc PUBLIC src)
 target_link_libraries(fs_dedup_volume_health_ipc PUBLIC Qt6::Core)
-if(WIN32)
-    target_link_libraries(fs_dedup_volume_health_ipc PUBLIC ole32 oleaut32 wbemuuid)
-endif()
+target_link_libraries(fs_dedup_volume_health_ipc PUBLIC ole32 oleaut32 wbemuuid)
 
 add_library(fs_dedup_media_ipc STATIC
     src/MediaWorkerClient.cpp
@@ -226,9 +228,7 @@ target_link_libraries(fs_dedup_engine
         Qt6::Concurrent
         Qt6::Gui
 )
-if(WIN32)
-    target_link_libraries(fs_dedup_engine PUBLIC advapi32 bcrypt shell32 ole32)
-endif()
+target_link_libraries(fs_dedup_engine PUBLIC advapi32 bcrypt shell32 ole32)
 
 # Everything from AppController that doesn't depend on FS_DEDUP_TESTING_STORAGE_RESERVE, so AUTOMOC
 # generates moc_AppController.cpp once. AppControllerDatabaseStorage.cpp does depend on it and is
@@ -262,9 +262,7 @@ target_link_libraries(fs_dedup_app_core
         Qt6::Gui
         Qt6::Sql
 )
-if(WIN32)
-    target_link_libraries(fs_dedup_app_core PUBLIC winmm)
-endif()
+target_link_libraries(fs_dedup_app_core PUBLIC winmm)
 
 qt_add_executable(fs_dedup_cleaner
     src/main.cpp
@@ -290,9 +288,7 @@ set_target_properties(fs_dedup_media_worker PROPERTIES WIN32_EXECUTABLE FALSE)
 target_include_directories(fs_dedup_media_worker PRIVATE src)
 target_link_libraries(fs_dedup_media_worker PRIVATE
     fs_dedup_media_ipc Qt6::Core Qt6::Gui Qt6::Multimedia)
-if(WIN32)
-    target_link_libraries(fs_dedup_media_worker PRIVATE shell32 ole32)
-endif()
+target_link_libraries(fs_dedup_media_worker PRIVATE shell32 ole32)
 
 qt_add_executable(fs_dedup_database_relocation_helper
     src/database_relocation_helper_main.cpp
@@ -338,9 +334,7 @@ qt_add_executable(fsdc_cloud_file_worker
 set_target_properties(fsdc_cloud_file_worker PROPERTIES WIN32_EXECUTABLE FALSE)
 target_link_libraries(fsdc_cloud_file_worker PRIVATE
     fs_dedup_cloud_support fs_dedup_foundation Qt6::Gui)
-if(WIN32)
-    target_link_libraries(fsdc_cloud_file_worker PRIVATE CldApi shell32 ole32)
-endif()
+target_link_libraries(fsdc_cloud_file_worker PRIVATE CldApi shell32 ole32)
 
 add_dependencies(
     fs_dedup_cleaner fs_dedup_media_worker fs_dedup_database_relocation_helper
@@ -1055,7 +1049,7 @@ if(FS_DEDUP_BUILD_FUZZERS)
     endif()
 
     set(_fs_dedup_clang_cl FALSE)
-    if(WIN32 AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
         set(_fs_dedup_clang_cl TRUE)
         if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
             message(FATAL_ERROR "Windows libFuzzer targets currently require an x64 clang-cl toolchain")
@@ -1155,7 +1149,7 @@ if(FS_DEDUP_BUILD_FUZZERS)
     target_link_libraries(fs_dedup_fuzz_trash_journal PRIVATE Qt6::Core Qt6::Sql)
 endif()
 
-if(WIN32 AND CMAKE_GENERATOR MATCHES "Visual Studio")
+if(CMAKE_GENERATOR MATCHES "Visual Studio")
     add_custom_target(refresh_clangd_compile_commands
         COMMAND cmd /c call "${CMAKE_SOURCE_DIR}/build-clangd.cmd"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
@@ -1170,238 +1164,236 @@ if(COMMAND fs_dedup_configure_windows_runtime_deployment)
     fs_dedup_configure_windows_runtime_deployment()
 endif()
 
-if(WIN32)
-    set(FS_DEDUP_APPLICATION_ICON_FILE
-        "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/fs_dedup_cleaner.ico")
-    set(_fs_dedup_application_icon_resource
-        "${CMAKE_CURRENT_BINARY_DIR}/generated/fs_dedup_cleaner_icon.rc")
+set(FS_DEDUP_APPLICATION_ICON_FILE
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/fs_dedup_cleaner.ico")
+set(_fs_dedup_application_icon_resource
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/fs_dedup_cleaner_icon.rc")
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ApplicationIcon.rc.in"
+    "${_fs_dedup_application_icon_resource}"
+    @ONLY)
+set_source_files_properties(
+    "${_fs_dedup_application_icon_resource}"
+    PROPERTIES OBJECT_DEPENDS "${FS_DEDUP_APPLICATION_ICON_FILE}")
+target_sources(fs_dedup_cleaner PRIVATE "${_fs_dedup_application_icon_resource}")
+
+set(_fs_dedup_version_tuple
+    "${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0")
+function(fs_dedup_add_windows_version_info
+         target file_description internal_name original_filename)
+    set(FS_DEDUP_RESOURCE_VERSION_TUPLE "${_fs_dedup_version_tuple}")
+    set(FS_DEDUP_RESOURCE_VERSION_STRING "${PROJECT_VERSION}")
+    set(FS_DEDUP_RESOURCE_FILE_DESCRIPTION "${file_description}")
+    set(FS_DEDUP_RESOURCE_INTERNAL_NAME "${internal_name}")
+    set(FS_DEDUP_RESOURCE_ORIGINAL_FILENAME "${original_filename}")
+    set(_resource_file
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/${target}_version.rc")
     configure_file(
-        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ApplicationIcon.rc.in"
-        "${_fs_dedup_application_icon_resource}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WindowsVersionInfo.rc.in"
+        "${_resource_file}"
         @ONLY)
-    set_source_files_properties(
-        "${_fs_dedup_application_icon_resource}"
-        PROPERTIES OBJECT_DEPENDS "${FS_DEDUP_APPLICATION_ICON_FILE}")
-    target_sources(fs_dedup_cleaner PRIVATE "${_fs_dedup_application_icon_resource}")
+    target_sources(${target} PRIVATE "${_resource_file}")
+endfunction()
 
-    set(_fs_dedup_version_tuple
-        "${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0")
-    function(fs_dedup_add_windows_version_info
-             target file_description internal_name original_filename)
-        set(FS_DEDUP_RESOURCE_VERSION_TUPLE "${_fs_dedup_version_tuple}")
-        set(FS_DEDUP_RESOURCE_VERSION_STRING "${PROJECT_VERSION}")
-        set(FS_DEDUP_RESOURCE_FILE_DESCRIPTION "${file_description}")
-        set(FS_DEDUP_RESOURCE_INTERNAL_NAME "${internal_name}")
-        set(FS_DEDUP_RESOURCE_ORIGINAL_FILENAME "${original_filename}")
-        set(_resource_file
-            "${CMAKE_CURRENT_BINARY_DIR}/generated/${target}_version.rc")
-        configure_file(
-            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WindowsVersionInfo.rc.in"
-            "${_resource_file}"
-            @ONLY)
-        target_sources(${target} PRIVATE "${_resource_file}")
-    endfunction()
+fs_dedup_add_windows_version_info(
+    fs_dedup_cleaner
+    "FS Dedup Cleaner"
+    "fs_dedup_cleaner"
+    "fs_dedup_cleaner.exe")
+fs_dedup_add_windows_version_info(
+    fs_dedup_media_worker
+    "FS Dedup Cleaner media worker"
+    "fs_dedup_media_worker"
+    "fs_dedup_media_worker.exe")
+fs_dedup_add_windows_version_info(
+    fs_dedup_database_query_helper
+    "FS Dedup Cleaner database query helper"
+    "fs_dedup_database_query_helper"
+    "fs_dedup_database_query_helper.exe")
+fs_dedup_add_windows_version_info(
+    fs_dedup_database_relocation_helper
+    "FS Dedup Cleaner database relocation helper"
+    "fs_dedup_database_relocation_helper"
+    "fs_dedup_database_relocation_helper.exe")
+fs_dedup_add_windows_version_info(
+    fs_dedup_source_volume_health_helper
+    "FS Dedup Cleaner source volume health helper"
+    "fs_dedup_source_volume_health_helper"
+    "fs_dedup_source_volume_health_helper.exe")
+fs_dedup_add_windows_version_info(
+    fsdc_cloud_file_worker
+    "FS Dedup Cleaner cloud file worker"
+    "fsdc_cloud_file_worker"
+    "fsdc_cloud_file_worker.exe")
 
-    fs_dedup_add_windows_version_info(
-        fs_dedup_cleaner
-        "FS Dedup Cleaner"
-        "fs_dedup_cleaner"
-        "fs_dedup_cleaner.exe")
-    fs_dedup_add_windows_version_info(
-        fs_dedup_media_worker
-        "FS Dedup Cleaner media worker"
-        "fs_dedup_media_worker"
-        "fs_dedup_media_worker.exe")
-    fs_dedup_add_windows_version_info(
-        fs_dedup_database_query_helper
-        "FS Dedup Cleaner database query helper"
-        "fs_dedup_database_query_helper"
-        "fs_dedup_database_query_helper.exe")
-    fs_dedup_add_windows_version_info(
-        fs_dedup_database_relocation_helper
-        "FS Dedup Cleaner database relocation helper"
-        "fs_dedup_database_relocation_helper"
-        "fs_dedup_database_relocation_helper.exe")
-    fs_dedup_add_windows_version_info(
-        fs_dedup_source_volume_health_helper
-        "FS Dedup Cleaner source volume health helper"
-        "fs_dedup_source_volume_health_helper"
-        "fs_dedup_source_volume_health_helper.exe")
-    fs_dedup_add_windows_version_info(
-        fsdc_cloud_file_worker
-        "FS Dedup Cleaner cloud file worker"
-        "fsdc_cloud_file_worker"
-        "fsdc_cloud_file_worker.exe")
+set_target_properties(fs_dedup_cleaner PROPERTIES WIN32_EXECUTABLE TRUE)
+target_link_libraries(fs_dedup_cleaner PRIVATE dwmapi gdi32 shell32 ole32 oleaut32 wbemuuid advapi32 bcrypt winmm)
+if(TARGET fs_dedup_cleaner_appcontroller_tests)
+    target_link_libraries(fs_dedup_cleaner_appcontroller_tests PRIVATE shell32 ole32 oleaut32 wbemuuid advapi32 bcrypt winmm)
+endif()
+if(TARGET fs_dedup_cleaner_tests)
+    target_link_libraries(fs_dedup_cleaner_tests PRIVATE advapi32 bcrypt)
+endif()
+if(TARGET fs_dedup_cleaner_database_concurrency_tests)
+    target_link_libraries(fs_dedup_cleaner_database_concurrency_tests PRIVATE advapi32 bcrypt)
+endif()
+if(TARGET fs_dedup_cleaner_single_instance_tests)
+    target_link_libraries(fs_dedup_cleaner_single_instance_tests PRIVATE advapi32 bcrypt)
+endif()
 
-    set_target_properties(fs_dedup_cleaner PROPERTIES WIN32_EXECUTABLE TRUE)
-    target_link_libraries(fs_dedup_cleaner PRIVATE dwmapi gdi32 shell32 ole32 oleaut32 wbemuuid advapi32 bcrypt winmm)
-    if(TARGET fs_dedup_cleaner_appcontroller_tests)
-        target_link_libraries(fs_dedup_cleaner_appcontroller_tests PRIVATE shell32 ole32 oleaut32 wbemuuid advapi32 bcrypt winmm)
-    endif()
-    if(TARGET fs_dedup_cleaner_tests)
-        target_link_libraries(fs_dedup_cleaner_tests PRIVATE advapi32 bcrypt)
-    endif()
-    if(TARGET fs_dedup_cleaner_database_concurrency_tests)
-        target_link_libraries(fs_dedup_cleaner_database_concurrency_tests PRIVATE advapi32 bcrypt)
-    endif()
-    if(TARGET fs_dedup_cleaner_single_instance_tests)
-        target_link_libraries(fs_dedup_cleaner_single_instance_tests PRIVATE advapi32 bcrypt)
-    endif()
+get_target_property(QT_QMAKE_EXECUTABLE Qt6::qmake IMPORTED_LOCATION)
+if(QT_QMAKE_EXECUTABLE)
+    get_filename_component(QT_BIN_DIR "${QT_QMAKE_EXECUTABLE}" DIRECTORY)
+    set(WINDEPLOYQT_EXECUTABLE "${QT_BIN_DIR}/windeployqt.exe")
+endif()
 
-    get_target_property(QT_QMAKE_EXECUTABLE Qt6::qmake IMPORTED_LOCATION)
-    if(QT_QMAKE_EXECUTABLE)
-        get_filename_component(QT_BIN_DIR "${QT_QMAKE_EXECUTABLE}" DIRECTORY)
-        set(WINDEPLOYQT_EXECUTABLE "${QT_BIN_DIR}/windeployqt.exe")
-    endif()
+if(EXISTS "${WINDEPLOYQT_EXECUTABLE}")
+    set(_fs_dedup_excluded_sql_plugins
+        "qsqlibase,qsqlmimer,qsqloci,qsqlodbc,qsqlpsql")
+    set(_fs_dedup_excluded_plugin_types "qmltooling")
+    add_custom_command(TARGET fs_dedup_media_worker POST_BUILD
+        COMMAND "${WINDEPLOYQT_EXECUTABLE}"
+            --no-compiler-runtime
+            --no-translations
+            --skip-plugin-types "${_fs_dedup_excluded_plugin_types}"
+            --exclude-plugins "${_fs_dedup_excluded_sql_plugins}"
+            "$<TARGET_FILE:fs_dedup_media_worker>"
+        COMMAND "${CMAKE_COMMAND}"
+            "-Dconfig=$<CONFIG>"
+            "-Ddeployment_root=$<TARGET_FILE_DIR:fs_dedup_media_worker>"
+            -P "${FS_DEDUP_WINDOWS_RUNTIME_DEPLOY_SCRIPT}"
+        COMMAND "${CMAKE_COMMAND}"
+            "-Dconfig=$<CONFIG>"
+            "-Ddeployment_root=$<TARGET_FILE_DIR:fs_dedup_media_worker>"
+            -P "${CMAKE_SOURCE_DIR}/cmake/PruneQtSqlDrivers.cmake"
+        COMMENT "Deploying isolated media worker runtime dependencies with windeployqt"
+    )
 
-    if(EXISTS "${WINDEPLOYQT_EXECUTABLE}")
-        set(_fs_dedup_excluded_sql_plugins
-            "qsqlibase,qsqlmimer,qsqloci,qsqlodbc,qsqlpsql")
-        set(_fs_dedup_excluded_plugin_types "qmltooling")
-        add_custom_command(TARGET fs_dedup_media_worker POST_BUILD
-            COMMAND "${WINDEPLOYQT_EXECUTABLE}"
-                --no-compiler-runtime
-                --no-translations
-                --skip-plugin-types "${_fs_dedup_excluded_plugin_types}"
-                --exclude-plugins "${_fs_dedup_excluded_sql_plugins}"
-                "$<TARGET_FILE:fs_dedup_media_worker>"
-            COMMAND "${CMAKE_COMMAND}"
-                "-Dconfig=$<CONFIG>"
-                "-Ddeployment_root=$<TARGET_FILE_DIR:fs_dedup_media_worker>"
-                -P "${FS_DEDUP_WINDOWS_RUNTIME_DEPLOY_SCRIPT}"
-            COMMAND "${CMAKE_COMMAND}"
-                "-Dconfig=$<CONFIG>"
-                "-Ddeployment_root=$<TARGET_FILE_DIR:fs_dedup_media_worker>"
-                -P "${CMAKE_SOURCE_DIR}/cmake/PruneQtSqlDrivers.cmake"
-            COMMENT "Deploying isolated media worker runtime dependencies with windeployqt"
-        )
+    add_custom_command(TARGET fs_dedup_database_query_helper POST_BUILD
+        COMMAND "${WINDEPLOYQT_EXECUTABLE}"
+            --no-compiler-runtime
+            --no-translations
+            --skip-plugin-types "${_fs_dedup_excluded_plugin_types}"
+            --exclude-plugins "${_fs_dedup_excluded_sql_plugins}"
+            "$<TARGET_FILE:fs_dedup_database_query_helper>"
+        COMMAND "${CMAKE_COMMAND}"
+            "-Dconfig=$<CONFIG>"
+            "-Ddeployment_root=$<TARGET_FILE_DIR:fs_dedup_database_query_helper>"
+            -P "${FS_DEDUP_WINDOWS_RUNTIME_DEPLOY_SCRIPT}"
+        COMMAND "${CMAKE_COMMAND}"
+            "-Dconfig=$<CONFIG>"
+            "-Ddeployment_root=$<TARGET_FILE_DIR:fs_dedup_database_query_helper>"
+            -P "${CMAKE_SOURCE_DIR}/cmake/PruneQtSqlDrivers.cmake"
+        COMMENT "Deploying isolated database query helper runtime dependencies with windeployqt"
+    )
 
-        add_custom_command(TARGET fs_dedup_database_query_helper POST_BUILD
-            COMMAND "${WINDEPLOYQT_EXECUTABLE}"
-                --no-compiler-runtime
-                --no-translations
-                --skip-plugin-types "${_fs_dedup_excluded_plugin_types}"
-                --exclude-plugins "${_fs_dedup_excluded_sql_plugins}"
-                "$<TARGET_FILE:fs_dedup_database_query_helper>"
-            COMMAND "${CMAKE_COMMAND}"
-                "-Dconfig=$<CONFIG>"
-                "-Ddeployment_root=$<TARGET_FILE_DIR:fs_dedup_database_query_helper>"
-                -P "${FS_DEDUP_WINDOWS_RUNTIME_DEPLOY_SCRIPT}"
-            COMMAND "${CMAKE_COMMAND}"
-                "-Dconfig=$<CONFIG>"
-                "-Ddeployment_root=$<TARGET_FILE_DIR:fs_dedup_database_query_helper>"
-                -P "${CMAKE_SOURCE_DIR}/cmake/PruneQtSqlDrivers.cmake"
-            COMMENT "Deploying isolated database query helper runtime dependencies with windeployqt"
-        )
+    add_custom_command(TARGET fs_dedup_cleaner POST_BUILD
+        COMMAND "${WINDEPLOYQT_EXECUTABLE}"
+            --no-compiler-runtime
+            --no-translations
+            --skip-plugin-types "${_fs_dedup_excluded_plugin_types}"
+            --exclude-plugins "${_fs_dedup_excluded_sql_plugins}"
+            --qmldir "${CMAKE_SOURCE_DIR}/qml"
+            "$<TARGET_FILE:fs_dedup_cleaner>"
+        COMMAND "${CMAKE_COMMAND}"
+            "-Dconfig=$<CONFIG>"
+            "-Ddeployment_root=$<TARGET_FILE_DIR:fs_dedup_cleaner>"
+            -P "${FS_DEDUP_WINDOWS_RUNTIME_DEPLOY_SCRIPT}"
+        COMMAND "${CMAKE_COMMAND}"
+            "-Dconfig=$<CONFIG>"
+            "-Ddeployment_root=$<TARGET_FILE_DIR:fs_dedup_cleaner>"
+            -P "${CMAKE_SOURCE_DIR}/cmake/PruneQtSqlDrivers.cmake"
+        COMMENT "Deploying Qt runtime dependencies with windeployqt"
+    )
 
-        add_custom_command(TARGET fs_dedup_cleaner POST_BUILD
-            COMMAND "${WINDEPLOYQT_EXECUTABLE}"
-                --no-compiler-runtime
-                --no-translations
-                --skip-plugin-types "${_fs_dedup_excluded_plugin_types}"
-                --exclude-plugins "${_fs_dedup_excluded_sql_plugins}"
-                --qmldir "${CMAKE_SOURCE_DIR}/qml"
-                "$<TARGET_FILE:fs_dedup_cleaner>"
-            COMMAND "${CMAKE_COMMAND}"
-                "-Dconfig=$<CONFIG>"
-                "-Ddeployment_root=$<TARGET_FILE_DIR:fs_dedup_cleaner>"
-                -P "${FS_DEDUP_WINDOWS_RUNTIME_DEPLOY_SCRIPT}"
-            COMMAND "${CMAKE_COMMAND}"
-                "-Dconfig=$<CONFIG>"
-                "-Ddeployment_root=$<TARGET_FILE_DIR:fs_dedup_cleaner>"
-                -P "${CMAKE_SOURCE_DIR}/cmake/PruneQtSqlDrivers.cmake"
-            COMMENT "Deploying Qt runtime dependencies with windeployqt"
-        )
-
-        foreach(TEST_TARGET
-                fs_dedup_cleaner_tests
-                fs_dedup_cleaner_windows_locator_tests
-                fs_dedup_cleaner_appcontroller_tests
-                fs_dedup_cleaner_profile_state_tests
-                fs_dedup_cleaner_database_schema_reset_tests
-                fs_dedup_cleaner_database_relocation_tests
-                fs_dedup_cleaner_database_concurrency_tests
-                fs_dedup_cleaner_database_read_coordinator_tests
-                fs_dedup_cleaner_database_relocation_helper_tests
-                fs_dedup_cleaner_db_write_coordinator_tests
-                fs_dedup_cleaner_durable_scan_state_tests
-                fs_dedup_cleaner_progress_mailbox_tests
-                fs_dedup_cleaner_media_worker_protocol_tests
-                fs_dedup_cleaner_media_worker_client_tests
-                fs_dedup_cleaner_thumbnail_provider_tests
-                fs_dedup_cleaner_database_query_helper_tests
-                fs_dedup_cleaner_source_volume_health_helper_tests
-                fs_dedup_cleaner_diagnostics_tests
-                fs_dedup_cleaner_app_variant_list_model_tests
-                fs_dedup_cleaner_resource_governor_tests
-                fs_dedup_cleaner_directory_discovery_stream_tests
-                fs_dedup_cleaner_scope_authorization_tests
-                fs_dedup_cleaner_single_instance_tests
-                fs_dedup_cleaner_qml_ui_tests
-                fs_dedup_fuzz_path_utils
-                fs_dedup_fuzz_media_worker_protocol
-                fs_dedup_fuzz_trash_journal)
-            if(TARGET ${TEST_TARGET})
-                set(_fs_dedup_windeploy_config)
-                set(_fs_dedup_windeploy_qml)
-                get_target_property(
-                    _fs_dedup_is_fuzz_target ${TEST_TARGET} FS_DEDUP_FUZZ_TARGET)
-                if(_fs_dedup_is_fuzz_target)
-                    # With sanitizer PDBs windeployqt takes the Release fuzzer for a Debug build,
-                    # although it imports the release Qt libraries.
-                    set(_fs_dedup_windeploy_config --release)
-                endif()
-                set(_fs_dedup_sql_driver_config "$<CONFIG>")
-                if(_fs_dedup_is_fuzz_target)
-                    set(_fs_dedup_sql_driver_config Release)
-                endif()
-                if(TEST_TARGET STREQUAL "fs_dedup_cleaner_qml_ui_tests")
-                    set(_fs_dedup_windeploy_qml --qmldir "${CMAKE_SOURCE_DIR}/qml")
-                endif()
-                add_custom_command(TARGET ${TEST_TARGET} POST_BUILD
-                COMMAND "${WINDEPLOYQT_EXECUTABLE}"
-                    ${_fs_dedup_windeploy_config}
-                    --no-compiler-runtime
-                    --no-translations
-                    --skip-plugin-types "${_fs_dedup_excluded_plugin_types}"
-                    --exclude-plugins "${_fs_dedup_excluded_sql_plugins}"
-                    ${_fs_dedup_windeploy_qml}
-                    "$<TARGET_FILE:${TEST_TARGET}>"
-                COMMAND "${CMAKE_COMMAND}"
-                    "-Dconfig=${_fs_dedup_sql_driver_config}"
-                    "-Ddeployment_root=$<TARGET_FILE_DIR:${TEST_TARGET}>"
-                    -P "${CMAKE_SOURCE_DIR}/cmake/PruneQtSqlDrivers.cmake"
-                COMMENT "Deploying Qt test runtime dependencies with windeployqt"
-                )
+    foreach(TEST_TARGET
+            fs_dedup_cleaner_tests
+            fs_dedup_cleaner_windows_locator_tests
+            fs_dedup_cleaner_appcontroller_tests
+            fs_dedup_cleaner_profile_state_tests
+            fs_dedup_cleaner_database_schema_reset_tests
+            fs_dedup_cleaner_database_relocation_tests
+            fs_dedup_cleaner_database_concurrency_tests
+            fs_dedup_cleaner_database_read_coordinator_tests
+            fs_dedup_cleaner_database_relocation_helper_tests
+            fs_dedup_cleaner_db_write_coordinator_tests
+            fs_dedup_cleaner_durable_scan_state_tests
+            fs_dedup_cleaner_progress_mailbox_tests
+            fs_dedup_cleaner_media_worker_protocol_tests
+            fs_dedup_cleaner_media_worker_client_tests
+            fs_dedup_cleaner_thumbnail_provider_tests
+            fs_dedup_cleaner_database_query_helper_tests
+            fs_dedup_cleaner_source_volume_health_helper_tests
+            fs_dedup_cleaner_diagnostics_tests
+            fs_dedup_cleaner_app_variant_list_model_tests
+            fs_dedup_cleaner_resource_governor_tests
+            fs_dedup_cleaner_directory_discovery_stream_tests
+            fs_dedup_cleaner_scope_authorization_tests
+            fs_dedup_cleaner_single_instance_tests
+            fs_dedup_cleaner_qml_ui_tests
+            fs_dedup_fuzz_path_utils
+            fs_dedup_fuzz_media_worker_protocol
+            fs_dedup_fuzz_trash_journal)
+        if(TARGET ${TEST_TARGET})
+            set(_fs_dedup_windeploy_config)
+            set(_fs_dedup_windeploy_qml)
+            get_target_property(
+                _fs_dedup_is_fuzz_target ${TEST_TARGET} FS_DEDUP_FUZZ_TARGET)
+            if(_fs_dedup_is_fuzz_target)
+                # With sanitizer PDBs windeployqt takes the Release fuzzer for a Debug build,
+                # although it imports the release Qt libraries.
+                set(_fs_dedup_windeploy_config --release)
             endif()
-        endforeach()
-
-        set(_fs_dedup_final_deployment_dependencies
-            fs_dedup_cleaner
-            fsdc_cloud_file_worker
-            fs_dedup_media_worker
-            fs_dedup_database_relocation_helper
-            fs_dedup_database_query_helper
-            fs_dedup_source_volume_health_helper)
-        if(TARGET fs_dedup_cleaner_test_binaries)
-            list(APPEND _fs_dedup_final_deployment_dependencies
-                fs_dedup_cleaner_test_binaries)
-        endif()
-        add_custom_target(fs_dedup_finalize_deployment ALL
+            set(_fs_dedup_sql_driver_config "$<CONFIG>")
+            if(_fs_dedup_is_fuzz_target)
+                set(_fs_dedup_sql_driver_config Release)
+            endif()
+            if(TEST_TARGET STREQUAL "fs_dedup_cleaner_qml_ui_tests")
+                set(_fs_dedup_windeploy_qml --qmldir "${CMAKE_SOURCE_DIR}/qml")
+            endif()
+            add_custom_command(TARGET ${TEST_TARGET} POST_BUILD
+            COMMAND "${WINDEPLOYQT_EXECUTABLE}"
+                ${_fs_dedup_windeploy_config}
+                --no-compiler-runtime
+                --no-translations
+                --skip-plugin-types "${_fs_dedup_excluded_plugin_types}"
+                --exclude-plugins "${_fs_dedup_excluded_sql_plugins}"
+                ${_fs_dedup_windeploy_qml}
+                "$<TARGET_FILE:${TEST_TARGET}>"
             COMMAND "${CMAKE_COMMAND}"
-                "-Dconfig=$<CONFIG>"
-                "-Ddeployment_root=$<TARGET_FILE_DIR:fs_dedup_cleaner>"
-                -P "${FS_DEDUP_WINDOWS_RUNTIME_DEPLOY_SCRIPT}"
-            COMMAND "${CMAKE_COMMAND}"
-                "-Dconfig=$<CONFIG>"
-                "-Ddeployment_root=$<TARGET_FILE_DIR:fs_dedup_cleaner>"
+                "-Dconfig=${_fs_dedup_sql_driver_config}"
+                "-Ddeployment_root=$<TARGET_FILE_DIR:${TEST_TARGET}>"
                 -P "${CMAKE_SOURCE_DIR}/cmake/PruneQtSqlDrivers.cmake"
-            DEPENDS ${_fs_dedup_final_deployment_dependencies}
-            COMMENT "Finalizing deterministic Windows runtime deployment")
-    else()
-        message(FATAL_ERROR
-            "windeployqt.exe is required for a runnable Windows build but was not found")
+            COMMENT "Deploying Qt test runtime dependencies with windeployqt"
+            )
+        endif()
+    endforeach()
+
+    set(_fs_dedup_final_deployment_dependencies
+        fs_dedup_cleaner
+        fsdc_cloud_file_worker
+        fs_dedup_media_worker
+        fs_dedup_database_relocation_helper
+        fs_dedup_database_query_helper
+        fs_dedup_source_volume_health_helper)
+    if(TARGET fs_dedup_cleaner_test_binaries)
+        list(APPEND _fs_dedup_final_deployment_dependencies
+            fs_dedup_cleaner_test_binaries)
     endif()
+    add_custom_target(fs_dedup_finalize_deployment ALL
+        COMMAND "${CMAKE_COMMAND}"
+            "-Dconfig=$<CONFIG>"
+            "-Ddeployment_root=$<TARGET_FILE_DIR:fs_dedup_cleaner>"
+            -P "${FS_DEDUP_WINDOWS_RUNTIME_DEPLOY_SCRIPT}"
+        COMMAND "${CMAKE_COMMAND}"
+            "-Dconfig=$<CONFIG>"
+            "-Ddeployment_root=$<TARGET_FILE_DIR:fs_dedup_cleaner>"
+            -P "${CMAKE_SOURCE_DIR}/cmake/PruneQtSqlDrivers.cmake"
+        DEPENDS ${_fs_dedup_final_deployment_dependencies}
+        COMMENT "Finalizing deterministic Windows runtime deployment")
+else()
+    message(FATAL_ERROR
+        "windeployqt.exe is required for a runnable Windows build but was not found")
 endif()
 
 install(TARGETS

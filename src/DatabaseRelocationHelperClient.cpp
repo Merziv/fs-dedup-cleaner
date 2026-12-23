@@ -8,9 +8,7 @@
 #include <QtCore/QScopeGuard>
 #include <limits>
 
-#ifdef Q_OS_WIN
 #include <QtCore/qt_windows.h>
-#endif
 
 namespace dedup {
 namespace {
@@ -103,7 +101,6 @@ qint64 operationDeadlineMs(
   return qMin(cap, qMax(kMinimumCopyBudgetMs, derived));
 }
 
-#ifdef Q_OS_WIN
 class UniqueHandle final
 {
 public:
@@ -187,7 +184,6 @@ std::expected<UniqueHandle, QString> confineProcessToJob(
 // Windows ends a process with this NTSTATUS when its job runs out of CPU time. A hard job limit
 // leaves no record that JobObjectLimitViolationInformation could return.
 constexpr DWORD kStatusQuotaExceeded = 0xC0000044UL;
-#endif
 
 }  // namespace
 
@@ -245,7 +241,6 @@ Client::Result Client::run(
       qMin(boundedCancelGrace(m_options), request.resourceBudget.cancellationGraceMs));
   });
 
-#ifdef Q_OS_WIN
   auto job = confineProcessToJob(process.processId(), request.resourceBudget);
   if (!job)
   {
@@ -254,7 +249,6 @@ Client::Result Client::run(
     result.errorMessage = job.error();
     return result;
   }
-#endif
 
   if (process.write(*requestBytes) != requestBytes->size())
   {
@@ -391,7 +385,6 @@ Client::Result Client::run(
   consumeOutput();
   result.standardError.append(process.readAllStandardError());
   result.exitCode = process.exitCode();
-#ifdef Q_OS_WIN
   if (static_cast<DWORD>(result.exitCode) == kStatusQuotaExceeded)
   {
     result.helperFailed = true;
@@ -401,7 +394,6 @@ Client::Result Client::run(
       "The database relocation helper exceeded its process CPU time limit.");
     return result;
   }
-#endif
   if (!outputBuffer.trimmed().isEmpty())
   {
     protocolFailed = true;

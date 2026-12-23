@@ -11,14 +11,12 @@
 #include <algorithm>
 #include <optional>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <Windows.h>
 #include <comdef.h>
 #include <wbemidl.h>
-#endif
 
 namespace dedup {
 namespace {
@@ -56,8 +54,6 @@ QString stateText(const SourceVolumeHealthState state)
   }
   return QStringLiteral("Unknown");
 }
-
-#ifdef Q_OS_WIN
 
 template<typename T>
 class ComPtr final
@@ -360,25 +356,11 @@ SourceVolumeHealthProbeResult queryNative(
   }
   return result;
 }
-
-#else
-
-SourceVolumeHealthProbeResult queryNative(
-  const QSet<QString>&, const std::chrono::milliseconds)
-{
-  SourceVolumeHealthProbeResult result;
-  result.errorMessage = QStringLiteral("Source-volume health is unavailable on this platform.");
-  return result;
-}
-
-#endif
-
 }  // namespace
 
 QString SourceVolumeHealthProbe::normalizedRoot(const QString& locator)
 {
   QString normalized = QDir::fromNativeSeparators(locator.trimmed());
-#ifdef Q_OS_WIN
   if (normalized.size() >= 2 && normalized.at(1) == QLatin1Char(':'))
   {
     return normalized.left(1).toUpper() + QStringLiteral(":/");
@@ -399,7 +381,6 @@ QString SourceVolumeHealthProbe::normalizedRoot(const QString& locator)
         .toCaseFolded();
     }
   }
-#endif
   const QStorageInfo storage(locator);
   QString root = QDir::fromNativeSeparators(storage.rootPath());
   if (root.isEmpty())
@@ -410,11 +391,7 @@ QString SourceVolumeHealthProbe::normalizedRoot(const QString& locator)
   {
     root += QLatin1Char('/');
   }
-#ifdef Q_OS_WIN
   return root.toCaseFolded();
-#else
-  return root;
-#endif
 }
 
 SourceVolumeHealthProbeResult SourceVolumeHealthProbe::queryCached(

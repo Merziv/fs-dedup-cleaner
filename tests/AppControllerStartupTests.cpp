@@ -73,10 +73,8 @@
 #include <utility>
 #include <vector>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
 #include <winioctl.h>
-#endif
 
 namespace {
 
@@ -155,12 +153,8 @@ AppDataResetResult resetAppDataDirectory()
     appDataPaths[index] = QDir::cleanPath(appDataPaths.at(index));
     for (qsizetype earlier = 0; earlier < index; ++earlier)
     {
-#ifdef Q_OS_WIN
       const bool duplicate =
         appDataPaths.at(earlier).compare(appDataPaths.at(index), Qt::CaseInsensitive) == 0;
-#else
-      const bool duplicate = appDataPaths.at(earlier) == appDataPaths.at(index);
-#endif
       if (duplicate)
       {
         appDataPaths.removeAt(index);
@@ -459,7 +453,6 @@ bool createLegacyV5ControllerFixture(const QString& path, QString* errorMessage)
   return succeeded;
 }
 
-#ifdef Q_OS_WIN
 bool enableCaseSensitiveNames(const QString& directoryPath)
 {
   const QString native = QDir::toNativeSeparators(directoryPath);
@@ -568,7 +561,6 @@ bool createDirectoryJunction(
   }
   return created;
 }
-#endif
 
 void configureTestApplication()
 {
@@ -23291,7 +23283,6 @@ void AppControllerStartupTests::moveMarkedToTrashRequiresPresentUnmarkedPeer()
 
 void AppControllerStartupTests::moveMarkedToTrashRejectsHardLinkAliasAsOnlySurvivor()
 {
-#ifdef Q_OS_WIN
   resetAppDataDirectoryOrFail();
 
   QTemporaryDir scopeDir;
@@ -23332,9 +23323,6 @@ void AppControllerStartupTests::moveMarkedToTrashRejectsHardLinkAliasAsOnlySurvi
     controller.statusMessage().contains(
       QStringLiteral("no longer have confirmed exact duplicates"), Qt::CaseInsensitive),
     qPrintable(controller.statusMessage()));
-#else
-  QSKIP("Hard-link trash verification is currently implemented for Windows.");
-#endif
 }
 
 void AppControllerStartupTests::moveMarkedToTrashMovesMarkedDuplicateAndKeepsPeer()
@@ -24651,7 +24639,6 @@ void AppControllerStartupTests::destroyingControllerDuringServiceStartupDoesNotH
 
 void AppControllerStartupTests::shutdownHelperPropagatesAppDataResetFailure()
 {
-#ifdef Q_OS_WIN
   resetAppDataDirectoryOrFail();
   const QString appDataPath = dedup::appDataLocation(QStandardPaths::AppDataLocation);
   QVERIFY(!appDataPath.isEmpty());
@@ -24683,9 +24670,6 @@ void AppControllerStartupTests::shutdownHelperPropagatesAppDataResetFailure()
   QVERIFY2(
     error.contains(QStringLiteral("Test app-data reset failed"), Qt::CaseInsensitive),
     qPrintable(error));
-#else
-  QSKIP("Open-file delete denial is Windows-only.");
-#endif
 }
 
 void AppControllerStartupTests::databaseInitControlStopsWriterPublishedAfterShutdown()
@@ -25071,7 +25055,6 @@ void AppControllerStartupTests::failedActivationSourceRebindSettlesPendingScanSt
 
 void AppControllerStartupTests::scopeMutationRejectsJunctionLocator()
 {
-#ifdef Q_OS_WIN
   resetAppDataDirectoryOrFail();
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
@@ -25094,9 +25077,6 @@ void AppControllerStartupTests::scopeMutationRejectsJunctionLocator()
       || controller.statusMessage().contains(
         QStringLiteral("Choose a regular folder"), Qt::CaseInsensitive),
     qPrintable(controller.statusMessage()));
-#else
-  QSKIP("Junction scope authorization regression is Windows-only.");
-#endif
 }
 
 void AppControllerStartupTests::commitOwnedScopeMutationDoesNotPersistOrMutate()
@@ -25857,7 +25837,6 @@ void AppControllerStartupTests::
 
 void AppControllerStartupTests::startupReparseExcludedScopeIsPreservedAndDoesNotBlockScanning()
 {
-#ifdef Q_OS_WIN
   resetAppDataDirectoryOrFail();
 
   QTemporaryDir includedScope;
@@ -25951,15 +25930,11 @@ void AppControllerStartupTests::startupReparseExcludedScopeIsPreservedAndDoesNot
   QVERIFY2(
     controller.statusMessage().contains(QStringLiteral("Some folders need attention")),
     qPrintable(controller.statusMessage()));
-#else
-  QSKIP("Persisted excluded-junction startup regression is Windows-only.");
-#endif
 }
 
 void AppControllerStartupTests::
   scopeMutationPreservesCaseDistinctLocatorsAndScanFailsClosedUntilV6()
 {
-#ifdef Q_OS_WIN
   resetAppDataDirectoryOrFail();
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
@@ -26013,9 +25988,6 @@ void AppControllerStartupTests::
   QCOMPARE(reloaded.scopes().size(), 1);
   QVERIFY(!reloaded.scopes().contains(upperLocator->lexical(), Qt::CaseSensitive));
   QVERIFY(reloaded.scopes().contains(lowerLocator->lexical(), Qt::CaseSensitive));
-#else
-  QSKIP("Case-distinct scope regression is Windows-only.");
-#endif
 }
 
 namespace {

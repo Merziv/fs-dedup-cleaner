@@ -16,9 +16,7 @@
 #include <thread>
 #include <utility>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
-#endif
 
 namespace dedup {
 
@@ -260,8 +258,6 @@ inline constexpr FileAttributes kFileAttributeDirectory = 0x00000010U;
 {
   switch (code)
   {
-    case FileIdentityErrorCode::UnsupportedPlatform:
-      return QStringLiteral("UnsupportedPlatform");
     case FileIdentityErrorCode::InvalidPath:
       return QStringLiteral("InvalidPath");
     case FileIdentityErrorCode::UnsupportedPathSyntax:
@@ -513,11 +509,7 @@ using ValidatedScopeLocatorResult = std::expected<ValidatedScopeLocator, FileIde
   QString locator = rootLocator.lexical();
   for (const std::filesystem::path& componentPath : relativePath)
   {
-#ifdef Q_OS_WIN
     const QString component = QString::fromStdWString(componentPath.native());
-#else
-    const QString component = QString::fromStdString(componentPath.string());
-#endif
     if (!validateWindowsPathComponent(QStringView(component)))
     {
       return std::unexpected(
@@ -552,7 +544,6 @@ using ValidatedScopeLocatorResult = std::expected<ValidatedScopeLocator, FileIde
 
 [[nodiscard]] TrashCapability driveTrashCapabilityForLocator(const QString& locator) noexcept
 {
-#ifdef Q_OS_WIN
   const auto normalized = parseWindowsAbsoluteLocator(QStringView(locator));
   if (!normalized || normalized->isNetwork())
   {
@@ -569,10 +560,6 @@ using ValidatedScopeLocatorResult = std::expected<ValidatedScopeLocator, FileIde
   return GetDriveTypeW(reinterpret_cast<LPCWSTR>(root.utf16())) == DRIVE_FIXED
            ? TrashCapability::RecycleBin
            : TrashCapability::ScanOnly;
-#else
-  static_cast<void>(locator);
-  return TrashCapability::ScanOnly;
-#endif
 }
 
 struct ScopeAuthorizationControl final
@@ -987,12 +974,10 @@ public:
   void requestStopAndCancelSynchronousIo() noexcept
   {
     m_worker.request_stop();
-#ifdef Q_OS_WIN
     if (m_worker.joinable())
     {
       static_cast<void>(CancelSynchronousIo(m_worker.native_handle()));
     }
-#endif
     notify();
   }
 

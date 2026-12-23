@@ -250,11 +250,7 @@ inline bool volumeSerialFromBytes(const QByteArray& bytes, std::uint64_t* value)
 
 inline std::filesystem::path nativePath(const QString& path)
 {
-#ifdef Q_OS_WIN
   return std::filesystem::path(path.toStdWString());
-#else
-  return std::filesystem::path(path.toStdString());
-#endif
 }
 
 inline QByteArray fileIdBytes(const FileId128& fileId)
@@ -282,18 +278,13 @@ inline QString physicalIdentityKey(const PhysicalFileIdentity& identity)
 
 inline QString finalPathString(const PhysicalFileIdentity& identity)
 {
-#ifdef Q_OS_WIN
   return QString::fromStdWString(identity.finalNormalizedPath.native());
-#else
-  return QString::fromStdString(identity.finalNormalizedPath.string());
-#endif
 }
 
 inline QString fileIdentityErrorCodeLabel(const FileIdentityErrorCode code)
 {
   switch (code)
   {
-    case FileIdentityErrorCode::UnsupportedPlatform: return QStringLiteral("unsupported-platform");
     case FileIdentityErrorCode::InvalidPath: return QStringLiteral("invalid-path");
     case FileIdentityErrorCode::UnsupportedPathSyntax: return QStringLiteral("unsupported-path-syntax");
     case FileIdentityErrorCode::PathNotFound: return QStringLiteral("path-not-found");
@@ -365,11 +356,7 @@ inline QString fileIdentityErrorDescription(const FileIdentityError& error)
   }
   if (!error.path.empty())
   {
-#ifdef Q_OS_WIN
     description += QStringLiteral(" path=%1").arg(QString::fromStdWString(error.path.native()));
-#else
-    description += QStringLiteral(" path=%1").arg(QString::fromStdString(error.path.string()));
-#endif
   }
   return description.left(2048);
 }

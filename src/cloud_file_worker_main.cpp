@@ -11,17 +11,14 @@
 #include <array>
 #include <cstring>
 #include <vector>
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
 #include <cfapi.h>
-#endif
 
 using namespace dedup;
 namespace {
-#ifdef Q_OS_WIN
 HANDLE native(const NativeFileHandle& value) { return reinterpret_cast<HANDLE>(value.get()); }
 FileInspectionPolicy cloudPolicy() { return {.reparseAccess = ReparseAccessPolicy::AllowCloudReadTraversal}; }
 bool sameChain(const std::vector<PhysicalFileIdentity>& a, const std::vector<PhysicalFileIdentity>& b)
@@ -323,15 +320,11 @@ public:
     return result;
   }
 };
-#endif
 }
 
 int main(int argc, char** argv)
 {
   QCoreApplication application(argc, argv);
-#ifndef Q_OS_WIN
-  return 2;
-#else
   const auto args = application.arguments();
   const auto argument = [&](const QString& key) -> quint64 {
     const qsizetype index = args.indexOf(key); bool ok = false;
@@ -366,5 +359,4 @@ int main(int argc, char** argv)
   else result = worker.media();
   worker.send({{"type", "result"}, {"value", cloudResultToJson(result)}});
   return worker.outputFailed ? 3 : 0;
-#endif
 }

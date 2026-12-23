@@ -21,9 +21,7 @@
 #include <thread>
 #include <vector>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
-#endif
 
 namespace {
 
@@ -734,7 +732,6 @@ void ResourceGovernorTests::uncAliasesUseOneConservativeNetworkKey()
 
 void ResourceGovernorTests::handleFinalNetworkAliasesCoalesceAndFailuresFallBackConservatively()
 {
-#ifdef Q_OS_WIN
   const QString expected =
     VolumePlan::networkDeviceKeyForFinalName(QStringLiteral("\\\\Server\\Share\\direct\\file.bin"));
   QVERIFY(!expected.isEmpty());
@@ -783,9 +780,6 @@ void ResourceGovernorTests::handleFinalNetworkAliasesCoalesceAndFailuresFallBack
   QCOMPARE(
     unresolvedRemoteAliases.devices().constFirst().volume.volumeClass,
     Governor::VolumeClass::Network);
-#else
-  QSKIP("Windows handle final-name forms are Windows-only.");
-#endif
 }
 
 void ResourceGovernorTests::queuedMemoryAdmissionIsBoundedAndReleasedAtStart()
@@ -3222,7 +3216,6 @@ void ResourceGovernorTests::schedulerAgeOverrideBoundsExtremeWeightedStarvation(
 
 void ResourceGovernorTests::schedulerWorkersUseBelowNormalThreadPriorityOnly()
 {
-#ifdef Q_OS_WIN
   Scheduler::Config config;
   config.hardwareConcurrency = 4;
   config.workerCount = 2;
@@ -3299,9 +3292,6 @@ void ResourceGovernorTests::schedulerWorkersUseBelowNormalThreadPriorityOnly()
     QVERIFY(observation.priority != THREAD_PRIORITY_ERROR_RETURN);
     QCOMPARE(observation.priority, THREAD_PRIORITY_BELOW_NORMAL);
   }
-#else
-  QSKIP("Windows below-normal thread priority is Windows-only.");
-#endif
 }
 
 void ResourceGovernorTests::schedulerBoundsQueuedDescriptorsAndBytes()
@@ -4440,7 +4430,6 @@ void ResourceGovernorTests::schedulerAdaptiveReaderIncreaseWakesBlockedWorker()
 
 void ResourceGovernorTests::schedulerCancelsBlockingSynchronousRead()
 {
-#ifdef Q_OS_WIN
   HANDLE readHandle = nullptr;
   HANDLE writeHandle = nullptr;
   SECURITY_ATTRIBUTES attributes{};
@@ -4496,9 +4485,6 @@ void ResourceGovernorTests::schedulerCancelsBlockingSynchronousRead()
   QVERIFY(interrupted);
   QVERIFY(elapsed < 500ms);
   QCOMPARE(error, static_cast<DWORD>(ERROR_OPERATION_ABORTED));
-#else
-  QSKIP("CancelSynchronousIo is Windows-only.");
-#endif
 }
 
 void ResourceGovernorTests::schedulerCancelPendingSerializesWithClose()

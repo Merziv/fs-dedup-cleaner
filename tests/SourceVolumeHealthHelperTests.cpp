@@ -31,7 +31,6 @@ class SourceVolumeHealthHelperTests final : public QObject
 private slots:
   void normalizedRootResolvesUncSharesWithoutProbingStorage()
   {
-#ifdef Q_OS_WIN
     // An unreachable host must not reach QStorageInfo (redirector timeout).
     QCOMPARE(
       dedup::SourceVolumeHealthProbe::normalizedRoot(QStringLiteral("\\\\no-such-nas\\Photos\\2024")),
@@ -41,9 +40,6 @@ private slots:
       QStringLiteral("//no-such-nas/photos/"));
     QCOMPARE(
       dedup::SourceVolumeHealthProbe::normalizedRoot(QStringLiteral("c:\\Users")), QStringLiteral("C:/"));
-#else
-    QSKIP("UNC roots are Windows-only.");
-#endif
   }
 
   void requestRoundTripPreservesBoundedDeadline()

@@ -25,10 +25,8 @@
 #include <iterator>
 #include <utility>
 
-#ifdef Q_OS_WIN
 #include <fcntl.h>
 #include <io.h>
-#endif
 
 namespace {
 
@@ -1287,10 +1285,8 @@ int main(int argc, char* argv[])
   if (application.arguments().size() != 2
       || application.arguments().at(1) != QStringLiteral("--stdio-single-operation"))
     return 2;
-#ifdef Q_OS_WIN
   if (_setmode(_fileno(stdin), _O_BINARY) == -1 || _setmode(_fileno(stdout), _O_BINARY) == -1)
     return 6;
-#endif
   auto request = readBoundedRequestFrames();
   if (!request)
   {

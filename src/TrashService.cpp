@@ -47,14 +47,12 @@
 #include <utility>
 #include <vector>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <objbase.h>
 #include <shlobj_core.h>
 #include <shobjidl_core.h>
-#endif
 
 namespace {
 
@@ -449,7 +447,6 @@ bool isMissingPhysicalIdError(const dedup::FileIdentityError& error)
   {
     return true;
   }
-#ifdef Q_OS_WIN
   // OpenFileById returns ERROR_INVALID_PARAMETER for a well-formed extended file ID that no longer
   // resolves, even through a valid NTFS handle. Callers use this only after reopening the no-follow
   // parent, checking its volume and checking the journal's fixed-size file ID.
@@ -457,14 +454,10 @@ bool isMissingPhysicalIdError(const dedup::FileIdentityError& error)
          && error.operation == dedup::FileIdentityOperation::OpenRelative
          && error.nativeErrorDomain == dedup::NativeErrorDomain::Win32
          && error.nativeError == ERROR_INVALID_PARAMETER;
-#else
-  return false;
-#endif
 }
 
 bool isUnsupportedPhysicalIdLookupError(const dedup::FileIdentityError& error)
 {
-#ifdef Q_OS_WIN
   if (error.nativeErrorDomain != dedup::NativeErrorDomain::Win32)
   {
     return false;
@@ -476,10 +469,6 @@ bool isUnsupportedPhysicalIdLookupError(const dedup::FileIdentityError& error)
               && error.operation == dedup::FileIdentityOperation::QueryFileId)
              || (error.code == dedup::FileIdentityErrorCode::OpenFailed
                  && error.operation == dedup::FileIdentityOperation::OpenRelative));
-#else
-  Q_UNUSED(error);
-  return false;
-#endif
 }
 
 bool fileHasAncestorIdentity(
@@ -1037,10 +1026,9 @@ QString signatureKey(const PersistedFile& file)
 // Windows deletes a file that is over the limit of its volume, or any file when NukeOnDelete is set,
 // instead of moving it to the Recycle Bin. A missing value stays unknown, and then only the question
 // from FOF_WANTNUKEWARNING protects the file.
-TrashService::RecycleBinLimit recycleBinLimitForPath([[maybe_unused]] const QString& path)
+TrashService::RecycleBinLimit recycleBinLimitForPath(const QString& path)
 {
   TrashService::RecycleBinLimit limit;
-#ifdef Q_OS_WIN
   std::vector<wchar_t> volumeRoot(32'768);
   std::array<wchar_t, 64> volumeName{};
   if (
@@ -1076,7 +1064,6 @@ TrashService::RecycleBinLimit recycleBinLimitForPath([[maybe_unused]] const QStr
   {
     limit.maxFileBytes = static_cast<qint64>(*maxCapacityMiB) * 1'024 * 1'024;
   }
-#endif
   return limit;
 }
 
@@ -1097,7 +1084,6 @@ void appendUnique(QStringList* paths, QSet<QString>* seen, const QString& path)
   paths->push_back(path);
 }
 
-#ifdef Q_OS_WIN
 class ScopedComInitialization final
 {
 public:
@@ -1810,30 +1796,7 @@ bool recycleVerifiedFile(
   }
   return false;
 }
-#else
-bool recycleVerifiedFile(
-  const QString&,
-  const dedup::InspectedFile&,
-  const QByteArrayView,
-  const std::atomic_bool*,
-  dedup::OperationHandleBudget&,
-  const std::function<void()>&,
-  const std::function<void()>&,
-  const std::function<void()>&,
-  const std::function<void(qint64)>&,
-  bool*,
-  QString* recycledPath,
-  dedup::PhysicalFileIdentity* recycledIdentity,
-  QString* errorMessage)
-{
-  if (recycledPath != nullptr) recycledPath->clear();
-  if (recycledIdentity != nullptr) *recycledIdentity = {};
-  *errorMessage = QStringLiteral("Recycle operations are supported only on Windows.");
-  return false;
-}
-#endif
 
-#ifdef Q_OS_WIN
 qsizetype processHandleCountForTesting()
 {
   DWORD count = 0;
@@ -1856,7 +1819,6 @@ std::optional<std::vector<dedup::NativeFileHandle>>
   }
   return handles;
 }
-#endif
 
 TrashService::RouteHandleBudgetMetrics exerciseSingleHandleAdmissionForTesting(
   const std::optional<qsizetype> required, const qsizetype limit)
@@ -1866,14 +1828,11 @@ TrashService::RouteHandleBudgetMetrics exerciseSingleHandleAdmissionForTesting(
   metrics.requiredHandles = *required;
 
   dedup::OperationHandleBudget budget(0, limit);
-#ifdef Q_OS_WIN
   metrics.processHandleBaseline = processHandleCountForTesting();
   metrics.processHandlePeak = metrics.processHandleBaseline;
-#endif
   dedup::OperationHandleBudget::AcquireResult admission = budget.tryAcquire(*required);
   if (admission)
   {
-#ifdef Q_OS_WIN
     auto kernelHandles = allocateKernelHandlesForTesting(*required);
     if (kernelHandles)
     {
@@ -1881,15 +1840,10 @@ TrashService::RouteHandleBudgetMetrics exerciseSingleHandleAdmissionForTesting(
       metrics.admitted = true;
       kernelHandles->clear();
     }
-#else
-    metrics.admitted = true;
-#endif
     admission.lease.release();
   }
   metrics.peakLiveHandles = budget.telemetry().peakLiveHandles;
-#ifdef Q_OS_WIN
   metrics.processHandleFinal = processHandleCountForTesting();
-#endif
   return metrics;
 }
 
@@ -1913,12 +1867,8 @@ bool TrashService::shellLocatorMatchesHeldIdentity(
 
 bool TrashService::recycleApartmentAvailableForCurrentThread()
 {
-#ifdef Q_OS_WIN
   const ScopedComInitialization com;
   return com.available();
-#else
-  return false;
-#endif
 }
 
 bool TrashService::exercisePreDeleteItemForTesting(
@@ -1926,9 +1876,8 @@ bool TrashService::exercisePreDeleteItemForTesting(
   const dedup::InspectedFile& heldFile,
   const std::atomic_bool* cancellationToken,
   std::function<void()> afterPreDeleteAcceptanceForTesting,
-  [[maybe_unused]] const bool shellWillRecycle)
+  const bool shellWillRecycle)
 {
-#ifdef Q_OS_WIN
   const ScopedComInitialization com;
   if (!com.available()) return false;
   const QString nativePath = QDir::toNativeSeparators(QFileInfo(shellLocator).absoluteFilePath());
@@ -1947,19 +1896,11 @@ bool TrashService::exercisePreDeleteItemForTesting(
   sink->Release();
   item->Release();
   return accepted;
-#else
-  static_cast<void>(shellLocator);
-  static_cast<void>(heldFile);
-  static_cast<void>(cancellationToken);
-  static_cast<void>(afterPreDeleteAcceptanceForTesting);
-  return false;
-#endif
 }
 
 bool TrashService::recyclePostconditionMatchesHeldIdentityForTesting(
   const dedup::InspectedFile& heldFile)
 {
-#ifdef Q_OS_WIN
   const auto current = dedup::queryPhysicalFileHandle(heldFile);
   if (!current) return false;
   const std::optional<qsizetype> required =
@@ -1968,10 +1909,6 @@ bool TrashService::recyclePostconditionMatchesHeldIdentityForTesting(
   dedup::OperationHandleBudget budget;
   dedup::OperationHandleBudget::AcquireResult admission = budget.tryAcquire(*required);
   return admission && heldIdentityIsInVolumeRecycleBin(heldFile, budget, admission.lease);
-#else
-  static_cast<void>(heldFile);
-  return false;
-#endif
 }
 
 TrashService::RouteHandleBudgetMetrics TrashService::exerciseMovementRouteHandleBudgetForTesting(
@@ -2010,20 +1947,15 @@ TrashService::RouteHandleBudgetMetrics TrashService::exerciseRecycleRouteHandleB
   metrics.requiredHandles = std::max(*preShellPeak, *verificationPeak);
 
   dedup::OperationHandleBudget budget(0, limit);
-#ifdef Q_OS_WIN
   metrics.processHandleBaseline = processHandleCountForTesting();
   metrics.processHandlePeak = metrics.processHandleBaseline;
-#endif
   std::vector<dedup::OperationHandleBudget::Lease> leases;
   leases.reserve(4);
-#ifdef Q_OS_WIN
   std::vector<std::vector<dedup::NativeFileHandle>> kernelHandleGroups;
   kernelHandleGroups.reserve(4);
-#endif
   auto acquire = [&](const qsizetype count) {
     dedup::OperationHandleBudget::AcquireResult admission = budget.tryAcquire(count);
     if (!admission) return false;
-#ifdef Q_OS_WIN
     auto kernelHandles = allocateKernelHandlesForTesting(count);
     if (!kernelHandles)
     {
@@ -2032,16 +1964,13 @@ TrashService::RouteHandleBudgetMetrics TrashService::exerciseRecycleRouteHandleB
     }
     kernelHandleGroups.push_back(std::move(*kernelHandles));
     metrics.processHandlePeak = std::max(metrics.processHandlePeak, processHandleCountForTesting());
-#endif
     leases.push_back(std::move(admission.lease));
     return true;
   };
   auto releaseLast = [&]() {
     if (leases.empty()) return;
-#ifdef Q_OS_WIN
     kernelHandleGroups.back().clear();
     kernelHandleGroups.pop_back();
-#endif
     leases.back().release();
     leases.pop_back();
   };
@@ -2057,24 +1986,18 @@ TrashService::RouteHandleBudgetMetrics TrashService::exerciseRecycleRouteHandleB
     // stays held.
     dedup::OperationHandleBudget::Lease parentLease = std::move(leases.back());
     leases.pop_back();
-#ifdef Q_OS_WIN
     std::vector<dedup::NativeFileHandle> parentHandles = std::move(kernelHandleGroups.back());
     kernelHandleGroups.pop_back();
-#endif
     releaseLast();
     leases.push_back(std::move(parentLease));
-#ifdef Q_OS_WIN
     kernelHandleGroups.push_back(std::move(parentHandles));
-#endif
     metrics.admitted = acquire(destinationVerificationHandles);
   }
 
   while (!leases.empty())
     releaseLast();
   metrics.peakLiveHandles = budget.telemetry().peakLiveHandles;
-#ifdef Q_OS_WIN
   metrics.processHandleFinal = processHandleCountForTesting();
-#endif
   return metrics;
 }
 
@@ -2091,7 +2014,6 @@ TrashService::HandleBudgetMetrics TrashService::exerciseHandleBudgetForTesting(
   }
 
   dedup::OperationHandleBudget budget(retainedScopeHandles);
-#ifdef Q_OS_WIN
   auto processHandleCount = []() -> qsizetype {
     DWORD count = 0;
     return GetProcessHandleCount(GetCurrentProcess(), &count) != FALSE
@@ -2120,7 +2042,6 @@ TrashService::HandleBudgetMetrics TrashService::exerciseHandleBudgetForTesting(
     return metrics;
   }
   metrics.processHandlePeak = processHandleCount();
-#endif
   const bool completed = forEachCandidateBatch(
     candidateCount, &metrics.batchesProcessed, [&](const qsizetype begin, const qsizetype end) {
       for (qsizetype index = begin; index < end; ++index)
@@ -2133,7 +2054,6 @@ TrashService::HandleBudgetMetrics TrashService::exerciseHandleBudgetForTesting(
           return false;
         }
         dedup::OperationHandleBudget::Lease lease = std::move(admission.lease);
-#ifdef Q_OS_WIN
         auto candidateKernelHandles = allocateKernelHandles(handlesPerCandidate);
         if (!candidateKernelHandles)
         {
@@ -2141,7 +2061,6 @@ TrashService::HandleBudgetMetrics TrashService::exerciseHandleBudgetForTesting(
           return false;
         }
         metrics.processHandlePeak = qMax(metrics.processHandlePeak, processHandleCount());
-#endif
         ++metrics.candidatesProcessed;
         // As in the real verifier, leases end here: no candidate or survivor handle is held across
         // candidates or batches.
@@ -2150,10 +2069,8 @@ TrashService::HandleBudgetMetrics TrashService::exerciseHandleBudgetForTesting(
     });
   metrics.exhausted = metrics.exhausted || !completed;
   metrics.peakLiveHandles = budget.telemetry().peakLiveHandles;
-#ifdef Q_OS_WIN
   retainedKernelHandles->clear();
   metrics.processHandleFinal = processHandleCount();
-#endif
   return metrics;
 }
 
@@ -2170,7 +2087,6 @@ TrashService::HandleBudgetCancellationMetrics
   if (!firstAdmission) return metrics;
   dedup::OperationHandleBudget::Lease firstLease = std::move(firstAdmission.lease);
 
-#ifdef Q_OS_WIN
   auto processHandleCount = []() -> qsizetype {
     DWORD count = 0;
     return GetProcessHandleCount(GetCurrentProcess(), &count) != FALSE
@@ -2186,7 +2102,6 @@ TrashService::HandleBudgetCancellationMetrics
     if (handle == nullptr) return metrics;
     heldHandles.emplace_back(reinterpret_cast<dedup::NativeFileHandle::native_handle_type>(handle));
   }
-#endif
 
   std::atomic_bool cancel{false};
   std::promise<dedup::OperationHandleBudget::AcquireOutcome> outcomePromise;
@@ -2211,10 +2126,8 @@ TrashService::HandleBudgetCancellationMetrics
   metrics.cancelled = outcome.get() == dedup::OperationHandleBudget::AcquireOutcome::Cancelled;
   firstLease.release();
   metrics.peakLiveHandles = budget.telemetry().peakLiveHandles;
-#ifdef Q_OS_WIN
   heldHandles.clear();
   metrics.processHandleFinal = processHandleCount();
-#endif
   return metrics;
 }
 
@@ -2290,7 +2203,6 @@ TrashService::Result TrashService::execute(const Request& request)
     return result;
   }
 
-#ifdef Q_OS_WIN
   // Protected Windows roots are off limits for the whole process, unlike user exclusions. Check
   // them before the capability probe or any other filesystem access, so a stale result or a
   // directly supplied scope cannot make a system or metadata directory actionable. Only the first
@@ -2337,7 +2249,6 @@ TrashService::Result TrashService::execute(const Request& request)
       return result;
     }
   }
-#endif
 
   QStringList locatorOnlyExcludedScopes = request.locatorOnlyExcludedScopes;
   locatorOnlyExcludedScopes.removeDuplicates();
@@ -3942,11 +3853,9 @@ TrashService::Result TrashService::execute(const Request& request)
     dedup::AuthorizedPath path;
   };
   std::optional<HeldSurvivor> heldSurvivor;
-#ifdef Q_OS_WIN
   // Entered at the first shell recycle and kept for the rest of the loop, so later calls only add a
   // reference instead of initializing and tearing down COM per file.
   std::optional<ScopedComInitialization> movementApartment;
-#endif
 
   for (qsizetype index = 0; index < verified.size(); ++index)
   {
@@ -4309,9 +4218,7 @@ TrashService::Result TrashService::execute(const Request& request)
             MovementContentHash::RecycleDestination, candidate.persisted.path);
         }
       };
-#ifdef Q_OS_WIN
     if (!request.recycleOverrideForTesting && !movementApartment) movementApartment.emplace();
-#endif
     const bool recycled = request.recycleOverrideForTesting
                             ? request.recycleOverrideForTesting(recyclePath, &recycleError)
                             : recycleVerifiedFile(
@@ -4467,9 +4374,7 @@ TrashService::Result TrashService::execute(const Request& request)
     }
   }
   heldSurvivor.reset();
-#ifdef Q_OS_WIN
   movementApartment.reset();
-#endif
   logStage("move", QStringLiteral("moved=%1").arg(result.movedPaths.size()));
 
   reportProgress(0, 0, QStringLiteral("Updating saved results"));

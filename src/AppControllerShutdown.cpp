@@ -10,12 +10,10 @@
 #include <QtCore/QJsonObject>
 #include <cstdlib>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
-#endif
 
 using app_controller_internal::scanTerminationReasonName;
 using app_controller_internal::scanCancellationOriginName;
@@ -297,11 +295,7 @@ void AppController::forceControlledShutdown()
     m_forceProcessTerminationForTesting();
     return;
   }
-#ifdef Q_OS_WIN
   static_cast<void>(::TerminateProcess(::GetCurrentProcess(), 0xE001U));
-#else
-  std::_Exit(EXIT_FAILURE);
-#endif
 }
 
 void AppController::requestControlledShutdownCancellations()

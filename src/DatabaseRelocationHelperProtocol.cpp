@@ -472,11 +472,7 @@ bool pathsEqual(const QString& left, const QString& right)
 {
   const QString normalizedLeft = QDir::cleanPath(QFileInfo(left).absoluteFilePath());
   const QString normalizedRight = QDir::cleanPath(QFileInfo(right).absoluteFilePath());
-#ifdef Q_OS_WIN
   return normalizedLeft.compare(normalizedRight, Qt::CaseInsensitive) == 0;
-#else
-  return normalizedLeft == normalizedRight;
-#endif
 }
 
 std::expected<QString, QString> validatedAbsolutePath(const QString& path, const QString& role)

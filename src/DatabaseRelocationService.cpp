@@ -18,9 +18,7 @@
 #include <QtSql/QSqlQuery>
 #include <limits>
 
-#ifdef Q_OS_WIN
 #include <QtCore/qt_windows.h>
-#endif
 
 namespace dedup {
 namespace {
@@ -278,7 +276,6 @@ std::expected<QByteArray, QString> hashHeldFile(InspectedFile& lease)
 
 bool flushHeldFile(InspectedFile& lease, QString* errorMessage)
 {
-#ifdef Q_OS_WIN
   if (!lease.handle.valid())
   {
     setError(errorMessage, QStringLiteral("The retained relocation temporary has no flushable handle."));
@@ -307,11 +304,6 @@ bool flushHeldFile(InspectedFile& lease, QString* errorMessage)
     return false;
   }
   return true;
-#else
-  static_cast<void>(lease);
-  static_cast<void>(errorMessage);
-  return false;
-#endif
 }
 
 bool enforceDatabaseByteBudget(const QString& path, QString* errorMessage)
@@ -387,12 +379,8 @@ QString normalizedAbsolutePath(const QString& path)
 
 bool pathsEqual(const QString& left, const QString& right)
 {
-#ifdef Q_OS_WIN
   return normalizedAbsolutePath(left).compare(normalizedAbsolutePath(right), Qt::CaseInsensitive)
          == 0;
-#else
-  return normalizedAbsolutePath(left) == normalizedAbsolutePath(right);
-#endif
 }
 
 bool directoryPathsEqual(const QString& left, const QString& right)
@@ -415,7 +403,6 @@ QString incompleteRelocationArtifact(const QString& databasePath)
 
 QString nativeApiPath(const QString& path)
 {
-#ifdef Q_OS_WIN
   QString native = QDir::toNativeSeparators(normalizedAbsolutePath(path));
   if (native.startsWith(QStringLiteral("\\\\?\\"), Qt::CaseInsensitive) || native.size() < 248)
   {
@@ -426,9 +413,6 @@ QString nativeApiPath(const QString& path)
     return QStringLiteral("\\\\?\\UNC\\") + native.sliced(2);
   }
   return QStringLiteral("\\\\?\\") + native;
-#else
-  return normalizedAbsolutePath(path);
-#endif
 }
 
 Service::DestinationVolume defaultVolumeProbe(const QString& directory)
@@ -447,13 +431,9 @@ Service::DestinationVolume defaultVolumeProbe(const QString& directory)
     return result;
   }
 
-#ifdef Q_OS_WIN
   const QString nativeRoot = QDir::toNativeSeparators(result.rootPath);
   const UINT driveType = GetDriveTypeW(reinterpret_cast<LPCWSTR>(nativeRoot.utf16()));
   result.localFixed = driveType == DRIVE_FIXED;
-#else
-  result.localFixed = !storage.isRemote();
-#endif
   return result;
 }
 
@@ -473,7 +453,6 @@ bool defaultWriteProbe(const QString& directory, QString* errorMessage)
 {
   const QString path = QDir(directory).filePath(
     QStringLiteral(".dedup-relocation-probe-%1").arg(QUuid::createUuid().toString(QUuid::Id128)));
-#ifdef Q_OS_WIN
   const QString native = nativeApiPath(path);
   const HANDLE probe = CreateFileW(
     reinterpret_cast<LPCWSTR>(native.utf16()),
@@ -513,33 +492,6 @@ bool defaultWriteProbe(const QString& directory, QString* errorMessage)
     return false;
   }
   return true;
-#else
-  QFile probe(path);
-  if (!probe.open(QIODevice::WriteOnly | QIODevice::NewOnly))
-  {
-    setError(
-      errorMessage,
-      QStringLiteral("The destination directory is not writable: %1").arg(probe.errorString()));
-    return false;
-  }
-  static constexpr char kProbe[] = "dedup-relocation-probe";
-  if (probe.write(kProbe, sizeof(kProbe) - 1) != sizeof(kProbe) - 1 || !probe.flush())
-  {
-    setError(
-      errorMessage,
-      QStringLiteral("The destination write probe failed: %1").arg(probe.errorString()));
-    probe.close();
-    static_cast<void>(QFile::remove(path));
-    return false;
-  }
-  probe.close();
-  if (!QFile::remove(path))
-  {
-    setError(errorMessage, QStringLiteral("The destination write probe could not be removed."));
-    return false;
-  }
-  return true;
-#endif
 }
 
 bool defaultSqliteWalProbe(const QString& directory, QString* errorMessage)
@@ -553,7 +505,6 @@ bool defaultSqliteWalProbe(const QString& directory, QString* errorMessage)
     QStringLiteral("relocation_wal_probe_b_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
   bool success = false;
   std::optional<DatabaseStoragePhysicalIdentity> probeIdentity;
-#ifdef Q_OS_WIN
   std::optional<InspectedFile> probeLease;
   auto createdProbe = createTemporaryLease(path, path, FileContentLeaseMode::NoDeleteSharing);
   if (!createdProbe)
@@ -565,7 +516,6 @@ bool defaultSqliteWalProbe(const QString& directory, QString* errorMessage)
     return false;
   }
   probeLease = std::move(*createdProbe);
-#endif
   {
     QSqlDatabase first = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), firstConnection);
     first.setDatabaseName(path);
@@ -655,7 +605,6 @@ bool defaultSqliteWalProbe(const QString& directory, QString* errorMessage)
   }
   QSqlDatabase::removeDatabase(secondConnection);
   QSqlDatabase::removeDatabase(firstConnection);
-#ifdef Q_OS_WIN
   if (probeLease.has_value())
   {
     const auto captured = storageIdentityFromPhysical(probeLease->identity, false);
@@ -677,28 +626,6 @@ bool defaultSqliteWalProbe(const QString& directory, QString* errorMessage)
     }
     probeLease.reset();
   }
-#else
-  if (success)
-  {
-    auto captured = DatabaseStorageManifest::capturePhysicalIdentity(path, false);
-    if (captured)
-    {
-      probeIdentity = std::move(*captured);
-    }
-    else
-    {
-      setError(
-        errorMessage,
-        QStringLiteral("The SQLite probe identity could not be retained: %1")
-          .arg(captured.error()));
-      success = false;
-    }
-  }
-  if (success)
-  {
-    success = defaultFlushFile(path, errorMessage);
-  }
-#endif
   const bool removed = probeIdentity.has_value()
                          && removeIdentityBoundDatabaseAndSidecars(
                            path, errorMessage, *probeIdentity);
@@ -714,7 +641,6 @@ bool defaultSqliteWalProbe(const QString& directory, QString* errorMessage)
 
 bool defaultFlushFile(const QString& path, QString* errorMessage)
 {
-#ifdef Q_OS_WIN
   auto parentLease = inspectPhysicalDirectoryForNamespaceLease(
     nativePath(QFileInfo(path).absolutePath()));
   if (!parentLease)
@@ -762,15 +688,6 @@ bool defaultFlushFile(const QString& path, QString* errorMessage)
     errorMessage,
     QStringLiteral("Failed to durably flush the prepared database (%1).").arg(flushError));
   return false;
-#else
-  QFile file(path);
-  if (!file.open(QIODevice::ReadWrite) || !file.flush())
-  {
-    setError(errorMessage, QStringLiteral("Failed to flush the prepared database."));
-    return false;
-  }
-  return true;
-#endif
 }
 
 bool defaultCopyFile(
@@ -787,7 +704,6 @@ bool defaultCopyFile(
     setError(errorMessage, QStringLiteral("Database relocation was cancelled."));
     return false;
   }
-#ifdef Q_OS_WIN
   auto sourceParentLease = inspectPhysicalDirectoryForNamespaceLease(
     nativePath(QFileInfo(source).absolutePath()));
   if (!sourceParentLease)
@@ -936,49 +852,6 @@ bool defaultCopyFile(
   }
   setError(errorMessage, QStringLiteral("Failed to seek the database snapshot handle."));
   return false;
-#else
-  QFile input(source);
-  QFile output(destination);
-  if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly | QIODevice::NewOnly))
-  {
-    setError(errorMessage, QStringLiteral("Failed to open the database snapshot copy."));
-    return false;
-  }
-  const qint64 total = input.size();
-  qint64 copied = 0;
-  QByteArray buffer(4 * 1024 * 1024, Qt::Uninitialized);
-  while (!input.atEnd())
-  {
-    if (isCancelled(cancellationToken))
-    {
-      output.close();
-      static_cast<void>(QFile::remove(destination));
-      setError(errorMessage, QStringLiteral("Database relocation was cancelled."));
-      return false;
-    }
-    const qint64 read = input.read(buffer.data(), buffer.size());
-    if (read <= 0 || output.write(buffer.constData(), read) != read)
-    {
-      output.close();
-      static_cast<void>(QFile::remove(destination));
-      setError(errorMessage, QStringLiteral("Failed while copying the database snapshot."));
-      return false;
-    }
-    copied += read;
-    if (progress)
-    {
-      progress(copied, total, QStringLiteral("Copying database snapshot"));
-    }
-  }
-  if (!output.flush())
-  {
-    output.close();
-    static_cast<void>(QFile::remove(destination));
-    setError(errorMessage, QStringLiteral("Failed to flush the copied database snapshot."));
-    return false;
-  }
-  return true;
-#endif
 }
 
 bool physicalIdentityMatchesStorage(
@@ -1030,7 +903,6 @@ bool defaultPublishFile(
     setError(errorMessage, QStringLiteral("The destination database already exists."));
     return false;
   }
-#ifdef Q_OS_WIN
   auto inspected = inspectPhysicalFile(nativePath(source));
   if (!inspected || !physicalIdentityMatchesStorage(inspected->identity, *expectedSource))
   {
@@ -1095,21 +967,6 @@ bool defaultPublishFile(
     *outPostRenameIdentity = *finalIdentity;
   }
   return true;
-#else
-  static_cast<void>(expectedPreRenameSnapshot);
-  if (!QFile::rename(source, destination))
-  {
-    setError(errorMessage, QStringLiteral("Failed to publish the prepared database."));
-    return false;
-  }
-  auto destinationFile = inspectPhysicalFile(nativePath(destination));
-  if (!destinationFile || !physicalIdentityMatchesStorage(destinationFile->identity, *expectedSource))
-  {
-    setError(errorMessage, QStringLiteral("The published database identity could not be proven."));
-    return false;
-  }
-  return true;
-#endif
 }
 
 bool tableExists(
@@ -1179,7 +1036,6 @@ std::optional<Service::VerifiedFileSnapshot> captureVerifiedFileSnapshot(
   {
     return std::nullopt;
   }
-#ifdef Q_OS_WIN
   std::optional<InspectedFile> ownedLease;
   InspectedFile* lease = existingLease;
   if (lease == nullptr)
@@ -1223,12 +1079,6 @@ std::optional<Service::VerifiedFileSnapshot> captureVerifiedFileSnapshot(
   snapshot.trashJournalSchemaReady = trashJournalSchemaReady;
   snapshot.sqliteHeader = std::move(header);
   return snapshot;
-#else
-  static_cast<void>(trashJournalSchemaReady);
-  static_cast<void>(existingLease);
-  static_cast<void>(outLiveIdentity);
-  return std::nullopt;
-#endif
 }
 
 bool verifiedFileSnapshotMatchesLive(
@@ -1292,7 +1142,6 @@ bool removeIdentityBoundDatabaseAndSidecars(
   QString* errorMessage,
   const std::optional<DatabaseStoragePhysicalIdentity>& expectedDatabaseIdentity)
 {
-#ifdef Q_OS_WIN
   const QFileInfo rootInfo(path);
   auto parentLease = inspectPhysicalDirectoryForNamespaceLease(
     nativePath(rootInfo.absolutePath()));
@@ -1381,77 +1230,6 @@ bool removeIdentityBoundDatabaseAndSidecars(
     databaseLeaf = false;
   }
   return success;
-#else
-  const auto removeIdentityBound = [&](const QString& candidate, const bool databaseLeaf) {
-    if (!QFileInfo::exists(candidate))
-    {
-      return true;
-    }
-    auto inspected = inspectPhysicalFile(nativePath(candidate));
-    if (!inspected)
-    {
-      if (!QFileInfo::exists(candidate))
-      {
-        return true;
-      }
-      setError(errorMessage, QStringLiteral("Cannot bind '%1' for cleanup.").arg(candidate));
-      return false;
-    }
-    if (
-      databaseLeaf && expectedDatabaseIdentity.has_value()
-      && !physicalIdentityMatchesStorage(inspected->identity, *expectedDatabaseIdentity))
-    {
-      setError(
-        errorMessage,
-        QStringLiteral("The cleanup database '%1' is not the manifest-authorized object.")
-          .arg(candidate));
-      return false;
-    }
-    auto mutation = openPhysicalFileForMutation(nativePath(candidate), inspected->identity);
-    if (!mutation)
-    {
-      setError(
-        errorMessage,
-        QStringLiteral("The cleanup target '%1' changed before removal.").arg(candidate));
-      return false;
-    }
-#ifdef Q_OS_WIN
-    FILE_DISPOSITION_INFO disposition{};
-    disposition.DeleteFile = TRUE;
-    const HANDLE handle = reinterpret_cast<HANDLE>(mutation->handle.get());
-    if (
-      handle == nullptr
-      || SetFileInformationByHandle(
-           handle, FileDispositionInfo, &disposition, static_cast<DWORD>(sizeof(disposition)))
-           == FALSE)
-    {
-      setError(errorMessage, QStringLiteral("Failed to remove '%1'.").arg(candidate));
-      return false;
-    }
-    return true;
-#else
-    auto current = revalidatePhysicalFileHandle(*mutation);
-    if (!current || !samePhysicalFile(*current, inspected->identity) || !QFile::remove(candidate))
-    {
-      setError(errorMessage, QStringLiteral("Failed to remove '%1'.").arg(candidate));
-      return false;
-    }
-    return true;
-#endif
-  };
-
-  bool success = true;
-  bool databaseLeaf = true;
-  for (const QString& candidate : QStringList{path} + Service::sqliteSidecarPaths(path))
-  {
-    if (!removeIdentityBound(candidate, databaseLeaf))
-    {
-      success = false;
-    }
-    databaseLeaf = false;
-  }
-  return success;
-#endif
 }
 
 void cleanupPreparedTemporary(
@@ -1970,7 +1748,6 @@ Service::CandidateInspection Service::inspectDestination(const InspectRequest& r
     return result;
   }
 
-#ifdef Q_OS_WIN
   const QString nativeDirectory = nativeApiPath(result.destinationDirectory);
   const DWORD attributes = GetFileAttributesW(reinterpret_cast<LPCWSTR>(nativeDirectory.utf16()));
   if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
@@ -1979,7 +1756,6 @@ Service::CandidateInspection Service::inspectDestination(const InspectRequest& r
       QStringLiteral("The destination directory cannot be a reparse point or unavailable.");
     return result;
   }
-#endif
 
   const auto probe = request.hooks.volumeProbe ? request.hooks.volumeProbe : defaultVolumeProbe;
   const DestinationVolume volume = probe(result.destinationDirectory);
@@ -2082,7 +1858,6 @@ Service::CandidateInspection Service::inspectExistingDestination(
         .arg(incompleteArtifact);
     return result;
   }
-#ifdef Q_OS_WIN
   const QString nativeDirectory = nativeApiPath(result.destinationDirectory);
   const DWORD attributes = GetFileAttributesW(reinterpret_cast<LPCWSTR>(nativeDirectory.utf16()));
   if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
@@ -2091,7 +1866,6 @@ Service::CandidateInspection Service::inspectExistingDestination(
       QStringLiteral("The existing database directory cannot be a reparse point.");
     return result;
   }
-#endif
   const auto probe = hooks.volumeProbe ? hooks.volumeProbe : defaultVolumeProbe;
   const DestinationVolume volume = probe(result.destinationDirectory);
   result.fileSystem = volume.fileSystem.trimmed();
@@ -2253,7 +2027,6 @@ Service::PreparedRelocation Service::prepare(const PrepareRequest& request)
   }
   else
   {
-#ifdef Q_OS_WIN
     auto createdTemporary = createTemporaryLease(
       result.temporaryDatabasePath,
       result.destinationDatabasePath,
@@ -2268,10 +2041,6 @@ Service::PreparedRelocation Service::prepare(const PrepareRequest& request)
       operationSucceeded =
         prepareFreshDatabase(request, result.temporaryDatabasePath, &operationError);
     }
-#else
-    operationSucceeded =
-      prepareFreshDatabase(request, result.temporaryDatabasePath, &operationError);
-#endif
   }
   if (!operationSucceeded)
   {
@@ -2402,12 +2171,10 @@ Service::PreparedRelocation Service::prepare(const PrepareRequest& request)
     return result;
   }
   bool flushed = false;
-#ifdef Q_OS_WIN
   if (temporaryLease.has_value())
   {
     flushed = flushHeldFile(*temporaryLease, &result.errorMessage);
   }
-#endif
   if (!temporaryLease.has_value())
   {
     const auto flush =
@@ -2462,7 +2229,6 @@ Service::ValidationResult
     result.errorMessage = QStringLiteral("The prepared database is not a regular non-link file.");
     return result;
   }
-#ifdef Q_OS_WIN
   std::optional<InspectedFile> parentLease;
   std::optional<InspectedFile> fileLease;
   if (!heldExclusiveLease)
@@ -2493,12 +2259,6 @@ Service::ValidationResult
     result.errorMessage = sizeInfo.error();
     return result;
   }
-#else
-  if (!enforceDatabaseByteBudget(file.absoluteFilePath(), &result.errorMessage))
-  {
-    return result;
-  }
-#endif
   const QString connection =
     QStringLiteral("relocation_validate_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
   {
@@ -2721,7 +2481,6 @@ Service::ValidationResult Service::validateExistingDatabaseFile(const QString& d
     result.errorMessage = QStringLiteral("The selected database is not a regular non-link file.");
     return result;
   }
-#ifdef Q_OS_WIN
   auto parentLease = inspectPhysicalDirectoryForNamespaceLease(
     nativePath(file.absolutePath()));
   if (!parentLease)
@@ -2744,12 +2503,6 @@ Service::ValidationResult Service::validateExistingDatabaseFile(const QString& d
     result.errorMessage = sizeInfo.error();
     return result;
   }
-#else
-  if (!enforceDatabaseByteBudget(file.absoluteFilePath(), &result.errorMessage))
-  {
-    return result;
-  }
-#endif
   const QString connection =
     QStringLiteral("relocation_inspect_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
   {

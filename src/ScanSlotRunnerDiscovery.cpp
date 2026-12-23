@@ -47,9 +47,7 @@
 #include <utility>
 #include <variant>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
-#endif
 
 namespace scan_internal {
 
@@ -59,7 +57,6 @@ namespace {
 
 [[nodiscard]] QString currentProcessUsnTokenDiagnostic()
 {
-#ifdef Q_OS_WIN
   HANDLE rawToken = nullptr;
   if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken) == FALSE)
   {
@@ -111,9 +108,6 @@ namespace {
     .arg(GetCurrentProcessId())
     .arg(elevated ? 1 : 0)
     .arg(privilegeState);
-#else
-  return QStringLiteral("application-token=not-applicable");
-#endif
 }
 
 }  // namespace

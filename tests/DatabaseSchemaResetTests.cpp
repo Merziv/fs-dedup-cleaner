@@ -34,12 +34,10 @@
 #include <limits>
 #include <optional>
 
-#ifdef Q_OS_WIN
 #  ifndef NOMINMAX
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
-#endif
 
 namespace {
 
@@ -1925,9 +1923,6 @@ void DatabaseSchemaResetTests::explicitDatabaseManagerPathRebindRequiresClosedCo
 
 void DatabaseSchemaResetTests::activeDatabaseRetainsIdentityLeaseAgainstPathReplacement()
 {
-#ifndef Q_OS_WIN
-  QSKIP("The identity lease uses Windows delete/rename sharing semantics.");
-#else
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString databasePath = directory.filePath(QStringLiteral("active.sqlite"));
@@ -1942,14 +1937,10 @@ void DatabaseSchemaResetTests::activeDatabaseRetainsIdentityLeaseAgainstPathRepl
   QVERIFY(QFileInfo::exists(databasePath));
   QVERIFY(!QFileInfo::exists(movedPath));
   manager.close();
-#endif
 }
 
 void DatabaseSchemaResetTests::activeDatabaseRejectsMultiplyLinkedLeafBeforeOpen()
 {
-#ifndef Q_OS_WIN
-  QSKIP("The active database leaf lease uses Windows file identity semantics.");
-#else
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString databasePath = directory.filePath(QStringLiteral("multiply-linked.sqlite"));
@@ -1976,7 +1967,6 @@ void DatabaseSchemaResetTests::activeDatabaseRejectsMultiplyLinkedLeafBeforeOpen
   const QString movedPath = directory.filePath(QStringLiteral("multiply-linked-moved.sqlite"));
   QVERIFY(QFile::rename(databasePath, movedPath));
   QVERIFY(QFileInfo::exists(hardLinkPath));
-#endif
 }
 
 // PHASE3-TEMP: removed before hand-off.
@@ -6693,9 +6683,6 @@ void DatabaseSchemaResetTests::activeTrashRecoveryRejectsReset()
 
 void DatabaseSchemaResetTests::resetRollbackPreservesUnrelatedCurrentOnIdentityMismatch()
 {
-#ifndef Q_OS_WIN
-  QSKIP("Identity-bound reset rollback is Windows-only.");
-#else
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString path = directory.filePath(QStringLiteral("identity-mismatch.sqlite"));
@@ -6721,14 +6708,10 @@ void DatabaseSchemaResetTests::resetRollbackPreservesUnrelatedCurrentOnIdentityM
   QVERIFY(error.contains(QStringLiteral("unrelated current database"), Qt::CaseInsensitive));
   QCOMPARE(fileHash(path), mainBefore);
   QCOMPARE(fileHash(backupPath), backupBefore);
-#endif
 }
 
 void DatabaseSchemaResetTests::resetFinalizationPreservesReplacedBackupOnIdentityMismatch()
 {
-#ifndef Q_OS_WIN
-  QSKIP("Identity-bound reset finalization is Windows-only.");
-#else
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString path = directory.filePath(QStringLiteral("backup-mismatch.sqlite"));
@@ -6755,7 +6738,6 @@ void DatabaseSchemaResetTests::resetFinalizationPreservesReplacedBackupOnIdentit
     qPrintable(error));
   QCOMPARE(fileHash(path), mainBefore);
   QCOMPARE(fileHash(backupPath), backupBefore);
-#endif
 }
 
 void DatabaseSchemaResetTests::interruptedResetRecoveryCoversEveryReplacementBoundary()

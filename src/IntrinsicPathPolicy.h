@@ -21,9 +21,8 @@ inline constexpr std::uint32_t kIntrinsicPathPolicyVersion = 1U;
 [[nodiscard]] std::string_view intrinsicPathPolicyVersionTag() noexcept;
 
 // Identifies this machine's intrinsic protection and doesn't change while the process runs. Covers
-// the canonical application directory and, on Windows, its no-follow physical identity when
-// available. Scan and verification digests include it so work can't resume under the old protection
-// after the executable moves.
+// the application directory and its no-follow physical identity when available. Scan and verification
+// digests include it so work can't resume under the old protection after the executable moves.
 [[nodiscard]] QByteArray intrinsicPathPolicyCompatibilityIdentity();
 
 // Path and physical aliases of the running application's directory. With a junction or another

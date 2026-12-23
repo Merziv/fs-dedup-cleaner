@@ -27,12 +27,10 @@
 #include <limits>
 #include <utility>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
-#endif
 
 using app_controller_internal::kMaxVisibleFilesPerGroup;
 using app_controller_internal::loadFilesWithDatabaseQueryHelper;
@@ -50,7 +48,6 @@ constexpr int kMaxBulkMarkFilesPerGroup = 10000;
 
 constexpr int kMaxBulkMarkProbeFiles = kMaxBulkMarkFilesPerGroup + 1;
 
-#ifdef Q_OS_WIN
 bool processIsElevated()
 {
   HANDLE token = nullptr;
@@ -66,12 +63,6 @@ bool processIsElevated()
   CloseHandle(token);
   return queried == FALSE || elevation.TokenIsElevated != 0;
 }
-#else
-bool processIsElevated()
-{
-  return false;
-}
-#endif
 
 // Capability probe, nullopt when it did not finish. The native classifier answers per drive letter
 // (GetDriveTypeW on the root), so one finished answer covers the rest of a bulk call. Unparseable

@@ -22,9 +22,7 @@
 #include <atomic>
 #include <cstdio>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
-#endif
 
 namespace dedup::diagnostics {
 
@@ -471,26 +469,17 @@ void setError(QString* errorMessage, const QString& message)
 
 bool sameDirectory(const QString& left, const QString& right)
 {
-#ifdef Q_OS_WIN
   return left.compare(right, Qt::CaseInsensitive) == 0;
-#else
-  return left == right;
-#endif
 }
 
 bool isRemoteStoragePath(const QString& path)
 {
-#ifdef Q_OS_WIN
   const QString nativeRoot = QDir::toNativeSeparators(QDir(path).rootPath());
   if (nativeRoot.isEmpty())
   {
     return true;
   }
   return GetDriveTypeW(reinterpret_cast<LPCWSTR>(nativeRoot.utf16())) == DRIVE_REMOTE;
-#else
-  Q_UNUSED(path);
-  return false;
-#endif
 }
 
 }  // namespace

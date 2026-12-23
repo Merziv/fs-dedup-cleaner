@@ -25,15 +25,11 @@
 #include <optional>
 #include <vector>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
 
 #include <winternl.h>
-#endif
 
 namespace scan_internal {
-
-#ifdef Q_OS_WIN
 
 enum class ScanSpoolDirectoryOpenMode : std::uint8_t
 {
@@ -131,7 +127,6 @@ private:
   FILE_ID_INFO m_identity{};
   bool m_identityValid = false;
 };
-#endif
 
 void scavengeStaleScanSpools(
   const std::function<bool()>& cancellationRequested,
@@ -351,11 +346,7 @@ private:
 
   std::function<void()> m_afterNamespaceLeaseForTesting;
   std::function<void()> m_beforeDatabaseOpenForTesting;
-#ifdef Q_OS_WIN
   PrivateScanSpoolHandle m_fileGuard;
-#else
-  QTemporaryFile m_file;
-#endif
   QString m_databasePath;
   QString m_connectionName;
   QSqlDatabase m_database;
@@ -470,12 +461,8 @@ private:
   static constexpr qint64 kMaximumBytes = 8LL * 1024LL * 1024LL * 1024LL;
   static constexpr qint64 kFlushRecordInterval = 16'384;
   dedup::OperationHandleBudget::Lease m_fileHandleReservation;
-#ifdef Q_OS_WIN
   QFile m_file;
   QString m_filePath;
-#else
-  QTemporaryFile m_file;
-#endif
   bool m_includeSequence = false;
   QVector<Section> m_sections;
   QVector<int> m_deviceSlotsByScope;
@@ -539,11 +526,7 @@ private:
 
   std::function<void()> m_afterNamespaceLeaseForTesting;
   std::function<void()> m_beforeDatabaseOpenForTesting;
-#ifdef Q_OS_WIN
   PrivateScanSpoolHandle m_fileGuard;
-#else
-  QTemporaryFile m_file;
-#endif
   QString m_databasePath;
   QString m_connectionName;
   QSqlDatabase m_database;

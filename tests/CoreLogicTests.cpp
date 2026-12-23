@@ -55,7 +55,6 @@
 #include <QtSql/QSqlRecord>
 #include <QtTest/QTest>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -65,7 +64,6 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wrl/client.h>
-#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -276,7 +274,6 @@ struct HandleHeadroomTimingProbe final
   std::array<std::atomic<qint64>, phaseCount> lastMs;
 };
 
-#ifdef Q_OS_WIN
 bool recycleTestFile(const QString& path)
 {
   std::wstring multiString =
@@ -647,8 +644,6 @@ bool inspectPrivateScanSpool(
   }
   return true;
 }
-
-#endif
 
 bool insertCompletedRun(QSqlDatabase& db)
 {
@@ -1168,7 +1163,6 @@ QStringList sortedCachedPaths(const QString& databasePath)
   return paths;
 }
 
-#ifdef Q_OS_WIN
 // Only an elevated process can read the real journal, so tests choose the answer.
 void setJournalForTest(ScanRequest* request, const QString& scope, const bool available)
 {
@@ -1200,7 +1194,6 @@ void setJournalForTest(ScanRequest* request, const QString& scope, const bool av
       return page;
     };
 }
-#endif
 
 bool createTrashCacheRows(
   const QString& databasePath,
@@ -1572,7 +1565,6 @@ void verifyUnsafeValidatedStageStopCannotPersistPartialResults(
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
 }
 
-#ifdef Q_OS_WIN
 qsizetype currentProcessHandleCount()
 {
   DWORD count = 0;
@@ -1907,7 +1899,6 @@ QString describeNewProcessHandles(
   return descriptions.isEmpty() ? QStringLiteral("no new handle identity was enumerated")
                                 : descriptions.join(QStringLiteral("; "));
 }
-#endif
 
 QVector<dedup::DuplicateGroup> loadGroupsFromPath(
   const QString& databasePath,
@@ -2114,7 +2105,6 @@ constexpr auto kTrashCrashHelperArgument = "--trash-crash-helper";
 
 int runTrashCrashHelper(const QStringList& arguments)
 {
-#ifdef Q_OS_WIN
   if (arguments.size() != 6) return 91;
   bool boundaryValid = false;
   const int boundaryValue = arguments.at(5).toInt(&boundaryValid);
@@ -2146,10 +2136,6 @@ int runTrashCrashHelper(const QStringList& arguments)
                                   .toUtf8();
   std::fprintf(stderr, "%s\n", diagnostic.constData());
   return 93;
-#else
-  static_cast<void>(arguments);
-  return 94;
-#endif
 }
 
 constexpr auto kScanSpoolCrashHelperArgument = "--scan-spool-crash-helper";
@@ -2161,7 +2147,6 @@ constexpr int kScanSpoolCrashExitCode = 198;
 
 int runScanSpoolHelper(const QStringList& arguments, const bool crashAtIdentityOpen)
 {
-#ifdef Q_OS_WIN
   const bool cancelDuringCleanup =
     !crashAtIdentityOpen && arguments.size() == 5 && arguments.at(4) == QStringLiteral("cancel");
   if (
@@ -2230,16 +2215,10 @@ int runScanSpoolHelper(const QStringList& arguments, const bool crashAtIdentityO
   std::fprintf(
     stderr, "Scan spool crash helper missed its failpoint: %s\n", qPrintable(result.errorMessage));
   return 96;
-#else
-  static_cast<void>(arguments);
-  static_cast<void>(crashAtIdentityOpen);
-  return 97;
-#endif
 }
 
 int runScanSpoolSwapTempHelper(const QStringList& arguments)
 {
-#ifdef Q_OS_WIN
   if (arguments.size() != 6)
   {
     return 102;
@@ -2292,15 +2271,10 @@ int runScanSpoolSwapTempHelper(const QStringList& arguments)
     result.cancelled ? 1 : 0,
     qPrintable(result.errorMessage));
   return 103;
-#else
-  static_cast<void>(arguments);
-  return 104;
-#endif
 }
 
 int runScanSpoolReparseTempHelper(const QStringList& arguments)
 {
-#ifdef Q_OS_WIN
   if (arguments.size() != 4)
   {
     return 98;
@@ -2321,15 +2295,10 @@ int runScanSpoolReparseTempHelper(const QStringList& arguments)
     result.cancelled ? 1 : 0,
     qPrintable(result.errorMessage));
   return 99;
-#else
-  static_cast<void>(arguments);
-  return 100;
-#endif
 }
 
 int runScanSpoolNamespaceLeaseHelper(const QStringList& arguments)
 {
-#ifdef Q_OS_WIN
   if (arguments.size() != 9)
   {
     return 105;
@@ -2457,10 +2426,6 @@ int runScanSpoolNamespaceLeaseHelper(const QStringList& arguments)
     sentinelUntouched ? 1 : 0,
     qPrintable(result.errorMessage));
   return 107;
-#else
-  static_cast<void>(arguments);
-  return 108;
-#endif
 }
 
 }  // namespace
@@ -3181,10 +3146,8 @@ void CoreLogicTests::pathNormalizationIsIdempotentForSeparatorRoots()
   QVERIFY(
     dedup::normalizePathForCompare(dedup::normalizePathForCompare(whitespaceReproducer)).isEmpty());
 
-#ifdef Q_OS_WIN
   const QString nativeReproducer = dedup::normalizePathForCompare(QStringLiteral("\\\\\\\\\\\\"));
   QVERIFY(nativeReproducer.isEmpty());
-#endif
 }
 
 void CoreLogicTests::binaryPathIdentityPreservesCaseWhileV5ComparisonRemainsCompatible()
@@ -3216,7 +3179,6 @@ void CoreLogicTests::scopeLikeFilterEscapesWildcardsAndSkipsEmptyScopes()
     {QString(), QStringLiteral("c:/photos_%2026"), QStringLiteral("   ")});
 
   QVERIFY(!filter.clause.isEmpty());
-#ifdef Q_OS_WIN
   QVERIFY(filter.clause.contains(QStringLiteral("path LIKE ? ESCAPE '\\'")));
   QVERIFY(!filter.clause.contains(QStringLiteral("LOWER(path) LIKE")));
   QVERIFY(filter.values.contains(QStringLiteral("c:/photos\\_\\%2026/%")));
@@ -3263,18 +3225,11 @@ void CoreLogicTests::scopeLikeFilterEscapesWildcardsAndSkipsEmptyScopes()
       QStringLiteral("c:/scope/") + QChar(letter) + QStringLiteral("/%"));
   }
   QVERIFY(sigmaFilter.values.at(2).contains(QChar(0x03C3)));
-#else
-  QVERIFY(filter.clause.contains(QStringLiteral("path >= ? AND path < ?")));
-  QVERIFY(filter.values.contains(QStringLiteral("c:/photos_%2026/")));
-  QVERIFY(filter.values.contains(QStringLiteral("c:/photos_%20260")));
-  QCOMPARE(filter.values.size(), 2);
-#endif
 }
 
 void CoreLogicTests::
   scopeLikeFilterMatchesAsciiPartneredNonAsciiPathsWithoutCrossMatchingAsciiSiblings()
 {
-#ifdef Q_OS_WIN
   const QString connectionName = QStringLiteral("scope_like_ascii_partner_%1")
                                    .arg(QUuid::createUuid().toString(QUuid::Id128));
   QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
@@ -3367,9 +3322,6 @@ void CoreLogicTests::
   db.close();
   db = QSqlDatabase();
   QSqlDatabase::removeDatabase(connectionName);
-#else
-  QSKIP("Windows NTFS LIKE/GLOB non-ASCII matching is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::escapedLikePatternsTreatWildcardsAsLiteralPathCharacters()
@@ -3696,7 +3648,6 @@ void CoreLogicTests::scopeAndIntrinsicSqlMatchLowerPathReference()
               check.value(2).toLongLong()};
     };
 
-#ifdef Q_OS_WIN
     const QStringList scopeSpellings{
       QStringLiteral("C:/Photos"),
       QStringLiteral("c:/PHOTOS_%2026"),
@@ -3739,7 +3690,6 @@ void CoreLogicTests::scopeAndIntrinsicSqlMatchLowerPathReference()
     }
     QVERIFY(scopeAdmitted > 0);
     QVERIFY(scopeRejected > 0);
-#endif
 
     const QString legacyIntrinsic =
       legacyIntrinsicProtectedPathSqlClause(QStringLiteral("files.path"));
@@ -6958,7 +6908,6 @@ void CoreLogicTests::cloudPlaceholderHelperReturnsFalseForNormalFile()
 
 void CoreLogicTests::scanDurableDiscoveryPauseStopsLeasingAndResumesValidation()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
 
@@ -7150,14 +7099,10 @@ void CoreLogicTests::scanDurableDiscoveryPauseStopsLeasingAndResumesValidation()
       validationCallbacks.load(std::memory_order_acquire) > 0,
       "Resumed discovery never dispatched validation work.");
   }
-#else
-  QSKIP("Durable discovery pause integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDurableDiscoveryRapidResumeAcrossScopes()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
 
@@ -7254,14 +7199,10 @@ void CoreLogicTests::scanDurableDiscoveryRapidResumeAcrossScopes()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Durable discovery rapid-resume integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDurableDiscoveryPauseCancellationReturnsLeases()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
 
@@ -7394,14 +7335,10 @@ void CoreLogicTests::scanDurableDiscoveryPauseCancellationReturnsLeases()
     QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
     QCOMPARE(leasedFiles, qint64{0});
   }
-#else
-  QSKIP("Durable discovery pause integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanPauseAcknowledgesGatedCandidateValidationAndResumesWithoutLeakedLeases()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
 
@@ -7761,14 +7698,10 @@ void CoreLogicTests::scanPauseAcknowledgesGatedCandidateValidationAndResumesWith
   QCOMPARE(cancelled.leasedDirectories, qint64{0});
   QCOMPARE(cancelled.leasedFiles, qint64{0});
   QCOMPARE(cancelled.activeVolumeLeases, qint64{0});
-#else
-  QSKIP("Final candidate-validation pause integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDurableDiscoveryCancellationDuringEnumerationIsPrompt()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
 
@@ -7902,9 +7835,6 @@ void CoreLogicTests::scanDurableDiscoveryCancellationDuringEnumerationIsPrompt()
   QVERIFY2(
     request.writeCoordinator->close(std::chrono::seconds(2)),
     "The writer did not close after discovery cancellation.");
-#else
-  QSKIP("Durable discovery cancellation integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDurableNativeAdmissionRunsOutsideCoordinatorAndSettles_data()
@@ -7918,7 +7848,6 @@ void CoreLogicTests::scanDurableNativeAdmissionRunsOutsideCoordinatorAndSettles_
 
 void CoreLogicTests::scanDurableNativeAdmissionRunsOutsideCoordinatorAndSettles()
 {
-#ifdef Q_OS_WIN
   QFETCH(bool, cancelAdmission);
   QFETCH(bool, pressureRetry);
   QTemporaryDir tempDir;
@@ -8231,9 +8160,6 @@ void CoreLogicTests::scanDurableNativeAdmissionRunsOutsideCoordinatorAndSettles(
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   QCOMPARE(handleBudget->telemetry().liveHandles, qsizetype{0});
   QCOMPARE(scheduler->telemetrySnapshot().externalDescriptorCount, std::uint64_t{0});
-#else
-  QSKIP("Durable native admission integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDurableNativeAdmissionPauseDuringHandlePressureResumes_data()
@@ -8245,7 +8171,6 @@ void CoreLogicTests::scanDurableNativeAdmissionPauseDuringHandlePressureResumes_
 
 void CoreLogicTests::scanDurableNativeAdmissionPauseDuringHandlePressureResumes()
 {
-#ifdef Q_OS_WIN
   QFETCH(bool, cancelWhilePaused);
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
@@ -8490,14 +8415,10 @@ void CoreLogicTests::scanDurableNativeAdmissionPauseDuringHandlePressureResumes(
   QCOMPARE(handleBudget->telemetry().liveHandles, qsizetype{0});
   QCOMPARE(scheduler->telemetrySnapshot().externalDescriptorCount, std::uint64_t{0});
   QCOMPARE(scheduler->telemetrySnapshot().externalDescriptorBytes, std::uint64_t{0});
-#else
-  QSKIP("Durable native admission pause integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDurableNativeAdmissionCancellationDuringInspectionResumesWithoutRejection()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -8589,14 +8510,10 @@ void CoreLogicTests::scanDurableNativeAdmissionCancellationDuringInspectionResum
   QCOMPARE(handleBudget->telemetry().liveHandles, qsizetype{0});
   QCOMPARE(scheduler->telemetrySnapshot().externalDescriptorCount, std::uint64_t{0});
   QCOMPARE(scheduler->telemetrySnapshot().externalDescriptorBytes, std::uint64_t{0});
-#else
-  QSKIP("Durable native inspection cancellation integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDurableDiscoveryStreamDescriptorLeaseReleasesOnCompletionAndCancellation()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -8730,14 +8647,10 @@ void CoreLogicTests::scanDurableDiscoveryStreamDescriptorLeaseReleasesOnCompleti
     QCOMPARE(settled.externalDescriptorCount, std::uint64_t{0});
     QCOMPARE(settled.externalDescriptorBytes, std::uint64_t{0});
   }
-#else
-  QSKIP("Durable discovery stream descriptor lease integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCompactSpoolDoesNotBlockInitialLease()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
 
@@ -8920,14 +8833,10 @@ void CoreLogicTests::scanCompactSpoolDoesNotBlockInitialLease()
     leaseElapsed >= 0 && leaseElapsed < 2'500,
     qPrintable(QStringLiteral(
       "Initial durable lease was delayed %1 ms by compact frontier work.").arg(leaseElapsed)));
-#else
-  QSKIP("Compact-spool admission regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanChildOnlyDiscoveryAppendRefreshesFrontierOnce()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -9131,14 +9040,10 @@ void CoreLogicTests::scanChildOnlyDiscoveryAppendRefreshesFrontierOnce()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Child-only durable discovery append integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanAuthoritativeProgressOvertakingAppendAcknowledgementDoesNotInflateCounts()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -9181,14 +9086,10 @@ void CoreLogicTests::scanAuthoritativeProgressOvertakingAppendAcknowledgementDoe
   QCOMPARE(result.plannedTotal, qint64{1});
   QCOMPARE(result.directoriesCompleted, qint64{3});
   QCOMPARE(result.directoriesPending, qint64{0});
-#else
-  QSKIP("Durable discovery acknowledgement regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRejectedDurableProgressReadDoesNotPoisonLocalCache()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -9411,14 +9312,10 @@ void CoreLogicTests::scanRejectedDurableProgressReadDoesNotPoisonLocalCache()
   QCOMPARE(result.committedFileResults, qint64{kExpectedFileCount});
   QCOMPARE(result.discoveredCandidates, qint64{kExpectedFileCount});
   QCOMPARE(result.plannedTotal, qint64{kExpectedFileCount});
-#else
-  QSKIP("Durable progress cache overtaking regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanFirstDurableProgressReadAdoptsMatchingSharedSnapshot()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -9621,14 +9518,10 @@ void CoreLogicTests::scanFirstDurableProgressReadAdoptsMatchingSharedSnapshot()
   QCOMPARE(result.committedFileResults, qint64{kExpectedFileCount});
   QCOMPARE(result.discoveredCandidates, qint64{kExpectedFileCount});
   QCOMPARE(result.plannedTotal, qint64{kExpectedFileCount});
-#else
-  QSKIP("First-read durable progress fallback is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDiscoveryEmptyDirectoryBurstsPreserveEventsAndClosePlan()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -9706,9 +9599,6 @@ void CoreLogicTests::scanDiscoveryEmptyDirectoryBurstsPreserveEventsAndClosePlan
   QCOMPARE(integerScalarFromDatabase(request.databasePath, QStringLiteral(
     "SELECT COUNT(*) FROM scan_directory_completion_queue"), &errorMessage), qint64{0});
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
-#else
-  QSKIP("Native discovery producer regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::preCancelledScanDoesNotCommitCacheRows()
@@ -11787,7 +11677,6 @@ void CoreLogicTests::interruptedPartialRecoveryPublishesWholeSealedRunAcrossKeys
 
 void CoreLogicTests::partialPersistenceFailureRollsBackRowsAndFrontierTogether()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -11953,14 +11842,10 @@ void CoreLogicTests::partialPersistenceFailureRollsBackRowsAndFrontierTogether()
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   request.writeCoordinator.reset();
   QVERIFY(coordinator->stopAndJoin());
-#else
-  QSKIP("Handle-bound partial persistence recovery regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::cancelDuringRunningStageWritePersistsValidatedBatchAndPriorRows()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -12073,14 +11958,10 @@ void CoreLogicTests::cancelDuringRunningStageWritePersistsValidatedBatchAndPrior
 
   request.writeCoordinator.reset();
   QVERIFY(coordinator->stopAndJoin());
-#else
-  QSKIP("Running staged-write cancellation regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::cancelWhileReplacingStageWriteRetainsBothValidatedBatches()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -12160,14 +12041,10 @@ void CoreLogicTests::cancelWhileReplacingStageWriteRetainsBothValidatedBatches()
   QVERIFY(!resumed.cancelled);
   QCOMPARE(cachedPathsFromDatabase(databasePath, &databaseError).size(), 600);
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Running staged-write cancellation regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::partialPersistenceObserverExceptionPreservesCommittedRowsAndWriter()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -12238,9 +12115,6 @@ void CoreLogicTests::partialPersistenceObserverExceptionPreservesCommittedRowsAn
 
   request.writeCoordinator.reset();
   QVERIFY(coordinator->stopAndJoin());
-#else
-  QSKIP("Partial persistence observer exception regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::stagedRunPartialPersistenceIsBoundedAndSurvivesNextScan()
@@ -12707,7 +12581,6 @@ void CoreLogicTests::interruptedPartialRecoveryAfterCrashBetweenPagesMatchesOneS
 
 void CoreLogicTests::scanProcessesSixtyFourDeepHashesWithinHandleBudget()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -12842,14 +12715,10 @@ void CoreLogicTests::scanProcessesSixtyFourDeepHashesWithinHandleBudget()
     finalHandles <= baselineHandles + 8,
     qPrintable(
       QStringLiteral("Scan leaked %1 process handles.").arg(finalHandles - baselineHandles)));
-#else
-  QSKIP("Process native-handle queue regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDurableDiscoveryHeadroomPreventsQueuedCandidateSaturation()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -13130,14 +12999,10 @@ void CoreLogicTests::scanDurableDiscoveryHeadroomPreventsQueuedCandidateSaturati
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Durable producer headroom regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanImpossibleCandidateHandleHeadroomFailsClosedWithoutLivelock()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -13235,9 +13100,6 @@ void CoreLogicTests::scanImpossibleCandidateHandleHeadroomFailsClosedWithoutLive
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   QVERIFY(cachedHashForPath(request.databasePath, incomingPath, &databaseError).isEmpty());
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Candidate handle-floor regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRejectedTraversalFailsScopeWithoutLivelock_data()
@@ -13249,7 +13111,6 @@ void CoreLogicTests::scanRejectedTraversalFailsScopeWithoutLivelock_data()
 
 void CoreLogicTests::scanRejectedTraversalFailsScopeWithoutLivelock()
 {
-#ifdef Q_OS_WIN
   QFETCH(bool, forceAuthoritativeProgress);
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
@@ -13347,14 +13208,10 @@ void CoreLogicTests::scanRejectedTraversalFailsScopeWithoutLivelock()
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   QVERIFY(cachedHashForPath(request.databasePath, deepIncoming, &databaseError).isEmpty());
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Traversal handle-floor regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRetainedDeepRowImpossibleFinalHeadroomFailsClosedWithoutLivelock()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -13482,14 +13339,10 @@ void CoreLogicTests::scanRetainedDeepRowImpossibleFinalHeadroomFailsClosedWithou
   QVERIFY(dedup::isSha256HexDigest(
     cachedHashForPath(request.databasePath, incomingPhoto, &databaseError)));
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Final publication handle-floor regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanSchedulerCancellationCompletesQueuedFuturesAndAllowsImmediateRescan()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -13714,14 +13567,10 @@ void CoreLogicTests::scanSchedulerCancellationCompletesQueuedFuturesAndAllowsImm
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &databaseError)),
     normalizeAndSortPaths(expectedPaths));
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Work-scheduler cancellation and immediate-rescan regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCancelledHashResultLeavesDurableCandidateResumable()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -13769,14 +13618,10 @@ void CoreLogicTests::scanCancelledHashResultLeavesDurableCandidateResumable()
   QVERIFY(!resumed.cancelled);
   QCOMPARE(cachedPathsFromDatabase(request.databasePath, &databaseError), QStringList{candidate});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Hash cancellation durability regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanWorkerExceptionFailsTheScan()
 {
-#ifdef Q_OS_WIN
   for (const bool throwWhileHashing : {false, true})
   {
     QTemporaryDir tempDir;
@@ -13810,9 +13655,6 @@ void CoreLogicTests::scanWorkerExceptionFailsTheScan()
     QCOMPARE(cachedPathsFromDatabase(request.databasePath, &databaseError), QStringList{candidate});
     QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   }
-#else
-  QSKIP("The scan pipeline is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::workSchedulerCancelsOnlyQueuedTaskGroup()
@@ -13940,7 +13782,6 @@ void CoreLogicTests::workSchedulerGroupIdleDoesNotWaitForOtherGroups()
 
 void CoreLogicTests::scanEligibilitySpoolPrefixCompressionPreservesCandidates()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -14020,14 +13861,10 @@ void CoreLogicTests::scanEligibilitySpoolPrefixCompressionPreservesCandidates()
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &errorMessage)),
     normalizeAndSortPaths(expectedPaths));
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
-#else
-  QSKIP("Physical-identity eligibility spool regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupEligibilitySpoolTotalBoundPreservesPublishedIndex()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -14058,14 +13895,10 @@ void CoreLogicTests::scanCleanupEligibilitySpoolTotalBoundPreservesPublishedInde
   QString errorMessage;
   QCOMPARE(cachedPathsFromDatabase(request.databasePath, &errorMessage), QStringList{baselinePath});
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
-#else
-  QSKIP("Cleanup eligibility-spool bound regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDeduplicateModePreservesEligibilityFifo()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -14098,14 +13931,10 @@ void CoreLogicTests::scanDeduplicateModePreservesEligibilityFifo()
   QVERIFY2(result.errorMessage.isEmpty(), qPrintable(result.errorMessage));
   QCOMPARE(result.processed, 24);
   QCOMPARE(dispatchedOrder, discoveredOrder);
-#else
-  QSKIP("Authorized Deduplicate FIFO regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDeduplicateFeederKeepsFastDeviceRunnableBehindSlowFirstSpool()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString slowScope = QDir(tempDir.path()).filePath(QStringLiteral("slow"));
@@ -14234,9 +14063,6 @@ void CoreLogicTests::scanDeduplicateFeederKeepsFastDeviceRunnableBehindSlowFirst
 
   runMode(dedup::ScanSchedulingMode::Deduplicate, QStringLiteral("deduplicate.sqlite"));
   runMode(dedup::ScanSchedulingMode::Cleanup, QStringLiteral("cleanup.sqlite"));
-#else
-  QSKIP("End-to-end device-feeder fairness is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanMetadataReplayQuotaAllocatorUsesSpareCredits()
@@ -14372,7 +14198,6 @@ void CoreLogicTests::scanMetadataReplayQuotaAllocatorUsesSpareCredits()
 
 void CoreLogicTests::scanDeduplicateReplayContinuesFastDeviceAcrossMaterializedPage()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString slowScope = QDir(tempDir.path()).filePath(QStringLiteral("slow"));
@@ -14704,14 +14529,10 @@ void CoreLogicTests::scanDeduplicateReplayContinuesFastDeviceAcrossMaterializedP
     }
     QCOMPARE(normalizeAndSortPaths(openedPaths), normalizeAndSortPaths(expectedOpenedPaths));
   }
-#else
-  QSKIP("Cross-page Deduplicate feeder fairness is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDeduplicateReplayCancellationReleasesAllDeviceQuotas()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString firstScope = QDir(tempDir.path()).filePath(QStringLiteral("first"));
@@ -14932,14 +14753,10 @@ void CoreLogicTests::scanDeduplicateReplayCancellationReleasesAllDeviceQuotas()
       &databaseError),
     qint64{kTotalCandidates});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Deduplicate quota cancellation regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCandidateValidationCancellationInterruptsBlockedPreOpenAndRollsBack()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -15061,14 +14878,10 @@ void CoreLogicTests::scanCandidateValidationCancellationInterruptsBlockedPreOpen
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &cacheError)),
     normalizeAndSortPaths(QStringList{baselinePath, blockedPath}));
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
-#else
-  QSKIP("Scheduler-owned pre-open cancellation regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanUsnNativeCancellationIsBoundedAndAllowsImmediateRescan()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -15280,14 +15093,10 @@ void CoreLogicTests::scanUsnNativeCancellationIsBoundedAndAllowsImmediateRescan(
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &cacheError)),
     normalizeAndSortPaths(QStringList{baselinePath, incomingPath}));
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
-#else
-  QSKIP("Bounded USN cancellation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanUsnNativeTimeoutFallsBackToFullTraversal()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -15382,14 +15191,10 @@ void CoreLogicTests::scanUsnNativeTimeoutFallsBackToFullTraversal()
     QCOMPARE(device.externalDescriptorBytes, std::uint64_t{0});
     QCOMPARE(device.externalDescriptorCount, std::uint64_t{0});
   }
-#else
-  QSKIP("Bounded USN timeout fallback is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanIndexesRenamedEntriesAtTheirNewPaths()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -15419,14 +15224,10 @@ void CoreLogicTests::scanIndexesRenamedEntriesAtTheirNewPaths()
   const ScanResult second = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
   QCOMPARE(second.terminationReason, dedup::ScanTerminationReason::Completed);
   QCOMPARE(sortedCachedPaths(request.databasePath), sortedFilesOnDisk(scope));
-#else
-  QSKIP("Physical file identity regressions are Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanContinuedWithoutJournalKeepsIndexedFiles()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -15460,9 +15261,6 @@ void CoreLogicTests::scanContinuedWithoutJournalKeepsIndexedFiles()
   const ScanResult continued = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
   QCOMPARE(continued.terminationReason, dedup::ScanTerminationReason::Completed);
   QCOMPARE(sortedCachedPaths(request.databasePath), sortedFilesOnDisk(scope));
-#else
-  QSKIP("USN journal routing is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCancelledBeforeCompletionSeesLaterChanges_data()
@@ -15474,7 +15272,6 @@ void CoreLogicTests::scanCancelledBeforeCompletionSeesLaterChanges_data()
 
 void CoreLogicTests::scanCancelledBeforeCompletionSeesLaterChanges()
 {
-#ifdef Q_OS_WIN
   QFETCH(bool, sessionHasJournal);
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
@@ -15511,14 +15308,10 @@ void CoreLogicTests::scanCancelledBeforeCompletionSeesLaterChanges()
   const ScanResult next = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
   QCOMPARE(next.terminationReason, dedup::ScanTerminationReason::Completed);
   QCOMPARE(sortedCachedPaths(request.databasePath), sortedFilesOnDisk(scope));
-#else
-  QSKIP("USN journal routing is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanReadsNoDimensionsFromSvgContent()
 {
-#ifdef Q_OS_WIN
   // Without a width and height Qt has to draw the SVG to measure it. Nested <use> elements make
   // that take hours.
   QTemporaryDir tempDir;
@@ -15546,14 +15339,10 @@ void CoreLogicTests::scanReadsNoDimensionsFromSvgContent()
   };
   QCOMPARE(widthOf("photo.png"), qint64{40});
   QVERIFY(widthOf("drawing.jpg") <= 0);
-#else
-  QSKIP("Header reads from an open handle are Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCountsNamesThatWindowsRefuses()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -15595,14 +15384,10 @@ void CoreLogicTests::scanCountsNamesThatWindowsRefuses()
   QCOMPARE(second.skippedInvalidEntries, 3);
   QCOMPARE(second.terminationReason, dedup::ScanTerminationReason::Completed);
   QCOMPARE(sortedCachedPaths(request.databasePath).size(), qsizetype{3});
-#else
-  QSKIP("Reserved Win32 names are Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanReusedNonJournalSessionStaysNonJournalWhenJournalAppears()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -15679,9 +15464,6 @@ void CoreLogicTests::scanReusedNonJournalSessionStaysNonJournalWhenJournalAppear
     QVERIFY2(error.isEmpty(), qPrintable(error));
   }
   QCOMPARE(journalReads.load(), 0);
-#else
-  QSKIP("USN journal routing is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanFallbackReasonExplainsWhyInPlainWords_data()
@@ -15753,7 +15535,6 @@ void CoreLogicTests::scanFallbackReasonExplainsWhyInPlainWords()
 
 void CoreLogicTests::scanUsnTransientSlowReadRetriesInsteadOfFallingBack()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -15876,14 +15657,10 @@ void CoreLogicTests::scanUsnTransientSlowReadRetriesInsteadOfFallingBack()
     cursor.finish();
     database.close();
   }
-#else
-  QSKIP("Bounded USN transient retry is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanUsnFastPathDirectTokenCancellationRollsBackCheckpoint()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -16024,9 +15801,6 @@ void CoreLogicTests::scanUsnFastPathDirectTokenCancellationRollsBackCheckpoint()
   QCOMPARE(unchanged.discoveredCandidates, qint64{0});
   QCOMPARE(unchanged.plannedTotal, qint64{0});
   QCOMPARE(unchanged.processed, qint64{0});
-#else
-  QSKIP("USN journal fast-path cancellation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanBaselineReconcilesChangesBeforeFinalFence_data()
@@ -16041,7 +15815,6 @@ void CoreLogicTests::scanBaselineReconcilesChangesBeforeFinalFence_data()
 
 void CoreLogicTests::scanBaselineReconcilesChangesBeforeFinalFence()
 {
-#ifdef Q_OS_WIN
   QFETCH(bool, rewriteDuringBaseline);
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
@@ -16201,14 +15974,10 @@ void CoreLogicTests::scanBaselineReconcilesChangesBeforeFinalFence()
     cachedHash
     != QString::fromLatin1(
       QCryptographicHash::hash(originalBytes, QCryptographicHash::Sha256).toHex()));
-#else
-  QSKIP("Baseline journal reconciliation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalCancellationAfterCommittedPageResumesToStableFence()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -16518,9 +16287,6 @@ void CoreLogicTests::scanJournalCancellationAfterCommittedPageResumesToStableFen
   // Resume applies only the remaining page up to the stable fence.
   QCOMPARE(cachedPathsFromDatabase(request.databasePath, &cacheError), QStringList{});
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
-#else
-  QSKIP("Committed journal-page cancellation and resume is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRejectsOverlappingJournalScanBeforeRecovery_data()
@@ -16534,7 +16300,6 @@ void CoreLogicTests::scanRejectsOverlappingJournalScanBeforeRecovery_data()
 void CoreLogicTests::scanRejectsOverlappingJournalScanBeforeRecovery()
 {
   QFETCH(QString, aliasKind);
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -16738,14 +16503,10 @@ void CoreLogicTests::scanRejectsOverlappingJournalScanBeforeRecovery()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Overlapping journal scan admission regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalFastPathPreservesCursorAcrossIrrelevantPage()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -17176,14 +16937,10 @@ void CoreLogicTests::scanJournalFastPathPreservesCursorAcrossIrrelevantPage()
     cachedHashForPath(request.databasePath, filePath, &cacheError),
     QString::fromLatin1(QCryptographicHash::hash(changedBytes, QCryptographicHash::Sha256).toHex()));
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
-#else
-  QSKIP("Journal cursor checkpoint regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalDeletedOutOfScopeSubtreeDoesNotForceFallback()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -17315,9 +17072,6 @@ void CoreLogicTests::scanJournalDeletedOutOfScopeSubtreeDoesNotForceFallback()
     cursor.finish();
     database.close();
   }
-#else
-  QSKIP("Journal out-of-scope tombstone handling is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanMaterializedJournalReplayBoundaries_data()
@@ -17333,7 +17087,6 @@ void CoreLogicTests::scanMaterializedJournalReplayBoundaries_data()
 
 void CoreLogicTests::scanMaterializedJournalReplayBoundaries()
 {
-#ifdef Q_OS_WIN
   QFETCH(QString, scenario);
 
   QTemporaryDir tempDir;
@@ -17860,14 +17613,10 @@ void CoreLogicTests::scanMaterializedJournalReplayBoundaries()
   QCOMPARE(state.first, kMaterializedCursor);
   QVERIFY(!state.second.contains(static_cast<int>(dedup::JournalCandidateState::Pending)));
   QVERIFY(!state.second.contains(static_cast<int>(dedup::JournalCandidateState::Leased)));
-#else
-  QSKIP("Materialized journal replay regressions are Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalFastPathRejectsStalePlanIdentity()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -17985,14 +17734,10 @@ void CoreLogicTests::scanJournalFastPathRejectsStalePlanIdentity()
   QCOMPARE(stale.discoveredCandidates, qint64{0});
   QCOMPARE(stale.plannedTotal, qint64{0});
   QCOMPARE(stale.processed, 0);
-#else
-  QSKIP("Journal plan identity rejection is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalCapturedFenceIgnoresLateHeadAndDefersNextGeneration()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -18379,9 +18124,6 @@ void CoreLogicTests::scanJournalCapturedFenceIgnoresLateHeadAndDefersNextGenerat
     volume.finish();
     database.close();
   }
-#else
-  QSKIP("Captured journal fence regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalPageResolutionCancellationOnFinalParentResolve_data()
@@ -18393,7 +18135,6 @@ void CoreLogicTests::scanJournalPageResolutionCancellationOnFinalParentResolve_d
 
 void CoreLogicTests::scanJournalPageResolutionCancellationOnFinalParentResolve()
 {
-#ifdef Q_OS_WIN
   QFETCH(bool, mutateAuthorizationEpoch);
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
@@ -18692,14 +18433,10 @@ void CoreLogicTests::scanJournalPageResolutionCancellationOnFinalParentResolve()
     QCOMPARE(queue.value(0).toInt(), 0);
     database.close();
   }
-#else
-  QSKIP("Journal page resolution cancellation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalCreateAppliesBoundedDelta()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -19054,14 +18791,10 @@ void CoreLogicTests::scanJournalCreateAppliesBoundedDelta()
   QVERIFY(deletedPlan->membershipKeys.isEmpty());
   QCOMPARE(cachedPathsFromDatabase(request.databasePath, &cacheError), QStringList{sentinelPath});
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
-#else
-  QSKIP("USN create/modify/delete integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalTombstoneAndRenamePreserveSameGenerationMembership()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -19457,14 +19190,10 @@ void CoreLogicTests::scanJournalTombstoneAndRenamePreserveSameGenerationMembersh
   QCOMPARE(cachedPathsFromDatabase(request.databasePath, &cacheError), QStringList{sentinelPath});
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
   QCOMPARE(readCalls.load(std::memory_order_acquire), 4);
-#else
-  QSKIP("Same-generation journal tombstone/rename integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalCoalescesSameCanonicalPathFromDifferentPhysicalIdentities()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -19698,14 +19427,10 @@ void CoreLogicTests::scanJournalCoalescesSameCanonicalPathFromDifferentPhysicalI
   QCOMPARE(membership.value(1).toByteArray(), expectedParts.leafHash);
   QVERIFY(!membership.next());
   database.close();
-#else
-  QSKIP("Journal same-path physical-identity integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalDoubleRenameCoalescesEarliestRenameFrom()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -19817,14 +19542,10 @@ void CoreLogicTests::scanJournalDoubleRenameCoalescesEarliestRenameFrom()
   QVERIFY(!cached.contains(aFile));
   QVERIFY(!cached.contains(bFile));
   QVERIFY(cached.contains(cFile));
-#else
-  QSKIP("USN double-rename coalescing integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalHardLinkAndReparsePointChangesTriggerFallback()
 {
-#ifdef Q_OS_WIN
   constexpr std::uint32_t kReasonHardLinkChange = 0x00010000U;
   constexpr std::uint32_t kReasonReparsePointChange = 0x00100000U;
   constexpr std::uint64_t kJournalId = 0x7713U;
@@ -20134,14 +19855,10 @@ void CoreLogicTests::scanJournalHardLinkAndReparsePointChangesTriggerFallback()
     QVERIFY(!cached.contains(outsideFile));
     QVERIFY(cached.contains(keepFile));
   }
-#else
-  QSKIP("USN hard-link and reparse-point integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalDirectoryRenamePreservesMixedFileTombstones()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -20260,14 +19977,10 @@ void CoreLogicTests::scanJournalDirectoryRenamePreservesMixedFileTombstones()
   QVERIFY(cached.contains(newFile));
   QVERIFY(cached.contains(siblingFile));
   QVERIFY(!cached.contains(deletedFile));
-#else
-  QSKIP("USN directory rename integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRequeuesDirectoryReplacedBeforeLease()
 {
-#ifdef Q_OS_WIN
   // A folder replaced under the same name after its parent was listed is dropped and walked again
   // under its new identity. No issue is recorded and the old folder's files leave the index.
   QTemporaryDir tempDir;
@@ -20328,14 +20041,10 @@ void CoreLogicTests::scanRequeuesDirectoryReplacedBeforeLease()
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &databaseError));
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   QCOMPARE(cachedPaths, normalizeAndSortPaths(QStringList{keptFile, newFile}));
-#else
-  QSKIP("Durable native traversal is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRetiresDirectoryDeletedBeforeLease()
 {
-#ifdef Q_OS_WIN
   // A directory deleted or moved away after its parent was listed is an ordinary change. The scan
   // must drop it and its stale files without recording a directory issue or lowering coverage.
   QTemporaryDir tempDir;
@@ -20405,14 +20114,10 @@ void CoreLogicTests::scanRetiresDirectoryDeletedBeforeLease()
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &databaseError));
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   QCOMPARE(cachedPaths, normalizeAndSortPaths(QStringList{keptFile}));
-#else
-  QSKIP("Durable native traversal is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalExcludedDirectoryBoundaryIsRespected()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -20592,14 +20297,10 @@ void CoreLogicTests::scanJournalExcludedDirectoryBoundaryIsRespected()
   QCOMPARE(
     cachedPaths,
     normalizeAndSortPaths(QStringList{nestedLookalikeFile, keptFile}));
-#else
-  QSKIP("Journal excluded-directory boundary validation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalDirectoryRenameAcrossExcludedBoundaryIsFiltered()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -20865,14 +20566,10 @@ void CoreLogicTests::scanJournalDirectoryRenameAcrossExcludedBoundaryIsFiltered(
     cachedPaths,
     normalizeAndSortPaths(QStringList{
       QDir(movedInDestination).filePath(QStringLiteral("in.jpg")), keptFile}));
-#else
-  QSKIP("Journal included/excluded directory rename validation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalUnresolvedDirectoryKeepsQueueKind()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -20996,14 +20693,10 @@ void CoreLogicTests::scanJournalUnresolvedDirectoryKeepsQueueKind()
     database.close();
   }
   QSqlDatabase::removeDatabase(connectionName);
-#else
-  QSKIP("Unresolved journal directory queue metadata is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalCrossScopeFileMoveReplacesOldLocator()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -21093,14 +20786,10 @@ void CoreLogicTests::scanJournalCrossScopeFileMoveReplacesOldLocator()
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
   QVERIFY(!cached.contains(oldPath));
   QVERIFY(cached.contains(newPath));
-#else
-  QSKIP("USN cross-scope integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanSelectiveMediaTransitionPreservesSessionAndCompatibleHashes()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -21246,9 +20935,6 @@ void CoreLogicTests::scanSelectiveMediaTransitionPreservesSessionAndCompatibleHa
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &error)),
     normalizeAndSortPaths(QStringList{firstPhoto, secondPhoto, excludedPhoto}));
   QVERIFY2(error.isEmpty(), qPrintable(error));
-#else
-  QSKIP("Selective media transition integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalCursorPlanExcludesIncompleteSecondVolumeQueryFence()
@@ -21310,7 +20996,6 @@ void CoreLogicTests::scanJournalFallbackPlanPreservesHealthyVolume()
 
 void CoreLogicTests::scanJournalReplacementFallsBackOnlyAffectedVolume()
 {
-#ifdef Q_OS_WIN
   const QByteArray configuredSecondaryRoot = qgetenv("FSDC_TEST_SECOND_VOLUME_ROOT");
   if (configuredSecondaryRoot.trimmed().isEmpty())
   {
@@ -21414,14 +21099,10 @@ void CoreLogicTests::scanJournalReplacementFallsBackOnlyAffectedVolume()
     database.close();
   }
   QSqlDatabase::removeDatabase(connectionName);
-#else
-  QSKIP("Journal replacement integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanJournalSuccessorMixedFallbackKeepsHealthyCapturedFence()
 {
-#ifdef Q_OS_WIN
   const QByteArray configuredSecondaryRoot = qgetenv("FSDC_TEST_SECOND_VOLUME_ROOT");
   if (configuredSecondaryRoot.trimmed().isEmpty())
   {
@@ -21724,14 +21405,10 @@ void CoreLogicTests::scanJournalSuccessorMixedFallbackKeepsHealthyCapturedFence(
     legacy.finish();
     database.close();
   }
-#else
-  QSKIP("Mixed journal-fallback fence regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanUsnReadResultMemoryDoesNotHoldSingleDeviceReader()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -21913,14 +21590,10 @@ void CoreLogicTests::scanUsnReadResultMemoryDoesNotHoldSingleDeviceReader()
     QCOMPARE(device.externalDescriptorCount, std::uint64_t{0});
     QCOMPARE(device.activeOutstandingReadBufferBytes, std::uint64_t{0});
   }
-#else
-  QSKIP("USN single-reader memory admission is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanUsnCompletionRetiresSchedulerBeforeImmediateRescan()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -22028,14 +21701,10 @@ void CoreLogicTests::scanUsnCompletionRetiresSchedulerBeforeImmediateRescan()
   QVERIFY2(immediateRescan.errorMessage.isEmpty(), qPrintable(immediateRescan.errorMessage));
   QVERIFY(!immediateRescan.cancelled);
   QCOMPARE(scheduler->telemetrySnapshot().activeTasks, std::uint64_t{0});
-#else
-  QSKIP("USN scheduler retirement is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupModePrioritizesCohortsWithBoundedAging()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -22074,14 +21743,10 @@ void CoreLogicTests::scanCleanupModePrioritizesCohortsWithBoundedAging()
   QVERIFY2(
     dispatches.at(31).second == 17,
     "Cleanup aging did not force the oldest lower-priority duplicate cohort after 31 dispatches.");
-#else
-  QSKIP("Authorized Cleanup scheduling regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupAgedCohortDoesNotBypassThirtyOnePriorityDispatches()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString priorityScope = QDir(tempDir.path()).filePath(QStringLiteral("priority"));
@@ -22147,14 +21812,10 @@ void CoreLogicTests::scanCleanupAgedCohortDoesNotBypassThirtyOnePriorityDispatch
   QVERIFY2(
     !priorityContentOpen.at(kPriorityDispatches),
     "Cleanup did not inject the aged lower-priority cohort after 31 priority dispatches.");
-#else
-  QSKIP("Cleanup content-open ordering regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupActiveCohortBarrierPreventsCrossDeviceBypassAndPreservesRows()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString firstPriorityScope =
@@ -22357,14 +22018,10 @@ void CoreLogicTests::scanCleanupActiveCohortBarrierPreventsCrossDeviceBypassAndP
   QCOMPARE(cleanupPaths, deduplicatePaths);
   QCOMPARE(cleanupResult.processed, deduplicateResult.processed);
   QCOMPARE(cleanupResult.total, deduplicateResult.total);
-#else
-  QSKIP("Cleanup active-cohort content-open barrier regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupActiveCohortBarrierSurvivesReplayBatchBoundaries()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString firstPriorityScope =
@@ -22513,14 +22170,10 @@ void CoreLogicTests::scanCleanupActiveCohortBarrierSurvivesReplayBatchBoundaries
   QVERIFY(!result.cancelled);
   QCOMPARE(result.processed, 4);
   QCOMPARE(result.total, 4);
-#else
-  QSKIP("Cleanup active-cohort replay-boundary regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupAgingUsesThirtyFirstPriorityTail()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -22574,14 +22227,10 @@ void CoreLogicTests::scanCleanupAgingUsesThirtyFirstPriorityTail()
   QVERIFY2(
     dispatchSizes.at(31) == qint64{kLowSize},
     "Cleanup aging reused the already-dispatched middle cohort instead of forcing a lower one.");
-#else
-  QSKIP("Cleanup 31st-priority aging regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupCohortsExcludePhysicalAliasesAndFailedScopes()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString healthyScope = QDir(tempDir.path()).filePath(QStringLiteral("healthy"));
@@ -22699,14 +22348,10 @@ void CoreLogicTests::scanCleanupCohortsExcludePhysicalAliasesAndFailedScopes()
   QCOMPARE(dispatches.first().second, qint64{2'048});
   QCOMPARE(dispatches.at(1).second, qint64{2'048});
   QCOMPARE(dispatches.at(2).second, qint64{4'096});
-#else
-  QSKIP("Completed canonical Cleanup cohort regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupScheduleUsesExactFiveWithoutRowIdRelations()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -22858,14 +22503,10 @@ void CoreLogicTests::scanCleanupScheduleUsesExactFiveWithoutRowIdRelations()
   QVERIFY2(result.errorMessage.isEmpty(), qPrintable(result.errorMessage));
   QVERIFY(exactRelationsVerified);
   QVERIFY(priorityMaterialized);
-#else
-  QSKIP("Cleanup exact-five schedule schema regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupAgingCursorInspectsRowsLinearly()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -22916,14 +22557,10 @@ void CoreLogicTests::scanCleanupAgingCursorInspectsRowsLinearly()
     maximumInspectionDelta <= 256,
     qPrintable(QStringLiteral("Aging inspected an unbounded %1-row query batch.")
                  .arg(maximumInspectionDelta)));
-#else
-  QSKIP("Cleanup aging-cursor linearity regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupPreservesGlobalOrderAcrossFortyDevices()
 {
-#ifdef Q_OS_WIN
   constexpr int kDeviceCount = 40;
   constexpr int kPriorityDispatchesPerBatch = 31;
   struct Dispatch final
@@ -23154,14 +22791,10 @@ void CoreLogicTests::scanCleanupPreservesGlobalOrderAcrossFortyDevices()
       qPrintable(QStringLiteral("WorkScheduler starved ready device %1 behind dominant device 0.")
                    .arg(device)));
   }
-#else
-  QSKIP("Cleanup forty-device ordering and scheduler fairness regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupEqualCohortRoundRobinsDevicesBeforeInFlightWindow()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -23247,14 +22880,10 @@ void CoreLogicTests::scanCleanupEqualCohortRoundRobinsDevicesBeforeInFlightWindo
   QString cacheError;
   QCOMPARE(cachedPathsFromDatabase(databasePath, &cacheError), QStringList{baselinePath});
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
-#else
-  QSKIP("Cleanup equal-cohort device rotation regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupSameDeviceSiblingScopesRoundRobinContentOpensWithinCohort()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString firstScope = QDir(tempDir.path()).filePath(QStringLiteral("scope-a"));
@@ -23318,15 +22947,11 @@ void CoreLogicTests::scanCleanupSameDeviceSiblingScopesRoundRobinContentOpensWit
   QVERIFY2(
     openedScopeOrder.at(30) != openedScopeOrder.at(31),
     "Cleanup sibling round-robin reset at the 31-row priority batch boundary.");
-#else
-  QSKIP("Same-device sibling Cleanup feeder regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::
   scanCleanupMillionRowMaterializationCancellationIsPromptAndRestoresPublishedIndex()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -23394,14 +23019,10 @@ void CoreLogicTests::
   QString cacheError;
   QCOMPARE(cachedPathsFromDatabase(databasePath, &cacheError), QStringList{baselinePath});
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
-#else
-  QSKIP("Million-row Cleanup cancellation regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanSchedulePreparationPauseStopsWorkAndResumesWithIdenticalRows()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -23539,15 +23160,11 @@ void CoreLogicTests::scanSchedulePreparationPauseStopsWorkAndResumesWithIdentica
     QCOMPARE(cachedPaths, expectedPaths);
     QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
   }
-#else
-  QSKIP("Post-traversal schedule pause regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::
   scanFinalizationCancellationSkipsManyScopeRevalidationsAndPersistsValidatedRows()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   constexpr int kScopeCount = 96;
@@ -23680,14 +23297,10 @@ void CoreLogicTests::
       &databaseError),
     journalRowsBefore);
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Many-scope finalization cancellation regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanSchedulePreparationCancellationIsPromptAndRestoresPublishedIndex()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -23795,9 +23408,6 @@ void CoreLogicTests::scanSchedulePreparationCancellationIsPromptAndRestoresPubli
   exerciseCancellation(CancellationPhase::CleanupCohortRebuild, databasePaths.at(1));
   exerciseCancellation(CancellationPhase::CleanupMaterialization, databasePaths.at(2));
   exerciseCancellation(CancellationPhase::DeduplicateIndex, databasePaths.at(3));
-#else
-  QSKIP("Post-traversal schedule cancellation regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDeduplicatePhysicalAliasFallsBackAfterCanonicalBecomesUnreadable_data()
@@ -23809,7 +23419,6 @@ void CoreLogicTests::scanDeduplicatePhysicalAliasFallsBackAfterCanonicalBecomesU
 
 void CoreLogicTests::scanDeduplicatePhysicalAliasFallsBackAfterCanonicalBecomesUnreadable()
 {
-#ifdef Q_OS_WIN
   QFETCH(int, schedulingMode);
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
@@ -23894,14 +23503,10 @@ void CoreLogicTests::scanDeduplicatePhysicalAliasFallsBackAfterCanonicalBecomesU
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &databaseError)),
     QStringList{normalizedAlias});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Unreadable physical-alias fallback is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupPhysicalAliasCanonicalizationMatchesDeduplicate()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scopeA = QDir(tempDir.path()).filePath(QStringLiteral("scope-a"));
@@ -24007,14 +23612,10 @@ void CoreLogicTests::scanCleanupPhysicalAliasCanonicalizationMatchesDeduplicate(
   QVERIFY2(cleanupError.isEmpty(), qPrintable(cleanupError));
   QVERIFY(retainedPaths.contains(canonical));
   QVERIFY(!retainedPaths.contains(alias));
-#else
-  QSKIP("Physical-alias scheduling equivalence is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanPublishesFirstCleanupGroupBeforeTerminalCompletion()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -24068,14 +23669,10 @@ void CoreLogicTests::scanPublishesFirstCleanupGroupBeforeTerminalCompletion()
                  .arg(liveProcessed)
                  .arg(liveTotal)));
   QCOMPARE(result.processed, result.total);
-#else
-  QSKIP("Live Cleanup snapshot regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanContinuesPublishingNewGroupsAfterFirstLiveSnapshot()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -24147,14 +23744,10 @@ void CoreLogicTests::scanContinuesPublishingNewGroupsAfterFirstLiveSnapshot()
   QCOMPARE(firstSnapshotGroupCount, qsizetype{1});
   QVERIFY(continuedSnapshotProcessed > firstSnapshotProcessed);
   QVERIFY(continuedSnapshotProcessed < kExpectedTotal);
-#else
-  QSKIP("Continued live-publication regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanPublishesLateDuplicateBeforePeriodicSnapshotInBothModes()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -24350,14 +23943,10 @@ void CoreLogicTests::scanPublishesLateDuplicateBeforePeriodicSnapshotInBothModes
 
   verifyMode(dedup::ScanSchedulingMode::Deduplicate);
   verifyMode(dedup::ScanSchedulingMode::Cleanup);
-#else
-  QSKIP("Late live-publication regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupSchedulingPreservesFinalRows()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -24399,14 +23988,10 @@ void CoreLogicTests::scanCleanupSchedulingPreservesFinalRows()
   QCOMPARE(cleanupPaths, deduplicatePaths);
   QCOMPARE(cleanupResult.processed, deduplicateResult.processed);
   QCOMPARE(cleanupResult.total, deduplicateResult.total);
-#else
-  QSKIP("Authorized scheduling-mode equivalence regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupScheduleCorruptionPreservesPublishedIndex()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -24458,14 +24043,10 @@ void CoreLogicTests::scanCleanupScheduleCorruptionPreservesPublishedIndex()
   QString cacheError;
   QCOMPARE(cachedPathsFromDatabase(request.databasePath, &cacheError), QStringList{baselinePath});
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
-#else
-  QSKIP("Cleanup schedule corruption regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupScheduleCapacityOverflowSetsFlagAndRaisesPageCap()
 {
-#ifdef Q_OS_WIN
   const auto handleBudget = std::make_shared<dedup::OperationHandleBudget>();
   QString error;
 
@@ -24516,14 +24097,10 @@ void CoreLogicTests::scanCleanupScheduleCapacityOverflowSetsFlagAndRaisesPageCap
       error.contains(QStringLiteral("Cleanup cohort metadata exceeds its memory bound.")),
       qPrintable(error));
   }
-#else
-  QSKIP("Cleanup schedule capacity regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanPhysicalIdentitySpoolStopsAtExactBoundAndRollsBack()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -24575,14 +24152,10 @@ void CoreLogicTests::scanPhysicalIdentitySpoolStopsAtExactBoundAndRollsBack()
   QVERIFY(writeCoordinator->close(std::chrono::seconds(2)));
   request.writeCoordinator.reset();
   writeCoordinator.reset();
-#else
-  QSKIP("Physical identity spool regression requires Windows file IDs.");
-#endif
 }
 
 void CoreLogicTests::scanPhysicalIdentitySpoolEnforcesBlobAndPageCaps()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -24683,14 +24256,10 @@ void CoreLogicTests::scanPhysicalIdentitySpoolEnforcesBlobAndPageCaps()
     shortBlobRejectionError.contains(QStringLiteral("constraint"), Qt::CaseInsensitive),
     qPrintable(shortBlobRejectionError));
   QVERIFY(exactBlobAccepted);
-#else
-  QSKIP("Physical identity spool exactness is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanPrivateSpoolsUseProtectedNamesAndKeepLocatorsOutOfNumericIndexes()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -24762,14 +24331,10 @@ void CoreLogicTests::scanPrivateSpoolsUseProtectedNamesAndKeepLocatorsOutOfNumer
   // modes used all three private namespaces.
   QVERIFY(observedNames.size() >= 6);
   QCOMPARE(observedNames.size(), allObservedPaths.size());
-#else
-  QSKIP("Private scan-spool ACL and handle validation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanPrivateSpoolCreationRejectsReparseTempRoot()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -24826,14 +24391,10 @@ void CoreLogicTests::scanPrivateSpoolCreationRejectsReparseTempRoot()
 
   const QString nativeJunction = QDir::toNativeSeparators(tempJunction);
   QVERIFY(RemoveDirectoryW(reinterpret_cast<LPCWSTR>(nativeJunction.utf16())) != FALSE);
-#else
-  QSKIP("Private scan-spool reparse-root validation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanPrivateSpoolCreationRejectsReparseTempAncestor()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -24888,14 +24449,10 @@ void CoreLogicTests::scanPrivateSpoolCreationRejectsReparseTempAncestor()
 
   const QString nativeJunction = QDir::toNativeSeparators(tempAncestor);
   QVERIFY(RemoveDirectoryW(reinterpret_cast<LPCWSTR>(nativeJunction.utf16())) != FALSE);
-#else
-  QSKIP("Private scan-spool reparse-ancestor validation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanPrivateSpoolNamespaceLeaseBlocksRootAndAncestorSubstitution()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -24979,14 +24536,10 @@ void CoreLogicTests::scanPrivateSpoolNamespaceLeaseBlocksRootAndAncestorSubstitu
     QCOMPARE(sentinel.readAll(), QByteArrayLiteral("outside sentinel"));
     QVERIFY(!QFileInfo::exists(testCase.movedTarget));
   }
-#else
-  QSKIP("Private scan-spool namespace leases are Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanPrivateSpoolNamespaceLeaseAllowsChildChurn()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString leaseDirectory = QDir(tempDir.path()).filePath(QStringLiteral("lease-directory"));
@@ -25048,9 +24601,6 @@ void CoreLogicTests::scanPrivateSpoolNamespaceLeaseAllowsChildChurn()
       reinterpret_cast<LPCWSTR>(nativeMovedDirectory.utf16()),
       MOVEFILE_WRITE_THROUGH)
     != FALSE);
-#else
-  QSKIP("Private scan-spool namespace child-churn validation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanPrivateSpoolHandleBudgetFailsClosedWithoutBlocking_data()
@@ -25062,7 +24612,6 @@ void CoreLogicTests::scanPrivateSpoolHandleBudgetFailsClosedWithoutBlocking_data
 
 void CoreLogicTests::scanPrivateSpoolHandleBudgetFailsClosedWithoutBlocking()
 {
-#ifdef Q_OS_WIN
   QFETCH(bool, forceDurableDirectoryAdmissionGuard);
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
@@ -25180,14 +24729,10 @@ void CoreLogicTests::scanPrivateSpoolHandleBudgetFailsClosedWithoutBlocking()
     QVERIFY2(publishedRowsError.isEmpty(), qPrintable(publishedRowsError));
   }
   QCOMPARE(telemetry.liveHandles, qsizetype{0});
-#else
-  QSKIP("Private scan-spool handle admission is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDurableCandidateBindingFailureReturnsLeases()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -25467,14 +25012,10 @@ void CoreLogicTests::scanDurableCandidateBindingFailureReturnsLeases()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Durable candidate binding recovery is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanSpoolScavengerDoesNotFollowSwappedTempRoot()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -25521,14 +25062,10 @@ void CoreLogicTests::scanSpoolScavengerDoesNotFollowSwappedTempRoot()
 
   const QString nativeJunction = QDir::toNativeSeparators(originalTemp);
   QVERIFY(RemoveDirectoryW(reinterpret_cast<LPCWSTR>(nativeJunction.utf16())) != FALSE);
-#else
-  QSKIP("Handle-bound scan-spool TEMP swap validation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanSpoolScavengerLocksLeafMainWhenTempAncestorContainsSqliteMarker()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -25618,14 +25155,10 @@ void CoreLogicTests::scanSpoolScavengerLocksLeafMainWhenTempAncestorContainsSqli
   {
     QVERIFY2(!QFileInfo::exists(member), qPrintable(member));
   }
-#else
-  QSKIP("SQLite leaf-main lock validation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanSpoolScavengerCancellationPreservesEntry()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -25660,14 +25193,10 @@ void CoreLogicTests::scanSpoolScavengerCancellationPreservesEntry()
   QFile stale(stalePath);
   QVERIFY(stale.open(QIODevice::ReadOnly));
   QCOMPARE(stale.readAll(), staleBytes);
-#else
-  QSKIP("Scan-spool cancellation validation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCrashSpoolsAreLockScavengedWithoutAccumulation()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -25810,14 +25339,10 @@ void CoreLogicTests::scanCrashSpoolsAreLockScavengedWithoutAccumulation()
   cleanupError = runCleanup();
   QVERIFY2(cleanupError.isEmpty(), qPrintable(cleanupError));
   QVERIFY2(!QFileInfo::exists(reusedPidPath), qPrintable(reusedPidPath));
-#else
-  QSKIP("Crash-safe scan spool cleanup is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanSpoolScavengerRejectsHostileEntriesAndCapsDeletions()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString spoolTemp = QDir(tempDir.path()).filePath(QStringLiteral("spool-temp"));
@@ -25980,14 +25505,10 @@ void CoreLogicTests::scanSpoolScavengerRejectsHostileEntriesAndCapsDeletions()
   QCOMPARE(
     GetFileAttributesW(reinterpret_cast<LPCWSTR>(nativeReparsePath.utf16())), reparseAttributes);
   QVERIFY(RemoveDirectoryW(reinterpret_cast<LPCWSTR>(nativeReparsePath.utf16())) != FALSE);
-#else
-  QSKIP("Hostile scan-spool cleanup fixtures are Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanKeepsMetadataAdmissionMovingWhileHashWindowIsFull()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -26081,14 +25602,10 @@ void CoreLogicTests::scanKeepsMetadataAdmissionMovingWhileHashWindowIsFull()
     qPrintable(QStringLiteral(
       "Only %1 metadata validations were admitted while the hash slot was blocked.")
                  .arg(admissionsWhileHashBlocked)));
-#else
-  QSKIP("Metadata/hash admission overlap is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanReplayByteAdmissionFlushesPartialBatchesInBothModes()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -26112,13 +25629,8 @@ void CoreLogicTests::scanReplayByteAdmissionFlushesPartialBatchesInBothModes()
   }
 
   constexpr std::uint64_t kAdmissionBytes = 2ULL * 1024ULL * 1024ULL + 64ULL * 1024ULL;
-#ifdef Q_OS_WIN
   const std::filesystem::path representativeRelativePath =
     QDir(scope).relativeFilePath(candidatePaths.constFirst()).toStdWString();
-#else
-  const std::filesystem::path representativeRelativePath =
-    QDir(scope).relativeFilePath(candidatePaths.constFirst()).toStdString();
-#endif
   const std::uint64_t minimumFivePathOwnersBytes =
     5ULL
     * (sizeof(std::filesystem::path)
@@ -26387,14 +25899,10 @@ void CoreLogicTests::scanReplayByteAdmissionFlushesPartialBatchesInBothModes()
     normalizeAndSortPaths(cachedPathsFromDatabase(cancelledRequest.databasePath, &cacheError)),
     normalizeAndSortPaths(candidatePaths));
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
-#else
-  QSKIP("Replay byte admission regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCleanupDescriptorMinimumFailsEarlyAndDeduplicateTinyLimitStillWorks()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -26470,14 +25978,10 @@ void CoreLogicTests::scanCleanupDescriptorMinimumFailsEarlyAndDeduplicateTinyLim
     QCOMPARE(completed.processed, 1);
     QCOMPARE(scheduler->telemetrySnapshot().admittedDescriptorCount, std::uint64_t{0});
   }
-#else
-  QSKIP("Cleanup descriptor minimum regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanBlockedHandleAdmissionCancelsPromptly()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -26664,14 +26168,10 @@ void CoreLogicTests::scanBlockedHandleAdmissionCancelsPromptly()
   QString errorMessage;
   QCOMPARE(cachedPathsFromDatabase(request.databasePath, &errorMessage), QStringList{baselinePath});
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
-#else
-  QSKIP("Blocked native-handle admission regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanVanishedCandidateDoesNotAbortStablePeers()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -26709,9 +26209,6 @@ void CoreLogicTests::scanVanishedCandidateDoesNotAbortStablePeers()
   QVERIFY(
     dedup::isSha256HexDigest(cachedHashForPath(request.databasePath, stablePath, &errorMessage)));
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
-#else
-  QSKIP("Handle-bound vanished-candidate regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDurableDiscoveryHandleAdmissionWaitsForRelease()
@@ -26894,7 +26391,6 @@ void CoreLogicTests::
 
 void CoreLogicTests::scanPublicationNativeOpenCancellationReleasesWriterWithin500ms()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -26990,14 +26486,10 @@ void CoreLogicTests::scanPublicationNativeOpenCancellationReleasesWriterWithin50
   QCOMPARE(reapCompletion, dedup::ScopeAuthorizationCompletion::Completed);
   QCOMPARE(cachedHashForPath(request.databasePath, baselinePath, &errorMessage), baselineHash);
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
-#else
-  QSKIP("Publication native-open cancellation regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCancelInsidePublicationTransactionPersistsValidatedRows()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -27089,14 +26581,10 @@ void CoreLogicTests::scanCancelInsidePublicationTransactionPersistsValidatedRows
   QCOMPARE(groups.size(), 1);
   QCOMPARE(groups.constFirst().occurrences, 2);
   QVERIFY(groups.constFirst().containsPartialResult);
-#else
-  QSKIP("Publication-transaction cancellation regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanPublicationOwnershipRejectsLateCancelAndEpochMutation()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -27195,9 +26683,6 @@ void CoreLogicTests::scanPublicationOwnershipRejectsLateCancelAndEpochMutation()
   }
   QCOMPARE(remainingStageRows, qint64{0});
   QVERIFY(recoveryCoordinator->stopAndJoin());
-#else
-  QSKIP("Publication ownership race regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanMidHashMutationPreservesPublishedIndex()
@@ -27254,7 +26739,6 @@ void CoreLogicTests::scanMidHashMutationPreservesPublishedIndex()
 
 void CoreLogicTests::scanNativeReadTelemetryExcludesHashCpuGap()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
 
@@ -27317,14 +26801,10 @@ void CoreLogicTests::scanNativeReadTelemetryExcludesHashCpuGap()
                  .arg(2 * kInjectedGapMs)
                  .arg(volume.sampledReadNanoseconds)));
   QCOMPARE(volume.ioFailures, std::uint64_t{0});
-#else
-  QSKIP("Native scan read telemetry is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanReadFailureAdaptationIgnoresNonDeviceErrors()
 {
-#ifdef Q_OS_WIN
   const std::vector<DWORD> neutralErrors{
     ERROR_ACCESS_DENIED,
     ERROR_FILE_NOT_FOUND,
@@ -27365,9 +26845,6 @@ void CoreLogicTests::scanReadFailureAdaptationIgnoresNonDeviceErrors()
       ScanWorker::nativeReadErrorCountsAsDeviceFailure(nativeError),
       qPrintable(QStringLiteral("Device read error %1 was ignored.").arg(nativeError)));
   }
-#else
-  QVERIFY(!ScanWorker::nativeReadErrorCountsAsDeviceFailure(1U));
-#endif
 }
 
 void CoreLogicTests::scanPrePublicationHashMutationPreservesPublishedIndex()
@@ -27457,7 +26934,6 @@ void CoreLogicTests::scanPrePublicationCachedReuseMutationPreservesPublishedInde
 
 void CoreLogicTests::scanCaseSensitiveSiblingsPreservePublishedIndexUntilV6()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -27502,9 +26978,6 @@ void CoreLogicTests::scanCaseSensitiveSiblingsPreservePublishedIndexUntilV6()
     cachedPathsFromDatabase(request.databasePath, &errorMessage).size(),
     3);
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
-#else
-  QSKIP("Per-directory case-sensitive scan regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRootReplacementPreservesPublishedIndex()
@@ -27538,7 +27011,6 @@ void CoreLogicTests::scanRootReplacementPreservesPublishedIndex()
     if (!replacementAttempted.exchange(true))
     {
       bool renamed = false;
-#ifdef Q_OS_WIN
       const QString nativeScope = QDir::toNativeSeparators(scope);
       const QString nativeMovedScope = QDir::toNativeSeparators(movedScope);
       renamed = MoveFileExW(
@@ -27546,9 +27018,6 @@ void CoreLogicTests::scanRootReplacementPreservesPublishedIndex()
                   reinterpret_cast<LPCWSTR>(nativeMovedScope.utf16()),
                   MOVEFILE_WRITE_THROUGH)
                 != FALSE;
-#else
-      renamed = QDir().rename(scope, movedScope);
-#endif
       const bool succeeded = renamed && QDir().mkpath(scope)
                              && writeTestFile(
                                QDir(scope).filePath(QStringLiteral("original.jpg")),
@@ -27573,7 +27042,6 @@ void CoreLogicTests::scanRootReplacementPreservesPublishedIndex()
 
 void CoreLogicTests::scanRootReplacementAfterFinalProofPreservesPublishedIndex()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -27632,9 +27100,6 @@ void CoreLogicTests::scanRootReplacementAfterFinalProofPreservesPublishedIndex()
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
   QVERIFY(cachedHashForPath(request.databasePath, incomingPath, &errorMessage).isEmpty());
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
-#else
-  QSKIP("Commit-bound root replacement regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanParentProofCacheReusesSiblingDirectory_data()
@@ -27646,7 +27111,6 @@ void CoreLogicTests::scanParentProofCacheReusesSiblingDirectory_data()
 
 void CoreLogicTests::scanParentProofCacheReusesSiblingDirectory()
 {
-#ifdef Q_OS_WIN
   QFETCH(int, parentDepth);
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
@@ -27699,14 +27163,10 @@ void CoreLogicTests::scanParentProofCacheReusesSiblingDirectory()
   const dedup::OperationHandleBudget::Telemetry telemetry = handleBudget->telemetry();
   QVERIFY(telemetry.peakLiveHandles <= telemetry.limit);
   QCOMPARE(telemetry.liveHandles, telemetry.retainedHandles);
-#else
-  QSKIP("Parent-directory proof-cache integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanParentProofCacheEvictsStaleSiblingProof()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -27766,14 +27226,10 @@ void CoreLogicTests::scanParentProofCacheEvictsStaleSiblingProof()
   const dedup::OperationHandleBudget::Telemetry telemetry = handleBudget->telemetry();
   QVERIFY(telemetry.peakLiveHandles <= telemetry.limit);
   QCOMPARE(telemetry.liveHandles, telemetry.retainedHandles);
-#else
-  QSKIP("Parent-directory proof-cache invalidation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanPublishesBoundedProgressiveBatchesReadOnly()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -27837,14 +27293,10 @@ void CoreLogicTests::scanPublishesBoundedProgressiveBatchesReadOnly()
   QVERIFY(observedCommittedDuplicateSnapshot);
   QVERIFY(committedPrefixRows > 0);
   QVERIFY(committedPrefixRows < kFileCount);
-#else
-  QSKIP("Progressive committed scan batches are Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanProgressiveBatchPublishesRowsAndFrontierAtomically()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -27935,9 +27387,6 @@ void CoreLogicTests::scanProgressiveBatchPublishesRowsAndFrontierAtomically()
   QVERIFY(finishedPartialRuns >= 1);
   QVERIFY(finishedPartialRuns <= 2);
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
-#else
-  QSKIP("Progressive batch atomicity regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanNormalCompletionPublishesDirectlyWithoutTableCopy()
@@ -29205,7 +28654,6 @@ void CoreLogicTests::rollingOperationCoordinatorEtaUsesValidationEventsWhileTrac
 
 void CoreLogicTests::scanClosedPlanEtaWarmsAndSuspendsDuringPause()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
 
@@ -29387,14 +28835,10 @@ void CoreLogicTests::scanClosedPlanEtaWarmsAndSuspendsDuringPause()
   QVERIFY(warmupProgressSampleCount.load(std::memory_order_acquire) >= 3);
   QVERIFY(resumedStablePositiveEtaObserved.load(std::memory_order_acquire));
   QVERIFY(!planCountersChangedAfterClosure.load(std::memory_order_acquire));
-#else
-  QSKIP("Closed-plan ETA integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanReplacementGenerationKeepsEtaWhileRecheckingCountedFiles()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
 
@@ -29532,14 +28976,10 @@ void CoreLogicTests::scanReplacementGenerationKeepsEtaWhileRecheckingCountedFile
     recheckEtaObserved,
     "A replacement generation must publish a stable ETA while it re-checks files the "
     "operation already counted.");
-#else
-  QSKIP("Replacement-generation ETA integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRestartGenerationReportsGrowingAndExactOperationPlan()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -29615,14 +29055,10 @@ void CoreLogicTests::scanRestartGenerationReportsGrowingAndExactOperationPlan()
 
   restartAndRun();
   restartAndRun();
-#else
-  QSKIP("Physical restart-generation coverage is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanTerminalPlanNewGenerationReplacesStaleTelemetry()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -29702,14 +29138,10 @@ void CoreLogicTests::scanTerminalPlanNewGenerationReplacesStaleTelemetry()
   QVERIFY(!result.candidatePlanCountSessionWide);
   QCOMPARE(result.discoveredCandidates, replacementCount);
   QCOMPARE(result.plannedTotal, replacementCount);
-#else
-  QSKIP("Physical terminal-plan generation coverage is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanLatePageDoesNotInheritBaselineFromAnotherGeneration()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -29764,14 +29196,10 @@ void CoreLogicTests::scanLatePageDoesNotInheritBaselineFromAnotherGeneration()
   QVERIFY(result.processedBaselineKnown);
   QCOMPARE(result.processedBaseline, kInjectedBaseline);
   QCOMPARE(result.candidatePlanGeneration, injectedGeneration);
-#else
-  QSKIP("Late-page baseline generation coverage is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanPreparedPlanGenerationDoesNotReuseOlderExactFence()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -29842,14 +29270,10 @@ void CoreLogicTests::scanPreparedPlanGenerationDoesNotReuseOlderExactFence()
   QVERIFY2(
     replacementPacketStayedOpen.load(std::memory_order_acquire),
     "Prepared progress inherited the retired Head generation's exact plan fence.");
-#else
-  QSKIP("Prepared plan-generation coverage is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedSkipsCandidatePlanClosureWhileDiscoveryRemainsOpen()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -30003,14 +29427,10 @@ void CoreLogicTests::scanRollingPreparedSkipsCandidatePlanClosureWhileDiscoveryR
   QVERIFY2(
     writerClosureCallbacks.load(std::memory_order_acquire) > 0,
     "The Head candidate-plan closure writer boundary was not reached.");
-#else
-  QSKIP("Prepared candidate-plan closure ownership is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanInvalidatedPlanDoesNotFabricateExactTotalAfterLowerBoundCollapse()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
 
@@ -30328,14 +29748,10 @@ void CoreLogicTests::scanInvalidatedPlanDoesNotFabricateExactTotalAfterLowerBoun
   // work.
   QVERIFY(durablePlanCount >= 1);
   QVERIFY(durablePlanCount <= membershipAfterCollapse);
-#else
-  QSKIP("Candidate-plan closure coverage is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCandidatePlanInvalidationResetsStaleLowerBound()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
 
@@ -30429,9 +29845,6 @@ void CoreLogicTests::scanCandidatePlanInvalidationResetsStaleLowerBound()
   QVERIFY(!observed.isEmpty());
   QVERIFY(resumed.discoveredCandidates >= resumed.processed);
   QVERIFY(resumed.plannedTotal >= resumed.discoveredCandidates);
-#else
-  QSKIP("Candidate-plan invalidation coverage is Windows-only.");
-#endif
 }
 
 namespace {
@@ -30465,7 +29878,6 @@ void countCandidatePlanLowerBoundMessages(
 
 void CoreLogicTests::scanInvalidCandidatePlanClosureDoesNotRecountFinishedFiles()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
 
@@ -30679,14 +30091,10 @@ void CoreLogicTests::scanInvalidCandidatePlanClosureDoesNotRecountFinishedFiles(
                  "fixture did not poll once per file.")
                  .arg(closeAttempts)
                  .arg(kFileCount)));
-#else
-  QSKIP("Candidate-plan closure coverage is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanWindowsSha256BoundariesMatchQtReference()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
 
@@ -30786,9 +30194,6 @@ void CoreLogicTests::scanWindowsSha256BoundariesMatchQtReference()
     QCOMPARE(returnedGroup->occurrences, 2);
     QCOMPARE(returnedGroup->totalBytes, boundary.sizeBytes * 2);
   }
-#else
-  QSKIP("Windows CNG SHA-256 boundary coverage is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanQuarantinedIncludedScopePreservesRowsAndPublishesHealthyScope_data()
@@ -30800,7 +30205,6 @@ void CoreLogicTests::scanQuarantinedIncludedScopePreservesRowsAndPublishesHealth
 
 void CoreLogicTests::scanQuarantinedIncludedScopePreservesRowsAndPublishesHealthyScope()
 {
-#ifdef Q_OS_WIN
   QFETCH(bool, restartFromBeginning);
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
@@ -30891,14 +30295,10 @@ void CoreLogicTests::scanQuarantinedIncludedScopePreservesRowsAndPublishesHealth
     dedup::isSha256HexDigest(
       cachedHashForPath(request.databasePath, unavailablePrior, &errorMessage)));
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
-#else
-  QSKIP("Partial scope authorization regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanReplacedIncludedScopePreservesRowsAndPublishesHealthyScope()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
 
@@ -30981,14 +30381,10 @@ void CoreLogicTests::scanReplacedIncludedScopePreservesRowsAndPublishesHealthySc
     normalizeAndSortPaths(cachedPathsFromDatabase(baselineRequest.databasePath, &errorMessage)),
     normalizeAndSortPaths(QStringList{healthyA, healthyB, replacedPrior, restoredFile}));
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
-#else
-  QSKIP("Partial scope replacement regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRejectedDurableScopePreservesHealthyHashing()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -31043,14 +30439,10 @@ void CoreLogicTests::scanRejectedDurableScopePreservesHealthyHashing()
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
   QCOMPARE(groups.size(), 1);
   QCOMPARE(groups.constFirst().occurrences, 2);
-#else
-  QSKIP("Failed-scope native-handle retirement regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanInvalidDurableEntryPreservesValidSiblingsWithoutRetryStall()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -31119,14 +30511,10 @@ void CoreLogicTests::scanInvalidDurableEntryPreservesValidSiblingsWithoutRetrySt
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &databaseError)),
     normalizeAndSortPaths(QStringList{validA, validB}));
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Malformed durable-entry regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRetriesTransientDirectoryWalkFailureWithoutIssue()
 {
-#ifdef Q_OS_WIN
   // A directory whose native walk fails once is walked again in the same scan. Nothing is archived
   // or counted as skipped, its file is found and coverage is complete.
   QTemporaryDir tempDir;
@@ -31186,14 +30574,10 @@ void CoreLogicTests::scanRetriesTransientDirectoryWalkFailureWithoutIssue()
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   QCOMPARE(groups.size(), 1);
   QCOMPARE(groups.constFirst().occurrences, 2);
-#else
-  QSKIP("Durable native traversal is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanArchivesDirectoryWalkFailureOnlyAfterRetryBudget()
 {
-#ifdef Q_OS_WIN
   // A directory that keeps failing is walked once plus the full retry budget, then archived once as
   // a repeated failure. Its siblings are still scanned and coverage is partial.
   QTemporaryDir tempDir;
@@ -31257,14 +30641,10 @@ void CoreLogicTests::scanArchivesDirectoryWalkFailureOnlyAfterRetryBudget()
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   QCOMPARE(groups.size(), 1);
   QCOMPARE(groups.constFirst().occurrences, 2);
-#else
-  QSKIP("Durable native traversal is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDirectoryStorageBlockReturnsLeaseAndResumesWithoutDataLoss()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -31330,14 +30710,10 @@ void CoreLogicTests::scanDirectoryStorageBlockReturnsLeaseAndResumesWithoutDataL
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &databaseError)),
     normalizeAndSortPaths(QStringList{firstPath, secondPath}));
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Directory storage-reserve resumability is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDirectoryCompletionStorageBlockPreservesCommittedMembership()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -31407,14 +30783,10 @@ void CoreLogicTests::scanDirectoryCompletionStorageBlockPreservesCommittedMember
   QCOMPARE(normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &error)),
            normalizeAndSortPaths(QStringList{first, second}));
   QVERIFY2(error.isEmpty(), qPrintable(error));
-#else
-  QSKIP("Directory completion reserve regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDurableBackpressureContinuesWithinOneUserOperation()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -31537,9 +30909,6 @@ void CoreLogicTests::scanDurableBackpressureContinuesWithinOneUserOperation()
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &databaseError)),
     normalizeAndSortPaths(QStringList{firstFile, secondFile, thirdFile}));
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Durable-frontier continuation integration is Windows-only.");
-#endif
 }
 
 namespace
@@ -31553,7 +30922,6 @@ struct HashDuringDiscoveryRun
   QMap<QString, QString> hashesByPath;
 };
 
-#ifdef Q_OS_WIN
 HashDuringDiscoveryRun runHashDuringDiscoveryFixture(
   const QString& scope,
   const QString& databasePath,
@@ -31630,12 +30998,10 @@ QStringList writeHashDuringDiscoveryFixture(
   }
   return paths;
 }
-#endif
 }
 
 void CoreLogicTests::scanHashDuringDiscoveryInterleavesAndMatchesDiscoveryFirstResults()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -31686,14 +31052,10 @@ void CoreLogicTests::scanHashDuringDiscoveryInterleavesAndMatchesDiscoveryFirstR
   for (const QString& hash : interleaved.hashesByPath)
     distinctHashes.insert(hash);
   QCOMPARE(distinctHashes.size(), paths.size() / 2);
-#else
-  QSKIP("Durable-frontier interleaving integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanHashDuringDiscoveryTimeBudgetExitsDiscoveryEarly()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -31711,14 +31073,10 @@ void CoreLogicTests::scanHashDuringDiscoveryTimeBudgetExitsDiscoveryEarly()
   QCOMPARE(run.result.processed, static_cast<int>(paths.size()));
   for (const QString& path : paths)
     QVERIFY2(!run.hashesByPath.value(path).isEmpty(), qPrintable(path));
-#else
-  QSKIP("Durable-frontier interleaving integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanHashDuringDiscoveryIsIgnoredInCleanupMode()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -31736,9 +31094,6 @@ void CoreLogicTests::scanHashDuringDiscoveryIsIgnoredInCleanupMode()
   QVERIFY(run.directoryLeasesBeforeFirstHash >= kDirectoryCount);
   for (const QString& path : paths)
     QVERIFY2(!run.hashesByPath.value(path).isEmpty(), qPrintable(path));
-#else
-  QSKIP("Durable-frontier interleaving integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanHashDuringDiscoveryCancelledMidDiscoveryResumesToCompleteResults_data()
@@ -31753,7 +31108,6 @@ void CoreLogicTests::scanHashDuringDiscoveryCancelledMidDiscoveryResumesToComple
 
 void CoreLogicTests::scanHashDuringDiscoveryCancelledMidDiscoveryResumesToCompleteResults()
 {
-#ifdef Q_OS_WIN
   QFETCH(bool, hashDuringDiscovery);
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
@@ -31787,14 +31141,10 @@ void CoreLogicTests::scanHashDuringDiscoveryCancelledMidDiscoveryResumesToComple
     QVERIFY2(!resumed.hashesByPath.value(path).isEmpty(), qPrintable(path));
     QCOMPARE(resumed.hashesByPath.value(path), reference.hashesByPath.value(path));
   }
-#else
-  QSKIP("Durable-frontier interleaving integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDurableDiscoveryWriterContextPersistsAcrossRollingSlotsAndRecreatesForNewEpoch()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -32048,14 +31398,10 @@ void CoreLogicTests::scanDurableDiscoveryWriterContextPersistsAcrossRollingSlots
       &secondDatabaseError),
     qint64{0});
   QVERIFY2(secondDatabaseError.isEmpty(), qPrintable(secondDatabaseError));
-#else
-  QSKIP("Durable writer-context ownership integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDurableContinuationValidatesPendingFilesBeforeDiscoveryPump()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -32140,16 +31486,12 @@ void CoreLogicTests::scanDurableContinuationValidatesPendingFilesBeforeDiscovery
   QVERIFY2(
     postCommitValidationAdmissions.load(std::memory_order_acquire) > 0,
     "The durable continuation did not admit pending files after its first commit.");
-#else
-  QSKIP("Durable continuation replay coverage is Windows-only.");
-#endif
 }
 
 
 
 void CoreLogicTests::scanDiscoveryEnvelopeNearCapacityNeverExceedsLimit()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -32213,14 +31555,10 @@ void CoreLogicTests::scanDiscoveryEnvelopeNearCapacityNeverExceedsLimit()
     qPrintable(QStringLiteral(
       "The near-capacity discovery envelope was not bounded to one atomic chunk (maximum %1).")
                  .arg(maximumAppendPayload.load(std::memory_order_acquire))));
-#else
-  QSKIP("Near-capacity durable discovery is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDiscoveryEnvelopeAgePersistsAcrossPumps()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -32349,9 +31687,6 @@ void CoreLogicTests::scanDiscoveryEnvelopeAgePersistsAcrossPumps()
     entriesAtFirstPostDelayAppend.load(std::memory_order_acquire) >= 0,
     "The delayed continuation did not publish a post-delay envelope.");
   QCOMPARE(entriesAtFirstPostDelayAppend.load(std::memory_order_acquire), 0);
-#else
-  QSKIP("Durable discovery envelope-age integration is Windows-only.");
-#endif
 }
 
 
@@ -32365,7 +31700,6 @@ void CoreLogicTests::scanDurablePendingDirectoryLeaseCancellationReturnsLeases_d
 
 void CoreLogicTests::scanDurablePendingDirectoryLeaseCancellationReturnsLeases()
 {
-#ifdef Q_OS_WIN
   QFETCH(int, gateLeaseOrdinal);
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
@@ -32605,9 +31939,6 @@ void CoreLogicTests::scanDurablePendingDirectoryLeaseCancellationReturnsLeases()
   QVERIFY2(
     request.writeCoordinator->close(std::chrono::seconds(2)),
     "The writer did not close after pending-lease cancellation.");
-#else
-  QSKIP("Pending durable directory lease cancellation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDurableDirectoryLeaseWriterFailureReturnsLeases_data()
@@ -32619,7 +31950,6 @@ void CoreLogicTests::scanDurableDirectoryLeaseWriterFailureReturnsLeases_data()
 
 void CoreLogicTests::scanDurableDirectoryLeaseWriterFailureReturnsLeases()
 {
-#ifdef Q_OS_WIN
   QFETCH(int, gateLeaseOrdinal);
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
@@ -32769,14 +32099,10 @@ void CoreLogicTests::scanDurableDirectoryLeaseWriterFailureReturnsLeases()
   QVERIFY2(
     request.writeCoordinator->close(std::chrono::seconds(2)),
     "The writer did not close after the durable lease writer failure.");
-#else
-  QSKIP("Durable directory lease writer failure is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDurableSpeculativeLeaseBeforeParentFinishDoesNotDrainFrontier()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -32856,9 +32182,6 @@ void CoreLogicTests::scanDurableSpeculativeLeaseBeforeParentFinishDoesNotDrainFr
   QVERIFY2(
     request.writeCoordinator->close(std::chrono::seconds(2)),
     "The writer did not close after the speculative-lease scan.");
-#else
-  QSKIP("Durable speculative directory lease ordering is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDefersValidationUntilDiscoveryFrontierDrains_data()
@@ -32870,7 +32193,6 @@ void CoreLogicTests::scanDefersValidationUntilDiscoveryFrontierDrains_data()
 
 void CoreLogicTests::scanDefersValidationUntilDiscoveryFrontierDrains()
 {
-#ifdef Q_OS_WIN
   QFETCH(bool, pauseDuringDiscovery);
 
   QTemporaryDir tempDir;
@@ -33020,9 +32342,6 @@ void CoreLogicTests::scanDefersValidationUntilDiscoveryFrontierDrains()
   QVERIFY2(
     request.writeCoordinator->close(std::chrono::seconds(2)),
     "The writer did not close after the discovery-first scan.");
-#else
-  QSKIP("Durable discovery-first scheduling is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDurableCandidateLeaseSnapshotExceptionReturnsLeases_data()
@@ -33036,7 +32355,6 @@ void CoreLogicTests::scanDurableCandidateLeaseSnapshotExceptionReturnsLeases_dat
 
 void CoreLogicTests::scanDurableCandidateLeaseSnapshotExceptionReturnsLeases()
 {
-#ifdef Q_OS_WIN
   QFETCH(bool, preparedSlot);
   QFETCH(int, failurePage);
   QTemporaryDir tempDir;
@@ -33243,14 +32561,10 @@ void CoreLogicTests::scanDurableCandidateLeaseSnapshotExceptionReturnsLeases()
       testWriteCoordinator->close(std::chrono::seconds(2)),
       "The writer did not close after Prepared lease exception recovery.");
   }
-#else
-  QSKIP("Candidate lease snapshot exception recovery is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDiscoveryAppendCancellationReturnsLeasesAfterWriterGate()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -33449,15 +32763,11 @@ void CoreLogicTests::scanDiscoveryAppendCancellationReturnsLeasesAfterWriterGate
   QVERIFY2(
     request.writeCoordinator->close(std::chrono::seconds(2)),
     "The writer did not close after cancellation at the discovery append boundary.");
-#else
-  QSKIP("Durable discovery append cancellation integration is Windows-only.");
-#endif
 }
 
 
 void CoreLogicTests::scanAlreadyFinishedPreparedHandsOffToNextHead()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -33588,14 +32898,10 @@ void CoreLogicTests::scanAlreadyFinishedPreparedHandsOffToNextHead()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Small sibling-directory batching is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDeferredDirectoryCompletionPrefetchesNextDirectory()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -33701,14 +33007,10 @@ void CoreLogicTests::scanDeferredDirectoryCompletionPrefetchesNextDirectory()
   QVERIFY(secondEnumerated >= 0);
   QVERIFY(secondEnumerated <= firstReleased);
   QVERIFY(secondLeased <= firstReleased);
-#else
-  QSKIP("Deferred directory completion prefetch is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDeferredDirectoryCompletionCancellationReturnsLeases()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -33817,14 +33119,10 @@ void CoreLogicTests::scanDeferredDirectoryCompletionCancellationReturnsLeases()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Deferred directory completion cancellation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDirectoryCompletionWriterFailureReturnsLeases()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -33878,14 +33176,10 @@ void CoreLogicTests::scanDirectoryCompletionWriterFailureReturnsLeases()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Directory completion writer failure is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDetachedDirectoryCompletionWriterFailureReturnsLeases()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -33958,9 +33252,6 @@ void CoreLogicTests::scanDetachedDirectoryCompletionWriterFailureReturnsLeases()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Detached directory completion writer failure is Windows-only.");
-#endif
 }
 
 
@@ -33973,7 +33264,6 @@ void CoreLogicTests::scanDurableDiscoveryObserverExceptionIsContained_data()
 
 void CoreLogicTests::scanDurableDiscoveryObserverExceptionIsContained()
 {
-#ifdef Q_OS_WIN
   QFETCH(int, observerKind);
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
@@ -34097,9 +33387,6 @@ void CoreLogicTests::scanDurableDiscoveryObserverExceptionIsContained()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Durable discovery observer exception containment is Windows-only.");
-#endif
 }
 
 
@@ -34291,7 +33578,6 @@ void CoreLogicTests::scanRollingAdaptivePolicyGrowsShrinksAndHonorsCooldown()
 
 void CoreLogicTests::scanRollingHardPressureFallbackRetriesNormalFloor()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -34385,14 +33671,10 @@ void CoreLogicTests::scanRollingHardPressureFallbackRetriesNormalFloor()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Rolling hard-pressure recovery is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedDiskReserveFallbackPreservesHeadBoundary()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
 
@@ -34576,14 +33858,10 @@ void CoreLogicTests::scanRollingPreparedDiskReserveFallbackPreservesHeadBoundary
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Prepared disk-reserve fallback regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingDiskReserveFailureRunsBoundedReliefBeforePartialPause()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -34631,14 +33909,10 @@ void CoreLogicTests::scanRollingDiskReserveFailureRunsBoundedReliefBeforePartial
       request.databasePath, QStringLiteral("SELECT COUNT(*) FROM scan_stage_files"), &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Rolling disk-reserve relief is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPinnedReliefUsesReaderBarrierBeforePartialPause()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -34742,14 +34016,10 @@ void CoreLogicTests::scanRollingPinnedReliefUsesReaderBarrierBeforePartialPause(
   writer = QSqlDatabase();
   QSqlDatabase::removeDatabase(readerConnectionName);
   QSqlDatabase::removeDatabase(writerConnectionName);
-#else
-  QSKIP("Rolling reader-barrier relief is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingReliefDoesNotMisclassifyVacuumSelfPinAsExternalReader()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -34876,9 +34146,6 @@ void CoreLogicTests::scanRollingReliefDoesNotMisclassifyVacuumSelfPinAsExternalR
     qPrintable(QStringLiteral("Relief did not reclaim freelist pages (%1 -> %2).")
                  .arg(freelistBefore)
                  .arg(freelistAfter)));
-#else
-  QSKIP("Rolling storage-pressure vacuum regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingCommitRecheckDrainsLateReader_data()
@@ -34891,7 +34158,6 @@ void CoreLogicTests::scanRollingCommitRecheckDrainsLateReader_data()
 
 void CoreLogicTests::scanRollingCommitRecheckDrainsLateReader()
 {
-#ifdef Q_OS_WIN
   QFETCH(int, outcome);
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
@@ -35087,9 +34353,6 @@ void CoreLogicTests::scanRollingCommitRecheckDrainsLateReader()
       qint64{1});
     QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   }
-#else
-  QSKIP("Rolling late-reader admission is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingAdaptiveReservationBoundsRemainSafe()
@@ -35339,7 +34602,6 @@ void CoreLogicTests::scanRollingOperationRateRemainsContinuousAcrossSlotBoundari
 
 void CoreLogicTests::scanRollingCommittedRateIgnoresStartupOneMillisecondSample()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -35375,9 +34637,6 @@ void CoreLogicTests::scanRollingCommittedRateIgnoresStartupOneMillisecondSample(
   QVERIFY(!result.cancelled);
   QVERIFY2(firstCommittedRate >= 0.0, "The first committed-rate telemetry sample was not observed.");
   QCOMPARE(firstCommittedRate, 0.0);
-#else
-  QSKIP("Rolling committed-rate telemetry is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingAdaptivePreparedOverlapsBlockedHeadCommit_data()
@@ -35396,7 +34655,6 @@ void CoreLogicTests::scanRollingAdaptivePreparedOverlapsBlockedHeadCommit()
   // publish and Prepared's work is returned.
   QFETCH(qint64, logicalTarget);
   QFETCH(bool, cancelWhileHeadBlocked);
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -35585,14 +34843,10 @@ void CoreLogicTests::scanRollingAdaptivePreparedOverlapsBlockedHeadCommit()
   QVERIFY2(
     preparedCommitStart > headCommitted && preparedCommitted > preparedCommitStart,
     qPrintable(slotEvents.join(',')));
-#else
-  QSKIP("Adaptive rolling-slot overlap regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingAdaptiveRuntimeGrowsAndKeepsContinuousRate()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -35774,14 +35028,10 @@ void CoreLogicTests::scanRollingAdaptiveRuntimeGrowsAndKeepsContinuousRate()
             .arg(reportedTargets.join(','))));
     }
   }
-#else
-  QSKIP("Adaptive runtime telemetry regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingAdaptiveProductionDefaultThirtyThousandReplay()
 {
-#ifdef Q_OS_WIN
   if (qEnvironmentVariableIntValue("FS_DEDUP_RUN_30K_ADAPTIVE") != 1)
   {
     QSKIP("Set FS_DEDUP_RUN_30K_ADAPTIVE=1 to run the production-default 30K replay gate.");
@@ -35989,14 +35239,10 @@ void CoreLogicTests::scanRollingAdaptiveProductionDefaultThirtyThousandReplay()
     normalizeAndSortPaths(cachedPathsFromDatabase(databasePath, &signatureError));
   QVERIFY2(signatureError.isEmpty(), qPrintable(signatureError));
   QCOMPARE(resumedSignature, expectedPaths);
-#else
-  QSKIP("The production-default adaptive replay gate is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedReplayPromotesSpoolBeyondHeadReservation()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -36166,9 +35412,6 @@ void CoreLogicTests::scanRollingPreparedReplayPromotesSpoolBeyondHeadReservation
       &databaseError),
     qint64{kFileCount});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Prepared replay promotion regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedCancellationDrainsMultiBatchStageCleanup_data()
@@ -36184,7 +35427,6 @@ void CoreLogicTests::scanRollingPreparedCancellationDrainsMultiBatchStageCleanup
 {
   QFETCH(bool, failCleanup);
   QFETCH(bool, sameProcessRetry);
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -36676,14 +35918,10 @@ void CoreLogicTests::scanRollingPreparedCancellationDrainsMultiBatchStageCleanup
       QCOMPARE(headRowsAfter.at(index).lastSeenRun, headRowsBefore.at(index).lastSeenRun);
     }
   }
-#else
-  QSKIP("Prepared multi-batch cleanup regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedLeaseRecoveryRetriesSettledPrefix()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -37063,14 +36301,10 @@ void CoreLogicTests::scanRollingPreparedLeaseRecoveryRetriesSettledPrefix()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Prepared settled-prefix recovery regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedAdmissionPrecedesHeadCommit()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -37144,14 +36378,10 @@ void CoreLogicTests::scanRollingPreparedAdmissionPrecedesHeadCommit()
       "Head commit overtook Prepared processing start: start=%1 head=%2")
       .arg(admissionAtMs)
       .arg(headCommitAtMsValue)));
-#else
-  QSKIP("Prepared admission ordering regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPublicationOrderWithoutTestHooks()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -37204,14 +36434,10 @@ void CoreLogicTests::scanRollingPublicationOrderWithoutTestHooks()
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   QCOMPARE(rollingPaths, normalizeAndSortPaths(expectedPaths));
   QCOMPARE(rollingPaths, tableSwapPaths);
-#else
-  QSKIP("Rolling publication path regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedBufferAdmissionDenialStaysBounded()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -37343,14 +36569,10 @@ void CoreLogicTests::scanRollingPreparedBufferAdmissionDenialStaysBounded()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Prepared stage-buffer admission regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedBufferCancellationReleasesBudget()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -37492,14 +36714,10 @@ void CoreLogicTests::scanRollingPreparedBufferCancellationReleasesBudget()
              &databaseError),
            qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Prepared stage-buffer cancellation regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedCacheSnapshotRunsBeforeValidation()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -37579,14 +36797,10 @@ void CoreLogicTests::scanRollingPreparedCacheSnapshotRunsBeforeValidation()
   QVERIFY(preparedCanonicalRows > 0);
   QVERIFY(preparedCanonicalRows <= 256);
   QCOMPARE(preparedLegacyRows, qsizetype{0});
-#else
-  QSKIP("Prepared cache snapshot regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedCacheSnapshotCancellationReturnsLeases()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -37650,14 +36864,10 @@ void CoreLogicTests::scanRollingPreparedCacheSnapshotCancellationReturnsLeases()
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   QCOMPARE(scheduler->resourceGovernor()->telemetrySnapshot().queuedMemoryBytes, std::uint64_t{0});
-#else
-  QSKIP("Prepared cache snapshot cancellation regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanPreparedCleanupRejectsIneligibleRun()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -37916,15 +37126,10 @@ void CoreLogicTests::scanPreparedCleanupRejectsIneligibleRun()
       &databaseError),
     exactStateRows);
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-
-#else
-  QSKIP("Prepared cleanup eligibility regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedCacheSnapshotDeadlineFallsBackWithoutLoss()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -38006,14 +37211,10 @@ void CoreLogicTests::scanRollingPreparedCacheSnapshotDeadlineFallsBackWithoutLos
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Prepared cache snapshot deadline regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedReadinessTimeoutDoesNotCancelHead()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -38296,14 +37497,10 @@ void CoreLogicTests::scanRollingPreparedReadinessTimeoutDoesNotCancelHead()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Prepared rolling-slot timeout regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedCompletedPrefixIsNotCountedAfterLocalReturn()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -38487,14 +37684,10 @@ void CoreLogicTests::scanRollingPreparedCompletedPrefixIsNotCountedAfterLocalRet
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Prepared local-return metric regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedReadinessTimeoutCancelsPreAdmissionWait()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -38636,14 +37829,10 @@ void CoreLogicTests::scanRollingPreparedReadinessTimeoutCancelsPreAdmissionWait(
   QVERIFY2(
     completionMs < 5'000,
     qPrintable(QStringLiteral("Pre-admission timeout took %1 ms.").arg(completionMs)));
-#else
-  QSKIP("Prepared pre-admission timeout regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedReadinessClockStartsAfterReplayLease()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -38706,14 +37895,10 @@ void CoreLogicTests::scanRollingPreparedReadinessClockStartsAfterReplayLease()
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &databaseError)),
     normalizeAndSortPaths(expectedPaths));
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Prepared readiness clock regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedPauseDoesNotCancelForegroundOperation()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -38806,9 +37991,6 @@ void CoreLogicTests::scanRollingPreparedPauseDoesNotCancelForegroundOperation()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Prepared pause/readiness regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedPauseWithQueuedSuccessorResumesWithoutLeaseLeak_data()
@@ -38822,7 +38004,6 @@ void CoreLogicTests::scanRollingPreparedPauseWithQueuedSuccessorResumesWithoutLe
 
 void CoreLogicTests::scanRollingPreparedPauseWithQueuedSuccessorResumesWithoutLeaseLeak()
 {
-#ifdef Q_OS_WIN
   QFETCH(bool, repeatPause);
   QFETCH(bool, cancelWhilePaused);
   QTemporaryDir tempDir;
@@ -39122,14 +38303,10 @@ void CoreLogicTests::scanRollingPreparedPauseWithQueuedSuccessorResumesWithoutLe
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Prepared chained pause/resume regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanCompatibleSessionRebindsAuthorizationForNewOperation()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -39201,14 +38378,10 @@ void CoreLogicTests::scanCompatibleSessionRebindsAuthorizationForNewOperation()
     "SELECT authorization_epoch FROM scan_discovery_sessions WHERE id=%1").arg(sessionId),
     &databaseError), qint64{97});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Compatible-session authorization requires Windows scope validation.");
-#endif
 }
 
 void CoreLogicTests::scanDiscoveryFirstClosesCandidatePlanBeforeValidation()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -39320,14 +38493,10 @@ void CoreLogicTests::scanDiscoveryFirstClosesCandidatePlanBeforeValidation()
   // Discovery-first must not disable the rolling Prepared validation chain.
   QVERIFY2(preparedReservationCount.load() >= 1,
            "No Prepared successor was reserved after discovery completed.");
-#else
-  QSKIP("The discovery-first plan ordering test requires Windows scope validation.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedProgressStopsAfterPauseAcknowledgement()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -39503,14 +38672,10 @@ void CoreLogicTests::scanRollingPreparedProgressStopsAfterPauseAcknowledgement()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Prepared progress pause regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedProgressPauseDrainsAdmittedPublication()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -39792,14 +38957,10 @@ void CoreLogicTests::scanRollingPreparedProgressPauseDrainsAdmittedPublication()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Prepared progress publication-fence regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPipelineOverlapsPreparedValidationAndPublishesInOrder()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -40325,9 +39486,6 @@ void CoreLogicTests::scanRollingPipelineOverlapsPreparedValidationAndPublishesIn
   {
     QCOMPARE(reservedSequences.at(index), static_cast<qint64>(index + 1));
   }
-#else
-  QSKIP("Rolling-slot native validation regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingConsecutivePreparedValidationStartsAfterHeadCommit_data()
@@ -40339,7 +39497,6 @@ void CoreLogicTests::scanRollingConsecutivePreparedValidationStartsAfterHeadComm
 
 void CoreLogicTests::scanRollingConsecutivePreparedValidationStartsAfterHeadCommit()
 {
-#ifdef Q_OS_WIN
   QFETCH(bool, cancelAtSequence3Native);
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
@@ -40718,14 +39875,10 @@ void CoreLogicTests::scanRollingConsecutivePreparedValidationStartsAfterHeadComm
   QVERIFY2(
     tempDir.remove(),
     qPrintable(QStringLiteral("The consecutive rolling-slot fixture was not removed.")));
-#else
-  QSKIP("Consecutive rolling-slot handoff is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
 {
-#ifdef Q_OS_WIN
   if (qEnvironmentVariableIntValue("FSDC_ROLLING_4096_OVERLAP_GATE") != 1)
   {
     QSKIP(
@@ -41487,14 +40640,10 @@ void CoreLogicTests::scanRollingProductionSizedPreparedOverlapGate()
     qPrintable(QStringLiteral("Observed %1 simultaneous rolling slots: %2")
                  .arg(peakOutstandingSlots)
                  .arg(measuredSlots.join(','))));
-#else
-  QSKIP("Production-sized rolling overlap gate is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPrepared4096ProducerWaitFollowsRetiredCohort()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -41741,14 +40890,10 @@ void CoreLogicTests::scanRollingPrepared4096ProducerWaitFollowsRetiredCohort()
     QStringLiteral("SELECT COUNT(*) FROM scan_discovery_files WHERE state=1"), &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Prepared production-sized stage-buffer boundary is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedGateWaitDoesNotCountAsValidationOverlap()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -41918,14 +41063,10 @@ void CoreLogicTests::scanRollingPreparedGateWaitDoesNotCountAsValidationOverlap(
     phaseTotalNs += phaseNs;
   }
   QCOMPARE(phaseTotalNs, firstHeadTiming->preparedFeederEmptyIdleNs);
-#else
-  QSKIP("Prepared overlap accounting regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanUserCancelWhileRollingPreparedWaitsForHeadCommitReturnsPromptly()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -42041,14 +41182,10 @@ void CoreLogicTests::scanUserCancelWhileRollingPreparedWaitsForHeadCommitReturns
     qPrintable(QStringLiteral("Cancelled scan returned %1 ms after the request.").arg(returnMs)));
   QVERIFY(result.cancelled);
   QCOMPARE(result.cancellationOrigin, dedup::ScanCancellationOrigin::User);
-#else
-  QSKIP("Rolling Prepared gate cancellation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedQueueObservationAggregatesDevices()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString firstScope = QDir(tempDir.path()).filePath(QStringLiteral("first-device"));
@@ -42257,14 +41394,10 @@ void CoreLogicTests::scanRollingPreparedQueueObservationAggregatesDevices()
       .arg(firstHeadTiming->preparedUnknownIdleNs)));
   QCOMPARE(firstHeadTiming->preparedFeederEmptyIdleNs, qint64{0});
   QCOMPARE(firstHeadTiming->preparedUnknownIdleNs, qint64{0});
-#else
-  QSKIP("Prepared multi-device queue aggregation regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPipelineRetiresReadyValidationBehindSlowDeviceHead()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -42422,14 +41555,10 @@ void CoreLogicTests::scanRollingPipelineRetiresReadyValidationBehindSlowDeviceHe
   const ScanResult result = future.result();
   QVERIFY2(result.errorMessage.isEmpty(), qPrintable(result.errorMessage));
   QVERIFY2(!retiredPreparedPath.isEmpty(), "The later Prepared validation was not retired.");
-#else
-  QSKIP("Rolling-pipeline device-head regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPipelineControlledPerformanceGate()
 {
-#ifdef Q_OS_WIN
   const bool fullScanAb = qEnvironmentVariableIntValue("FSDC_FULL_SCAN_AB") == 1;
   const QString benchmarkRoot = QString::fromLocal8Bit(qgetenv("FSDC_FULL_SCAN_AB_ROOT"));
   QVERIFY2(!fullScanAb || (!benchmarkRoot.isEmpty() && QFileInfo(benchmarkRoot).isDir()),
@@ -42840,14 +41969,10 @@ void CoreLogicTests::scanRollingPipelineControlledPerformanceGate()
         .arg(sequentialMedian)
         .arg(rollingMedian)));
 #endif
-#else
-  QSKIP("Rolling-pipeline Release performance gate is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPipelineLargeDatabaseBenchmark()
 {
-#ifdef Q_OS_WIN
   const QString requestedRoot =
     QDir::cleanPath(QString::fromLocal8Bit(qgetenv("FSDC_ROLLING_9GIB_BENCH_ROOT")));
   if (requestedRoot.isEmpty())
@@ -43272,14 +42397,10 @@ void CoreLogicTests::scanRollingPipelineLargeDatabaseBenchmark()
   }
   QVERIFY(!QFileInfo::exists(requestedRoot));
   QVERIFY(freeBytesOnC() >= kReserveBytes);
-#else
-  QSKIP("The isolated 9-GiB rolling-pipeline benchmark is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPipelineCancellationCommitsHeadAndReturnsPrepared()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -43463,14 +42584,10 @@ void CoreLogicTests::scanRollingPipelineCancellationCommitsHeadAndReturnsPrepare
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   QVERIFY2(preparedReturned, qPrintable(slotEvents.join(',')));
-#else
-  QSKIP("Rolling-slot cancellation regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPreparedNativeReadShutdownCancelsPromptly()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -43679,14 +42796,10 @@ void CoreLogicTests::scanRollingPreparedNativeReadShutdownCancelsPromptly()
       &databaseError),
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
-#else
-  QSKIP("Rolling Prepared native-read shutdown regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRestartRevisitsDirectoriesAndResumesReplacementSession()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -43780,14 +42893,10 @@ void CoreLogicTests::scanRestartRevisitsDirectoriesAndResumesReplacementSession(
   QCOMPARE(normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &error)),
     normalizeAndSortPaths(expectedPaths));
   QVERIFY2(error.isEmpty(), qPrintable(error));
-#else
-  QSKIP("Restart traversal regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPipelineResumeRetainsEarlierCommittedSlotsAtCoverageCompletion()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -43994,14 +43103,10 @@ void CoreLogicTests::scanRollingPipelineResumeRetainsEarlierCommittedSlotsAtCove
   QVERIFY2(
     !staleCleanupPlan.contains(QStringLiteral("SCAN files"), Qt::CaseInsensitive),
     qPrintable(staleCleanupPlan));
-#else
-  QSKIP("Rolling-slot resume retention regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingTerminalFinalizationDoesNotLeaseCacheValidationRequeue()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -44146,14 +43251,10 @@ void CoreLogicTests::scanRollingTerminalFinalizationDoesNotLeaseCacheValidationR
     qint64{1});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   QVERIFY(coordinator->stopAndJoin());
-#else
-  QSKIP("Rolling terminal-finalization requeue regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanRollingPipelineRecoversMultipleReservedRunsInOrder()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
@@ -44276,14 +43377,10 @@ void CoreLogicTests::scanRollingPipelineRecoversMultipleReservedRunsInOrder()
     qint64{0});
   QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
   QVERIFY(coordinator->stopAndJoin());
-#else
-  QSKIP("Rolling-slot multi-run recovery regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanPathologicalVolumeDefersWhileFastSiblingCommitsAndRetries()
 {
-#ifdef Q_OS_WIN
   const QByteArray configuredSecondaryRoot = qgetenv("FSDC_TEST_SECOND_VOLUME_ROOT");
   if (configuredSecondaryRoot.trimmed().isEmpty())
   {
@@ -44473,14 +43570,10 @@ void CoreLogicTests::scanPathologicalVolumeDefersWhileFastSiblingCommitsAndRetri
     database.close();
   }
   QSqlDatabase::removeDatabase(connectionName);
-#else
-  QSKIP("Pathological multi-volume integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDeferredVolumeRetirementUsesCapturedKeyAfterSnapshotRecovers()
 {
-#ifdef Q_OS_WIN
   // One scheduler device, so the replay feeder can admit a whole native prefix behind the first
   // pathological window. The second window is clean, but every result already admitted for the
   // deferred volume must still go back to the frontier.
@@ -44810,14 +43903,10 @@ void CoreLogicTests::scanDeferredVolumeRetirementUsesCapturedKeyAfterSnapshotRec
     database.close();
   }
   QSqlDatabase::removeDatabase(verificationConnectionName);
-#else
-  QSKIP("Deferred-volume retirement recovery is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanDeferredVolumeRetirementSkipsBufferedPhysicalAlias()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QString scopeA = QDir(tempDir.path()).filePath(QStringLiteral("scope-a"));
@@ -45026,14 +44115,10 @@ void CoreLogicTests::scanDeferredVolumeRetirementSkipsBufferedPhysicalAlias()
     database.close();
   }
   QSqlDatabase::removeDatabase(retryConnection);
-#else
-  QSKIP("Buffered physical-alias deferral regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanPreparedSlotPathologicalVolumeDefersAndPublishes()
 {
-#ifdef Q_OS_WIN
   // A volume that turns pathological while a Prepared rolling slot holds leases on it must be
   // deferred without failing the scan. The deferred leases have to be returned before Prepared
   // publishes, or its stage-run marker proof rejects the still-leased files and every resume fails
@@ -45153,9 +44238,6 @@ void CoreLogicTests::scanPreparedSlotPathologicalVolumeDefersAndPublishes()
   QVERIFY(resumed.baselineCoverageComplete);
   verifyDurableState(false);
   QSqlDatabase::removeDatabase(connectionName);
-#else
-  QSKIP("Prepared-slot pathological volume deferral regression is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanExcludesSubdirectoryDuringParallelEnumeration()
@@ -45277,7 +44359,6 @@ void CoreLogicTests::scanExcludedScopeRequiresDirectoryBoundaryDuringTraversal()
 
 void CoreLogicTests::scanMixedIncludedAndExclusionOnlyScopesCloseCandidatePlan()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir includedVolume;
   QVERIFY(includedVolume.isValid());
 
@@ -45532,14 +44613,10 @@ void CoreLogicTests::scanMixedIncludedAndExclusionOnlyScopesCloseCandidatePlan()
         .arg(QString::fromLatin1(exclusionOnlyVolumeKey.toHex())),
       &errorMessage),
     qint64{0});
-#else
-  QSKIP("Mixed included/exclusion-only discovery coverage is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanMixedIncludedAndExclusionOnlyScopesCloseExactPlanWithPreparedValidation()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir includedVolume;
   QVERIFY(includedVolume.isValid());
 
@@ -45843,14 +44920,10 @@ void CoreLogicTests::scanMixedIncludedAndExclusionOnlyScopesCloseExactPlanWithPr
       &errorMessage),
     qint64{0});
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
-#else
-  QSKIP("Prepared mixed-scope closure coverage is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanLocatorOnlyExclusionIsLexicalAndDurable()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
 
@@ -46092,14 +45165,10 @@ void CoreLogicTests::scanLocatorOnlyExclusionIsLexicalAndDurable()
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
   QCOMPARE(cachedHashForPath(request.databasePath, first, &errorMessage), preservedHash);
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
-#else
-  QSKIP("Locator-only scan authorization is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanLocatorOnlyExclusionAddKeepsResumableSession()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -46257,14 +45326,10 @@ void CoreLogicTests::scanLocatorOnlyExclusionAddKeepsResumableSession()
     QCOMPARE(groups.size(), 1);
     QCOMPARE(groups.at(0).occurrences, 6);
   }
-#else
-  QSKIP("Locator-only scan authorization is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanLocatorOnlyExclusionAddDuringConsistencyPassCompletes()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -46426,14 +45491,10 @@ void CoreLogicTests::scanLocatorOnlyExclusionAddDuringConsistencyPassCompletes()
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &error)),
     normalizeAndSortPaths(kept));
   QVERIFY2(error.isEmpty(), qPrintable(error));
-#else
-  QSKIP("Locator-only scan authorization is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanExclusionInOtherNonAsciiCaseNeverListsResumedFrontierFolder()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -46538,9 +45599,6 @@ void CoreLogicTests::scanExclusionInOtherNonAsciiCaseNeverListsResumedFrontierFo
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &error)),
     normalizeAndSortPaths(kept));
   QVERIFY2(error.isEmpty(), qPrintable(error));
-#else
-  QSKIP("Durable exclusion case folding is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanLocatorOnlyExclusionMustBeSubset()
@@ -47337,7 +46395,6 @@ void CoreLogicTests::scanMissingExclusionDoesNotBlockHealthyScopes()
 
 void CoreLogicTests::scanScopeProofRetriesWhileBoundedProverIsOccupied()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   QDir root(tempDir.path());
@@ -47409,9 +46466,6 @@ void CoreLogicTests::scanScopeProofRetriesWhileBoundedProverIsOccupied()
     normalizeAndSortPaths(cachedPathsFromDatabase(request.databasePath, &errorMessage)),
     normalizeAndSortPaths(QStringList{baselinePath, newPath}));
   QVERIFY2(errorMessage.isEmpty(), qPrintable(errorMessage));
-#else
-  QSKIP("Bounded native scope authorization is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::scanExclusionAppliesToConfiguredIncludedScope()
@@ -47497,7 +46551,6 @@ void CoreLogicTests::scanKeepsOutOfScopeRowsWhenExcludedPathIsOutsideIncludedSco
 
 void CoreLogicTests::physicalFileIdentityDistinguishesFilesAndMatchesHardLinks()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString firstPath = QDir(directory.path()).filePath(QStringLiteral("first.jpg"));
@@ -47521,14 +46574,10 @@ void CoreLogicTests::physicalFileIdentityDistinguishesFilesAndMatchesHardLinks()
   QVERIFY(!dedup::samePhysicalFile(first->identity, second->identity));
   QVERIFY(dedup::samePhysicalFile(first->identity, hardLink->identity));
   QVERIFY(first->identity.linkCount >= 2);
-#else
-  QSKIP("Physical file identity is currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::physicalContentLeaseDeniesNewWriters()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString path = QDir(directory.path()).filePath(QStringLiteral("content-lease.bin"));
@@ -47563,14 +46612,10 @@ void CoreLogicTests::physicalContentLeaseDeniesNewWriters()
     nullptr);
   QVERIFY(writer != INVALID_HANDLE_VALUE);
   CloseHandle(writer);
-#else
-  QSKIP("Content-bound Windows file leases are Windows-only.");
-#endif
 }
 
 void CoreLogicTests::physicalDefaultInspectionAllowsMutationWhileNoDeleteLeaseBlocksIt()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString path = QDir(directory.path()).filePath(QStringLiteral("share-delete.bin"));
@@ -47591,14 +46636,10 @@ void CoreLogicTests::physicalDefaultInspectionAllowsMutationWhileNoDeleteLeaseBl
     dedup::openPhysicalFileForMutation(dedup::nativePath(path), exclusiveInspection->identity);
   QVERIFY(!blockedMutation.has_value());
   exclusiveInspection->handle.reset();
-#else
-  QSKIP("Windows sharing contracts are Windows-only.");
-#endif
 }
 
 void CoreLogicTests::physicalFileMutationHandleStagesAndRejectsReplacement()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString originalPath = QDir(directory.path()).filePath(QStringLiteral("candidate.jpg"));
@@ -47639,14 +46680,10 @@ void CoreLogicTests::physicalFileMutationHandleStagesAndRejectsReplacement()
   auto replacementAttempt =
     dedup::openPhysicalFileForMutation(dedup::nativePath(originalPath), originalIdentity);
   QVERIFY(!replacementAttempt.has_value());
-#else
-  QSKIP("Physical file mutation handles are currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::physicalFileMutationFailsClosedAfterParentRename()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   QVERIFY(QDir(root.path()).mkpath(QStringLiteral("scope")));
@@ -47686,14 +46723,10 @@ void CoreLogicTests::physicalFileMutationFailsClosedAfterParentRename()
   QVERIFY(!staged.has_value());
   QVERIFY(QFileInfo::exists(QDir(root.path()).filePath(QStringLiteral("renamed/candidate.jpg"))));
   QVERIFY(!QFileInfo::exists(staleStagingPath));
-#else
-  QSKIP("Physical file mutation handles are currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::physicalFileMutationFailsClosedAfterDestinationParentReplacement()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   QVERIFY(QDir(root.path()).mkpath(QStringLiteral("scope")));
@@ -47740,14 +46773,10 @@ void CoreLogicTests::physicalFileMutationFailsClosedAfterDestinationParentReplac
     QFileInfo::exists(
       QDir(root.path()).filePath(QStringLiteral("authorized-scope/candidate.jpg"))));
   QVERIFY(!QFileInfo::exists(stagingPath));
-#else
-  QSKIP("Physical file mutation handles are currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::physicalFileMutationRejectsSourceRelocationBeforeRename()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString firstParent = QDir(root.path()).filePath(QStringLiteral("first"));
@@ -47781,14 +46810,10 @@ void CoreLogicTests::physicalFileMutationRejectsSourceRelocationBeforeRename()
   QVERIFY(QFileInfo::exists(relocatedPath));
   QVERIFY(!QFileInfo::exists(originalPath));
   QVERIFY(!QFileInfo::exists(stagingPath));
-#else
-  QSKIP("Handle-bound source relocation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::physicalFileMutationDetectsDestinationSwapAfterRename()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -47841,14 +46866,10 @@ void CoreLogicTests::physicalFileMutationDetectsDestinationSwapAfterRename()
   QCOMPARE(renamed.error().code, dedup::FileIdentityErrorCode::PathChangedAfterMutation);
   QVERIFY(QFileInfo::exists(stagingPath));
   QVERIFY(!QFileInfo::exists(originalPath));
-#else
-  QSKIP("Handle-relative post-rename destination proof is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashStagingRenameNeverReplacesCollision()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString candidatePath = QDir(directory.path()).filePath(QStringLiteral("candidate.jpg"));
@@ -47875,14 +46896,10 @@ void CoreLogicTests::trashStagingRenameNeverReplacesCollision()
   QVERIFY(collision.open(QIODevice::ReadOnly));
   QCOMPARE(candidate.readAll(), candidateBytes);
   QCOMPARE(collision.readAll(), collisionBytes);
-#else
-  QSKIP("Physical staging handles are currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::trashShellIdentityValidationRejectsLocatorReplacement()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString shellPath =
@@ -47902,14 +46919,10 @@ void CoreLogicTests::trashShellIdentityValidationRejectsLocatorReplacement()
 
   QVERIFY(!TrashService::exercisePreDeleteItemForTesting(shellPath, *held));
   held->handle.reset();
-#else
-  QSKIP("Shell item identity validation is currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::trashShellCallbackReplacementFailsClosed()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString shellPath =
@@ -47935,14 +46948,10 @@ void CoreLogicTests::trashShellCallbackReplacementFailsClosed()
   QVERIFY(QFileInfo::exists(displacedPath));
   QVERIFY(QFileInfo::exists(shellPath));
   held->handle.reset();
-#else
-  QSKIP("IFileOperation callback replacement characterization is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashRecyclePreDeleteCancellationFailsClosed()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString shellPath = QDir(directory.path()).filePath(QStringLiteral("cancelled-item.jpg"));
@@ -47952,14 +46961,10 @@ void CoreLogicTests::trashRecyclePreDeleteCancellationFailsClosed()
   std::atomic_bool cancelled{true};
   QVERIFY(!TrashService::exercisePreDeleteItemForTesting(shellPath, *held, &cancelled));
   QVERIFY(QFileInfo::exists(shellPath));
-#else
-  QSKIP("Shell cancellation validation is currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::trashRecyclePostconditionRejectsNestedLookalikeDirectory()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString lookalike =
@@ -47968,14 +46973,10 @@ void CoreLogicTests::trashRecyclePostconditionRejectsNestedLookalikeDirectory()
   auto held = dedup::inspectPhysicalFile(dedup::nativePath(lookalike));
   QVERIFY(held.has_value());
   QVERIFY(!TrashService::recyclePostconditionMatchesHeldIdentityForTesting(*held));
-#else
-  QSKIP("Recycle Bin root validation is currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::trashRecycleApartmentRejectsMta()
 {
-#ifdef Q_OS_WIN
   std::promise<QPair<bool, bool>> outcomePromise;
   std::future<QPair<bool, bool>> outcome = outcomePromise.get_future();
   std::jthread mtaThread([&outcomePromise]() {
@@ -47989,9 +46990,6 @@ void CoreLogicTests::trashRecycleApartmentRejectsMta()
   const auto [mtaReady, recycleReady] = outcome.get();
   QVERIFY(mtaReady);
   QVERIFY(!recycleReady);
-#else
-  QSKIP("Windows COM apartment validation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashHandleBudgetDeepConcurrentWaitCancelsPromptly()
@@ -48003,9 +47001,7 @@ void CoreLogicTests::trashHandleBudgetDeepConcurrentWaitCancelsPromptly()
   QVERIFY(metrics.cancellationLatencyMs >= 0);
   QVERIFY(metrics.cancellationLatencyMs < 250);
   QVERIFY(metrics.peakLiveHandles <= TrashService::maximumLiveHandleBudget());
-#ifdef Q_OS_WIN
   QCOMPARE(metrics.processHandleFinal, metrics.processHandleBaseline);
-#endif
 }
 
 void CoreLogicTests::trashRouteHandleAdmissionsMatchAsymmetricAndRecyclePeaks()
@@ -48016,25 +47012,21 @@ void CoreLogicTests::trashRouteHandleAdmissionsMatchAsymmetricAndRecyclePeaks()
     QCOMPARE(metrics.requiredHandles, TrashService::maximumLiveHandleBudget());
     QVERIFY(metrics.admitted);
     QCOMPARE(metrics.peakLiveHandles, TrashService::maximumLiveHandleBudget());
-#ifdef Q_OS_WIN
     QVERIFY(metrics.processHandleBaseline >= 0);
     QCOMPARE(
       metrics.processHandlePeak - metrics.processHandleBaseline,
       TrashService::maximumLiveHandleBudget());
     QCOMPARE(metrics.processHandleFinal, metrics.processHandleBaseline);
-#endif
   };
   auto verifyOneBelow = [](const TrashService::RouteHandleBudgetMetrics& metrics) {
     QCOMPARE(metrics.requiredHandles, TrashService::maximumLiveHandleBudget());
     QVERIFY(!metrics.admitted);
     QVERIFY(metrics.peakLiveHandles <= TrashService::maximumLiveHandleBudget() - 1);
-#ifdef Q_OS_WIN
     QVERIFY(metrics.processHandleBaseline >= 0);
     QVERIFY(
       metrics.processHandlePeak - metrics.processHandleBaseline
       <= TrashService::maximumLiveHandleBudget() - 1);
     QCOMPARE(metrics.processHandleFinal, metrics.processHandleBaseline);
-#endif
   };
 
   // Initial route verification retains P and then runs a scope proof or a
@@ -48049,7 +47041,6 @@ void CoreLogicTests::trashRouteHandleAdmissionsMatchAsymmetricAndRecyclePeaks()
   QCOMPARE(formerlyRejectedSingleRoute.requiredHandles, qsizetype{1'022});
   QVERIFY(formerlyRejectedSingleRoute.admitted);
   QCOMPARE(formerlyRejectedSingleRoute.peakLiveHandles, qsizetype{1'022});
-#ifdef Q_OS_WIN
   QCOMPARE(
     formerlyRejectedSingleRoute.processHandlePeak
       - formerlyRejectedSingleRoute.processHandleBaseline,
@@ -48057,7 +47048,6 @@ void CoreLogicTests::trashRouteHandleAdmissionsMatchAsymmetricAndRecyclePeaks()
   QCOMPARE(
     formerlyRejectedSingleRoute.processHandleFinal,
     formerlyRejectedSingleRoute.processHandleBaseline);
-#endif
 
   // Candidate authorization dominates: Pp + 2*Pc + S = 2 + 1,020 + 2.
   // The later rename phase is only Pp + Pc + A = 1,023 because the candidate
@@ -48079,11 +47069,9 @@ void CoreLogicTests::trashRouteHandleAdmissionsMatchAsymmetricAndRecyclePeaks()
   QCOMPARE(formerlyRejected.requiredHandles, qsizetype{1'022});
   QVERIFY(formerlyRejected.admitted);
   QCOMPARE(formerlyRejected.peakLiveHandles, qsizetype{1'022});
-#ifdef Q_OS_WIN
   QCOMPARE(
     formerlyRejected.processHandlePeak - formerlyRejected.processHandleBaseline, qsizetype{1'022});
   QCOMPARE(formerlyRejected.processHandleFinal, formerlyRejected.processHandleBaseline);
-#endif
 
   // Live Recycle-Bin proof phases: the staged-locator/parent overlap and the
   // parent/new-destination overlap both reach the exact ceiling.
@@ -48095,7 +47083,6 @@ void CoreLogicTests::trashRouteHandleAdmissionsMatchAsymmetricAndRecyclePeaks()
 
 void CoreLogicTests::trashLiveMutationLeasesMatchProcessHandles()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -48180,14 +47167,10 @@ void CoreLogicTests::trashLiveMutationLeasesMatchProcessHandles()
   QVERIFY(currentProcessHandleCount() <= processBaseline);
   QVERIFY2(
     coordinator->close(std::chrono::seconds(2)), "Writer did not join after live phase test");
-#else
-  QSKIP("Live native-handle phase accounting is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::heldSurvivorHandlePreventsDeletion()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString peerPath = QDir(directory.path()).filePath(QStringLiteral("peer.jpg"));
@@ -48210,9 +47193,6 @@ void CoreLogicTests::heldSurvivorHandlePreventsDeletion()
   {
     QVERIFY(QFile::remove(peerPath));
   }
-#else
-  QSKIP("Physical file handles are currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::trashJournalCreatesVersionedValidatedSchemaWithFullDurability()
@@ -49253,13 +48233,11 @@ void CoreLogicTests::trashVerificationBatchesTenThousandCandidatesWithinHandleBu
   QVERIFY(metrics.batchesProcessed > 1);
   QVERIFY(!metrics.exhausted);
   QVERIFY(metrics.peakLiveHandles <= TrashService::maximumLiveHandleBudget());
-#ifdef Q_OS_WIN
   QCOMPARE(metrics.processHandleFinal, metrics.processHandleBaseline);
   QVERIFY(metrics.processHandlePeak >= metrics.processHandleBaseline);
   QVERIFY(
     metrics.processHandlePeak - metrics.processHandleBaseline
     <= TrashService::maximumLiveHandleBudget());
-#endif
 
   const TrashService::HandleBudgetMetrics rootsExhaustBudget =
     TrashService::exerciseHandleBudgetForTesting(
@@ -49267,17 +48245,14 @@ void CoreLogicTests::trashVerificationBatchesTenThousandCandidatesWithinHandleBu
   QCOMPARE(rootsExhaustBudget.candidatesProcessed, qsizetype{0});
   QVERIFY(rootsExhaustBudget.exhausted);
   QCOMPARE(rootsExhaustBudget.peakLiveHandles, TrashService::maximumLiveHandleBudget());
-#ifdef Q_OS_WIN
   QCOMPARE(rootsExhaustBudget.processHandleFinal, rootsExhaustBudget.processHandleBaseline);
   QVERIFY(
     rootsExhaustBudget.processHandlePeak - rootsExhaustBudget.processHandleBaseline
     <= TrashService::maximumLiveHandleBudget());
-#endif
 }
 
 void CoreLogicTests::trashServiceExecutesTenThousandCandidatePipelineWithoutHandleLeaks()
 {
-#ifdef Q_OS_WIN
   constexpr qsizetype kCandidateCount = 10'000;
   QTemporaryDir root;
   QVERIFY(root.isValid());
@@ -49403,14 +48378,10 @@ void CoreLogicTests::trashServiceExecutesTenThousandCandidatePipelineWithoutHand
   QVERIFY(QFileInfo::exists(candidates.constFirst()));
   QVERIFY(QFileInfo::exists(candidates.constLast()));
   QVERIFY(QFileInfo::exists(survivor));
-#else
-  QSKIP("Production trash handle soak is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceStreamsLargePeerGroupWithoutUnboundedMaterialization()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -49475,14 +48446,10 @@ void CoreLogicTests::trashServiceStreamsLargePeerGroupWithoutUnboundedMaterializ
   QVERIFY(result.staleCachePaths.size() <= 256);
   QVERIFY(QFileInfo::exists(candidate));
   QVERIFY(QFileInfo::exists(survivor));
-#else
-  QSKIP("Large peer streaming is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceRetriesMetadataOnlyDriftDuringStrictHash()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -49578,14 +48545,10 @@ void CoreLogicTests::trashServiceRetriesMetadataOnlyDriftDuringStrictHash()
     grownBeforeFinal = grownBeforeFinal || totalMiB > 7;
   }
   QVERIFY2(grownBeforeFinal, "The metadata-only retry reported no grown strict total.");
-#else
-  QSKIP("Strict metadata retry is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceRechecksSurvivorContentBeforeCandidateMutation()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -49662,14 +48625,10 @@ void CoreLogicTests::trashServiceRechecksSurvivorContentBeforeCandidateMutation(
   QFile survivorFile(survivor);
   QVERIFY(survivorFile.open(QIODevice::ReadOnly));
   QCOMPARE(survivorFile.readAll(), changedBytes);
-#else
-  QSKIP("Survivor content linearization is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceKeepsEveryCandidateWhenSurvivorVanishesBeforeMovement()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -49719,14 +48678,10 @@ void CoreLogicTests::trashServiceKeepsEveryCandidateWhenSurvivorVanishesBeforeMo
     QVERIFY(QFileInfo::exists(candidate));
   }
   QVERIFY(result.journalComplete);
-#else
-  QSKIP("Survivor movement locking is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceAcceptsFinishedPartialRowsDuringStrictVerification()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -49796,14 +48751,10 @@ void CoreLogicTests::trashServiceAcceptsFinishedPartialRowsDuringStrictVerificat
   QVERIFY(!result.authorizationInvalid);
   QVERIFY(QFileInfo::exists(candidate));
   QVERIFY(QFileInfo::exists(survivor));
-#else
-  QSKIP("Strict partial-result verification is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceRejectsCandidateContentChangedAfterScan()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -49852,14 +48803,10 @@ void CoreLogicTests::trashServiceRejectsCandidateContentChangedAfterScan()
   QVERIFY(!mutationStarted.load(std::memory_order_acquire));
   QVERIFY(QFileInfo::exists(candidate));
   QVERIFY(QFileInfo::exists(survivor));
-#else
-  QSKIP("Strict candidate-content verification is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceWaitsForConcurrentCapabilityProbeBeforeFailingClosed()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -49915,14 +48862,10 @@ void CoreLogicTests::trashServiceWaitsForConcurrentCapabilityProbeBeforeFailingC
   QVERIFY(result.movedPaths.isEmpty());
   QVERIFY(QFileInfo::exists(firstCopy));
   QVERIFY(QFileInfo::exists(secondCopy));
-#else
-  QSKIP("Concurrent Trash capability admission is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceNeverOpensScanOnlyScopesOrRemoteOnlySurvivors()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -50034,14 +48977,10 @@ void CoreLogicTests::trashServiceNeverOpensScanOnlyScopesOrRemoteOnlySurvivors()
     QVERIFY(!opened.startsWith(QStringLiteral("\\\\")));
     QVERIFY(!opened.startsWith(unavailableMapped.left(2), Qt::CaseInsensitive));
   }
-#else
-  QSKIP("Windows trash scope capability filtering is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceScanOnlyExclusionFailsWholeRequestClosed()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -50092,14 +49031,10 @@ void CoreLogicTests::trashServiceScanOnlyExclusionFailsWholeRequestClosed()
   QVERIFY(!mutationStarted.load(std::memory_order_acquire));
   QVERIFY(QFileInfo::exists(candidate));
   QVERIFY(QFileInfo::exists(survivor));
-#else
-  QSKIP("Destructive scope capability filtering is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceLocatorOnlyCandidateIsLexicallyDeniedWithoutAuthorization()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -50157,14 +49092,10 @@ void CoreLogicTests::trashServiceLocatorOnlyCandidateIsLexicallyDeniedWithoutAut
   QVERIFY(!mutationStarted.load(std::memory_order_acquire));
   QVERIFY(QFileInfo::exists(candidate));
   QVERIFY(QFileInfo::exists(survivor));
-#else
-  QSKIP("Locator-only Trash authorization is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceLocatorOnlySurvivorIsNeverOpened()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -50215,14 +49146,10 @@ void CoreLogicTests::trashServiceLocatorOnlySurvivorIsNeverOpened()
   QVERIFY(!openedLocators.contains(survivor));
   QVERIFY(QFileInfo::exists(candidate));
   QVERIFY(QFileInfo::exists(survivor));
-#else
-  QSKIP("Locator-only Trash authorization is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceCapabilityCancellationIsReported()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -50286,14 +49213,10 @@ void CoreLogicTests::trashServiceCapabilityCancellationIsReported()
   QVERIFY(cancellationElapsed < std::chrono::milliseconds{500});
   QVERIFY(QFileInfo::exists(candidate));
   QVERIFY(QFileInfo::exists(survivor));
-#else
-  QSKIP("Destructive capability cancellation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceRejectsCandidatePhysicallyInsideValidExclusion()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -50336,14 +49259,10 @@ void CoreLogicTests::trashServiceRejectsCandidatePhysicallyInsideValidExclusion(
   QVERIFY(!mutationStarted.load(std::memory_order_acquire));
   QVERIFY(QFileInfo::exists(candidate));
   QVERIFY(QFileInfo::exists(survivor));
-#else
-  QSKIP("Destructive exclusion containment is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashRecycleMismatchRollsHeldIdentityBack()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -50395,14 +49314,10 @@ void CoreLogicTests::trashRecycleMismatchRollsHeldIdentityBack()
   QString cacheError;
   QVERIFY(!cachedHashForPath(databasePath, candidate, &cacheError).isEmpty());
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
-#else
-  QSKIP("Shell mismatch rollback is currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::trashServiceFailpointRestartsRecoverEveryDurableBoundary()
 {
-#ifdef Q_OS_WIN
   const QVector<TrashService::Boundary> boundaries{
     TrashService::Boundary::JournalBegun,
     TrashService::Boundary::CandidateValidated,
@@ -50620,14 +49535,10 @@ void CoreLogicTests::trashServiceFailpointRestartsRecoverEveryDurableBoundary()
     request = {};
     verifyRecoveredState(databasePath, scopePath, candidate, survivor, boundary, true);
   }
-#else
-  QSKIP("File-backed Recycle Bin failpoints are Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceRecyclesOnLocalFixedLegacyIdVolume()
 {
-#ifdef Q_OS_WIN
   std::unique_ptr<QTemporaryDir> legacyRoot;
   for (wchar_t letter = L'A'; letter <= L'Z' && !legacyRoot; ++letter)
   {
@@ -50835,14 +49746,10 @@ void CoreLogicTests::trashServiceRecyclesOnLocalFixedLegacyIdVolume()
       QVERIFY(QFile::remove(recoveredMetadataPath));
     }
   }
-#else
-  QSKIP("Windows Recycle Bin integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServicePreservesRecycleNameAndRestoreLocation()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QByteArray bytes("original-name recycle and Windows Restore payload");
@@ -50959,14 +49866,10 @@ void CoreLogicTests::trashServicePreservesRecycleNameAndRestoreLocation()
   QVERIFY(QFileInfo::exists(survivor));
   QVERIFY(QDir(root.path()).entryList(
     {QStringLiteral(".fsdc-trash-*")}, QDir::Files | QDir::Hidden | QDir::System).isEmpty());
-#else
-  QSKIP("Windows Recycle Bin name and Restore integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceLocksSurvivorAndHashesItOncePerGroup()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -51083,14 +49986,10 @@ void CoreLogicTests::trashServiceLocksSurvivorAndHashesItOncePerGroup()
     }
   }
   QVERIFY(QFile::remove(survivor));
-#else
-  QSKIP("Windows Recycle Bin integration is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceReportsSubStagesInOrderAndLogsEachStage()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -51264,14 +50163,10 @@ void CoreLogicTests::trashServiceReportsSubStagesInOrderAndLogsEachStage()
   QVERIFY(stageLines.at(5).endsWith(QLatin1String(" checked=1 accepted=1 groups=1")));
   QVERIFY(stageLines.at(6).contains(QLatin1String(" files=1 survivors=1 bytes=")));
   QVERIFY(stageLines.at(8).endsWith(QLatin1String(" moved=0")));
-#else
-  QSKIP("Trash progress staging is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceMoveStageShortFileReadDoesNotFlashVerifyingStage()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -51336,14 +50231,10 @@ void CoreLogicTests::trashServiceMoveStageShortFileReadDoesNotFlashVerifyingStag
       stages.at(index) != QLatin1String("Verifying file contents (MiB)"),
       "Short move-stage file read flashed the verifying MiB label.");
   }
-#else
-  QSKIP("Trash progress staging is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceReportsStrictBytesWhileAHashIsRunning()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -51401,9 +50292,6 @@ void CoreLogicTests::trashServiceReportsStrictBytesWhileAHashIsRunning()
   }
   QCOMPARE(lastMiB, 2 * kFileMiB);
   QVERIFY2(reportedMidHash, "No byte progress arrived while the candidate hash was running.");
-#else
-  QSKIP("Trash progress staging is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashJournalPreservesFullVolumeSerial()
@@ -51440,7 +50328,6 @@ void CoreLogicTests::trashJournalPreservesFullVolumeSerial()
 
 void CoreLogicTests::trashRecoveryRollsStagedIdentityBackToOriginalPath()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString databasePath = QDir(directory.path()).filePath(QStringLiteral("recovery.sqlite"));
@@ -51499,14 +50386,10 @@ void CoreLogicTests::trashRecoveryRollsStagedIdentityBackToOriginalPath()
   QFile restored(originalPath);
   QVERIFY(restored.open(QIODevice::ReadOnly));
   QCOMPARE(restored.readAll(), bytes);
-#else
-  QSKIP("Trash recovery identity rollback is currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::trashRecoveryRehashesStagedHandleBeforeRollbackRename()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString databasePath = QDir(directory.path()).filePath(QStringLiteral("recovery.sqlite"));
@@ -51577,14 +50460,10 @@ void CoreLogicTests::trashRecoveryRehashesStagedHandleBeforeRollbackRename()
   QFile replacement(stagedPath);
   QVERIFY(replacement.open(QIODevice::ReadOnly));
   QCOMPARE(replacement.readAll(), changedBytes);
-#else
-  QSKIP("Content-bound recovery rollback is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashRecoveryUntouchedOriginalWithChangedDigestRollsBack()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString databasePath = QDir(directory.path()).filePath(QStringLiteral("recovery.sqlite"));
@@ -51646,14 +50525,10 @@ void CoreLogicTests::trashRecoveryUntouchedOriginalWithChangedDigestRollsBack()
   QVERIFY(snapshotValue.itemError.isEmpty());
   QCOMPARE(snapshotValue.operationState, QStringLiteral("rolled_back"));
   QVERIFY(snapshotValue.operationFinished);
-#else
-  QSKIP("Trash recovery identity checks are currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::trashRecoveryMissingPlannedPathsRemainManualAcrossRestarts()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString databasePath = QDir(directory.path()).filePath(QStringLiteral("recovery.sqlite"));
@@ -51761,14 +50636,10 @@ void CoreLogicTests::trashRecoveryMissingPlannedPathsRemainManualAcrossRestarts(
   QVERIFY2(afterRestart.success, qPrintable(afterRestart.errorMessage));
   QCOMPARE(afterRestart.failedItems, qint64{0});
   QCOMPARE(afterRestart.acknowledgedItems, qint64{0});
-#else
-  QSKIP("Manual missing-path recovery is currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::trashRecoveryStagedMissingIdentityRemainsManualAcrossRestarts()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString databasePath = QDir(directory.path()).filePath(QStringLiteral("recovery.sqlite"));
@@ -51835,14 +50706,10 @@ void CoreLogicTests::trashRecoveryStagedMissingIdentityRemainsManualAcrossRestar
   QString cacheError;
   QCOMPARE(cachedHashForPath(databasePath, originalPath, &cacheError), cachedHash);
   QVERIFY2(cacheError.isEmpty(), qPrintable(cacheError));
-#else
-  QSKIP("Staged missing-identity recovery is currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::trashRecoveryScanOnlyCapabilityNeverOpensFilesystem()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString databasePath = QDir(directory.path()).filePath(QStringLiteral("recovery.sqlite"));
@@ -51890,14 +50757,10 @@ void CoreLogicTests::trashRecoveryScanOnlyCapabilityNeverOpensFilesystem()
   QVERIFY2(
     snapshotValue.itemError.startsWith(QStringLiteral("[manual] ")),
     qPrintable(snapshotValue.itemError));
-#else
-  QSKIP("Scan-only recovery rejection is currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::trashRecoveryUnansweredCapabilityProbeStaysRetryable()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString databasePath = QDir(directory.path()).filePath(QStringLiteral("recovery.sqlite"));
@@ -51984,14 +50847,10 @@ void CoreLogicTests::trashRecoveryUnansweredCapabilityProbeStaysRetryable()
   QCOMPARE(retried.rolledBackItems, qint64{1});
   QCOMPARE(retried.failedItems, qint64{0});
   QVERIFY(QFileInfo::exists(originalPath));
-#else
-  QSKIP("Trash recovery capability probing is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashRecoveryHonoursCancellationDuringCapabilityAdmissionWait()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString databasePath = QDir(directory.path()).filePath(QStringLiteral("recovery.sqlite"));
@@ -52099,14 +50958,10 @@ void CoreLogicTests::trashRecoveryHonoursCancellationDuringCapabilityAdmissionWa
   const TrashJournalSnapshot snapshotValue = snapshot.value_or(TrashJournalSnapshot{});
   QCOMPARE(snapshotValue.itemState, QStringLiteral("pending"));
   QVERIFY(!snapshotValue.operationFinished);
-#else
-  QSKIP("Trash recovery capability probing is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashRecoveryPendingPlannedStagingPathRollsBack()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString databasePath = QDir(directory.path()).filePath(QStringLiteral("recovery.sqlite"));
@@ -52152,14 +51007,10 @@ void CoreLogicTests::trashRecoveryPendingPlannedStagingPathRollsBack()
   QVERIFY(snapshotValue.itemError.isEmpty());
   QCOMPARE(snapshotValue.operationState, QStringLiteral("rolled_back"));
   QVERIFY(snapshotValue.operationFinished);
-#else
-  QSKIP("Trash recovery identity checks are currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::preCancelledTrashRecoveryLeavesJournalStateUnchanged()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString databasePath = QDir(directory.path()).filePath(QStringLiteral("recovery.sqlite"));
@@ -52214,14 +51065,10 @@ void CoreLogicTests::preCancelledTrashRecoveryLeavesJournalStateUnchanged()
   QCOMPARE(afterValue.itemState, QStringLiteral("pending"));
   QCOMPARE(afterValue.stagedPath, plannedStagingPath);
   QVERIFY(!afterValue.operationFinished);
-#else
-  QSKIP("Trash recovery identity checks are currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::trashRecoveryCancellationDuringHashLeavesJournalStateUnchanged()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString databasePath = QDir(directory.path()).filePath(QStringLiteral("recovery.sqlite"));
@@ -52276,14 +51123,10 @@ void CoreLogicTests::trashRecoveryCancellationDuringHashLeavesJournalStateUnchan
   QCOMPARE(afterValue.operationError, beforeValue.operationError);
   QCOMPARE(afterValue.operationUpdatedAtMs, beforeValue.operationUpdatedAtMs);
   QCOMPARE(afterValue.operationFinished, beforeValue.operationFinished);
-#else
-  QSKIP("Recovery hash cancellation is currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::trashRecoveryFailsManualForOriginalAndStagingHardLinkAliases()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString databasePath = QDir(directory.path()).filePath(QStringLiteral("recovery.sqlite"));
@@ -52340,14 +51183,10 @@ void CoreLogicTests::trashRecoveryFailsManualForOriginalAndStagingHardLinkAliase
     QStringLiteral("manual recovery is required"), Qt::CaseInsensitive));
   QCOMPARE(snapshotValue.operationState, QStringLiteral("pending"));
   QVERIFY(!snapshotValue.operationFinished);
-#else
-  QSKIP("Trash recovery identity checks are currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::trashRecoveryHashingDoesNotHoldTheWriter()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString databasePath = QDir(directory.path()).filePath(QStringLiteral("recovery.sqlite"));
@@ -52418,14 +51257,10 @@ void CoreLogicTests::trashRecoveryHashingDoesNotHoldTheWriter()
   QFile restored(originalPath);
   QVERIFY(restored.open(QIODevice::ReadOnly));
   QCOMPARE(restored.readAll(), bytes);
-#else
-  QSKIP("Trash recovery identity rollback is currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::trashRecoveryMissingFilesRequireNoReparseMatchingVolumeParent()
 {
-#ifdef Q_OS_WIN
   const QByteArray bytes("missing recovery identity bytes");
 
   QTemporaryDir matchingRoot;
@@ -52546,14 +51381,10 @@ void CoreLogicTests::trashRecoveryMissingFilesRequireNoReparseMatchingVolumePare
     TrashService::recoverIncompleteOperations(reparseDatabase);
   QVERIFY(!reparseRecovery.success);
   QCOMPARE(reparseRecovery.failedItems, qint64{1});
-#else
-  QSKIP("Windows recovery volume and reparse validation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashRecoveryCancellationBetweenItemsPreservesCommittedPrefix()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString databasePath = QDir(directory.path()).filePath(QStringLiteral("recovery.sqlite"));
@@ -52652,14 +51483,10 @@ void CoreLogicTests::trashRecoveryCancellationBetweenItemsPreservesCommittedPref
     database.close();
   }
   QSqlDatabase::removeDatabase(afterConnection);
-#else
-  QSKIP("Trash recovery identity checks are currently implemented for Windows.");
-#endif
 }
 
 void CoreLogicTests::trashRecoveryReconcilesWhenOriginalParentDeletedOrRenamed()
 {
-#ifdef Q_OS_WIN
   const QByteArray bytes("deleted-or-renamed-parent-recovery-bytes");
   const auto cleanupRecycledPath = [](const QString& recycledPath) {
     if (recycledPath.isEmpty()) return;
@@ -52830,9 +51657,6 @@ void CoreLogicTests::trashRecoveryReconcilesWhenOriginalParentDeletedOrRenamed()
     QCOMPARE(recovery.reconciledItems, qint64{0});
     QCOMPARE(recovery.failedItems, qint64{1});
   }
-#else
-  QSKIP("Windows recovery volume-root fallback validation is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceBatchesCandidateLookupsAcrossChunkBoundaryAndJournalUpdateItems()
@@ -52938,7 +51762,6 @@ void CoreLogicTests::trashServiceBatchesCandidateLookupsAcrossChunkBoundaryAndJo
 
   // Part 2: TrashService::execute batches SQLite candidate lookups across >256 rows,
   // skips no-op Pending -> Pending journal commits, and reconciles all 300 items.
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -53012,7 +51835,6 @@ void CoreLogicTests::trashServiceBatchesCandidateLookupsAcrossChunkBoundaryAndJo
       &queryError),
     qint64{0});
   QVERIFY2(queryError.isEmpty(), qPrintable(queryError));
-#endif
 }
 
 void CoreLogicTests::trashServiceKeepsFilesTheRecycleBinCannotHold_data()
@@ -53030,7 +51852,6 @@ void CoreLogicTests::trashServiceKeepsFilesTheRecycleBinCannotHold_data()
 
 void CoreLogicTests::trashServiceKeepsFilesTheRecycleBinCannotHold()
 {
-#ifdef Q_OS_WIN
   QFETCH(bool, disabled);
   QFETCH(QStringList, keptNames);
   QFETCH(int, reason);
@@ -53089,14 +51910,10 @@ void CoreLogicTests::trashServiceKeepsFilesTheRecycleBinCannotHold()
     QCOMPARE(static_cast<int>(result.strictVerificationFailures.at(index).reason), reason);
   }
   for (const auto& [path, bytes] : files) QVERIFY2(QFileInfo::exists(path), qPrintable(path));
-#else
-  QSKIP("The Recycle Bin limit is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceReadsTheRecycleBinLimitOfTheVolume()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QDir scope(QDir(root.path()).filePath(QStringLiteral("scope")));
@@ -53187,14 +52004,10 @@ void CoreLogicTests::trashServiceReadsTheRecycleBinLimitOfTheVolume()
   QVERIFY(!result.cancelled);
   QCOMPARE(result.notRecyclablePaths, QStringList{candidate});
   QVERIFY(QFileInfo::exists(candidate));
-#else
-  QSKIP("The Recycle Bin limit is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceRejectsHardLinkedCandidateFailClosed()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -53249,14 +52062,10 @@ void CoreLogicTests::trashServiceRejectsHardLinkedCandidateFailClosed()
   QVERIFY(QFileInfo::exists(candidate));
   QVERIFY(QFileInfo::exists(candidateAlias));
   QVERIFY(QFileInfo::exists(survivor));
-#else
-  QSKIP("Windows hard-link rejection test is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceHandlesLongPathOverMaxPathSafely()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -53381,14 +52190,10 @@ void CoreLogicTests::trashServiceHandlesLongPathOverMaxPathSafely()
       &queryError),
     qint64{0});
   QVERIFY2(queryError.isEmpty(), qPrintable(queryError));
-#else
-  QSKIP("Windows >MAX_PATH trash handling test is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::trashServiceRecyclesNonAsciiUnicodePathEndToEnd()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString scopePath = QDir(root.path()).filePath(QStringLiteral("scope"));
@@ -53456,9 +52261,6 @@ void CoreLogicTests::trashServiceRecyclesNonAsciiUnicodePathEndToEnd()
   QVERIFY2(queryError.isEmpty(), qPrintable(queryError));
   QVERIFY(!cachedHashForPath(databasePath, survivor, &queryError).isEmpty());
   QVERIFY2(queryError.isEmpty(), qPrintable(queryError));
-#else
-  QSKIP("Windows Recycle Bin Unicode path test is Windows-only.");
-#endif
 }
 
 void CoreLogicTests::accessTimeOnlyChangeKeepsCachedHashReusable()
@@ -54091,7 +52893,6 @@ void CoreLogicTests::cacheValidationRevisionLinkMatchesDeleteContract()
 
 void CoreLogicTests::durableScanHonorsBoundedSpoolBackpressureAndCompletesAllFiles()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());
   const QDir root(tempDir.path());
@@ -54232,9 +53033,6 @@ void CoreLogicTests::durableScanHonorsBoundedSpoolBackpressureAndCompletesAllFil
     normalizeAndSortPaths(cachedPathsFromDatabase(databasePath, &dbError)),
     normalizeAndSortPaths(expectedPaths));
   QVERIFY2(dbError.isEmpty(), qPrintable(dbError));
-#else
-  QSKIP("Bounded spool backpressure integration is Windows-only.");
-#endif
 }
 
 int main(int argc, char** argv)

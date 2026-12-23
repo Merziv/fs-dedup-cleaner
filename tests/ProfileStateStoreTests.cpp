@@ -12,9 +12,7 @@
 
 #include <utility>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
-#endif
 
 namespace {
 
@@ -258,9 +256,6 @@ void ProfileStateStoreTests::canonicalizesPersistedRowsOnOpen()
 
 void ProfileStateStoreTests::absorbsIntrinsicProtectedRowsOnOpen()
 {
-#ifndef Q_OS_WIN
-  QSKIP("Intrinsic Windows root protection is only active on Windows.");
-#else
   wchar_t windowsDirectory[MAX_PATH]{};
   const UINT length = GetWindowsDirectoryW(windowsDirectory, MAX_PATH);
   QVERIFY(length > 0U && length < MAX_PATH);
@@ -354,7 +349,6 @@ void ProfileStateStoreTests::absorbsIntrinsicProtectedRowsOnOpen()
   QVERIFY(snapshot->revision >= 2);
   QVERIFY(dedup::isIntrinsicProtectedRootPath(
     (protectedRoot + QStringLiteral("/UserFile")).toStdWString()));
-#endif
 }
 
 void ProfileStateStoreTests::exportImportAndValidatedBackupRoundTrip()

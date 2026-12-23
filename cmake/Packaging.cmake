@@ -31,7 +31,7 @@ function(fs_dedup_configure_windows_runtime_deployment)
 
   # clang-cl fuzzers use a separate static sanitizer runtime and are never deployed, so they can
   # configure without the VS Redist.
-  if(NOT WIN32 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" OR
+  if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" OR
      FS_DEDUP_BUILD_FUZZERS)
     configure_file(
         "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/DeployWindowsRuntime.cmake.in"

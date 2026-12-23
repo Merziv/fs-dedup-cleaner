@@ -16,7 +16,6 @@
 #include <utility>
 #include <vector>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -26,7 +25,6 @@
 #include <bcrypt.h>
 #include <aclapi.h>
 #include <sddl.h>
-#endif
 
 namespace {
 
@@ -48,8 +46,6 @@ constexpr std::array<std::uint8_t, 16> kActivateMessage{
   0,
   0,
 };
-
-#ifdef Q_OS_WIN
 
 using namespace std::chrono_literals;
 
@@ -475,15 +471,11 @@ void cancelAndDrainOverlapped(const HANDLE handle, OVERLAPPED* operation) noexce
   DWORD transferred = 0;
   static_cast<void>(GetOverlappedResult(handle, operation, &transferred, TRUE));
 }
-
-#endif
-
 }  // namespace
 
 class SingleInstanceGate::Impl final
 {
 public:
-#ifdef Q_OS_WIN
   ~Impl()
   {
     stop();
@@ -1101,7 +1093,6 @@ public:
   ScopedHandle stopEvent;
   ScopedHandle dataDirectoryLock;
   std::jthread server;
-#endif
 };
 
 SingleInstanceGate::SingleInstanceGate(QObject* parent)
@@ -1122,7 +1113,6 @@ SingleInstanceGate::Role
     return Role::Error;
   }
 
-#ifdef Q_OS_WIN
   if (!m_impl->initializeSecurity(errorMessage))
   {
     return Role::Error;
@@ -1207,15 +1197,10 @@ SingleInstanceGate::Role
   }
   m_impl->startServer(this, initialPipe);
   return Role::Primary;
-#else
-  Q_UNUSED(errorMessage)
-  return Role::Primary;
-#endif
 }
 
 bool SingleInstanceGate::claimDataDirectory(const QString& directory)
 {
-#ifdef Q_OS_WIN
   if (!QDir().mkpath(directory))
   {
     return true;  // Startup reports an unusable data folder itself.
@@ -1246,10 +1231,6 @@ bool SingleInstanceGate::claimDataDirectory(const QString& directory)
     }
     std::this_thread::sleep_for(50ms);
   }
-#else
-  Q_UNUSED(directory)
-  return true;
-#endif
 }
 
 void SingleInstanceGate::setActivationHandler(std::function<void()> handler)

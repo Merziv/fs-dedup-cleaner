@@ -31,7 +31,6 @@
 #include <tuple>
 #include <utility>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -40,7 +39,6 @@
 #include <shobjidl_core.h>
 #include <windows.h>
 #include <shellapi.h>
-#endif
 
 using app_controller_internal::kMaxVisibleFilesPerGroup;
 using app_controller_internal::databaseQueryHelperError;
@@ -212,7 +210,6 @@ QVector<QByteArray> selectedFileModelRoles()
     QByteArrayLiteral("trashEligibilityReason"), QByteArrayLiteral("markedForTrash")};
 }
 
-#ifdef Q_OS_WIN
 class ScopedComInitialization
 {
 public:
@@ -268,7 +265,6 @@ bool revealFileInExplorer(const QString& absoluteFilePath)
   ILFree(itemIdList);
   return SUCCEEDED(result);
 }
-#endif
 
 // Opens a local path with its default shell verb. Called on a worker thread, so it calls the
 // shell directly instead of QDesktopServices.
@@ -280,7 +276,6 @@ void shellOpenPath(
     shellOpenForTesting(absolutePath);
     return;
   }
-#ifdef Q_OS_WIN
   const ScopedComInitialization comInitialization;
   const QString nativePath = QDir::toNativeSeparators(absolutePath);
   SHELLEXECUTEINFOW info{};
@@ -291,12 +286,6 @@ void shellOpenPath(
   info.lpFile = widePathData(nativePath); // Null lpVerb: the default action.
   info.nShow = SW_SHOWNORMAL;
   static_cast<void>(ShellExecuteExW(&info));
-#else
-  QMetaObject::invokeMethod(
-    QCoreApplication::instance(),
-    [url = QUrl::fromLocalFile(absolutePath)]() { QDesktopServices::openUrl(url); },
-    Qt::QueuedConnection);
-#endif
 }
 
 }  // namespace
@@ -640,12 +629,10 @@ void AppController::openContainingFolder(const QString& path) const
       const QString absoluteFolderPath =
         fileInfo.isDir() ? absoluteFilePath : QDir::cleanPath(fileInfo.absolutePath());
 
-#ifdef Q_OS_WIN
       if (fileInfo.isFile() && !absoluteFilePath.isEmpty() && revealFileInExplorer(absoluteFilePath))
       {
         return;
       }
-#endif
 
       if (!absoluteFolderPath.isEmpty() && QFileInfo(absoluteFolderPath).isDir())
       {

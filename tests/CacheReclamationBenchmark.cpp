@@ -32,9 +32,7 @@
 #include <chrono>
 #include <mutex>
 #include <thread>
-#ifdef Q_OS_WIN
 #include <QtCore/qt_windows.h>
-#endif
 #endif
 
 #ifndef FS_DEDUP_CACHE_BENCHMARK_BASELINE
@@ -43,10 +41,8 @@
 #include "ScanTypes.h"
 #include <QtCore/QFile>
 #include <QtCore/QUrl>
-#ifdef Q_OS_WIN
 #include <QtCore/qt_windows.h>
 #include <psapi.h>
-#endif
 #endif
 
 #ifndef FS_DEDUP_CACHE_BENCHMARK_LABEL
@@ -334,12 +330,10 @@ struct ProcessIo
 
 ProcessIo processIo()
 {
-#ifdef Q_OS_WIN
   IO_COUNTERS counters{};
   if (GetProcessIoCounters(GetCurrentProcess(), &counters))
     return {true, static_cast<qint64>(counters.ReadTransferCount),
             static_cast<qint64>(counters.WriteTransferCount)};
-#endif
   return {};
 }
 
@@ -708,7 +702,6 @@ void collect(QSqlDatabase& database, const int maximumTransactions, const int ma
 // User plus kernel time of the whole process; -1 where unmeasured.
 qint64 processCpuMs()
 {
-#ifdef Q_OS_WIN
   FILETIME created{};
   FILETIME exited{};
   FILETIME kernel{};
@@ -719,23 +712,16 @@ qint64 processCpuMs()
     return (static_cast<qint64>(time.dwHighDateTime) << 32) | static_cast<qint64>(time.dwLowDateTime);
   };
   return (ticks(kernel) + ticks(user)) / 10'000;
-#else
-  return -1;
-#endif
 }
 
 // The process's peak commit charge so far; -1 where unmeasured.
 qint64 peakCommitBytes()
 {
-#ifdef Q_OS_WIN
   PROCESS_MEMORY_COUNTERS counters{};
   // The kernel32 export: no psapi.lib to link.
   return K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, static_cast<DWORD>(sizeof(counters)))
            ? static_cast<qint64>(counters.PeakPagefileUsage)
            : -1;
-#else
-  return -1;
-#endif
 }
 
 // The pragmas DuplicateQueryService gives the connection that builds a summary.

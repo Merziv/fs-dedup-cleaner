@@ -32,12 +32,10 @@
 #include <limits>
 #include <utility>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
-#endif
 
 using app_controller_internal::kBackgroundMaintenanceIdleDelayMs;
 using app_controller_internal::kBackgroundMaintenanceCompletedPassDelayMs;
@@ -4080,7 +4078,6 @@ AppController::BackgroundMaintenanceDispatch AppController::dispatchBackgroundMa
     return BackgroundMaintenanceDispatch::Queued;
   }
 
-#ifdef Q_OS_WIN
   if (!m_manualCacheVerification && !QStandardPaths::isTestModeEnabled()
       && !m_backgroundCleanupWatcher.isRunning() && !m_backgroundCleanupInProgress)
   {
@@ -4100,7 +4097,6 @@ AppController::BackgroundMaintenanceDispatch AppController::dispatchBackgroundMa
       }
     }
   }
-#endif
 
   if (m_backgroundCleanupRequested)
   {

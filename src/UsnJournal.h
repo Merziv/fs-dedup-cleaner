@@ -73,7 +73,6 @@ struct UsnChangeRecord
 
 enum class UsnJournalErrorCode : std::uint8_t
 {
-  UnsupportedPlatform,
   InvalidArgument,
   InvalidPath,
   UncPath,

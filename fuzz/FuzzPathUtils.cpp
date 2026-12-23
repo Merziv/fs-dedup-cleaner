@@ -42,10 +42,7 @@ void exerciseLocator(const QString& input)
     return;
   }
 
-  QString expectedComparison = parsed->lexical();
-#ifdef Q_OS_WIN
-  expectedComparison = expectedComparison.toLower();
-#endif
+  const QString expectedComparison = parsed->lexical().toLower();
   if (
     normalized != expectedComparison || dedup::pathKeyForDatabase(input) != expectedComparison
     || !binaryKey || *binaryKey != parsed->binaryKey())

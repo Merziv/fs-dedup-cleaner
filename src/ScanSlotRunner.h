@@ -1079,9 +1079,7 @@ struct ScanWorker::OperationResources
 };
 
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
-#endif
 
 namespace scan_internal {
 
@@ -1239,11 +1237,7 @@ public:
     const qsizetype scopeIndex, const std::filesystem::path& relativeDirectory)
   {
     QString relative;
-#ifdef Q_OS_WIN
     relative = QString::fromStdWString(relativeDirectory.native());
-#else
-    relative = QString::fromStdString(relativeDirectory.native());
-#endif
     return QString::number(scopeIndex) + QLatin1Char('\0') + relative;
   }
 
@@ -1426,7 +1420,6 @@ public:
         SteadyClock::now().time_since_epoch())
         .count(),
       std::memory_order_release);
-#ifdef Q_OS_WIN
     HANDLE duplicated = nullptr;
     if (
       DuplicateHandle(
@@ -1451,32 +1444,27 @@ public:
     {
       static_cast<void>(CancelSynchronousIo(m_workerHandle));
     }
-#endif
   }
 
   void detachCurrentWorker() noexcept
   {
-#ifdef Q_OS_WIN
     const std::scoped_lock lock(m_mutex);
     if (m_workerHandle != nullptr)
     {
       CloseHandle(m_workerHandle);
       m_workerHandle = nullptr;
     }
-#endif
     m_startedNanoseconds.store(0, std::memory_order_release);
   }
 
   void requestCancellation() noexcept
   {
     m_cancellationRequested.store(true, std::memory_order_release);
-#ifdef Q_OS_WIN
     const std::scoped_lock lock(m_mutex);
     if (m_workerHandle != nullptr)
     {
       static_cast<void>(CancelSynchronousIo(m_workerHandle));
     }
-#endif
   }
 
   [[nodiscard]] bool cancellationRequested() const noexcept
@@ -1501,10 +1489,8 @@ public:
 private:
   std::atomic_bool m_cancellationRequested = false;
   std::atomic<std::int64_t> m_startedNanoseconds = 0;
-#ifdef Q_OS_WIN
   mutable std::mutex m_mutex;
   HANDLE m_workerHandle = nullptr;
-#endif
 };
 
 struct InFlightCandidateValidation

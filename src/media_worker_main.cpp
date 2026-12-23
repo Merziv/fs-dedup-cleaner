@@ -17,7 +17,6 @@
 #include <cstdio>
 #include <utility>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -25,7 +24,6 @@
 #include <io.h>
 #include <shobjidl_core.h>
 #include <windows.h>
-#endif
 
 namespace {
 
@@ -53,8 +51,6 @@ struct VideoDecodeResult final
   dedup::MediaWorkerDecodeRoute route = dedup::MediaWorkerDecodeRoute::Unknown;
   bool fallbackAttempted = false;
 };
-
-#ifdef Q_OS_WIN
 
 QImage decodeWindowsShellThumbnail(const QString& path, const QSize& targetSize)
 {
@@ -176,8 +172,6 @@ QImage decodeWindowsShellThumbnail(const QString& path, const QSize& targetSize)
   return image;
 }
 
-#endif
-
 VideoDecodeResult decodeVideo(const dedup::MediaWorkerRequest& request)
 {
   QMediaPlayer player;
@@ -220,15 +214,11 @@ VideoDecodeResult decodeVideo(const dedup::MediaWorkerRequest& request)
 
   VideoDecodeResult result;
   result.fallbackAttempted = true;
-#ifdef Q_OS_WIN
   result.image = decodeWindowsShellThumbnail(request.path, request.targetSize);
   if (!result.image.isNull())
   {
     result.route = dedup::MediaWorkerDecodeRoute::WindowsShell;
   }
-#else
-  static_cast<void>(request);
-#endif
   return result;
 }
 
@@ -309,7 +299,6 @@ int main(int argc, char* argv[])
   {
     return 2;
   }
-#ifdef Q_OS_WIN
   if (application.arguments().contains(QStringLiteral("--background")))
   {
     // A scan is running, so yield CPU, I/O and memory priority to its reads. Only the process
@@ -321,7 +310,6 @@ int main(int argc, char* argv[])
   {
     return 7;
   }
-#endif
   QImageReader::setAllocationLimit(96);
   QByteArray requestFrame;
   if (!readRequestFrame(&requestFrame))

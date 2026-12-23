@@ -32,9 +32,7 @@
 #include <utility>
 #include <vector>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
-#endif
 
 namespace {
 
@@ -200,7 +198,6 @@ dedup::PhysicalIdentityResult revalidateAuthorizedPathForTesting(
   return dedup::revalidateAuthorizedPathLocator(path, snapshot, headroom, observer, testingHooks);
 }
 
-#ifdef Q_OS_WIN
 qsizetype currentProcessHandleCount()
 {
   DWORD count = 0;
@@ -512,7 +509,6 @@ JunctionCreationStatus
            ? JunctionCreationStatus::UnsupportedFilesystem
            : JunctionCreationStatus::Failed;
 }
-#endif
 
 }  // namespace
 
@@ -605,7 +601,6 @@ void ScopeAuthorizationTests::handleBudgetLeaseSplitsRetainExactOwnership()
 
 void ScopeAuthorizationTests::handleBudgetExhaustionOpensNoScopeRoots()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   QVERIFY(QDir(root.path()).mkpath(QStringLiteral("scope")));
@@ -623,14 +618,10 @@ void ScopeAuthorizationTests::handleBudgetExhaustionOpensNoScopeRoots()
   const dedup::OperationHandleBudget::Telemetry telemetry = budget->telemetry();
   QCOMPARE(telemetry.liveHandles, qsizetype{0});
   QCOMPARE(telemetry.peakLiveHandles, qsizetype{0});
-#else
-  QSKIP("Native-handle scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::handleBudgetAdmissionIsIsolatedPerScope()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString healthy = QDir(root.path()).filePath(QStringLiteral("healthy"));
@@ -677,14 +668,10 @@ void ScopeAuthorizationTests::handleBudgetAdmissionIsIsolatedPerScope()
   const dedup::OperationHandleBudget::Telemetry released = budget->telemetry();
   QCOMPARE(released.liveHandles, baseline.liveHandles);
   QCOMPARE(released.totalReleases, retained.totalReleases + 1U);
-#else
-  QSKIP("Native-handle scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::boundedMultiScopeHandleAdmissionDoesNotWaitOnItsOwnLeases()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString first = QDir(root.path()).filePath(QStringLiteral("first"));
@@ -721,14 +708,10 @@ void ScopeAuthorizationTests::boundedMultiScopeHandleAdmissionDoesNotWaitOnItsOw
 
   result.snapshot.reset();
   QCOMPARE(budget->telemetry().liveHandles, qsizetype{0});
-#else
-  QSKIP("Bounded multi-scope native-handle admission is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::boundedAuthorizationPreCancelledStartsNoWorker()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString scopePath = QDir(temporary.path()).filePath(QStringLiteral("scope"));
@@ -766,14 +749,10 @@ void ScopeAuthorizationTests::boundedAuthorizationPreCancelledStartsNoWorker()
     QCOMPARE(after.totalAcquisitions, before.totalAcquisitions);
     QCOMPARE(after.totalReleases, before.totalReleases);
   }
-#else
-  QSKIP("Bounded native scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::boundedAuthorizationCooperativeCancellationIsAtomic()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString scopePath = QDir(temporary.path()).filePath(QStringLiteral("scope"));
@@ -839,14 +818,10 @@ void ScopeAuthorizationTests::boundedAuthorizationCooperativeCancellationIsAtomi
     QCOMPARE(after.totalAcquisitions, before.totalAcquisitions + 1U);
     QCOMPARE(after.totalReleases, before.totalReleases + 1U);
   }
-#else
-  QSKIP("Bounded native scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::boundedAuthorizationDeadlineIsPlanWide()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString firstScope = QDir(temporary.path()).filePath(QStringLiteral("first"));
@@ -879,14 +854,10 @@ void ScopeAuthorizationTests::boundedAuthorizationDeadlineIsPlanWide()
   QCOMPARE(after.liveHandles, before.liveHandles);
   QCOMPARE(after.totalAcquisitions, before.totalAcquisitions + 1U);
   QCOMPARE(after.totalReleases, before.totalReleases + 1U);
-#else
-  QSKIP("Bounded native scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::boundedAuthorizationRejectsConcurrentCaller()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString scopePath = QDir(temporary.path()).filePath(QStringLiteral("scope"));
@@ -949,14 +920,10 @@ void ScopeAuthorizationTests::boundedAuthorizationRejectsConcurrentCaller()
   QCOMPARE(after.liveHandles, before.liveHandles);
   QCOMPARE(after.totalAcquisitions, before.totalAcquisitions + 1U);
   QCOMPARE(after.totalReleases, before.totalReleases + 1U);
-#else
-  QSKIP("Bounded native scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::boundedAuthorizationZeroOrNegativeTimeoutStartsNoWorker()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString scopePath = QDir(temporary.path()).filePath(QStringLiteral("scope"));
@@ -986,14 +953,10 @@ void ScopeAuthorizationTests::boundedAuthorizationZeroOrNegativeTimeoutStartsNoW
     QCOMPARE(after.totalAcquisitions, before.totalAcquisitions);
     QCOMPARE(after.totalReleases, before.totalReleases);
   }
-#else
-  QSKIP("Bounded native scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::boundedAuthorizationClampsMaximumDeadline()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString scopePath = QDir(temporary.path()).filePath(QStringLiteral("scope"));
@@ -1034,14 +997,10 @@ void ScopeAuthorizationTests::boundedAuthorizationClampsMaximumDeadline()
   QCOMPARE(after.liveHandles, before.liveHandles);
   QCOMPARE(after.totalAcquisitions, before.totalAcquisitions + 1U);
   QCOMPARE(after.totalReleases, before.totalReleases + 1U);
-#else
-  QSKIP("Bounded native scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::boundedAuthorizationNonCooperativeWorkerIsQuarantinedAndReaped()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString firstScope = QDir(temporary.path()).filePath(QStringLiteral("first"));
@@ -1121,14 +1080,10 @@ void ScopeAuthorizationTests::boundedAuthorizationNonCooperativeWorkerIsQuaranti
   QCOMPARE(afterReap.totalReleases, before.totalReleases + 2U);
   recovered.snapshot.reset();
   QCOMPARE(budget->telemetry().liveHandles, before.liveHandles);
-#else
-  QSKIP("Bounded native scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::boundedAuthorizationHookExceptionFailsClosed()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString scopePath = QDir(temporary.path()).filePath(QStringLiteral("scope"));
@@ -1150,14 +1105,10 @@ void ScopeAuthorizationTests::boundedAuthorizationHookExceptionFailsClosed()
   QCOMPARE(after.liveHandles, before.liveHandles);
   QCOMPARE(after.totalAcquisitions, before.totalAcquisitions + 1U);
   QCOMPARE(after.totalReleases, before.totalReleases + 1U);
-#else
-  QSKIP("Bounded native scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::boundedScopeRevalidationMatchesAndReleasesTemporaryHandles()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString scopePath = QDir(temporary.path()).filePath(QStringLiteral("scope"));
@@ -1180,14 +1131,10 @@ void ScopeAuthorizationTests::boundedScopeRevalidationMatchesAndReleasesTemporar
   QCOMPARE(after.liveHandles, before.liveHandles);
   QCOMPARE(after.totalAcquisitions, before.totalAcquisitions + 1U);
   QCOMPARE(after.totalReleases, before.totalReleases + 1U);
-#else
-  QSKIP("Bounded native scope revalidation is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::boundedScopeRevalidationRejectsRootReplacement()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString scopePath = QDir(temporary.path()).filePath(QStringLiteral("scope"));
@@ -1215,14 +1162,10 @@ void ScopeAuthorizationTests::boundedScopeRevalidationRejectsRootReplacement()
   QCOMPARE(revalidated.completion, dedup::BoundedScopeRevalidationCompletion::Changed);
   QVERIFY(!revalidated.workerQuarantined);
   QCOMPARE(budget->telemetry().liveHandles, retainedHandles);
-#else
-  QSKIP("Bounded native scope revalidation is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::boundedScopeRevalidationCancellationIsBoundedAndQuarantines()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString scopePath = QDir(temporary.path()).filePath(QStringLiteral("scope"));
@@ -1272,14 +1215,10 @@ void ScopeAuthorizationTests::boundedScopeRevalidationCancellationIsBoundedAndQu
     QVERIFY(budget->telemetry().liveHandles > retainedHandles);
   }
   QCOMPARE(budget->telemetry().liveHandles, retainedHandles);
-#else
-  QSKIP("Bounded native scope revalidation is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::authorizesDirectoriesAndPreservesLocators()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   QVERIFY(QDir(root.path()).mkpath(QStringLiteral("included")));
@@ -1303,14 +1242,10 @@ void ScopeAuthorizationTests::authorizesDirectoriesAndPreservesLocators()
     dedup::samePhysicalFile(
       result.authorizedScopes().at(0).identity(), inspectedIncluded->identity));
   QVERIFY(!result.authorizedScopes().at(0).identity().finalNormalizedPath.empty());
-#else
-  QSKIP("Physical scope authorization is currently implemented for Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::quarantinesIntrinsicProtectedRootScope()
 {
-#ifdef Q_OS_WIN
   wchar_t windowsDirectory[MAX_PATH]{};
   const UINT length = GetWindowsDirectoryW(windowsDirectory, MAX_PATH);
   QVERIFY(length > 0U);
@@ -1339,14 +1274,10 @@ void ScopeAuthorizationTests::quarantinesIntrinsicProtectedRootScope()
       {dedup::PersistedScopeKind::Included, nestedLookalike},
     });
   QVERIFY(nestedResult.allAuthorized());
-#else
-  QSKIP("Intrinsic Windows root protection is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::scanVolumePlanUsesOnlyAuthorizedIncludedScopes()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   QVERIFY(QDir(root.path()).mkpath(QStringLiteral("included")));
@@ -1393,14 +1324,10 @@ void ScopeAuthorizationTests::scanVolumePlanUsesOnlyAuthorizedIncludedScopes()
   QVERIFY(!unavailableOnly.allAuthorized());
   QVERIFY(unavailableOnly.snapshot);
   QVERIFY(dedup::ScanVolumePlan::fromAuthorization(*unavailableOnly.snapshot).empty());
-#else
-  QSKIP("Handle-derived scheduler topology is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::scanVolumePlanCoalescesDosDriveAliasWithHandleBoundTopology()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QTemporaryDir outside;
   QVERIFY(root.isValid());
@@ -1527,14 +1454,10 @@ void ScopeAuthorizationTests::scanVolumePlanCoalescesDosDriveAliasWithHandleBoun
   // the active volume GUID derived from that handle.
   QCOMPARE(accesses.size(), qsizetype{14});
   QVERIFY(alias->remove());
-#else
-  QSKIP("Handle-derived scheduler topology is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::topologyClassificationFallsBackToResolvedPhysicalDrive()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const dedup::ScopeAuthorizationResult authorization = dedup::authorizePersistedScopes(
@@ -1708,14 +1631,10 @@ void ScopeAuthorizationTests::topologyClassificationFallsBackToResolvedPhysicalD
   QCOMPARE(
     unresolvedExtentPlan.devices().constFirst().volume.volumeClass,
     dedup::ResourceGovernor::VolumeClass::Unknown);
-#else
-  QSKIP("Physical-drive storage classification is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::topologyProbeCancellationOwnsExactHandleLeaseAndFallsBack()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString temporaryRoot = QDir::fromNativeSeparators(QDir(root.path()).absolutePath());
@@ -1820,14 +1739,10 @@ void ScopeAuthorizationTests::topologyProbeCancellationOwnsExactHandleLeaseAndFa
       || access.kind == dedup::ScanVolumePlan::TopologyAccessKind::ActiveVolumeDiskExtents);
     QVERIFY(access.kind != dedup::ScanVolumePlan::TopologyAccessKind::ActiveVolumeClassification);
   }
-#else
-  QSKIP("Bounded active-volume topology probes are Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::topologySynchronousMetadataCancellationOwnsDuplicateHandleLease()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString temporaryRoot = QDir::fromNativeSeparators(QDir(root.path()).absolutePath());
@@ -1890,14 +1805,10 @@ void ScopeAuthorizationTests::topologySynchronousMetadataCancellationOwnsDuplica
   QCOMPARE(after.peakLiveHandles, std::max(before.peakLiveHandles, before.liveHandles + 1));
   QCOMPARE(plan.devices().size(), qsizetype{1});
   QCOMPARE(plan.deviceKeyForScope(0), QStringLiteral("scheduler:unknown-local"));
-#else
-  QSKIP("Cancellable handle-bound topology metadata is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::topologyNonCooperativeMetadataQuarantineIsBoundedAndRetainsLease()
 {
-#ifdef Q_OS_WIN
   std::atomic_bool releaseWorker = false;
   struct ReleaseWorker final
   {
@@ -1993,14 +1904,10 @@ void ScopeAuthorizationTests::topologyNonCooperativeMetadataQuarantineIsBoundedA
   const dedup::OperationHandleBudget::Telemetry after = handleBudget->telemetry();
   QCOMPARE(after.liveHandles, before.liveHandles);
   QCOMPARE(after.totalReleases, before.totalReleases + 1);
-#else
-  QSKIP("Bounded synchronous topology quarantine is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::topologyWorkerStartFailureQuarantinesOwnedHandleWithoutCallerCleanup()
 {
-#ifdef Q_OS_WIN
   struct FailedWorkerCleanup final
   {
     ~FailedWorkerCleanup()
@@ -2077,14 +1984,10 @@ void ScopeAuthorizationTests::topologyWorkerStartFailureQuarantinesOwnedHandleWi
     dedup::ScanVolumePlan::fromAuthorization(*authorization.snapshot, {}, blockedOptions);
   QCOMPARE(reusable.devices().size(), qsizetype{1});
   QVERIFY(handleBudget->telemetry().totalAcquisitions >= before.totalAcquisitions + 2);
-#else
-  QSKIP("Topology worker launch quarantine is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::topologyProbeQuarantineIsBoundedAndRetainsEventLease()
 {
-#ifdef Q_OS_WIN
   struct SyntheticQuarantineCleanup final
   {
     ~SyntheticQuarantineCleanup()
@@ -2162,14 +2065,10 @@ void ScopeAuthorizationTests::topologyProbeQuarantineIsBoundedAndRetainsEventLea
   QCOMPARE(after.liveHandles, before.liveHandles);
   QCOMPARE(after.totalAcquisitions, before.totalAcquisitions + 2);
   QCOMPARE(after.totalReleases, before.totalReleases + 3);
-#else
-  QSKIP("Native topology quarantine is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::topologyProbeDefaultDeadlineIsPlanWideAndConservative()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString first = QDir(root.path()).filePath(QStringLiteral("first"));
@@ -2207,14 +2106,10 @@ void ScopeAuthorizationTests::topologyProbeDefaultDeadlineIsPlanWideAndConservat
   QCOMPARE(plan.devices().size(), qsizetype{1});
   QCOMPARE(plan.deviceKeyForScope(0), QStringLiteral("scheduler:unknown-local"));
   QCOMPARE(plan.deviceKeyForScope(1), QStringLiteral("scheduler:unknown-local"));
-#else
-  QSKIP("Bounded active-volume topology probes are Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::quarantinesInvalidAndMissingLocators()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString missing = QDir(root.path()).filePath(QStringLiteral("missing"));
@@ -2237,14 +2132,10 @@ void ScopeAuthorizationTests::quarantinesInvalidAndMissingLocators()
   QCOMPARE(
     result.quarantinedScopes.at(1).identityError->code, dedup::FileIdentityErrorCode::PathNotFound);
   QVERIFY(!result.quarantinedScopes.at(1).detail.isEmpty());
-#else
-  QSKIP("Physical scope authorization is currently implemented for Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::quarantinesRegularFiles()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString filePath = QDir(root.path()).filePath(QStringLiteral("not-a-directory.bin"));
@@ -2258,14 +2149,10 @@ void ScopeAuthorizationTests::quarantinesRegularFiles()
   QCOMPARE(
     result.quarantinedScopes.constFirst().reason, dedup::ScopeQuarantineReason::NotDirectory);
   QVERIFY(!result.quarantinedScopes.constFirst().identityError.has_value());
-#else
-  QSKIP("Physical scope authorization is currently implemented for Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::quarantinesDirectoryReparsePoints()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   QVERIFY(QDir(root.path()).mkpath(QStringLiteral("target")));
@@ -2293,14 +2180,10 @@ void ScopeAuthorizationTests::quarantinesDirectoryReparsePoints()
   QCOMPARE(
     result.quarantinedScopes.constFirst().identityError->code,
     dedup::FileIdentityErrorCode::UnauthorizedReparsePoint);
-#else
-  QSKIP("Physical scope authorization is currently implemented for Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::quarantinesJunctionScopeToApplicationDirectory()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
   const QString applicationDirectory = QCoreApplication::applicationDirPath();
@@ -2329,14 +2212,10 @@ void ScopeAuthorizationTests::quarantinesJunctionScopeToApplicationDirectory()
     result.quarantinedScopes.constFirst().reason,
     dedup::ScopeQuarantineReason::IntrinsicProtectedPath);
   QVERIFY(!result.quarantinedScopes.constFirst().identityError.has_value());
-#else
-  QSKIP("Junction scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::physicalIdentityIsAuthoritative()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString firstPath = QDir(temporary.path()).filePath(QStringLiteral("IdentityScope"));
@@ -2358,14 +2237,10 @@ void ScopeAuthorizationTests::physicalIdentityIsAuthoritative()
     dedup::sameAuthorizedScope(first.authorizedScopes().front(), alias.authorizedScopes().front()));
   QVERIFY(!dedup::sameAuthorizedScope(
     first.authorizedScopes().front(), different.authorizedScopes().front()));
-#else
-  QSKIP("Physical scope authorization is currently implemented for Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::snapshotRetainsAuthorizedRootHandleAcrossReplacement()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString authorizedRoot = QDir(temporary.path()).filePath(QStringLiteral("authorized"));
@@ -2404,14 +2279,10 @@ void ScopeAuthorizationTests::snapshotRetainsAuthorizedRootHandleAcrossReplaceme
   const auto rebound = revalidateAuthorizedScopeForTesting(*result.snapshot, 0);
   QVERIFY(!rebound.has_value());
   QCOMPARE(rebound.error().code, dedup::FileIdentityErrorCode::PathChangedDuringInspection);
-#else
-  QSKIP("Physical scope authorization is currently implemented for Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::authorizedPathRetainsSnapshotLeaseUntilPathCloses()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString authorizedRoot = QDir(temporary.path()).filePath(QStringLiteral("authorized"));
@@ -2466,14 +2337,10 @@ void ScopeAuthorizationTests::authorizedPathRetainsSnapshotLeaseUntilPathCloses(
   survivingPath.reset();
   QCOMPARE(budget->telemetry().liveHandles, qsizetype{0});
   QCOMPARE(currentProcessHandleCount(), baselineHandles);
-#else
-  QSKIP("Native-handle scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::directoryProofReusesParentWithoutAuthorizingAReplacementNamespace()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString authorizedRoot = QDir(temporary.path()).filePath(QStringLiteral("authorized"));
@@ -2531,14 +2398,10 @@ void ScopeAuthorizationTests::directoryProofReusesParentWithoutAuthorizingARepla
   const auto rebound = revalidateAuthorizedPathForTesting(*stale, *authorization.snapshot);
   QVERIFY(!rebound.has_value());
   QCOMPARE(rebound.error().code, dedup::FileIdentityErrorCode::PathChangedDuringInspection);
-#else
-  QSKIP("Authorized parent-directory proofs are Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::opensChildrenRelativeToAuthorizedRootAndRejectsReparseAncestors()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString authorizedRoot = QDir(temporary.path()).filePath(QStringLiteral("authorized"));
@@ -2608,14 +2471,10 @@ void ScopeAuthorizationTests::opensChildrenRelativeToAuthorizedRootAndRejectsRep
     QVERIFY(dedup::rejectedReparsePoint(dedup::kFileAttributeReparsePoint, tag,
       dedup::ReparseAccessPolicy::AllowCloudReadTraversal));
   }
-#else
-  QSKIP("Physical scope authorization is currently implemented for Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::coherentReadSnapshotDetectsMutation()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString authorizedRoot = QDir(temporary.path()).filePath(QStringLiteral("authorized"));
@@ -2667,14 +2526,10 @@ void ScopeAuthorizationTests::coherentReadSnapshotDetectsMutation()
   const auto after = authorized->queryOpenedFileIdentity();
   QVERIFY(after.has_value());
   QVERIFY(!dedup::sameContentSnapshot(*before, *after));
-#else
-  QSKIP("Physical scope authorization is currently implemented for Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::locatorBindingRejectsFileReplacement()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString authorizedRoot = QDir(temporary.path()).filePath(QStringLiteral("authorized"));
@@ -2713,14 +2568,10 @@ void ScopeAuthorizationTests::locatorBindingRejectsFileReplacement()
   const auto mutation =
     dedup::openAuthorizedPathForMutation(*opened, *authorization.snapshot, mutationHeadroom.lease);
   QVERIFY(!mutation.has_value());
-#else
-  QSKIP("Physical scope authorization is currently implemented for Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::locatorBindingRejectsScopeAncestorReplacement()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString scopeParent = QDir(temporary.path()).filePath(QStringLiteral("scope-parent"));
@@ -2757,14 +2608,10 @@ void ScopeAuthorizationTests::locatorBindingRejectsScopeAncestorReplacement()
   const auto rebound = revalidateAuthorizedPathForTesting(*opened, *authorization.snapshot);
   QVERIFY(rebound.has_value());
   QVERIFY(dedup::sameContentSnapshot(opened->openedIdentity(), *rebound));
-#else
-  QSKIP("Native-handle scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::locatorBindingRejectsRelativeAncestorReplacement()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString authorizedRoot = QDir(temporary.path()).filePath(QStringLiteral("authorized"));
@@ -2804,14 +2651,10 @@ void ScopeAuthorizationTests::locatorBindingRejectsRelativeAncestorReplacement()
   const auto rebound = revalidateAuthorizedPathForTesting(*opened, *authorization.snapshot);
   QVERIFY(rebound.has_value());
   QVERIFY(dedup::sameContentSnapshot(opened->openedIdentity(), *rebound));
-#else
-  QSKIP("Native-handle scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::pathRevalidationRejectsRootSwapAfterInitialProof()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString authorizedRoot = QDir(temporary.path()).filePath(QStringLiteral("authorized"));
@@ -2859,14 +2702,10 @@ void ScopeAuthorizationTests::pathRevalidationRejectsRootSwapAfterInitialProof()
   QVERIFY(!rebound.has_value());
   QCOMPARE(rebound.error().code, dedup::FileIdentityErrorCode::PathChangedDuringInspection);
   QVERIFY(QFileInfo::exists(originalPath));
-#else
-  QSKIP("Native-handle scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::pathRevalidationRejectsContentMutationAfterFinalRootProof()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString authorizedRoot = QDir(temporary.path()).filePath(QStringLiteral("authorized"));
@@ -2899,14 +2738,10 @@ void ScopeAuthorizationTests::pathRevalidationRejectsContentMutationAfterFinalRo
   QVERIFY(mutationSucceeded);
   QVERIFY(!rebound.has_value());
   QCOMPARE(rebound.error().code, dedup::FileIdentityErrorCode::PathChangedDuringInspection);
-#else
-  QSKIP("Native-handle scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::mutationOpenRejectsRootSwapAfterPathProof()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString authorizedRoot = QDir(temporary.path()).filePath(QStringLiteral("authorized"));
@@ -2958,14 +2793,10 @@ void ScopeAuthorizationTests::mutationOpenRejectsRootSwapAfterPathProof()
   QVERIFY(!mutation.has_value());
   QCOMPARE(mutation.error().code, dedup::FileIdentityErrorCode::PathChangedDuringInspection);
   QVERIFY(QFileInfo::exists(originalPath));
-#else
-  QSKIP("Native-handle scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::mutationOpenRejectsPreviouslyReplacedRoot()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString authorizedRoot = QDir(temporary.path()).filePath(QStringLiteral("authorized"));
@@ -3014,14 +2845,10 @@ void ScopeAuthorizationTests::mutationOpenRejectsPreviouslyReplacedRoot()
   QCOMPARE(mutation.error().code, dedup::FileIdentityErrorCode::PathChangedDuringInspection);
   const auto rebound = revalidateAuthorizedPathForTesting(*opened, *authorization.snapshot);
   QVERIFY(!rebound.has_value());
-#else
-  QSKIP("Native-handle scope authorization is Windows-only.");
-#endif
 }
 
 void ScopeAuthorizationTests::authorizationEpochRejectsMixedSnapshots()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString authorizedRoot = QDir(temporary.path()).filePath(QStringLiteral("authorized"));
@@ -3040,14 +2867,10 @@ void ScopeAuthorizationTests::authorizationEpochRejectsMixedSnapshots()
   QVERIFY(path.has_value());
   QVERIFY(dedup::authorizedPathMatchesSnapshot(*path, *first.snapshot));
   QVERIFY(!dedup::authorizedPathMatchesSnapshot(*path, *second.snapshot));
-#else
-  QSKIP("Physical scope authorization is currently implemented for Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::derivesLocatorAndRejectsUnrelatedAbsolutePath()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString authorizedRoot = QDir(temporary.path()).filePath(QStringLiteral("authorized"));
@@ -3069,14 +2892,10 @@ void ScopeAuthorizationTests::derivesLocatorAndRejectsUnrelatedAbsolutePath()
     openAuthorizedPathForTesting(*authorization.snapshot, 0, dedup::nativePath(child));
   QVERIFY(!unrelated.has_value());
   QCOMPARE(unrelated.error().code, dedup::FileIdentityErrorCode::InvalidPath);
-#else
-  QSKIP("Physical scope authorization is currently implemented for Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::rejectsUnsafeAbsoluteAndRelativeIdentitySyntax()
 {
-#ifdef Q_OS_WIN
   const auto relativeAbsoluteApi = dedup::inspectPhysicalFile(dedup::nativePath("relative.bin"));
   QVERIFY(!relativeAbsoluteApi.has_value());
   QCOMPARE(relativeAbsoluteApi.error().code, dedup::FileIdentityErrorCode::UnsupportedPathSyntax);
@@ -3107,14 +2926,10 @@ void ScopeAuthorizationTests::rejectsUnsafeAbsoluteAndRelativeIdentitySyntax()
     QVERIFY(!opened.has_value());
     QCOMPARE(opened.error().code, dedup::FileIdentityErrorCode::UnsupportedPathSyntax);
   }
-#else
-  QSKIP("Physical scope authorization is currently implemented for Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::trailingSeparatorRequiresDirectory()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString filePath = QDir(temporary.path()).filePath(QStringLiteral("file.bin"));
@@ -3129,14 +2944,10 @@ void ScopeAuthorizationTests::trailingSeparatorRequiresDirectory()
   QVERIFY(dedup::inspectPhysicalDirectoryForTraversal(
             dedup::nativePath(temporary.path() + QLatin1Char('/')))
             .has_value());
-#else
-  QSKIP("Physical scope authorization is currently implemented for Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::unsupportedCaseInfoFallsBackOnlyOnInsensitiveVolume()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString nested = QDir(temporary.path()).filePath(QStringLiteral("compat/child"));
@@ -3168,14 +2979,10 @@ void ScopeAuthorizationTests::unsupportedCaseInfoFallsBackOnlyOnInsensitiveVolum
   QVERIFY(!capableVolume.has_value());
   QCOMPARE(capableVolume.error().code, dedup::FileIdentityErrorCode::MetadataQueryFailed);
   QCOMPARE(capableVolume.error().nativeError, static_cast<std::uint32_t>(ERROR_INVALID_PARAMETER));
-#else
-  QSKIP("Physical scope authorization is currently implemented for Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::legacyMetadataFallbackUsesFixedDriveCapabilityAndCannotOpenById()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString scopePath = QDir(temporary.path()).filePath(QStringLiteral("legacy/volume/root"));
@@ -3262,14 +3069,10 @@ void ScopeAuthorizationTests::legacyMetadataFallbackUsesFixedDriveCapabilityAndC
     dedup::inspectPhysicalDirectoryForTraversal(dedup::nativePath(scopePath), policy);
   QVERIFY(fileIdOnly.has_value());
   QCOMPARE(fileIdOnly->identity.source, dedup::PhysicalFileIdentity::Source::LegacyFileIndex);
-#else
-  QSKIP("Physical scope authorization is currently implemented for Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::localFixedDriveWithoutReparseSupportIsRecycleCapable()
 {
-#ifdef Q_OS_WIN
   bool foundLegacyFixedVolume = false;
   for (wchar_t letter = L'A'; letter <= L'Z'; ++letter)
   {
@@ -3293,14 +3096,10 @@ void ScopeAuthorizationTests::localFixedDriveWithoutReparseSupportIsRecycleCapab
   {
     QSKIP("No local fixed volume without reparse-point support is mounted.");
   }
-#else
-  QSKIP("Windows trash capability classification is only meaningful on Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::legacyMetadataFallbackRejectsUnsafeFailures()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir temporary;
   QVERIFY(temporary.isValid());
   const QString scopePath = QDir(temporary.path()).filePath(QStringLiteral("legacy-denied/root"));
@@ -3417,25 +3216,17 @@ void ScopeAuthorizationTests::legacyMetadataFallbackRejectsUnsafeFailures()
   QVERIFY(!provenanceChanged.has_value());
   QCOMPARE(
     provenanceChanged.error().code, dedup::FileIdentityErrorCode::PathChangedDuringInspection);
-#else
-  QSKIP("Physical scope authorization is currently implemented for Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::remoteLocatorsAreScanOnly()
 {
-#ifdef Q_OS_WIN
   QCOMPARE(
     dedup::trashCapabilityForLocator(QStringLiteral("\\\\server\\share\\folder")),
     dedup::TrashCapability::ScanOnly);
-#else
-  QSKIP("Windows trash capability classification is only meaningful on Windows.");
-#endif
 }
 
 void ScopeAuthorizationTests::localFileStateForCacheProbeHandlesLongPathsAndReparsePoints()
 {
-#ifdef Q_OS_WIN
   QTemporaryDir root;
   QVERIFY(root.isValid());
 
@@ -3526,9 +3317,6 @@ void ScopeAuthorizationTests::localFileStateForCacheProbeHandlesLongPathsAndRepa
   const dedup::LocalFileState symlinkState = dedup::localFileStateForCacheProbe(symlinkPath);
   QVERIFY(symlinkState != dedup::LocalFileState::RegularFile);
   QCOMPARE(symlinkState, dedup::LocalFileState::Unknown);
-#else
-  QSKIP("Windows localFileStateForCacheProbe test is Windows-only.");
-#endif
 }
 
 QTEST_GUILESS_MAIN(ScopeAuthorizationTests)

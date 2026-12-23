@@ -13,13 +13,11 @@
 #include <optional>
 #include <span>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
 
 #include <bcrypt.h>
 #include <fcntl.h>
 #include <io.h>
-#endif
 
 namespace scan_internal {
 namespace {
@@ -27,7 +25,6 @@ namespace {
 class FileSha256Accumulator final
 {
 public:
-#ifdef Q_OS_WIN
   FileSha256Accumulator()
   {
     ReusableHashState& reusable = reusableHashState();
@@ -67,9 +64,6 @@ public:
     }
     m_reusableState->release();
   }
-#else
-  FileSha256Accumulator() = default;
-#endif
 
   FileSha256Accumulator(const FileSha256Accumulator&) = delete;
   FileSha256Accumulator& operator=(const FileSha256Accumulator&) = delete;
@@ -78,7 +72,6 @@ public:
 
   [[nodiscard]] bool addData(const QByteArrayView data)
   {
-#ifdef Q_OS_WIN
     if (
       !m_errorMessage.isEmpty() || m_hash.value == nullptr || data.size() < 0
       || static_cast<std::uint64_t>(data.size()) > std::numeric_limits<ULONG>::max()
@@ -96,15 +89,10 @@ public:
       return false;
     }
     return true;
-#else
-    m_hash.addData(data);
-    return true;
-#endif
   }
 
   [[nodiscard]] std::optional<QByteArray> result()
   {
-#ifdef Q_OS_WIN
     if (!m_errorMessage.isEmpty() || m_hash.value == nullptr || m_finalized)
     {
       return std::nullopt;
@@ -120,9 +108,6 @@ public:
     }
     m_finalized = true;
     return digest;
-#else
-    return m_hash.result();
-#endif
   }
 
   [[nodiscard]] QString errorMessage() const
@@ -132,7 +117,6 @@ public:
 
 private:
   static constexpr int Sha256Bytes = 32;
-#ifdef Q_OS_WIN
   struct ReusableHashState final
   {
     ~ReusableHashState()
@@ -206,15 +190,11 @@ private:
   HashHandle m_hash;
   ReusableHashState* m_reusableState = nullptr;
   bool m_finalized = false;
-#else
-  QCryptographicHash m_hash{QCryptographicHash::Sha256};
-#endif
   QString m_errorMessage;
 };
 
 QSize readImageSizeFromHandle(const dedup::InspectedFile& openedFile)
 {
-#ifdef Q_OS_WIN
   const HANDLE source = std::bit_cast<HANDLE>(openedFile.handle.get());
   HANDLE duplicate = INVALID_HANDLE_VALUE;
   if (
@@ -258,17 +238,12 @@ QSize readImageSizeFromHandle(const dedup::InspectedFile& openedFile)
     return {};
   }
   return reader.size();
-#else
-  static_cast<void>(openedFile);
-  return {};
-#endif
 }
 
 }  // namespace
 
 [[nodiscard]] bool nativeReadErrorIndicatesDeviceFailure(const std::uint32_t nativeError) noexcept
 {
-#ifdef Q_OS_WIN
   // List only errors that come from the media, the device or a transport timeout. Missing paths,
   // access policy, placeholders, sharing and validation races don't affect telemetry.
   switch (nativeError)
@@ -297,10 +272,6 @@ QSize readImageSizeFromHandle(const dedup::InspectedFile& openedFile)
     default:
       return false;
   }
-#else
-  static_cast<void>(nativeError);
-  return false;
-#endif
 }
 
 CoherentHashOutcome hashAuthorizedFile(

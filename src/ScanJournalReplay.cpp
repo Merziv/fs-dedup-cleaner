@@ -217,11 +217,7 @@ bool lexicalDirectoryUnderAnyScope(
   {
     return false;
   }
-#ifdef Q_OS_WIN
   QString normalizedDirectoryPrefix = normalizedDirectoryPath.toLower();
-#else
-  QString normalizedDirectoryPrefix = normalizedDirectoryPath;
-#endif
   if (!normalizedDirectoryPrefix.endsWith(QLatin1Char('/')))
   {
     normalizedDirectoryPrefix += QLatin1Char('/');

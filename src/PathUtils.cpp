@@ -8,7 +8,6 @@
 #include <QtCore/QHash>
 #include <limits>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
 
 #ifndef FILE_ATTRIBUTE_RECALL_ON_OPEN
@@ -17,7 +16,6 @@
 
 #ifndef FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
 #define FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS 0x00400000
-#endif
 #endif
 
 namespace dedup {
@@ -30,9 +28,7 @@ QString normalizePathForCompare(const QString& path)
     return {};
   }
   QString comparison = locator->lexical();
-#ifdef Q_OS_WIN
   comparison = comparison.toLower();
-#endif
   return comparison;
 }
 
@@ -341,7 +337,6 @@ LocalFileState localFileStateForCacheProbe(const QString& path)
     return LocalFileState::MissingOrNotRegularFile;
   }
 
-#ifdef Q_OS_WIN
   const auto locator = parseWindowsAbsoluteLocator(path);
   const QString nativePath = locator ? locator->nativeText() : QDir::toNativeSeparators(path);
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
@@ -400,14 +395,6 @@ LocalFileState localFileStateForCacheProbe(const QString& path)
   }
 
   return LocalFileState::RegularFile;
-#else
-  const QFileInfo fileInfo(path);
-  if (fileInfo.exists() && fileInfo.isFile())
-  {
-    return LocalFileState::RegularFile;
-  }
-  return LocalFileState::MissingOrNotRegularFile;
-#endif
 }
 
 QString asciiLowerForSql(QStringView text)
@@ -441,22 +428,6 @@ QString escapeSqlLikePattern(const QString& value)
   }
 
   return escaped;
-}
-
-QString prefixRangeUpperBound(QString value)
-{
-  for (qsizetype index = value.size() - 1; index >= 0; --index)
-  {
-    const ushort character = value.at(index).unicode();
-    if (character < std::numeric_limits<ushort>::max())
-    {
-      value.replace(index, 1, QChar(static_cast<ushort>(character + 1U)));
-      value.truncate(index + 1);
-      return value;
-    }
-  }
-
-  return {};
 }
 
 namespace {
@@ -572,7 +543,6 @@ ScopeLikeFilter buildScopeLikeFilter(const QStringList& scopes, QStringView colu
 
   for (const QString& scopePath : scopes)
   {
-#ifdef Q_OS_WIN
     const auto locator = parseWindowsAbsoluteLocator(scopePath);
     if (!locator)
     {
@@ -623,25 +593,6 @@ ScopeLikeFilter buildScopeLikeFilter(const QStringList& scopes, QStringView colu
       terms.push_back(QStringLiteral("LOWER(%1) GLOB ?").arg(column));
       filter.values.push_back(globPattern);
     }
-#else
-    const QString normalized = normalizeScopePrefixForCompare(scopePath);
-    if (normalized.isEmpty())
-    {
-      continue;
-    }
-    const QString upperBound = prefixRangeUpperBound(normalized);
-    if (upperBound.isEmpty())
-    {
-      terms.push_back(QStringLiteral("(%1 >= ?)").arg(column));
-      filter.values.push_back(normalized);
-    }
-    else
-    {
-      terms.push_back(QStringLiteral("(%1 >= ? AND %1 < ?)").arg(column));
-      filter.values.push_back(normalized);
-      filter.values.push_back(upperBound);
-    }
-#endif
   }
 
   if (!terms.isEmpty())

@@ -43,11 +43,9 @@
 #include <thread>
 #include <utility>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
-#endif
 
 // Components extracted from this translation unit live in scan_internal.
 using namespace scan_internal;
@@ -62,24 +60,20 @@ class ScanTimerResolutionGuard final
 public:
   ScanTimerResolutionGuard() noexcept
   {
-#ifdef Q_OS_WIN
     m_active = timeBeginPeriod(1U) == TIMERR_NOERROR;
-#endif
   }
   ~ScanTimerResolutionGuard()
   {
-#ifdef Q_OS_WIN
     if (m_active)
     {
       timeEndPeriod(1U);
     }
-#endif
   }
   ScanTimerResolutionGuard(const ScanTimerResolutionGuard&) = delete;
   ScanTimerResolutionGuard& operator=(const ScanTimerResolutionGuard&) = delete;
 
 private:
-  [[maybe_unused]] bool m_active = false;
+  bool m_active = false;
 };
 
 }  // namespace

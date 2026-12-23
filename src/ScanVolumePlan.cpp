@@ -16,13 +16,11 @@
 #include <utility>
 #include <vector>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <qt_windows.h>
 #include <winioctl.h>
-#endif
 
 namespace dedup {
 namespace {
@@ -30,9 +28,7 @@ namespace {
 [[nodiscard]] QString canonicalDeviceKey(QString key)
 {
   key = key.trimmed();
-#ifdef Q_OS_WIN
   key = key.toCaseFolded();
-#endif
   return key;
 }
 
@@ -152,8 +148,6 @@ struct TopologyProbeContext final
   const ScanVolumePlan::TopologyProbeOptions& options;
   std::chrono::steady_clock::time_point deadline;
 };
-
-#ifdef Q_OS_WIN
 
 class BudgetedVolumeHandle final
 {
@@ -1561,68 +1555,34 @@ private:
   }
   return std::move(output.resolved);
 }
-
-#else
-
-[[nodiscard]] ScanVolumePlan::ResolvedScope resolveAuthorizedScopeBounded(
-  const AuthorizedScope&,
-  const qsizetype scopeIndex,
-  TopologyTraceContext&,
-  const TopologyProbeContext&)
-{
-  ScanVolumePlan::ResolvedScope resolved;
-  resolved.scopeIndex = scopeIndex;
-  resolved.deviceKey = fallbackDeviceKey(false);
-  return resolved;
-}
-
-#endif
-
 }  // namespace
 
 ScanVolumePlan::TopologyProbeQuarantineTelemetry
   ScanVolumePlan::topologyProbeQuarantineTelemetryForTesting() noexcept
 {
-#ifdef Q_OS_WIN
   TopologyProbeQuarantineTelemetry telemetry = TopologyIoQuarantine::instance().telemetry();
   const auto [workers, handles] = ScopeTopologyTaskQuarantine::instance().telemetry();
   telemetry.quarantinedSynchronousWorkers = workers;
   telemetry.retainedScopeHandles = handles;
   return telemetry;
-#else
-  return {};
-#endif
 }
 
 bool ScanVolumePlan::releaseSyntheticTopologyProbeQuarantineForTesting() noexcept
 {
-#ifdef Q_OS_WIN
   return TopologyIoQuarantine::instance().releaseSynthetic();
-#else
-  return false;
-#endif
 }
 
 bool ScanVolumePlan::releaseFailedTopologyWorkerQuarantineForTesting() noexcept
 {
-#ifdef Q_OS_WIN
   return ScopeTopologyTaskQuarantine::instance().releaseFailedStartForTesting();
-#else
-  return false;
-#endif
 }
 
 QString ScanVolumePlan::networkDeviceKeyForFinalName(const QString& finalName)
 {
-#ifdef Q_OS_WIN
   const QString share = uncShareRoot(finalName);
   return share.isEmpty()
            ? QString{}
            : QStringLiteral("win:share:") + QDir::fromNativeSeparators(share).toCaseFolded();
-#else
-  static_cast<void>(finalName);
-  return {};
-#endif
 }
 
 ScanVolumePlan ScanVolumePlan::fromAuthorization(const ScopeAuthorizationSnapshot& authorization)

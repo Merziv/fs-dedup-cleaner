@@ -16,7 +16,6 @@
 #include <utility>
 #include <vector>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -24,12 +23,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#endif
 
 namespace dedup {
 namespace {
-
-#ifdef Q_OS_WIN
 
 // Image decoding keeps the 512 MiB process limit. Qt 6.11's FFmpeg backend can map much more codec
 // and full-resolution frame memory before it scales MOV and high-resolution MP4 (a real MOV fixture
@@ -141,9 +137,6 @@ bool drainPipe(const HANDLE pipe, QByteArray* output)
   }
   return true;
 }
-
-#endif
-
 }  // namespace
 
 MediaWorkerClient::Result MediaWorkerClient::decodeThumbnail(
@@ -169,7 +162,6 @@ MediaWorkerClient::Result MediaWorkerClient::decodeThumbnail(
     return result;
   }
 
-#ifdef Q_OS_WIN
   const QString helperPath = m_options.helperPath.isEmpty()
                                ? QDir(QCoreApplication::applicationDirPath())
                                    .filePath(QStringLiteral("fs_dedup_media_worker.exe"))
@@ -488,14 +480,6 @@ MediaWorkerClient::Result MediaWorkerClient::decodeThumbnail(
   }
   result.image = std::move(decoded);
   return result;
-#else
-  static_cast<void>(path);
-  static_cast<void>(targetSize);
-  static_cast<void>(kind);
-  result.workerFailed = true;
-  result.errorCode = ErrorCode::ProcessLaunch;
-  return result;
-#endif
 }
 
 }  // namespace dedup

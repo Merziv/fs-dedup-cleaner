@@ -60,7 +60,6 @@ struct DiscoveredCandidate
 
 inline QString nativePathToQString(const std::filesystem::path& path)
 {
-#ifdef Q_OS_WIN
   QString locator = QString::fromStdWString(path.native());
   if (locator.startsWith(QStringLiteral("\\\\?\\UNC\\"), Qt::CaseInsensitive))
   {
@@ -71,9 +70,6 @@ inline QString nativePathToQString(const std::filesystem::path& path)
     locator.remove(0, 4);
   }
   return QDir::fromNativeSeparators(locator);
-#else
-  return QString::fromStdString(path.native());
-#endif
 }
 
 }  // namespace scan_internal

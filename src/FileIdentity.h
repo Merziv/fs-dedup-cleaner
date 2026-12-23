@@ -14,7 +14,7 @@ namespace dedup {
 
 using VolumeSerial = std::uint64_t;
 using FileId128 = std::array<std::byte, 16>;
-// Signed count of 100-nanosecond intervals since 1601-01-01 UTC on Windows.
+// Signed count of 100-nanosecond intervals since 1601-01-01 UTC.
 using ChangeTime = std::int64_t;
 using FileSize = std::uint64_t;
 using LinkCount = std::uint64_t;
@@ -62,10 +62,10 @@ enum class ReparseAccessPolicy : std::uint8_t
   return (attributes & kFileAttributeReparsePoint) != 0U;
 }
 
+// Saved by value with directory scan issues.
 enum class FileIdentityErrorCode : std::uint8_t
 {
-  UnsupportedPlatform,
-  InvalidPath,
+  InvalidPath = 1,
   UnsupportedPathSyntax,
   PathNotFound,
   NativeApiUnavailable,
@@ -147,8 +147,7 @@ struct FileIdentityError
 }
 
 // Owns a Windows HANDLE without pulling Windows declarations into this header. The integer is
-// pointer-sized and the constructor takes ownership. On other platforms the handle is always
-// invalid and inspection returns UnsupportedPlatform.
+// pointer-sized and the constructor takes ownership.
 class NativeFileHandle final
 {
 public:
@@ -413,8 +412,8 @@ struct HandleRenameTestingHooks final
 // must keep the identity context until this completes.
 [[nodiscard]] PhysicalFileMutationResult removePhysicalFileByHandle(InspectedFile openedFile);
 
-// On Windows a file's identity is the volume plus all 128 ID bits. Change time, link count,
-// attributes, tag and path only describe a snapshot.
+// A file's identity is the volume plus all 128 ID bits. Change time, link count, attributes, tag and
+// path only describe a snapshot.
 [[nodiscard]] constexpr bool
   samePhysicalFile(const PhysicalFileIdentity& left, const PhysicalFileIdentity& right) noexcept
 {

@@ -12,7 +12,6 @@
 #include <utility>
 #include <vector>
 
-#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -24,7 +23,6 @@
 #endif
 #include <Windows.h>
 #include <winternl.h>
-#endif
 
 namespace dedup {
 
@@ -36,8 +34,6 @@ namespace {
   return value != NativeFileHandle::invalidNativeHandle()
          && value != std::numeric_limits<NativeFileHandle::native_handle_type>::max();
 }
-
-#ifdef _WIN32
 
 using NtCreateFileFunction = NTSTATUS(NTAPI*)(
   PHANDLE,
@@ -1361,21 +1357,14 @@ template<typename Info>
   return std::ranges::find(policy.allowedFinalReparseTags, tag)
          != policy.allowedFinalReparseTags.end();
 }
-
-#endif
-
 }  // namespace
 
 NativeFileHandle::NativeFileHandle(const native_handle_type ownedHandle) noexcept
 {
-#ifdef _WIN32
   if (isValidNativeHandleValue(ownedHandle))
   {
     m_handle = ownedHandle;
   }
-#else
-  static_cast<void>(ownedHandle);
-#endif
 }
 
 NativeFileHandle::~NativeFileHandle()
@@ -1397,11 +1386,7 @@ NativeFileHandle& NativeFileHandle::operator=(NativeFileHandle&& other) noexcept
 
 bool NativeFileHandle::valid() const noexcept
 {
-#ifdef _WIN32
   return isValidNativeHandleValue(m_handle);
-#else
-  return false;
-#endif
 }
 
 NativeFileHandle::operator bool() const noexcept
@@ -1416,7 +1401,6 @@ NativeFileHandle::native_handle_type NativeFileHandle::release() noexcept
 
 void NativeFileHandle::reset(const native_handle_type replacement) noexcept
 {
-#ifdef _WIN32
   const native_handle_type normalizedReplacement =
     isValidNativeHandleValue(replacement) ? replacement : invalidNativeHandle();
   if (m_handle == normalizedReplacement)
@@ -1428,10 +1412,6 @@ void NativeFileHandle::reset(const native_handle_type replacement) noexcept
     static_cast<void>(CloseHandle(reinterpret_cast<HANDLE>(m_handle)));
   }
   m_handle = normalizedReplacement;
-#else
-  static_cast<void>(replacement);
-  m_handle = invalidNativeHandle();
-#endif
 }
 
 FileInspectionResult
@@ -1440,7 +1420,6 @@ FileInspectionResult
     const FileInspectionPolicy policy,
     const FileContentLeaseMode leaseMode)
 {
-#ifdef _WIN32
   auto opened = openAnchoredPath(
     path,
     FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -1511,24 +1490,11 @@ FileInspectionResult
     std::move(*ancestorIdentities),
     std::move(identity),
     leaseMode, policy.reparseAccess};
-#else
-  static_cast<void>(policy);
-  static_cast<void>(leaseMode);
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::None,
-      NativeErrorDomain::None,
-      0U,
-      path,
-      std::nullopt});
-#endif
 }
 
 FileInspectionResult
   inspectPhysicalFileById(const InspectedFile& volumeHandleHint, const FileId128& fileId)
 {
-#ifdef _WIN32
   const std::filesystem::path& hintPath = volumeHandleHint.identity.finalNormalizedPath;
   if (volumeHandleHint.identity.source != PhysicalFileIdentity::Source::ExtendedFileId)
   {
@@ -1624,24 +1590,11 @@ FileInspectionResult
       hintPath));
   }
   return InspectedFile{std::move(openedFile), {}, {}, std::move(identity)};
-#else
-  static_cast<void>(volumeHandleHint);
-  static_cast<void>(fileId);
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::OpenRelative,
-      NativeErrorDomain::None,
-      0U,
-      volumeHandleHint.identity.finalNormalizedPath,
-      std::nullopt});
-#endif
 }
 
 FileInspectionResult inspectPhysicalDirectoryForTraversal(
   const std::filesystem::path& path, const FileInspectionPolicy policy)
 {
-#ifdef _WIN32
   auto opened = openAnchoredPath(
     path,
     FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE,
@@ -1700,17 +1653,6 @@ FileInspectionResult inspectPhysicalDirectoryForTraversal(
     std::move(opened->ancestors),
     std::move(*ancestorIdentities),
     std::move(identity), FileContentLeaseMode::SharedRead, policy.reparseAccess};
-#else
-  static_cast<void>(policy);
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::OpenRelative,
-      NativeErrorDomain::None,
-      0U,
-      path,
-      std::nullopt});
-#endif
 }
 
 FileInspectionResult inspectPhysicalDirectoryForNamespaceLease(
@@ -1718,7 +1660,6 @@ FileInspectionResult inspectPhysicalDirectoryForNamespaceLease(
   const std::size_t maximumHandles,
   const FileInspectionPolicy policy)
 {
-#ifdef _WIN32
   auto opened = openAnchoredPath(
     path,
     FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE,
@@ -1780,18 +1721,6 @@ FileInspectionResult inspectPhysicalDirectoryForNamespaceLease(
     std::move(opened->ancestors),
     std::move(*ancestorIdentities),
     std::move(identity)};
-#else
-  static_cast<void>(maximumHandles);
-  static_cast<void>(policy);
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::OpenRelative,
-      NativeErrorDomain::None,
-      0U,
-      path,
-      std::nullopt});
-#endif
 }
 
 FileInspectionResult inspectPhysicalChildForRead(
@@ -1800,7 +1729,6 @@ FileInspectionResult inspectPhysicalChildForRead(
   const FileInspectionPolicy policy,
   const FileContentLeaseMode leaseMode)
 {
-#ifdef _WIN32
   auto opened = openAnchoredRelativePath(
     authorizedRoot,
     relativePath,
@@ -1860,19 +1788,6 @@ FileInspectionResult inspectPhysicalChildForRead(
     std::move(*ancestorIdentities),
     std::move(identity),
     leaseMode, policy.reparseAccess};
-#else
-  static_cast<void>(authorizedRoot);
-  static_cast<void>(policy);
-  static_cast<void>(leaseMode);
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::OpenRelative,
-      NativeErrorDomain::None,
-      0U,
-      relativePath,
-      std::nullopt});
-#endif
 }
 
 FileInspectionResult inspectPhysicalChildForMetadata(
@@ -1880,7 +1795,6 @@ FileInspectionResult inspectPhysicalChildForMetadata(
   const std::filesystem::path& relativePath,
   const FileInspectionPolicy policy)
 {
-#ifdef _WIN32
   auto opened = openAnchoredRelativePath(
     authorizedRoot,
     relativePath,
@@ -1939,18 +1853,6 @@ FileInspectionResult inspectPhysicalChildForMetadata(
     std::move(*ancestorIdentities),
     std::move(identity),
     FileContentLeaseMode::SharedRead, policy.reparseAccess};
-#else
-  static_cast<void>(authorizedRoot);
-  static_cast<void>(policy);
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::OpenRelative,
-      NativeErrorDomain::None,
-      0U,
-      relativePath,
-      std::nullopt});
-#endif
 }
 
 FileInspectionResult inspectPhysicalChildForReadFromDirectoryProof(
@@ -1960,7 +1862,6 @@ FileInspectionResult inspectPhysicalChildForReadFromDirectoryProof(
   const FileInspectionPolicy policy,
   const FileContentLeaseMode leaseMode)
 {
-#ifdef _WIN32
   if (
     leafName.empty() || leafName.is_absolute() || leafName.has_root_name()
     || leafName.has_root_directory() || leafName.has_parent_path()
@@ -2063,21 +1964,6 @@ FileInspectionResult inspectPhysicalChildForReadFromDirectoryProof(
     std::move(ancestorIdentities),
     std::move(identity),
     leaseMode, policy.reparseAccess};
-#else
-  static_cast<void>(authorizedRoot);
-  static_cast<void>(authorizedDirectory);
-  static_cast<void>(leafName);
-  static_cast<void>(policy);
-  static_cast<void>(leaseMode);
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::OpenRelative,
-      NativeErrorDomain::None,
-      0U,
-      leafName,
-      std::nullopt});
-#endif
 }
 
 FileInspectionResult inspectPhysicalDirectoryChildForTraversal(
@@ -2085,7 +1971,6 @@ FileInspectionResult inspectPhysicalDirectoryChildForTraversal(
   const std::filesystem::path& relativePath,
   const FileInspectionPolicy policy)
 {
-#ifdef _WIN32
   auto opened = openAnchoredRelativePath(
     authorizedRoot,
     relativePath,
@@ -2140,18 +2025,6 @@ FileInspectionResult inspectPhysicalDirectoryChildForTraversal(
     std::move(opened->ancestors),
     std::move(*ancestorIdentities),
     std::move(identity), FileContentLeaseMode::SharedRead, policy.reparseAccess};
-#else
-  static_cast<void>(authorizedRoot);
-  static_cast<void>(policy);
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::OpenRelative,
-      NativeErrorDomain::None,
-      0U,
-      relativePath,
-      std::nullopt});
-#endif
 }
 
 FileInspectionResult inspectPhysicalChildForMutation(
@@ -2159,7 +2032,6 @@ FileInspectionResult inspectPhysicalChildForMutation(
   const std::filesystem::path& relativePath,
   const PhysicalFileIdentity& expectedIdentity)
 {
-#ifdef _WIN32
   auto opened = openAnchoredRelativePath(
     authorizedRoot,
     relativePath,
@@ -2223,18 +2095,6 @@ FileInspectionResult inspectPhysicalChildForMutation(
     std::move(*ancestorIdentities),
     std::move(identity),
     FileContentLeaseMode::NoWriteSharingForMutation};
-#else
-  static_cast<void>(authorizedRoot);
-  static_cast<void>(expectedIdentity);
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::OpenForMutation,
-      NativeErrorDomain::None,
-      0U,
-      relativePath,
-      std::nullopt});
-#endif
 }
 
 FileInspectionResult createPhysicalChildForMutation(
@@ -2242,7 +2102,6 @@ FileInspectionResult createPhysicalChildForMutation(
   const std::filesystem::path& relativePath,
   const FileContentLeaseMode leaseMode)
 {
-#ifdef _WIN32
   const ULONG createShareAccess =
     leaseMode == FileContentLeaseMode::NoDeleteSharing
       ? static_cast<ULONG>(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -2309,23 +2168,10 @@ FileInspectionResult createPhysicalChildForMutation(
     std::move(*ancestorIdentities),
     std::move(identity),
     leaseMode};
-#else
-  static_cast<void>(authorizedRoot);
-  static_cast<void>(leaseMode);
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::OpenRelative,
-      NativeErrorDomain::None,
-      0U,
-      relativePath,
-      std::nullopt});
-#endif
 }
 
 PhysicalFileSeekResult rewindPhysicalFileHandle(InspectedFile& openedFile)
 {
-#ifdef _WIN32
   if (!openedFile.handle.valid())
   {
     return std::unexpected(makeError(
@@ -2344,22 +2190,11 @@ PhysicalFileSeekResult rewindPhysicalFileHandle(InspectedFile& openedFile)
       GetLastError()));
   }
   return {};
-#else
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::SeekContent,
-      NativeErrorDomain::None,
-      0U,
-      openedFile.identity.finalNormalizedPath,
-      std::nullopt});
-#endif
 }
 
 PhysicalFileReadResult
   readPhysicalFileHandle(InspectedFile& openedFile, const std::span<std::byte> buffer)
 {
-#ifdef _WIN32
   if (!openedFile.handle.valid())
   {
     return std::unexpected(makeError(
@@ -2384,34 +2219,12 @@ PhysicalFileReadResult
       GetLastError()));
   }
   return static_cast<std::size_t>(bytesRead);
-#else
-  static_cast<void>(buffer);
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::ReadContent,
-      NativeErrorDomain::None,
-      0U,
-      openedFile.identity.finalNormalizedPath,
-      std::nullopt});
-#endif
 }
 
 PhysicalFileHandleResult duplicatePhysicalFileHandle(const InspectedFile& openedFile)
 {
-#ifdef _WIN32
   return duplicateHandle(
     openedFile.handle, openedFile.identity.finalNormalizedPath, FileIdentityOperation::ReadContent);
-#else
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::ReadContent,
-      NativeErrorDomain::None,
-      0U,
-      openedFile.identity.finalNormalizedPath,
-      std::nullopt});
-#endif
 }
 
 FileInspectionResult openPhysicalFileForMutation(
@@ -2419,7 +2232,6 @@ FileInspectionResult openPhysicalFileForMutation(
   const PhysicalFileIdentity& expectedIdentity,
   const FileContentLeaseMode leaseMode)
 {
-#ifdef _WIN32
   auto opened = openAnchoredPath(
     path,
     DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -2481,22 +2293,9 @@ FileInspectionResult openPhysicalFileForMutation(
     std::move(*ancestorIdentities),
     std::move(identity),
     leaseMode};
-#else
-  static_cast<void>(expectedIdentity);
-  static_cast<void>(leaseMode);
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::OpenForMutation,
-      NativeErrorDomain::None,
-      0U,
-      path,
-      std::nullopt});
-#endif
 }
 PhysicalIdentityResult queryPhysicalFileHandle(const InspectedFile& openedFile)
 {
-#ifdef _WIN32
   if (!openedFile.handle.valid())
   {
     return std::unexpected(makeError(
@@ -2523,21 +2322,10 @@ PhysicalIdentityResult queryPhysicalFileHandle(const InspectedFile& openedFile)
       openedFile.identity.finalNormalizedPath));
   }
   return current;
-#else
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::QueryFileId,
-      NativeErrorDomain::None,
-      0U,
-      openedFile.identity.finalNormalizedPath,
-      std::nullopt});
-#endif
 }
 
 PhysicalIdentityResult refreshPhysicalFileHandle(const InspectedFile& openedFile)
 {
-#ifdef _WIN32
   if (!openedFile.handle.valid())
   {
     return std::unexpected(makeError(
@@ -2564,23 +2352,11 @@ PhysicalIdentityResult refreshPhysicalFileHandle(const InspectedFile& openedFile
       openedFile.identity.finalNormalizedPath));
   }
   return current;
-#else
-  static_cast<void>(openedFile);
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::QueryFileId,
-      NativeErrorDomain::None,
-      0U,
-      openedFile.identity.finalNormalizedPath,
-      std::nullopt});
-#endif
 }
 
 PhysicalIdentityResult revalidatePhysicalFileHandle(
   const InspectedFile& openedFile, const std::function<void()>& peakHandleObserver)
 {
-#ifdef _WIN32
   auto current = queryPhysicalFileHandle(openedFile);
   if (!current)
   {
@@ -2605,10 +2381,6 @@ PhysicalIdentityResult revalidatePhysicalFileHandle(
       current->finalNormalizedPath));
   }
   return *current;
-#else
-  static_cast<void>(peakHandleObserver);
-  return queryPhysicalFileHandle(openedFile);
-#endif
 }
 FileInspectionResult renamePhysicalFileByHandle(
   InspectedFile openedFile,
@@ -2617,7 +2389,6 @@ FileInspectionResult renamePhysicalFileByHandle(
   const HandleRenameTestingHooks* testingHooks,
   const std::function<void()>& peakHandleObserver)
 {
-#ifdef _WIN32
   if (
     !openedFile.handle.valid() || openedFile.ancestorHandles.empty()
     || openedFile.ancestorIdentities.size() != openedFile.ancestorHandles.size())
@@ -2837,25 +2608,10 @@ FileInspectionResult renamePhysicalFileByHandle(
     std::move(openedFile.ancestorIdentities),
     std::move(renamedIdentity),
     openedFile.contentLeaseMode};
-#else
-  static_cast<void>(openedFile);
-  static_cast<void>(policy);
-  static_cast<void>(testingHooks);
-  static_cast<void>(peakHandleObserver);
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::RenameByHandle,
-      NativeErrorDomain::None,
-      0U,
-      destinationPath,
-      std::nullopt});
-#endif
 }
 
 PhysicalFileMutationResult removePhysicalFileByHandle(InspectedFile openedFile)
 {
-#ifdef _WIN32
   if (
     !openedFile.handle.valid() || openedFile.ancestorHandles.empty()
     || openedFile.ancestorIdentities.size() != openedFile.ancestorHandles.size())
@@ -2907,17 +2663,6 @@ PhysicalFileMutationResult removePhysicalFileByHandle(InspectedFile openedFile)
       nativeError));
   }
   return {};
-#else
-  static_cast<void>(openedFile);
-  return std::unexpected(
-    FileIdentityError{
-      FileIdentityErrorCode::UnsupportedPlatform,
-      FileIdentityOperation::RemoveByHandle,
-      NativeErrorDomain::None,
-      0U,
-      openedFile.identity.finalNormalizedPath,
-      std::nullopt});
-#endif
 }
 
 }  // namespace dedup

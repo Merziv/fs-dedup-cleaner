@@ -44,14 +44,10 @@
 #include <limits>
 #include <utility>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
-#else
-#include <time.h>
-#endif
 
 using app_controller_internal::kBackgroundMaintenanceIdleDelayMs;
 using app_controller_internal::checkedCountWithBaseline;
@@ -262,7 +258,6 @@ bool createFutureSchemaGuard(
         .arg(QUuid::createUuid().toString(QUuid::Id128));
   const QString connectionName =
     QStringLiteral("storage_guard_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
-#ifdef Q_OS_WIN
   // Hold the old database's folder while the guard is created and published. The final rename goes
   // through the temporary file's handle below, and this lease covers path lookups while SQLite
   // creates the file and it is flushed.
@@ -277,7 +272,6 @@ bool createFutureSchemaGuard(
     }
     return false;
   }
-#endif
   bool success = false;
   {
     QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
@@ -320,7 +314,6 @@ bool createFutureSchemaGuard(
     return false;
   }
 
-#ifdef Q_OS_WIN
   auto inspectedTemporary = dedup::inspectPhysicalFile(
     dedup::nativePath(temporaryPath), {}, dedup::FileContentLeaseMode::NoDeleteSharing);
   if (!inspectedTemporary)
@@ -405,18 +398,6 @@ bool createFutureSchemaGuard(
   renamedGuard->handle.reset();
   renamedGuard->ancestorHandles.clear();
   renamedGuard->ancestorIdentities.clear();
-#else
-  if (!QFile::rename(temporaryPath, databasePath))
-  {
-    if (errorMessage != nullptr)
-    {
-      *errorMessage =
-        QStringLiteral("Could not atomically publish the compatibility guard.");
-    }
-    static_cast<void>(dedup::DatabaseRelocationService::removeDatabaseAndSidecars(temporaryPath));
-    return false;
-  }
-#endif
 
   for (const QString& suffix :
        {QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")})
@@ -481,21 +462,14 @@ constexpr qint64 kGuiHandlerSlowMs = 100;
 // hibernation on Windows, so a resume would read as one huge GUI stall.
 qint64 awakeUptimeMs()
 {
-#ifdef Q_OS_WIN
   ULONGLONG awake100ns = 0;
   static_cast<void>(::QueryUnbiasedInterruptTime(&awake100ns));
   return static_cast<qint64>(awake100ns / 10'000);
-#else
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-           std::chrono::steady_clock::now().time_since_epoch())
-    .count();
-#endif
 }
 
 // Cumulative user+kernel CPU time of the calling thread in milliseconds, or -1 if unavailable.
 qint64 currentThreadCpuMs()
 {
-#ifdef Q_OS_WIN
   FILETIME creationTime{};
   FILETIME exitTime{};
   FILETIME kernelTime{};
@@ -512,23 +486,11 @@ qint64 currentThreadCpuMs()
   user.LowPart = userTime.dwLowDateTime;
   user.HighPart = userTime.dwHighDateTime;
   return static_cast<qint64>((kernel.QuadPart + user.QuadPart) / 10'000ULL);
-#else
-  struct timespec ts{};
-  if (::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
-  {
-    return -1;
-  }
-  return static_cast<qint64>(ts.tv_sec) * 1'000 + static_cast<qint64>(ts.tv_nsec) / 1'000'000;
-#endif
 }
 
 bool isDebuggerAttached()
 {
-#ifdef Q_OS_WIN
   return ::IsDebuggerPresent() != FALSE;
-#else
-  return false;
-#endif
 }
 
 void logDatabaseInitializationTiming(

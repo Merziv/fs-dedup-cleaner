@@ -10,9 +10,7 @@
 #include <algorithm>
 #include <utility>
 
-#ifdef Q_OS_WIN
 #include <QtCore/qt_windows.h>
-#endif
 
 namespace dedup {
 namespace {
@@ -30,7 +28,6 @@ QString helperPath(const SourceVolumeHealthHelperClient::Options& options)
            : QFileInfo(options.helperPath).absoluteFilePath();
 }
 
-#ifdef Q_OS_WIN
 class JobHandle final
 {
 public:
@@ -117,14 +114,11 @@ std::expected<JobHandle, QString> confineToJob(
   static_cast<void>(options);
   return job;
 }
-#endif
 
 bool stopProcess(
   QProcess* process,
   const qint64 graceMs
-#ifdef Q_OS_WIN
   , const HANDLE job
-#endif
 )
 {
   if (process == nullptr || process->state() == QProcess::NotRunning)
@@ -158,12 +152,10 @@ bool stopProcess(
   {
     return true;
   }
-#ifdef Q_OS_WIN
   if (job != nullptr)
   {
     static_cast<void>(TerminateJobObject(job, 0xE002U));
   }
-#endif
   process->kill();
   // QProcess has to see the child exit before it is destroyed. The job already kills the child on
   // close, so this wait is limited and a WMI hang cannot block the AppController destructor
@@ -173,7 +165,6 @@ bool stopProcess(
     return true;
   }
 
-#ifdef Q_OS_WIN
   // TerminateJobObject or process->kill() should be enough, but give a helper that is exiting
   // through a broken console or COM teardown one last limited wait. Returning while QProcess still
   // owns a live child is worse than the delay.
@@ -183,9 +174,6 @@ bool stopProcess(
   }
   static_cast<void>(process->kill());
   return waitForExit(1'000);
-#else
-  return false;
-#endif
 }
 
 }  // namespace
@@ -236,7 +224,6 @@ SourceVolumeHealthHelperClient::Result SourceVolumeHealthHelperClient::run(
   }
   result.helperProcessId = process.processId();
 
-#ifdef Q_OS_WIN
   auto job = confineToJob(process.processId(), m_options);
   if (!job)
   {
@@ -246,17 +233,8 @@ SourceVolumeHealthHelperClient::Result SourceVolumeHealthHelperClient::run(
     return result;
   }
   const HANDLE jobHandle = job->get();
-#else
-  const auto stopWithoutJob = [&process](const qint64 graceMs) {
-    return stopProcess(&process, graceMs);
-  };
-#endif
   const auto stopOnReturn = qScopeGuard([&]() {
-#ifdef Q_OS_WIN
     stopProcess(&process, m_options.cancellationGraceMs, jobHandle);
-#else
-    stopWithoutJob(m_options.cancellationGraceMs);
-#endif
   });
 
   QByteArray line = *encoded;

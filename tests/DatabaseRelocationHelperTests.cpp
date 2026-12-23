@@ -21,9 +21,7 @@
 #include <chrono>
 #include <thread>
 
-#ifdef Q_OS_WIN
 #include <QtCore/qt_windows.h>
-#endif
 
 namespace {
 
@@ -418,7 +416,6 @@ private slots:
     QVERIFY2(createSourceDatabase(source, &fixtureError), qPrintable(fixtureError));
     const QByteArray sourceBefore = fileDigest(source);
     QVERIFY(!sourceBefore.isEmpty());
-#ifdef Q_OS_WIN
     const QString nativeTemporary = QDir::toNativeSeparators(temporary);
     const QString nativeSource = QDir::toNativeSeparators(source);
     QVERIFY2(
@@ -428,9 +425,6 @@ private slots:
         nullptr)
         != FALSE,
       qPrintable(QStringLiteral("CreateHardLinkW failed with %1").arg(GetLastError())));
-#else
-    QVERIFY(QFile::link(source, temporary));
-#endif
 
     auto request = requestFor(
       dedup::DatabaseRelocationHelperOperation::ValidatePrepared,

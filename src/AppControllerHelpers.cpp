@@ -256,11 +256,7 @@ QString scanCancellationOriginName(const dedup::ScanCancellationOrigin origin)
 
 bool storagePathsEqual(const QString& lhs, const QString& rhs)
 {
-#ifdef Q_OS_WIN
   constexpr Qt::CaseSensitivity sensitivity = Qt::CaseInsensitive;
-#else
-  constexpr Qt::CaseSensitivity sensitivity = Qt::CaseSensitive;
-#endif
   return QDir::cleanPath(QFileInfo(lhs).absoluteFilePath())
            .compare(QDir::cleanPath(QFileInfo(rhs).absoluteFilePath()), sensitivity)
          == 0;

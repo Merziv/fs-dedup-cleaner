@@ -15,10 +15,8 @@
 #include <cstdio>
 #include <tuple>
 
-#ifdef Q_OS_WIN
 #include <fcntl.h>
 #include <io.h>
-#endif
 
 namespace {
 
@@ -976,12 +974,10 @@ int main(int argc, char* argv[])
   {
     return 2;
   }
-#ifdef Q_OS_WIN
   if (_setmode(_fileno(stdin), _O_BINARY) == -1 || _setmode(_fileno(stdout), _O_BINARY) == -1)
   {
     return 6;
   }
-#endif
   const QByteArray requestBytes = readBoundedRequest();
   auto request = dedup::decodeDatabaseRelocationHelperRequest(requestBytes);
   if (!request)

@@ -16,7 +16,6 @@
 #include <QtQuick/QQuickWindow>
 #include <QtQuick/QSGRendererInterface>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -24,7 +23,6 @@
 #include <dwmapi.h>
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
-#endif
 #endif
 
 namespace {
@@ -67,7 +65,6 @@ bool isSoftwareRenderingActive(const QQuickWindow* window)
          || rhiBackend.compare(QStringLiteral("software"), Qt::CaseInsensitive) == 0;
 }
 
-#ifdef Q_OS_WIN
 HWND nativeWindowHandle(const QQuickWindow* window)
 {
   if (window == nullptr || window->handle() == nullptr)
@@ -96,7 +93,6 @@ bool isDwmCompositionActive()
   BOOL enabled = FALSE;
   return SUCCEEDED(::DwmIsCompositionEnabled(&enabled)) && enabled != FALSE;
 }
-#endif
 
 QWK::WindowAgentBase::SystemButton mapSystemButtonRole(const int role)
 {
@@ -125,7 +121,6 @@ public:
     void* message,
     qintptr* result) override
   {
-#ifdef Q_OS_WIN
     if (
       m_owner == nullptr || message == nullptr
       || (eventType != "windows_generic_MSG" && eventType != "windows_dispatcher_MSG"))
@@ -207,12 +202,6 @@ public:
         break;
     }
     return false;
-#else
-    Q_UNUSED(eventType);
-    Q_UNUSED(message);
-    Q_UNUSED(result);
-    return false;
-#endif
   }
 
 private:
@@ -309,7 +298,6 @@ bool WindowChromeController::micaActive() const noexcept
 
 bool WindowChromeController::attach(QQuickWindow* window)
 {
-#ifdef Q_OS_WIN
   if (window == nullptr)
   {
     return false;
@@ -393,15 +381,10 @@ bool WindowChromeController::attach(QQuickWindow* window)
 
   emit chromeStateChanged();
   return true;
-#else
-  Q_UNUSED(window);
-  return false;
-#endif
 }
 
 void WindowChromeController::refreshMicaState(const bool emitOnChange, const bool forceReapply)
 {
-#ifdef Q_OS_WIN
   if (m_window.isNull() || m_agent == nullptr)
   {
     return;
@@ -440,15 +423,10 @@ void WindowChromeController::refreshMicaState(const bool emitOnChange, const boo
     clearMicaRedirectionSurface();
     scheduleClearMicaRedirectionSurface();
   }
-#else
-  Q_UNUSED(emitOnChange);
-  Q_UNUSED(forceReapply);
-#endif
 }
 
 void WindowChromeController::clearMicaRedirectionSurface()
 {
-#ifdef Q_OS_WIN
   if (
     !m_micaActive || m_window.isNull() || !m_window->isVisible()
     || isSoftwareRenderingActive(m_window.data()))
@@ -483,12 +461,10 @@ void WindowChromeController::clearMicaRedirectionSurface()
     ::PatBlt(hdc, 0, 0, width, height, BLACKNESS);
     ::ReleaseDC(hwnd, hdc);
   }
-#endif
 }
 
 void WindowChromeController::scheduleClearMicaRedirectionSurface()
 {
-#ifdef Q_OS_WIN
   if (!m_micaActive || m_redirectionClearPending)
   {
     return;
@@ -501,12 +477,10 @@ void WindowChromeController::scheduleClearMicaRedirectionSurface()
       clearMicaRedirectionSurface();
     },
     Qt::QueuedConnection);
-#endif
 }
 
 void WindowChromeController::scheduleMicaRecovery(const bool reapplyBackdrop)
 {
-#ifdef Q_OS_WIN
   m_micaRecoveryReapplyBackdrop = m_micaRecoveryReapplyBackdrop || reapplyBackdrop;
   if (m_micaRecoveryPending)
   {
@@ -523,14 +497,10 @@ void WindowChromeController::scheduleMicaRecovery(const bool reapplyBackdrop)
       refreshMicaState(true, reapply);
     },
     Qt::QueuedConnection);
-#else
-  Q_UNUSED(reapplyBackdrop);
-#endif
 }
 
 void WindowChromeController::syncDarkMode()
 {
-#ifdef Q_OS_WIN
   if (m_window.isNull())
   {
     return;
@@ -552,7 +522,6 @@ void WindowChromeController::syncDarkMode()
       &useDarkMode,
       sizeof(useDarkMode));
   }
-#endif
 }
 
 void WindowChromeController::registerTitleBar(QQuickItem* titleBar)

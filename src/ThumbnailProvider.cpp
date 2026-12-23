@@ -689,9 +689,7 @@ bool ThumbnailProvider::isLikelyVideoPath(const QString& path)
 QString ThumbnailProvider::normalizePathForCache(const QString& path)
 {
   QString normalized = QDir::cleanPath(QDir::fromNativeSeparators(path));
-#ifdef Q_OS_WIN
   normalized = normalized.toLower();
-#endif
   return normalized;
 }
 

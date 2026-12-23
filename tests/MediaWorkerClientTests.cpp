@@ -110,7 +110,6 @@ private slots:
     QVERIFY(result.elapsedMs >= 0);
   }
 
-#ifdef Q_OS_WIN
   void attemptsWindowsShellFallbackAfterVideoDecodeFailure()
   {
     QTemporaryDir directory;
@@ -131,7 +130,6 @@ private slots:
     QVERIFY(!result.timedOut);
     QVERIFY(result.elapsedMs >= 0);
   }
-#endif
 
   void unavailableInputFailsClosed()
   {

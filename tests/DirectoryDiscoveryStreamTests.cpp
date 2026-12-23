@@ -28,7 +28,6 @@
 #include <utility>
 #include <vector>
 
-#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -36,7 +35,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#endif
 
 namespace {
 
@@ -161,8 +159,6 @@ void require(const bool condition, const char* expression, const char* file, con
     std::chrono::steady_clock::now().time_since_epoch().count());
 }
 
-#ifdef _WIN32
-
 [[nodiscard]] std::filesystem::path extendedPath(const std::filesystem::path& input)
 {
   std::wstring native = std::filesystem::absolute(input).native();
@@ -251,8 +247,6 @@ private:
     nullptr));
 }
 
-#endif
-
 class TemporaryDirectory final
 {
 public:
@@ -286,11 +280,7 @@ public:
   ~TemporaryDirectory()
   {
     std::error_code ignored;
-#ifdef _WIN32
     std::filesystem::remove_all(extendedPath(m_path), ignored);
-#else
-    std::filesystem::remove_all(m_path, ignored);
-#endif
   }
 
   TemporaryDirectory(const TemporaryDirectory&) = delete;
@@ -307,24 +297,15 @@ private:
 
 void createDirectory(const std::filesystem::path& path)
 {
-#ifdef _WIN32
   if (CreateDirectoryW(extendedPath(path).c_str(), nullptr) == FALSE
       && GetLastError() != ERROR_ALREADY_EXISTS)
   {
     throw TestFailure("CreateDirectoryW failed: " + std::to_string(GetLastError()));
   }
-#else
-  std::error_code error;
-  if (!std::filesystem::create_directory(path, error) && error)
-  {
-    throw TestFailure("create_directory failed: " + error.message());
-  }
-#endif
 }
 
 void writeFile(const std::filesystem::path& path, const std::string_view contents)
 {
-#ifdef _WIN32
   const HANDLE handle = CreateFileW(
     extendedPath(path).c_str(),
     GENERIC_WRITE,
@@ -351,14 +332,6 @@ void writeFile(const std::filesystem::path& path, const std::string_view content
   {
     throw TestFailure("WriteFile failed: " + std::to_string(writeError));
   }
-#else
-  std::ofstream output(path, std::ios::binary);
-  output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-  if (!output)
-  {
-    throw TestFailure("ofstream write failed");
-  }
-#endif
 }
 
 template<typename Predicate>
@@ -375,8 +348,6 @@ template<typename Predicate>
   }
   return true;
 }
-
-#ifdef _WIN32
 
 [[nodiscard]] dedup::NativeDirectoryWalker::AuthorizedSession beginSession(
   const std::filesystem::path& root,
@@ -1275,85 +1246,10 @@ void destructionWithFullQueueReleasesAuthorizedLease()
   REQUIRE(leaseReleases.load(std::memory_order_acquire) == 1);
 }
 
-#else
-
-void slowNativeQuantumDiagnosticIsBoundedAndPathFree()
-{
-  throw TestSkipped("Directory discovery stream is Windows-only.");
-}
-
-void producerPublishesBeforeConsumerAndStopsAtBound()
-{
-  throw TestSkipped("Directory discovery stream is Windows-only.");
-}
-
-void nonRecursiveAuthorizationOmitsNestedEntries()
-{
-  throw TestSkipped("Directory discovery stream is Windows-only.");
-}
-
-void emptyRootKeepsTerminalBatchVisibleWithZeroEntries()
-{
-  throw TestSkipped("Directory discovery stream is Windows-only.");
-}
-
-void byteBoundAccountsForLongNativePaths()
-{
-  throw TestSkipped("Directory discovery stream is Windows-only.");
-}
-
-void longTerminalErrorPathStillPublishesTypedTerminal()
-{
-  throw TestSkipped("Directory discovery stream is Windows-only.");
-}
-
-void pauseFreezesProducerAndResumeCompletesExactSet()
-{
-  throw TestSkipped("Directory discovery stream is Windows-only.");
-}
-
-void pauseArrivingDuringNativeEntryDrainsQuantumWithoutDeadlock()
-{
-  throw TestSkipped("Directory discovery stream is Windows-only.");
-}
-
-void operationPauseWaitsForNativeBoundaryAndRetainsPrefix()
-{
-  throw TestSkipped("Directory discovery stream is Windows-only.");
-}
-
-void operationPauseRetainsDeliveredEntryUntilResume()
-{
-  throw TestSkipped("Directory discovery stream is Windows-only.");
-}
-
-void operationPauseUnderBytePressurePreservesCurrentEntry()
-{
-  throw TestSkipped("Directory discovery stream is Windows-only.");
-}
-
-void cancellationDrainsOnceAndReleasesAuthorizedLease()
-{
-  throw TestSkipped("Directory discovery stream is Windows-only.");
-}
-
-void externalCancellationWhileQueueFullStopsAndDrains()
-{
-  throw TestSkipped("Directory discovery stream is Windows-only.");
-}
-
-void destructionWithFullQueueReleasesAuthorizedLease()
-{
-  throw TestSkipped("Directory discovery stream is Windows-only.");
-}
-
-#endif
-
 // The test executable is also the disposable child process. It never opens the anchor or source
 // paths, only the inherited policy mapping and pipe.
 int runCloudFixture(const QStringList& arguments)
 {
-#ifdef _WIN32
   const auto value = [&](const QString& key) {
     const auto index = arguments.indexOf(key);
     return index >= 0 && index + 1 < arguments.size() ? arguments.at(index + 1).toULongLong() : 0;
@@ -1414,14 +1310,10 @@ int runCloudFixture(const QStringList& arguments)
   }
   return send({{"type", "result"}, {"value", dedup::cloudResultToJson(result)}},
     request->attemptToken == QLatin1String("fixture-stale")) ? 0 : 3;
-#else
-  static_cast<void>(arguments); return 2;
-#endif
 }
 
 void cloudWorkerIsolationAndPolicyBoundaries()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   auto root = dedup::inspectPhysicalDirectoryForTraversal(temporary.path());
   REQUIRE(root.has_value());
@@ -1533,14 +1425,10 @@ void cloudWorkerIsolationAndPolicyBoundaries()
   REQUIRE(neverLaunched.run(*root, request).status == dedup::CloudFileStatus::InvalidRequest);
   for (const auto& extension : QStringLiteral("jpg jpeg png bmp gif tif tiff webp heic heif avif mp4 mov mkv avi wmv flv webm m4v ts mpeg mpg").split(' '))
     REQUIRE(dedup::cloudMediaExtensionSupported(QStringView(extension)));
-#else
-  throw TestSkipped("Cloud worker isolation is Windows-only.");
-#endif
 }
 
 void cloudWorkerThrottlesDirectoryProgressFramesToBatchBoundaries()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   constexpr std::size_t FileCount = 300;
   for (std::size_t index = 0; index < FileCount; ++index)
@@ -1582,9 +1470,6 @@ void cloudWorkerThrottlesDirectoryProgressFramesToBatchBoundaries()
   // never one JSON IPC frame per individual entry.
   REQUIRE(progressFrames >= 1U);
   REQUIRE(progressFrames < 64U);
-#else
-  throw TestSkipped("Cloud worker progress throttling is Windows-only.");
-#endif
 }
 
 }  // namespace

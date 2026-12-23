@@ -11,7 +11,6 @@
 #include <deque>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -19,7 +18,6 @@
 #include <utility>
 #include <vector>
 
-#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -31,65 +29,8 @@
 #endif
 #include <windows.h>
 #include <winternl.h>
-#endif
 
 namespace dedup {
-
-NativeDirectoryWorkDeque::NativeDirectoryWorkDeque(const std::size_t maxPendingDirectories)
-  : m_maxPendingDirectories(maxPendingDirectories)
-{}
-
-bool NativeDirectoryWorkDeque::tryPushLocal(std::filesystem::path directory)
-{
-  const std::scoped_lock lock(m_mutex);
-  if (m_directories.size() >= m_maxPendingDirectories)
-  {
-    return false;
-  }
-  m_directories.push_back(std::move(directory));
-  return true;
-}
-
-std::optional<std::filesystem::path> NativeDirectoryWorkDeque::popLocal()
-{
-  const std::scoped_lock lock(m_mutex);
-  if (m_directories.empty())
-  {
-    return std::nullopt;
-  }
-  std::filesystem::path directory = std::move(m_directories.back());
-  m_directories.pop_back();
-  return directory;
-}
-
-std::optional<std::filesystem::path> NativeDirectoryWorkDeque::trySteal()
-{
-  const std::scoped_lock lock(m_mutex);
-  if (m_directories.empty())
-  {
-    return std::nullopt;
-  }
-  std::filesystem::path directory = std::move(m_directories.front());
-  m_directories.pop_front();
-  return directory;
-}
-
-std::size_t NativeDirectoryWorkDeque::size() const
-{
-  const std::scoped_lock lock(m_mutex);
-  return m_directories.size();
-}
-
-bool NativeDirectoryWorkDeque::empty() const
-{
-  const std::scoped_lock lock(m_mutex);
-  return m_directories.empty();
-}
-
-std::size_t NativeDirectoryWorkDeque::maxPendingDirectories() const noexcept
-{
-  return m_maxPendingDirectories;
-}
 
 namespace {
 
@@ -129,8 +70,6 @@ namespace {
 {
   return isIntrinsicProtectedRootFilesystemPath(path);
 }
-
-#ifdef _WIN32
 
 constexpr std::uint64_t kFileTimeTicksPerSecond = 10'000'000ULL;
 constexpr std::uint64_t kFileTimeUnixEpochOffset = 116'444'736'000'000'000ULL;
@@ -2437,390 +2376,10 @@ private:
   std::optional<AdvanceStatus> m_terminalStatus;
   bool m_rootStarted = false;
 };
-
-#else
-
-[[nodiscard]] NativeDirectoryWalkResult cancelledResult(NativeDirectoryWalkStatistics statistics)
-{
-  return NativeDirectoryWalkResult{
-    NativeDirectoryWalkStatus::Cancelled, std::move(statistics), std::nullopt};
-}
-
-[[nodiscard]] NativeDirectoryWalkResult failedResult(
-  NativeDirectoryWalkStatistics statistics,
-  const NativeDirectoryWalkOperation operation,
-  std::filesystem::path path,
-  std::error_code errorCode)
-{
-  return NativeDirectoryWalkResult{
-    NativeDirectoryWalkStatus::Failed,
-    std::move(statistics),
-    NativeDirectoryWalkError{operation, std::move(path), std::move(errorCode)}};
-}
-
-enum class CursorAdvance
-{
-  Entry,
-  End,
-  Error,
-};
-
-[[nodiscard]] NativeDirectoryTimestamp
-  timestampFromSystemTime(const std::chrono::system_clock::time_point time) noexcept
-{
-  const auto seconds = std::chrono::floor<std::chrono::seconds>(time.time_since_epoch());
-  const auto nanoseconds =
-    std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch() - seconds);
-  return NativeDirectoryTimestamp{seconds.count(), static_cast<std::uint32_t>(nanoseconds.count())};
-}
-
-[[nodiscard]] NativeDirectoryTimestamp
-  timestampFromFileTime(const std::filesystem::file_time_type time) noexcept
-{
-  const auto fileNow = std::filesystem::file_time_type::clock::now();
-  const auto systemNow = std::chrono::system_clock::now();
-  return timestampFromSystemTime(
-    systemNow + std::chrono::duration_cast<std::chrono::system_clock::duration>(time - fileNow));
-}
-
-class PortableDirectoryCursor final
-{
-public:
-  PortableDirectoryCursor(
-    std::filesystem::path directory, std::filesystem::directory_iterator iterator)
-    : m_directory(std::move(directory)), m_iterator(std::move(iterator))
-  {}
-
-  [[nodiscard]] const std::filesystem::path& directory() const noexcept
-  {
-    return m_directory;
-  }
-
-  [[nodiscard]] CursorAdvance next(std::filesystem::directory_entry& entry, std::error_code& error)
-  {
-    if (m_pendingError)
-    {
-      error = std::exchange(m_pendingError, {});
-      return CursorAdvance::Error;
-    }
-    if (m_iterator == std::filesystem::directory_iterator())
-    {
-      return CursorAdvance::End;
-    }
-
-    entry = *m_iterator;
-    m_iterator.increment(m_pendingError);
-    return CursorAdvance::Entry;
-  }
-
-private:
-  std::filesystem::path m_directory;
-  std::filesystem::directory_iterator m_iterator;
-  std::error_code m_pendingError;
-};
-
-enum class OpenDirectoryStatus
-{
-  Opened,
-  Skipped,
-  Failed,
-};
-
-struct OpenPortableDirectoryResult final
-{
-  OpenDirectoryStatus status = OpenDirectoryStatus::Failed;
-  std::optional<PortableDirectoryCursor> cursor;
-  std::optional<NativeDirectoryWalkError> error;
-};
-
-[[nodiscard]] OpenPortableDirectoryResult openPortableDirectory(
-  const std::filesystem::path& directory,
-  const bool isRoot,
-  NativeDirectoryWalkStatistics& statistics)
-{
-  std::error_code error;
-  const std::filesystem::file_status status = std::filesystem::symlink_status(directory, error);
-  if (error)
-  {
-    if (!isRoot && error == std::errc::no_such_file_or_directory)
-    {
-      return OpenPortableDirectoryResult{OpenDirectoryStatus::Skipped, std::nullopt, std::nullopt};
-    }
-    return OpenPortableDirectoryResult{
-      OpenDirectoryStatus::Failed,
-      std::nullopt,
-      NativeDirectoryWalkError{
-        isRoot ? NativeDirectoryWalkOperation::InspectRoot
-               : NativeDirectoryWalkOperation::OpenDirectory,
-        directory,
-        error}};
-  }
-  if (std::filesystem::is_symlink(status))
-  {
-    if (!isRoot)
-    {
-      ++statistics.reparseDirectoriesSkipped;
-      return OpenPortableDirectoryResult{OpenDirectoryStatus::Skipped, std::nullopt, std::nullopt};
-    }
-    return OpenPortableDirectoryResult{
-      OpenDirectoryStatus::Failed,
-      std::nullopt,
-      NativeDirectoryWalkError{
-        NativeDirectoryWalkOperation::InspectRoot,
-        directory,
-        std::make_error_code(std::errc::too_many_symbolic_link_levels)}};
-  }
-  if (!std::filesystem::is_directory(status))
-  {
-    if (!isRoot)
-    {
-      return OpenPortableDirectoryResult{OpenDirectoryStatus::Skipped, std::nullopt, std::nullopt};
-    }
-    return OpenPortableDirectoryResult{
-      OpenDirectoryStatus::Failed,
-      std::nullopt,
-      NativeDirectoryWalkError{
-        NativeDirectoryWalkOperation::InspectRoot,
-        directory,
-        std::make_error_code(std::errc::not_a_directory)}};
-  }
-
-  std::filesystem::directory_iterator iterator(directory, error);
-  if (error)
-  {
-    return OpenPortableDirectoryResult{
-      OpenDirectoryStatus::Failed,
-      std::nullopt,
-      NativeDirectoryWalkError{NativeDirectoryWalkOperation::OpenDirectory, directory, error}};
-  }
-  ++statistics.directoriesOpened;
-  return OpenPortableDirectoryResult{
-    OpenDirectoryStatus::Opened,
-    PortableDirectoryCursor(directory, std::move(iterator)),
-    std::nullopt};
-}
-
-[[nodiscard]] std::optional<NativeDirectoryEntry>
-  portableEntry(const std::filesystem::directory_entry& source, std::error_code& error)
-{
-  const std::filesystem::file_status linkStatus = source.symlink_status(error);
-  if (error)
-  {
-    return std::nullopt;
-  }
-
-  const bool isReparsePoint = std::filesystem::is_symlink(linkStatus);
-  bool isDirectory = std::filesystem::is_directory(linkStatus);
-  if (isReparsePoint)
-  {
-    std::error_code targetError;
-    isDirectory = std::filesystem::is_directory(source.status(targetError));
-  }
-
-  std::uint64_t size = 0;
-  if (!isReparsePoint && std::filesystem::is_regular_file(linkStatus))
-  {
-    size = source.file_size(error);
-    if (error)
-    {
-      return std::nullopt;
-    }
-  }
-
-  NativeDirectoryTimestamp lastWriteTime;
-  if (!isReparsePoint)
-  {
-    const auto fileTime = source.last_write_time(error);
-    if (error)
-    {
-      return std::nullopt;
-    }
-    lastWriteTime = timestampFromFileTime(fileTime);
-  }
-
-  std::uint32_t attributes = 0U;
-  if (isDirectory)
-  {
-    attributes |= kNativeFileAttributeDirectory;
-  }
-  if (isReparsePoint)
-  {
-    attributes |= kNativeFileAttributeReparsePoint;
-  }
-
-  return NativeDirectoryEntry{
-    source.path(), source.path().filename(), {}, attributes, size, {}, {}, lastWriteTime};
-}
-
-[[nodiscard]] NativeDirectoryWalkResult walkPortable(
-  const std::filesystem::path& root,
-  const NativeDirectoryWalker::EntryCallback& onEntry,
-  const NativeDirectoryWalker::CancellationCallback& isCancelled,
-  const NativeDirectoryWalkOptions& options,
-  const NativeDirectoryWalker::DescendCallback& shouldDescend)
-{
-  NativeDirectoryWalkStatistics statistics;
-  if (cancellationRequested(isCancelled))
-  {
-    return cancelledResult(std::move(statistics));
-  }
-
-  std::error_code error;
-  std::filesystem::path normalizedRoot = std::filesystem::absolute(root, error);
-  if (error)
-  {
-    return failedResult(
-      std::move(statistics), NativeDirectoryWalkOperation::NormalizeRoot, root, error);
-  }
-  normalizedRoot = normalizedRoot.lexically_normal();
-
-  if (protectedRootPath(normalizedRoot))
-  {
-    return failedResult(
-      std::move(statistics),
-      NativeDirectoryWalkOperation::InspectRoot,
-      normalizedRoot,
-      std::make_error_code(std::errc::permission_denied));
-  }
-
-  auto rootOpen = openPortableDirectory(normalizedRoot, true, statistics);
-  if (rootOpen.status == OpenDirectoryStatus::Failed)
-  {
-    return NativeDirectoryWalkResult{
-      NativeDirectoryWalkStatus::Failed, std::move(statistics), std::move(rootOpen.error)};
-  }
-
-  NativeDirectoryWorkDeque pending(options.maxPendingDirectories);
-  std::optional<PortableDirectoryCursor> current(std::move(*rootOpen.cursor));
-  std::vector<PortableDirectoryCursor> suspendedCursors;
-
-  while (true)
-  {
-    if (cancellationRequested(isCancelled))
-    {
-      return cancelledResult(std::move(statistics));
-    }
-    if (!current)
-    {
-      if (!suspendedCursors.empty())
-      {
-        current.emplace(std::move(suspendedCursors.back()));
-        suspendedCursors.pop_back();
-        continue;
-      }
-      auto nextDirectory = pending.popLocal();
-      if (!nextDirectory)
-      {
-        break;
-      }
-      if (protectedRootPath(*nextDirectory))
-      {
-        ++statistics.intrinsicDirectoriesSkipped;
-        continue;
-      }
-      auto opened = openPortableDirectory(*nextDirectory, false, statistics);
-      if (opened.status == OpenDirectoryStatus::Failed)
-      {
-        return NativeDirectoryWalkResult{
-          NativeDirectoryWalkStatus::Failed, std::move(statistics), std::move(opened.error)};
-      }
-      if (opened.status == OpenDirectoryStatus::Opened)
-      {
-        current.emplace(std::move(*opened.cursor));
-      }
-      continue;
-    }
-
-    std::filesystem::directory_entry source;
-    std::error_code readError;
-    const CursorAdvance advance = current->next(source, readError);
-    if (advance == CursorAdvance::End)
-    {
-      current.reset();
-      continue;
-    }
-    if (advance == CursorAdvance::Error)
-    {
-      return failedResult(
-        std::move(statistics),
-        NativeDirectoryWalkOperation::ReadDirectory,
-        current->directory(),
-        readError);
-    }
-    if (cancellationRequested(isCancelled))
-    {
-      return cancelledResult(std::move(statistics));
-    }
-
-    std::error_code metadataError;
-    auto entry = portableEntry(source, metadataError);
-    if (!entry)
-    {
-      return failedResult(
-        std::move(statistics),
-        NativeDirectoryWalkOperation::ReadMetadata,
-        source.path(),
-        metadataError);
-    }
-
-    ++statistics.entriesVisited;
-    if (entry->isDirectory() && !directoryAdmission(*entry, options, statistics))
-    {
-      continue;
-    }
-    if (onEntry)
-    {
-      onEntry(*entry);
-    }
-    if (cancellationRequested(isCancelled))
-    {
-      return cancelledResult(std::move(statistics));
-    }
-
-    if (!entry->isDirectory())
-    {
-      continue;
-    }
-    if (entry->isReparsePoint())
-    {
-      ++statistics.reparseDirectoriesSkipped;
-      continue;
-    }
-    if (shouldDescend && !shouldDescend(*entry))
-    {
-      continue;
-    }
-    if (pending.tryPushLocal(entry->path))
-    {
-      statistics.peakPendingDirectories =
-        std::max(statistics.peakPendingDirectories, pending.size());
-      continue;
-    }
-
-    auto opened = openPortableDirectory(entry->path, false, statistics);
-    if (opened.status == OpenDirectoryStatus::Failed)
-    {
-      return NativeDirectoryWalkResult{
-        NativeDirectoryWalkStatus::Failed, std::move(statistics), std::move(opened.error)};
-    }
-    if (opened.status == OpenDirectoryStatus::Opened)
-    {
-      suspendedCursors.push_back(std::move(*current));
-      current.emplace(std::move(*opened.cursor));
-    }
-  }
-
-  return NativeDirectoryWalkResult{
-    NativeDirectoryWalkStatus::Completed, std::move(statistics), std::nullopt};
-}
-
-#endif
-
 }  // namespace
 
 struct NativeDirectoryWalker::AuthorizedSession::Impl final
 {
-#ifdef _WIN32
   Impl(
     const std::uintptr_t authorizedRootHandle,
     const std::filesystem::path& lexicalRoot,
@@ -2830,20 +2389,6 @@ struct NativeDirectoryWalker::AuthorizedSession::Impl final
   {}
 
   ResumableAuthorizedWalk walk;
-#else
-  Impl(
-    const std::uintptr_t,
-    const std::filesystem::path& lexicalRoot,
-    AuthorizedHandleLease handleLease,
-    const NativeDirectoryWalkOptions& options)
-    : root(lexicalRoot), options(options), handleLease(std::move(handleLease))
-  {}
-
-  std::filesystem::path root;
-  NativeDirectoryWalkOptions options;
-  AuthorizedHandleLease handleLease;
-  bool completed = false;
-#endif
 };
 
 NativeDirectoryWalker::AuthorizedSession::AuthorizedSession(std::unique_ptr<Impl> impl) noexcept
@@ -2878,27 +2423,7 @@ NativeDirectoryWalker::AuthorizedAdvanceResult NativeDirectoryWalker::Authorized
         {},
         std::make_error_code(std::errc::invalid_argument)}};
   }
-#ifdef _WIN32
   return m_impl->walk.advance(onEntry, isCancelled, quantum, shouldDescend, shouldYield);
-#else
-  if (m_impl->completed)
-  {
-    return AuthorizedAdvanceResult{AuthorizedAdvanceStatus::Completed};
-  }
-  m_impl->completed = true;
-  const NativeDirectoryWalkResult walked =
-    walkPortable(m_impl->root, onEntry, isCancelled, m_impl->options, shouldDescend);
-  AuthorizedAdvanceStatus status = AuthorizedAdvanceStatus::Failed;
-  if (walked.status == NativeDirectoryWalkStatus::Completed)
-  {
-    status = AuthorizedAdvanceStatus::Completed;
-  }
-  else if (walked.status == NativeDirectoryWalkStatus::Cancelled)
-  {
-    status = AuthorizedAdvanceStatus::Cancelled;
-  }
-  return AuthorizedAdvanceResult{status, walked.statistics, walked.error};
-#endif
 }
 
 NativeDirectoryWalker::AuthorizedSessionResult NativeDirectoryWalker::beginAuthorizedRoot(
@@ -2919,12 +2444,10 @@ NativeDirectoryWalker::AuthorizedSessionResult NativeDirectoryWalker::beginAutho
   }
   auto impl = std::make_unique<AuthorizedSession::Impl>(
     authorizedRootHandle, lexicalRoot, std::move(handleLease), options);
-#ifdef _WIN32
   if (impl->walk.initializationError().has_value())
   {
     return std::unexpected(*impl->walk.initializationError());
   }
-#endif
   return AuthorizedSession(std::move(impl));
 }
 
@@ -2936,7 +2459,6 @@ NativeDirectoryWalkResult NativeDirectoryWalker::walkAuthorizedRoot(
   const NativeDirectoryWalkOptions& options,
   const DescendCallback& shouldDescend)
 {
-#ifdef _WIN32
   auto impl = std::make_unique<AuthorizedSession::Impl>(
     authorizedRootHandle, lexicalRoot, AuthorizedHandleLease{}, options);
   if (impl->walk.initializationError().has_value())
@@ -2961,10 +2483,6 @@ NativeDirectoryWalkResult NativeDirectoryWalker::walkAuthorizedRoot(
     status = NativeDirectoryWalkStatus::Cancelled;
   }
   return NativeDirectoryWalkResult{status, advanced.statistics, advanced.error};
-#else
-  static_cast<void>(authorizedRootHandle);
-  return walkPortable(lexicalRoot, onEntry, isCancelled, options, shouldDescend);
-#endif
 }
 
 }  // namespace dedup

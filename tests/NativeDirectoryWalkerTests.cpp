@@ -21,7 +21,6 @@
 #include <utility>
 #include <vector>
 
-#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -30,7 +29,6 @@
 #endif
 #include <windows.h>
 #include <winioctl.h>
-#endif
 
 namespace {
 
@@ -61,8 +59,6 @@ void require(const bool condition, const char* expression, const char* file, con
 {
   return static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
 }
-
-#ifdef _WIN32
 
 [[nodiscard]] bool
   startsWith(const std::wstring_view value, const std::wstring_view prefix) noexcept
@@ -199,8 +195,6 @@ private:
          != FALSE;
 }
 
-#endif
-
 class TemporaryDirectory final
 {
 public:
@@ -238,11 +232,7 @@ public:
       return;
     }
     std::error_code ignored;
-#ifdef _WIN32
     std::filesystem::remove_all(extendedPath(m_path), ignored);
-#else
-    std::filesystem::remove_all(m_path, ignored);
-#endif
   }
 
   TemporaryDirectory(const TemporaryDirectory&) = delete;
@@ -265,24 +255,15 @@ private:
 
 void createDirectory(const std::filesystem::path& path)
 {
-#ifdef _WIN32
   const std::filesystem::path native = extendedPath(path);
   if (CreateDirectoryW(native.c_str(), nullptr) == FALSE && GetLastError() != ERROR_ALREADY_EXISTS)
   {
     throw TestFailure("CreateDirectoryW failed: " + std::to_string(GetLastError()));
   }
-#else
-  std::error_code error;
-  if (!std::filesystem::create_directory(path, error) && error)
-  {
-    throw TestFailure("create_directory failed: " + error.message());
-  }
-#endif
 }
 
 void writeFile(const std::filesystem::path& path, const std::string_view contents)
 {
-#ifdef _WIN32
   const std::filesystem::path native = extendedPath(path);
   const HANDLE handle = CreateFileW(
     native.c_str(),
@@ -306,20 +287,11 @@ void writeFile(const std::filesystem::path& path, const std::string_view content
   {
     throw TestFailure("WriteFile failed: " + std::to_string(writeError));
   }
-#else
-  std::ofstream output(path, std::ios::binary);
-  output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-  if (!output)
-  {
-    throw TestFailure("ofstream write failed");
-  }
-#endif
 }
 
 [[nodiscard]] bool createDirectorySymlink(
   const std::filesystem::path& target, const std::filesystem::path& link, std::string& failure)
 {
-#ifdef _WIN32
   constexpr DWORD kAllowUnprivilegedCreate = 0x2U;
   const std::filesystem::path nativeTarget = extendedPath(target);
   const std::filesystem::path nativeLink = extendedPath(link);
@@ -344,16 +316,6 @@ void writeFile(const std::filesystem::path& path, const std::string_view content
   error = GetLastError();
   failure = "CreateSymbolicLinkW unavailable: " + std::to_string(error);
   return false;
-#else
-  std::error_code error;
-  std::filesystem::create_directory_symlink(target, link, error);
-  if (!error)
-  {
-    return true;
-  }
-  failure = "create_directory_symlink unavailable: " + error.message();
-  return false;
-#endif
 }
 
 enum class JunctionCreationStatus
@@ -363,7 +325,6 @@ enum class JunctionCreationStatus
   Failed,
 };
 
-#ifdef _WIN32
 class ScopedDirectoryJunction final
 {
 public:
@@ -394,12 +355,10 @@ private:
   std::filesystem::path m_path;
   TemporaryDirectory* m_owner{nullptr};
 };
-#endif
 
 [[nodiscard]] JunctionCreationStatus createDirectoryJunction(
   const std::filesystem::path& target, const std::filesystem::path& junction, std::string& failure)
 {
-#ifdef _WIN32
   createDirectory(junction);
   const std::filesystem::path nativeJunction = extendedPath(junction);
   ScopedHandle handle(CreateFileW(
@@ -476,12 +435,6 @@ private:
     return JunctionCreationStatus::UnsupportedFilesystem;
   }
   return JunctionCreationStatus::Failed;
-#else
-  static_cast<void>(target);
-  static_cast<void>(junction);
-  failure = "junctions are Windows-only";
-  return JunctionCreationStatus::UnsupportedFilesystem;
-#endif
 }
 
 [[nodiscard]] dedup::NativeDirectoryWalkResult walkDirectory(
@@ -491,7 +444,6 @@ private:
   const dedup::NativeDirectoryWalkOptions& options = {},
   const dedup::NativeDirectoryWalker::DescendCallback& shouldDescend = {})
 {
-#ifdef _WIN32
   const ScopedHandle handle = openDirectoryHandle(root);
   REQUIRE(handle.valid());
   return dedup::NativeDirectoryWalker::walkAuthorizedRoot(
@@ -501,10 +453,6 @@ private:
     isCancelled,
     options,
     shouldDescend);
-#else
-  return dedup::NativeDirectoryWalker::walkAuthorizedRoot(
-    0U, root, onEntry, isCancelled, options, shouldDescend);
-#endif
 }
 
 void entryMetadata()
@@ -541,9 +489,7 @@ void entryMetadata()
   REQUIRE(fileEntry->lastWriteTimeUtc.available());
   REQUIRE(fileEntry->path.filename() == fileEntry->name);
   REQUIRE(result.statistics.directoriesOpened == 2U);
-#ifdef _WIN32
   REQUIRE(startsWith(fileEntry->path.native(), L"\\\\?\\"));
-#endif
 }
 
 void supportsLongPaths()
@@ -631,7 +577,6 @@ void intrinsicProtectedRootPolicyMatchesExactRootComponents()
 
 void applicationDirectoryAliasesRemainProtectedAndJunctionsAreNotFollowed()
 {
-#ifdef _WIN32
   const QString logicalApplicationDirectory = QCoreApplication::applicationDirPath();
   REQUIRE(!logicalApplicationDirectory.isEmpty());
   const QFileInfo applicationDirectoryInfo(logicalApplicationDirectory);
@@ -722,31 +667,6 @@ void applicationDirectoryAliasesRemainProtectedAndJunctionsAreNotFollowed()
   REQUIRE(directResult.error.has_value());
   REQUIRE(directResult.error->operation == dedup::NativeDirectoryWalkOperation::InspectRoot);
   REQUIRE(!followedFromDirectJunction);
-#else
-  throw TestSkipped("Application-directory junction aliases are Windows-only.");
-#endif
-}
-
-void workDequeUsesOwnerLifoAndThiefFifo()
-{
-  dedup::NativeDirectoryWorkDeque deque(2U);
-  REQUIRE(deque.maxPendingDirectories() == 2U);
-  REQUIRE(deque.tryPushLocal("first"));
-  REQUIRE(deque.tryPushLocal("second"));
-  REQUIRE(!deque.tryPushLocal("overflow"));
-  REQUIRE(deque.size() == 2U);
-
-  const auto local = deque.popLocal();
-  REQUIRE(local.has_value());
-  REQUIRE(*local == std::filesystem::path("second"));
-  const auto stolen = deque.trySteal();
-  REQUIRE(stolen.has_value());
-  REQUIRE(*stolen == std::filesystem::path("first"));
-  REQUIRE(deque.empty());
-
-  dedup::NativeDirectoryWorkDeque zeroBound(0U);
-  REQUIRE(!zeroBound.tryPushLocal("never-queued"));
-  REQUIRE(zeroBound.empty());
 }
 
 void doesNotTraverseDirectoryReparsePoints()
@@ -840,7 +760,6 @@ void descendFilterPrunesSubtreeBeforeOpeningIt()
 
 void authorizedHandleSurvivesRootReplacement()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "authorized";
   const std::filesystem::path movedRoot = temporary.path() / "authorized-moved";
@@ -877,14 +796,10 @@ void authorizedHandleSurvivesRootReplacement()
   REQUIRE(result.completed());
   REQUIRE(sawOriginal);
   REQUIRE(!sawReplacement);
-#else
-  throw TestSkipped("Authorized handle traversal is Windows-only.");
-#endif
 }
 
 void authorizedHandlePinsOpenedParentBeforeCallbackReplacement()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "authorized";
   const std::filesystem::path parent = authorizedRoot / "parent";
@@ -925,14 +840,10 @@ void authorizedHandlePinsOpenedParentBeforeCallbackReplacement()
   REQUIRE(replacementAttempted);
   REQUIRE(sawOriginal);
   REQUIRE(!sawReplacement);
-#else
-  throw TestSkipped("Authorized handle traversal is Windows-only.");
-#endif
 }
 
 void authorizedHandleRejectsInsertedReparseDirectory()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "authorized";
   const std::filesystem::path outside = temporary.path() / "outside";
@@ -974,14 +885,10 @@ void authorizedHandleRejectsInsertedReparseDirectory()
   REQUIRE(sawLink);
   REQUIRE(!sawOutside);
   REQUIRE(result.statistics.reparseDirectoriesSkipped == 1U);
-#else
-  throw TestSkipped("Authorized handle traversal is Windows-only.");
-#endif
 }
 
 void authorizedInaccessibleChildSkipsOnlyThatSubtree()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "access-policy";
   createDirectory(authorizedRoot);
@@ -1076,14 +983,10 @@ void authorizedInaccessibleChildSkipsOnlyThatSubtree()
   REQUIRE(sawBlockedMetadata);
   REQUIRE(!descended);
   REQUIRE(childOpens == 0);
-#else
-  throw TestSkipped("Authorized inaccessible-directory handling is Windows-only.");
-#endif
 }
 
 void authorizedDeferredMetadataFailureSkipsOnlyThatSubtree()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "deferred-policy";
   createDirectory(authorizedRoot);
@@ -1128,14 +1031,10 @@ void authorizedDeferredMetadataFailureSkipsOnlyThatSubtree()
   REQUIRE(sawVisible);
   REQUIRE(!sawHidden);
   REQUIRE(result.statistics.identityChangedDirectoriesSkipped == 1U);
-#else
-  throw TestSkipped("Authorized deferred metadata failure handling is Windows-only.");
-#endif
 }
 
 void authorizedHandlePreservesCaseSensitiveSiblings()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "case-sensitive";
   createDirectory(authorizedRoot);
@@ -1158,14 +1057,10 @@ void authorizedHandlePreservesCaseSensitiveSiblings()
   REQUIRE(result.completed());
   REQUIRE(names.contains(L"Sibling.bin"));
   REQUIRE(names.contains(L"sibling.bin"));
-#else
-  throw TestSkipped("Authorized handle traversal is Windows-only.");
-#endif
 }
 
 void authorizedNestedCaseSensitiveDirectoryIsSkippedForV5()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "case-sensitive-nested";
   const std::filesystem::path nested = authorizedRoot / "nested";
@@ -1201,14 +1096,10 @@ void authorizedNestedCaseSensitiveDirectoryIsSkippedForV5()
   REQUIRE(!sawDescendant);
   REQUIRE(result.statistics.caseSensitiveDirectoriesObserved == 1U);
   REQUIRE(result.statistics.caseSensitiveDirectoriesSkipped == 1U);
-#else
-  throw TestSkipped("Nested case-sensitive directory handling is Windows-only.");
-#endif
 }
 
 void authorizedUnsupportedCaseInfoFallsBackOnlyOnInsensitiveVolume()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "case-query-compat";
   createDirectory(authorizedRoot);
@@ -1257,14 +1148,10 @@ void authorizedUnsupportedCaseInfoFallsBackOnlyOnInsensitiveVolume()
   REQUIRE(capableVolume.error.has_value());
   REQUIRE(capableVolume.error->operation == dedup::NativeDirectoryWalkOperation::ReadMetadata);
   REQUIRE(capableVolume.error->errorCode.value() == ERROR_INVALID_PARAMETER);
-#else
-  throw TestSkipped("Authorized handle traversal is Windows-only.");
-#endif
 }
 
 void authorizedLegacyMetadataScansNonReparseCapableVolume()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "legacy-metadata";
   createDirectory(authorizedRoot);
@@ -1315,14 +1202,10 @@ void authorizedLegacyMetadataScansNonReparseCapableVolume()
   REQUIRE(result.completed());
   REQUIRE(sawLeaf);
   REQUIRE(volumeCapabilityQueries >= 4);
-#else
-  throw TestSkipped("Legacy authorized metadata compatibility is Windows-only.");
-#endif
 }
 
 void authorizedLegacyMetadataFallbackFailsClosed()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "legacy-denied";
   createDirectory(authorizedRoot);
@@ -1371,14 +1254,10 @@ void authorizedLegacyMetadataFallbackFailsClosed()
   REQUIRE(accessDenied.error->operation == dedup::NativeDirectoryWalkOperation::InspectRoot);
   REQUIRE(accessDenied.error->errorCode.value() == ERROR_ACCESS_DENIED);
   REQUIRE(capabilityQueries == 0);
-#else
-  throw TestSkipped("Legacy metadata fail-closed checks are Windows-only.");
-#endif
 }
 
 void authorizedCaseSensitivityChangeDuringEnumerationFailsClosed()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "case-transition";
   createDirectory(authorizedRoot);
@@ -1407,14 +1286,10 @@ void authorizedCaseSensitivityChangeDuringEnumerationFailsClosed()
   REQUIRE(queryCount >= 2);
   REQUIRE(result.error.has_value());
   REQUIRE(result.error->operation == dedup::NativeDirectoryWalkOperation::ReadMetadata);
-#else
-  throw TestSkipped("Authorized case-sensitivity transition regression is Windows-only.");
-#endif
 }
 
 void authorizedTraversalBoundsOpenHandlesAndCancels()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "handle-soak";
   createDirectory(authorizedRoot);
@@ -1453,14 +1328,10 @@ void authorizedTraversalBoundsOpenHandlesAndCancels()
   DWORD finalHandles = 0U;
   REQUIRE(GetProcessHandleCount(GetCurrentProcess(), &finalHandles) != FALSE);
   REQUIRE(finalHandles <= baselineHandles + 4U);
-#else
-  throw TestSkipped("Authorized handle traversal is Windows-only.");
-#endif
 }
 
 void authorizedTraversalUsesDiskFrontierBeyondHandleDepth()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "deep-disk-frontier";
   createDirectory(authorizedRoot);
@@ -1508,14 +1379,10 @@ void authorizedTraversalUsesDiskFrontierBeyondHandleDepth()
   DWORD finalHandles = 0U;
   REQUIRE(GetProcessHandleCount(GetCurrentProcess(), &finalHandles) != FALSE);
   REQUIRE(finalHandles <= baselineHandles + 4U);
-#else
-  throw TestSkipped("Authorized handle traversal is Windows-only.");
-#endif
 }
 
 void authorizedTraversalSpillsWideFrontierWithoutDroppingSubtrees()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "wide-disk-frontier";
   createDirectory(authorizedRoot);
@@ -1559,14 +1426,10 @@ void authorizedTraversalSpillsWideFrontierWithoutDroppingSubtrees()
   DWORD finalHandles = 0U;
   REQUIRE(GetProcessHandleCount(GetCurrentProcess(), &finalHandles) != FALSE);
   REQUIRE(finalHandles <= baselineHandles + 4U);
-#else
-  throw TestSkipped("Authorized handle traversal is Windows-only.");
-#endif
 }
 
 void authorizedTraversalPreservesLifoAcrossHotAndColdFrontier()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "ordered-disk-frontier";
   createDirectory(authorizedRoot);
@@ -1610,14 +1473,10 @@ void authorizedTraversalPreservesLifoAcrossHotAndColdFrontier()
   REQUIRE(result.statistics.peakPendingDirectories == 2U);
   REQUIRE(result.statistics.spilledDirectories >= kBranches - 2U);
   REQUIRE(result.statistics.peakSpilledDirectories > 0U);
-#else
-  throw TestSkipped("Authorized frontier ordering is Windows-only.");
-#endif
 }
 
 void authorizedTraversalCancelsDuringDeferredReopen()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "cancel-disk-frontier";
   createDirectory(authorizedRoot);
@@ -1666,14 +1525,10 @@ void authorizedTraversalCancelsDuringDeferredReopen()
   DWORD finalHandles = 0U;
   REQUIRE(GetProcessHandleCount(GetCurrentProcess(), &finalHandles) != FALSE);
   REQUIRE(finalHandles <= baselineHandles + 4U);
-#else
-  throw TestSkipped("Authorized deferred-reopen cancellation is Windows-only.");
-#endif
 }
 
 void authorizedTraversalSpillsAtPendingByteAdmissionLimit()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "byte-bounded-frontier";
   createDirectory(authorizedRoot);
@@ -1710,14 +1565,10 @@ void authorizedTraversalSpillsAtPendingByteAdmissionLimit()
   REQUIRE(result.statistics.spilledDirectories == kBranches);
   REQUIRE(result.statistics.peakSpilledDirectories == kBranches);
   REQUIRE(result.statistics.frontierSpoolPeakBytes > 0U);
-#else
-  throw TestSkipped("Authorized frontier byte admission is Windows-only.");
-#endif
 }
 
 void authorizedTraversalRollsBackEvictedHotRecordsAfterFinalMetadataFailure()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path authorizedRoot = temporary.path() / "rollback-disk-frontier";
   createDirectory(authorizedRoot);
@@ -1847,14 +1698,10 @@ void authorizedTraversalRollsBackEvictedHotRecordsAfterFinalMetadataFailure()
   REQUIRE(rolledBackLeavesVisited == 0U);
   REQUIRE(result.statistics.identityChangedDirectoriesSkipped == 1U);
   REQUIRE(result.statistics.spilledDirectories >= kRootDirectories - 1U);
-#else
-  throw TestSkipped("Authorized frontier rollback is Windows-only.");
-#endif
 }
 
 void authorizedSessionYieldsFlatDirectoriesAndOwnsExactLease()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path root = temporary.path() / "scope";
   std::filesystem::create_directory(root);
@@ -1935,14 +1782,10 @@ void authorizedSessionYieldsFlatDirectoriesAndOwnsExactLease()
   REQUIRE(yields >= 5U);
   REQUIRE(visited == expected);
   REQUIRE(leaseReleases.load(std::memory_order_relaxed) == 1);
-#else
-  throw TestSkipped("Authorized resumable traversal is Windows-only.");
-#endif
 }
 
 void authorizedSessionBoundsColdFrontierAndReleasesAfterCancellation()
 {
-#ifdef _WIN32
   TemporaryDirectory temporary;
   const std::filesystem::path root = temporary.path() / "scope";
   std::filesystem::create_directory(root);
@@ -2011,9 +1854,6 @@ void authorizedSessionBoundsColdFrontierAndReleasesAfterCancellation()
     REQUIRE(cancelledLeaseReleases.load(std::memory_order_relaxed) == 0);
   }
   REQUIRE(cancelledLeaseReleases.load(std::memory_order_relaxed) == 1);
-#else
-  throw TestSkipped("Authorized resumable frontier bounds are Windows-only.");
-#endif
 }
 
 }  // namespace
@@ -2032,7 +1872,6 @@ int main()
     {"entry metadata", entryMetadata},
     {"long paths", supportsLongPaths},
     {"cancellation", cancellationStopsBetweenEntries},
-    {"work deque", workDequeUsesOwnerLifoAndThiefFifo},
     {"reparse traversal", doesNotTraverseDirectoryReparsePoints},
     {"descend filter", descendFilterPrunesSubtreeBeforeOpeningIt},
     {"authorized root replacement", authorizedHandleSurvivesRootReplacement},

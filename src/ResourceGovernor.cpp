@@ -19,10 +19,8 @@
 #include <utility>
 #include <vector>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
 #include <winioctl.h>
-#endif
 
 namespace dedup {
 namespace {
@@ -144,9 +142,7 @@ void checkedSubtract(std::uint32_t& value, std::uint32_t amount) noexcept
 [[nodiscard]] QString canonicalVolumeKey(QString key)
 {
   key = key.trimmed();
-#ifdef Q_OS_WIN
   key = key.toCaseFolded();
-#endif
   return key;
 }
 
@@ -195,8 +191,6 @@ void checkedSubtract(std::uint32_t& value, std::uint32_t amount) noexcept
   return normalized.isEmpty() ? QString{}
                               : QStringLiteral("win:device:") + normalized.toCaseFolded();
 }
-
-#ifdef Q_OS_WIN
 
 struct WindowsVolumePath
 {
@@ -480,8 +474,6 @@ struct WindowsVolumePath
   }
   return ResourceGovernor::VolumeClass::Unknown;
 }
-
-#endif
 
 template<typename Container>
 void eraseWaiter(Container& waiters, std::uint64_t waiterId)
@@ -1894,7 +1886,6 @@ ResourceGovernor::VolumeInfo ResourceGovernor::defaultVolumeInfoForPath(const QS
     return info;
   }
 
-#ifdef Q_OS_WIN
   const QString directUncKey = normalizedUncKey(path);
   if (!directUncKey.isEmpty())
   {
@@ -1932,23 +1923,6 @@ ResourceGovernor::VolumeInfo ResourceGovernor::defaultVolumeInfoForPath(const QS
   }
   info.key = canonicalVolumeKey(info.key);
   info.volumeClass = classifyWindowsVolume(volumePath, device);
-#else
-  const QString absolutePath = QFileInfo(path).absoluteFilePath();
-  const QStorageInfo storage(absolutePath);
-  info.rootPath = storage.isValid() && !storage.rootPath().isEmpty()
-                    ? QDir::cleanPath(storage.rootPath())
-                    : QDir::rootPath();
-  if (storage.isValid() && !storage.device().isEmpty())
-  {
-    info.key = QStringLiteral("qt:device:") + QString::fromLatin1(storage.device().toHex());
-  }
-  else
-  {
-    info.key = QStringLiteral("qt:root:") + info.rootPath;
-  }
-  info.volumeClass =
-    path.startsWith(QStringLiteral("//")) ? VolumeClass::Network : VolumeClass::Unknown;
-#endif
   return info;
 }
 

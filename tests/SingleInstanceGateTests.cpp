@@ -19,13 +19,11 @@
 #include <thread>
 #include <vector>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
 #include <sddl.h>
-#endif
 
 class SingleInstanceGateTests final : public QObject
 {
@@ -41,9 +39,6 @@ private slots:
 
 void SingleInstanceGateTests::dataDirectoryHasOneOwnerAcrossNamespaces()
 {
-#ifndef Q_OS_WIN
-  QSKIP("The native instance gate is Windows-only.");
-#else
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString dataDirectory = directory.filePath(QStringLiteral("data"));
@@ -63,7 +58,6 @@ void SingleInstanceGateTests::dataDirectoryHasOneOwnerAcrossNamespaces()
 
   first.reset();
   QVERIFY(second.claimDataDirectory(dataDirectory));
-#endif
 }
 
 void SingleInstanceGateTests::activationProtocolIsExactAndVersioned()
@@ -90,9 +84,6 @@ void SingleInstanceGateTests::activationProtocolIsExactAndVersioned()
 
 void SingleInstanceGateTests::secondaryActivatesPrimary()
 {
-#ifndef Q_OS_WIN
-  QSKIP("The native named-pipe instance gate is Windows-only.");
-#else
   const QString instanceNamespace =
     QStringLiteral("single-instance-test-%1").arg(QUuid::createUuid().toString(QUuid::Id128));
   SingleInstanceGate primary;
@@ -111,14 +102,10 @@ void SingleInstanceGateTests::secondaryActivatesPrimary()
   QCOMPARE(secondaryRole, SingleInstanceGate::Role::SecondaryActivated);
   QVERIFY2(secondaryError.isEmpty(), qPrintable(secondaryError));
   QTRY_COMPARE_WITH_TIMEOUT(activations, 1, 5'000);
-#endif
 }
 
 void SingleInstanceGateTests::competingSecondariesActivateOnePrimary()
 {
-#ifndef Q_OS_WIN
-  QSKIP("The native named-pipe instance gate is Windows-only.");
-#else
   constexpr int kCompetitorCount = 100;
   const QString instanceNamespace =
     QStringLiteral("single-instance-race-%1").arg(QUuid::createUuid().toString(QUuid::Id128));
@@ -156,14 +143,10 @@ void SingleInstanceGateTests::competingSecondariesActivateOnePrimary()
       qPrintable(errors[static_cast<std::size_t>(index)]));
   }
   QTRY_COMPARE_WITH_TIMEOUT(activations.load(std::memory_order_relaxed), kCompetitorCount, 10'000);
-#endif
 }
 
 void SingleInstanceGateTests::separateProcessSecondaryActivatesPrimary()
 {
-#ifndef Q_OS_WIN
-  QSKIP("The native named-pipe instance gate is Windows-only.");
-#else
   const QString instanceNamespace =
     QStringLiteral("single-instance-process-%1").arg(QUuid::createUuid().toString(QUuid::Id128));
   SingleInstanceGate primary;
@@ -183,7 +166,6 @@ void SingleInstanceGateTests::separateProcessSecondaryActivatesPrimary()
   QCOMPARE(secondary.exitStatus(), QProcess::NormalExit);
   QCOMPARE(secondary.exitCode(), 0);
   QTRY_COMPARE_WITH_TIMEOUT(activations, 1, 5'000);
-#endif
 }
 
 int main(int argc, char** argv)

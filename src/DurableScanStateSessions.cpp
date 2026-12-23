@@ -245,7 +245,6 @@ std::optional<QString> casePreservingRelativeToIncludedScope(
   return excludedParts.sliced(includedParts.size()).join(QLatin1Char('/'));
 }
 
-#ifdef Q_OS_WIN
 QString buildCaseInsensitiveExactGlobPattern(const QString& lexicalText)
 {
   QString pattern;
@@ -297,7 +296,6 @@ QString buildCaseInsensitiveExactGlobPattern(const QString& lexicalText)
   }
   return pattern;
 }
-#endif
 
 QByteArray computeBinaryDescendantPrefix(const NormalizedLocator& parsed)
 {
@@ -515,7 +513,6 @@ bool collectMatchingParentFileDirectoryIdsInTransaction(
       return fail(exactParent, errorMessage);
     }
   }
-#ifdef Q_OS_WIN
   {
     const QString targetParentCmp = normalizePathForCompare(split.dirPath);
     QSqlQuery parentQuery(database);
@@ -559,7 +556,6 @@ bool collectMatchingParentFileDirectoryIdsInTransaction(
       return fail(parentQuery, errorMessage);
     }
   }
-#endif
   std::ranges::sort(*dirIds);
   return true;
 }
@@ -579,7 +575,6 @@ bool collectObservedExclusionLeafSpellingsInTransaction(
   for (const ExcludedRelativeTarget& target : relativeTargets)
   {
     QSqlQuery dirs(database);
-#ifdef Q_OS_WIN
     if (hasNonAsciiCharacters(target.normalizedRelative))
     {
       if (!dirs.prepare(QStringLiteral(
@@ -596,7 +591,6 @@ bool collectObservedExclusionLeafSpellingsInTransaction(
       dirs.bindValue(3, buildCaseInsensitiveExactGlobPattern(target.normalizedRelative));
     }
     else
-#endif
     {
       if (!dirs.prepare(QStringLiteral(
             "SELECT relative_path FROM scan_discovery_dirs "
@@ -644,7 +638,6 @@ bool collectObservedExclusionLeafSpellingsInTransaction(
   for (const qint64 parentDirId : std::as_const(parentDirIds))
   {
     QSqlQuery leafQuery(database);
-#ifdef Q_OS_WIN
     if (!hasNonAsciiCharacters(split->leafName))
     {
       if (!leafQuery.prepare(QStringLiteral(
@@ -667,15 +660,6 @@ bool collectObservedExclusionLeafSpellingsInTransaction(
       leafQuery.bindValue(0, parentDirId);
       leafQuery.bindValue(1, buildCaseInsensitiveExactGlobPattern(split->leafName));
     }
-#else
-    if (!leafQuery.prepare(QStringLiteral(
-          "SELECT leaf_name FROM files WHERE dir_id = ? AND leaf_name = ?")))
-    {
-      return fail(leafQuery, errorMessage);
-    }
-    leafQuery.bindValue(0, parentDirId);
-    leafQuery.bindValue(1, split->leafName);
-#endif
     if (!leafQuery.exec())
     {
       return fail(leafQuery, errorMessage);
@@ -721,7 +705,6 @@ bool collectExcludedMembershipTargetsInTransaction(
     }
   };
 
-#ifdef Q_OS_WIN
   if (parsed.has_value())
   {
     const int kind = static_cast<int>(parsed->kind());
@@ -795,7 +778,6 @@ bool collectExcludedMembershipTargetsInTransaction(
     }
   }
   else
-#endif
   if (scopeRange.has_value())
   {
     QSqlQuery prefixes(database);
@@ -886,13 +868,10 @@ bool collectExcludedMembershipTargetsInTransaction(
       {
         addLeafSpelling(observed);
       }
-#ifdef Q_OS_WIN
       addLeafSpelling(split->leafName.toLower());
       addLeafSpelling(split->leafName.toUpper());
-#endif
 
       QVector<qint64> parentPrefixIds;
-#ifdef Q_OS_WIN
       const int kind = static_cast<int>(parsed->kind());
       const QString kindPrefix = QStringLiteral("WL1:%1:").arg(kind);
       const QString kindUpper = QStringLiteral("WL1:%1;").arg(kind);
@@ -950,18 +929,6 @@ bool collectExcludedMembershipTargetsInTransaction(
           return fail(parentQuery, errorMessage);
         }
       }
-#else
-      const std::optional<qint64> exactParentId = lookupMembershipPrefixId(
-        database, sessionId, parsedExact.dirKey, prefixCache, errorMessage);
-      if (!exactParentId.has_value())
-      {
-        return false;
-      }
-      if (*exactParentId > 0)
-      {
-        parentPrefixIds.push_back(*exactParentId);
-      }
-#endif
       for (const qint64 parentPrefixId : std::as_const(parentPrefixIds))
       {
         for (const QByteArray& leafHash : std::as_const(leafHashes))
@@ -1000,7 +967,6 @@ bool pruneCachedLocatorCaseBlindPageInTransaction(
     QSet<qint64> seenDescIds;
     {
       QSqlQuery descDirs(database);
-#ifdef Q_OS_WIN
       const ScopeLikeFilter dirFilter =
         buildScopeLikeFilter(QStringList{state.lexical}, u"dir_path");
       if (!dirFilter.clause.isEmpty())
@@ -1035,16 +1001,6 @@ bool pruneCachedLocatorCaseBlindPageInTransaction(
         descDirs.bindValue(0, state.descendantPrefix);
         descDirs.bindValue(1, state.descendantUpper);
       }
-#else
-      if (!descDirs.prepare(QStringLiteral(
-            "SELECT dir_id, dir_path, 1 FROM file_directories "
-            "WHERE dir_key >= ? AND dir_key < ?")))
-      {
-        return fail(descDirs, errorMessage);
-      }
-      descDirs.bindValue(0, state.descendantPrefix);
-      descDirs.bindValue(1, state.descendantUpper);
-#endif
       if (!descDirs.exec())
       {
         return fail(descDirs, errorMessage);
@@ -1101,7 +1057,6 @@ bool pruneCachedLocatorCaseBlindPageInTransaction(
       const qint64 dirId = state.exactParentDirIds.at(state.exactParentDirIndex);
       const int batchLimit = remaining;
       QSqlQuery findFiles(database);
-#ifdef Q_OS_WIN
       if (!hasNonAsciiCharacters(state.exactLeafName))
       {
         if (!findFiles.prepare(QStringLiteral(
@@ -1129,17 +1084,6 @@ bool pruneCachedLocatorCaseBlindPageInTransaction(
         findFiles.bindValue(2, buildCaseInsensitiveExactGlobPattern(state.exactLeafName));
         findFiles.bindValue(3, batchLimit);
       }
-#else
-      if (!findFiles.prepare(QStringLiteral(
-            "SELECT file_id FROM files "
-            "WHERE dir_id = ? AND leaf_name = ? ORDER BY file_id ASC LIMIT ?")))
-      {
-        return fail(findFiles, errorMessage);
-      }
-      findFiles.bindValue(0, dirId);
-      findFiles.bindValue(1, state.exactLeafName);
-      findFiles.bindValue(2, batchLimit);
-#endif
       if (!findFiles.exec())
       {
         return fail(findFiles, errorMessage);
@@ -1239,7 +1183,6 @@ bool pruneCachedLocatorCaseBlindPageInTransaction(
     }
     const int batchLimit = remaining;
     QSqlQuery findKeys(database);
-#ifdef Q_OS_WIN
     const ScopeLikeFilter descFilter =
       buildScopeLikeFilter(QStringList{state.lexical}, u"path");
     const bool asciiOnly = !hasNonAsciiCharacters(state.lexical);
@@ -1271,20 +1214,6 @@ bool pruneCachedLocatorCaseBlindPageInTransaction(
       findKeys.bindValue(bindIndex++, value);
     }
     findKeys.bindValue(bindIndex, batchLimit);
-#else
-    if (!findKeys.prepare(
-          QStringLiteral(
-            "SELECT path_key FROM %1 "
-            "WHERE path_key = ? OR (path_key >= ? AND path_key < ?) LIMIT ?")
-            .arg(tableName)))
-    {
-      return fail(findKeys, errorMessage);
-    }
-    findKeys.bindValue(0, state.exactKey);
-    findKeys.bindValue(1, state.descendantPrefix);
-    findKeys.bindValue(2, state.descendantUpper);
-    findKeys.bindValue(3, batchLimit);
-#endif
     if (!findKeys.exec())
     {
       return fail(findKeys, errorMessage);
@@ -1439,7 +1368,6 @@ bool retireExcludedWorkPageInTransaction(
       {
         const int batchLimit = remaining;
         QSqlQuery findFiles(database);
-#ifdef Q_OS_WIN
         const bool nonAsciiTarget = hasNonAsciiCharacters(target.normalizedRelative);
         const QString relativePredicate = nonAsciiTarget
           ? QStringLiteral(
@@ -1450,11 +1378,6 @@ bool retireExcludedWorkPageInTransaction(
           : QStringLiteral(
               "(replace(d.relative_path, '\\', '/') = ? COLLATE NOCASE "
               "OR replace(d.relative_path, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE)");
-#else
-        const QString relativePredicate = QStringLiteral(
-          "(replace(d.relative_path, '\\', '/') = ? COLLATE NOCASE "
-          "OR replace(d.relative_path, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE)");
-#endif
         if (!findFiles.prepare(
               QStringLiteral(
                 "SELECT f.id, f.path_key, f.leaf_name, f.leaf_key, d.relative_path "
@@ -1472,7 +1395,6 @@ bool retireExcludedWorkPageInTransaction(
         findFiles.bindValue(bindIndex++, target.scopeOrdinal);
         findFiles.bindValue(bindIndex++, target.normalizedRelative);
         findFiles.bindValue(bindIndex++, target.escapedLikePrefix);
-#ifdef Q_OS_WIN
         if (nonAsciiTarget)
         {
           const QString exactGlob =
@@ -1480,7 +1402,6 @@ bool retireExcludedWorkPageInTransaction(
           findFiles.bindValue(bindIndex++, exactGlob);
           findFiles.bindValue(bindIndex++, exactGlob + QStringLiteral("/*"));
         }
-#endif
         findFiles.bindValue(bindIndex, batchLimit);
         if (!findFiles.exec())
         {
@@ -1562,7 +1483,6 @@ bool retireExcludedWorkPageInTransaction(
       {
         const int batchLimit = remaining;
         QSqlQuery findSpool(database);
-#ifdef Q_OS_WIN
         const bool nonAsciiTarget = hasNonAsciiCharacters(target.normalizedRelative);
         const QString relativePredicate = nonAsciiTarget
           ? QStringLiteral(
@@ -1573,11 +1493,6 @@ bool retireExcludedWorkPageInTransaction(
           : QStringLiteral(
               "(replace(d.relative_path, '\\', '/') = ? COLLATE NOCASE "
               "OR replace(d.relative_path, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE)");
-#else
-        const QString relativePredicate = QStringLiteral(
-          "(replace(d.relative_path, '\\', '/') = ? COLLATE NOCASE "
-          "OR replace(d.relative_path, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE)");
-#endif
         if (!findSpool.prepare(
               QStringLiteral(
                 "SELECT s.directory_id, s.entry_kind, s.entry_key, s.leaf_name, d.relative_path "
@@ -1594,7 +1509,6 @@ bool retireExcludedWorkPageInTransaction(
         findSpool.bindValue(bindIndex++, target.scopeOrdinal);
         findSpool.bindValue(bindIndex++, target.normalizedRelative);
         findSpool.bindValue(bindIndex++, target.escapedLikePrefix);
-#ifdef Q_OS_WIN
         if (nonAsciiTarget)
         {
           const QString exactGlob =
@@ -1602,7 +1516,6 @@ bool retireExcludedWorkPageInTransaction(
           findSpool.bindValue(bindIndex++, exactGlob);
           findSpool.bindValue(bindIndex++, exactGlob + QStringLiteral("/*"));
         }
-#endif
         findSpool.bindValue(bindIndex, batchLimit);
         if (!findSpool.exec())
         {

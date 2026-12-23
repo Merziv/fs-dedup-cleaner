@@ -13,9 +13,7 @@
 #include <limits>
 #include <utility>
 
-#ifdef Q_OS_WIN
 #include <QtCore/qt_windows.h>
-#endif
 
 namespace dedup {
 namespace {
@@ -143,7 +141,6 @@ void mergeCacheCleanup(
   }
 }
 
-#ifdef Q_OS_WIN
 class UniqueHandle final
 {
 public:
@@ -179,14 +176,11 @@ public:
 private:
   HANDLE m_value = nullptr;
 };
-#endif
 
 bool stopProcess(
   QProcess* process,
   const qint64 graceMs
-#ifdef Q_OS_WIN
   , const HANDLE jobHandle = nullptr
-#endif
 )
 {
   if (process == nullptr || process->state() == QProcess::NotRunning)
@@ -208,7 +202,6 @@ bool stopProcess(
     if (process->waitForFinished(kHardTerminationWaitMs))
       return true;
 
-#ifdef Q_OS_WIN
     // Second try with TerminateProcess when kill() was not confirmed in time. The helper is alone
     // in its job, so nothing else is affected. Then give Qt one last limited wait to see the exit.
     HANDLE nativeProcess = OpenProcess(
@@ -223,9 +216,7 @@ bool stopProcess(
       if (process->waitForFinished(kHardTerminationWaitMs))
         return true;
     }
-#endif
 
-#ifdef Q_OS_WIN
     if (jobHandle != nullptr)
     {
       // The job holds only this helper, so terminating it works even when its stdio thread is
@@ -244,7 +235,6 @@ bool stopProcess(
     }
     if (process->waitForFinished(1'000))
       return true;
-#endif
 
     // If Windows still reports no exit, return the failure to the caller. Never wait forever in a
     // destructor or cancel path.
@@ -305,7 +295,6 @@ std::expected<DatabaseQueryHelperRequest, QString> authorizeRequest(
   return request;
 }
 
-#ifdef Q_OS_WIN
 std::expected<UniqueHandle, QString> confineToJob(const qint64 processId)
 {
   UniqueHandle process(OpenProcess(
@@ -327,7 +316,6 @@ std::expected<UniqueHandle, QString> confineToJob(const qint64 processId)
     return std::unexpected(QStringLiteral("The database query helper could not be confined to a single process."));
   return job;
 }
-#endif
 
 }  // namespace
 
@@ -428,17 +416,11 @@ Client::Result Client::run(
   QElapsedTimer timer;
   timer.start();
   process.start(QIODevice::ReadWrite);
-#ifdef Q_OS_WIN
   UniqueHandle job;
-#endif
   // Set up right after start: waitForStarted() may time out while the process is still Starting,
   // and it has to be reaped then too.
   const auto stopAtReturn = qScopeGuard([&]() {
-#ifdef Q_OS_WIN
     static_cast<void>(stopProcess(&process, boundedGrace(m_options), job.get()));
-#else
-    static_cast<void>(stopProcess(&process, boundedGrace(m_options)));
-#endif
   });
   qint64 startTimeout = boundedStart(m_options);
   if (boundedAdmission)
@@ -472,7 +454,6 @@ Client::Result Client::run(
     return result;
   }
   result.helperProcessId = static_cast<qint64>(process.processId());
-#ifdef Q_OS_WIN
   auto confinedJob = confineToJob(process.processId());
   if (!confinedJob)
   {
@@ -482,7 +463,6 @@ Client::Result Client::run(
     return result;
   }
   job = std::move(*confinedJob);
-#endif
   if (processStartedCallback)
     processStartedCallback(result.helperProcessId);
   QByteArray requestPayload;
@@ -802,11 +782,7 @@ Client::Result Client::run(
   {
     if (cancelled(cancellationToken))
     {
-#ifdef Q_OS_WIN
       stopProcess(&process, boundedGrace(m_options), job.get());
-#else
-      stopProcess(&process, boundedGrace(m_options));
-#endif
       // Read what is left in stdout after the kill, so the caller can commit the finished rows
       // before saving the cancellation. There may be no final result if the helper was killed while
       // opening the next file.
@@ -823,11 +799,7 @@ Client::Result Client::run(
                              : timer.elapsed();
     if (elapsed >= boundedWall(m_options, input.operation))
     {
-#ifdef Q_OS_WIN
       stopProcess(&process, boundedGrace(m_options), job.get());
-#else
-      stopProcess(&process, boundedGrace(m_options));
-#endif
       consume();
       if (sawResult && !protocolFailed)
         return result;
@@ -847,11 +819,7 @@ Client::Result Client::run(
       result.standardError = result.standardError.first(64 * 1024);
     if (protocolFailed)
     {
-#ifdef Q_OS_WIN
       stopProcess(&process, boundedGrace(m_options), job.get());
-#else
-      stopProcess(&process, boundedGrace(m_options));
-#endif
       result.helperFailed = true;
       result.errorCode = ErrorCode::Protocol;
       result.errorMessage = protocolError;

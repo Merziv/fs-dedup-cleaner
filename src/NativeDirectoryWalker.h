@@ -5,12 +5,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <expected>
 #include <filesystem>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <system_error>
 #include <type_traits>
@@ -174,28 +172,6 @@ struct NativeDirectoryWalkResult final
   {
     return status == NativeDirectoryWalkStatus::Completed;
   }
-};
-
-// The owner works at the back, depth first. Thieves take from the front.
-class NativeDirectoryWorkDeque final
-{
-public:
-  explicit NativeDirectoryWorkDeque(std::size_t maxPendingDirectories);
-
-  NativeDirectoryWorkDeque(const NativeDirectoryWorkDeque&) = delete;
-  NativeDirectoryWorkDeque& operator=(const NativeDirectoryWorkDeque&) = delete;
-
-  [[nodiscard]] bool tryPushLocal(std::filesystem::path directory);
-  [[nodiscard]] std::optional<std::filesystem::path> popLocal();
-  [[nodiscard]] std::optional<std::filesystem::path> trySteal();
-  [[nodiscard]] std::size_t size() const;
-  [[nodiscard]] bool empty() const;
-  [[nodiscard]] std::size_t maxPendingDirectories() const noexcept;
-
-private:
-  const std::size_t m_maxPendingDirectories;
-  mutable std::mutex m_mutex;
-  std::deque<std::filesystem::path> m_directories;
 };
 
 class NativeDirectoryWalker final

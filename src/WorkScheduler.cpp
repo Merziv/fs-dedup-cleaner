@@ -16,12 +16,10 @@
 #include <utility>
 #include <vector>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <qt_windows.h>
-#endif
 
 namespace dedup {
 namespace {
@@ -29,9 +27,7 @@ namespace {
 [[nodiscard]] QString canonicalDeviceKey(QString key)
 {
   key = key.trimmed();
-#ifdef Q_OS_WIN
   key = key.toCaseFolded();
-#endif
   return key;
 }
 
@@ -160,8 +156,6 @@ constexpr std::uint32_t MetadataHysteresisWindows = 2U;
 constexpr std::uint32_t MetadataMaximumTrialWindows = 4U;
 
 
-#ifdef Q_OS_WIN
-
 void interruptSynchronousIo(std::vector<std::jthread>& workers) noexcept
 {
   for (std::jthread& worker : workers)
@@ -217,8 +211,6 @@ void interruptSynchronousIo(
     }
   }
 }
-
-#endif
 
 void invokeCancellation(WorkScheduler::CancelTask& callback) noexcept
 {
@@ -2120,7 +2112,6 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
 
   void workerMain(const std::stop_token stopToken, const std::size_t workerIndex)
   {
-#ifdef Q_OS_WIN
     // Below-normal CPU priority leaves headroom for the UI and other applications. Don't use
     // THREAD_MODE_BACKGROUND_BEGIN: Windows would lower I/O priority too and throttle the native
     // reads this scheduler balances across devices.
@@ -2130,7 +2121,6 @@ struct WorkScheduler::State final : std::enable_shared_from_this<WorkScheduler::
         << QStringLiteral("scheduler worker below-normal priority failed native_error=%1")
              .arg(::GetLastError());
     }
-#endif
     while (!stopToken.stop_requested())
     {
       std::vector<CancelTask> callbacks;
@@ -2839,11 +2829,9 @@ void WorkScheduler::cancelPending() noexcept
     {
       ++state->cancellationGeneration;
       state->collectAllLocked(callbacks, retiredTasks);
-#ifdef Q_OS_WIN
       // close() sets closed under this mutex before it requests stop and joins, so take it for
       // native_handle access.
       interruptSynchronousIo(state->workers);
-#endif
     }
   }
   retiredTasks.clear();
@@ -2870,11 +2858,9 @@ void WorkScheduler::cancelPending(const TaskGroupId taskGroupId) noexcept
     {
       ++state->groupCancellationGenerations[taskGroupId];
       state->collectGroupLocked(taskGroupId, callbacks, retiredTasks);
-#ifdef Q_OS_WIN
       // Hold the mutex for native_handle access: close() marks the scheduler closed under it before
       // requesting stop and joining.
       interruptSynchronousIo(state->workers, state->activeWorkerGroups, taskGroupId);
-#endif
     }
   }
   retiredTasks.clear();
@@ -3398,9 +3384,7 @@ void WorkScheduler::close() noexcept
     {
       worker.request_stop();
     }
-#ifdef Q_OS_WIN
     interruptSynchronousIo(state->workers);
-#endif
     workersToJoin = std::move(state->workers);
   }
   state->workerCondition.notify_all();

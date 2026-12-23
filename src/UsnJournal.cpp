@@ -9,7 +9,6 @@
 #include <type_traits>
 #include <utility>
 
-#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -18,7 +17,6 @@
 #endif
 #include <Windows.h>
 #include <winioctl.h>
-#endif
 
 namespace dedup {
 namespace {
@@ -163,8 +161,6 @@ struct ParsedRecord
   change.recordMinorVersion = minorVersion;
   return ParsedRecord{std::move(change), record.size()};
 }
-
-#ifdef _WIN32
 
 class UniqueHandle final
 {
@@ -448,8 +444,6 @@ struct OpenedJournal
   return nativeCapabilityError(error, UsnJournalErrorCode::NativeReadFailed);
 }
 
-#endif
-
 [[nodiscard]] UsnJournalResult<void> validateOptions(const UsnReadOptions& options) noexcept
 {
   if (
@@ -575,16 +569,9 @@ UsnJournalResult<void> UsnJournal::validateCheckpoint(
 UsnJournalResult<UsnJournalState>
   UsnJournal::query(const std::filesystem::path& path, const std::atomic_bool* cancellationToken)
 {
-#ifdef _WIN32
   auto opened = openJournal(path, cancellationToken);
   if (!opened) return std::unexpected(opened.error());
   return opened->state;
-#else
-  static_cast<void>(path);
-  if (cancellationRequested(cancellationToken))
-    return std::unexpected(makeError(UsnJournalErrorCode::Cancelled));
-  return std::unexpected(makeError(UsnJournalErrorCode::UnsupportedPlatform));
-#endif
 }
 
 UsnJournalResult<std::filesystem::path> UsnJournal::resolvePathByFileId(
@@ -592,7 +579,6 @@ UsnJournalResult<std::filesystem::path> UsnJournal::resolvePathByFileId(
   const VolumeFileId& identity,
   const std::atomic_bool* cancellationToken)
 {
-#ifdef _WIN32
   if (cancellationRequested(cancellationToken))
     return std::unexpected(makeError(UsnJournalErrorCode::Cancelled));
 
@@ -640,13 +626,6 @@ UsnJournalResult<std::filesystem::path> UsnJournal::resolvePathByFileId(
   if (written == 0U || written >= buffer.size())
     return std::unexpected(makeError(UsnJournalErrorCode::IdentityUnavailable, GetLastError()));
   return std::filesystem::path(std::wstring(buffer.data(), written));
-#else
-  static_cast<void>(pathOnVolume);
-  static_cast<void>(identity);
-  if (cancellationRequested(cancellationToken))
-    return std::unexpected(makeError(UsnJournalErrorCode::Cancelled));
-  return std::unexpected(makeError(UsnJournalErrorCode::UnsupportedPlatform));
-#endif
 }
 
 UsnJournalResult<UsnReadPage> UsnJournal::readSince(
@@ -657,7 +636,6 @@ UsnJournalResult<UsnReadPage> UsnJournal::readSince(
   if (cancellationRequested(options.cancellationToken))
     return std::unexpected(makeError(UsnJournalErrorCode::Cancelled));
 
-#ifdef _WIN32
   auto opened = openJournal(path, options.cancellationToken);
   if (!opened) return std::unexpected(opened.error());
 
@@ -756,11 +734,6 @@ UsnJournalResult<UsnReadPage> UsnJournal::readSince(
   page.checkpoint = UsnCheckpoint{opened->state.journalId, targetNextUsn};
   page.complete = true;
   return page;
-#else
-  static_cast<void>(path);
-  static_cast<void>(checkpoint);
-  return std::unexpected(makeError(UsnJournalErrorCode::UnsupportedPlatform));
-#endif
 }
 
 }  // namespace dedup

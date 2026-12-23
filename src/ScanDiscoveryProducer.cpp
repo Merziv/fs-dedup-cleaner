@@ -21,9 +21,7 @@
 #include <ranges>
 #include <utility>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
-#endif
 
 namespace scan_internal {
 
@@ -1100,12 +1098,10 @@ void DurableDiscoveryProducer::stopAndJoinNativeAdvanceActor() noexcept{
   m_nativeAdvanceCondition.notify_all();
   if (m_nativeAdvanceActor.joinable())
   {
-#ifdef Q_OS_WIN
     // The stream provider may be blocked in a synchronous filesystem call. Interrupt it before
     // joining. Destroy its result only after the actor has returned, so the operation still owns
     // the native state.
     static_cast<void>(CancelSynchronousIo(m_nativeAdvanceActor.native_handle()));
-#endif
     m_nativeAdvanceActor.join();
   }
 
@@ -1138,14 +1134,12 @@ void DurableDiscoveryProducer::stopAndJoinNativeAdvanceActor() noexcept{
 }
 
 void DurableDiscoveryProducer::nativeAdvanceActorLoop(const std::stop_token stopToken) noexcept{
-#ifdef Q_OS_WIN
   if (::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) == FALSE)
   {
     qCWarning(dedup::diagnostics::scheduler).noquote()
       << QStringLiteral("native producer actor below-normal priority failed native_error=%1")
            .arg(::GetLastError());
   }
-#endif
   while (true)
   {
     NativeAdvanceCommand command;
@@ -1230,11 +1224,9 @@ void DurableDiscoveryProducer::stopAndJoinNativeAdmissionActor() noexcept{
   m_admissionCondition.notify_all();
   if (m_admissionActor.joinable())
   {
-#ifdef Q_OS_WIN
     // A no-follow open can be blocked in a filesystem provider. Interrupt it before joining, and
     // keep its leases until the admission actor has returned.
     static_cast<void>(CancelSynchronousIo(m_admissionActor.native_handle()));
-#endif
     m_admissionActor.join();
   }
 
@@ -1666,7 +1658,6 @@ DurableDiscoveryProducer::NativeAdmissionResult DurableDiscoveryProducer::admitN
 }
 
 void DurableDiscoveryProducer::admissionActorLoop(const std::stop_token stopToken) noexcept{
-#ifdef Q_OS_WIN
   // Native admission only feeds the scan. Run it below normal priority like the stream producer, so
   // a burst of directory opens can't push aside validation or the UI.
   if (::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) == FALSE)
@@ -1675,7 +1666,6 @@ void DurableDiscoveryProducer::admissionActorLoop(const std::stop_token stopToke
       << QStringLiteral("native admission actor below-normal priority failed native_error=%1")
            .arg(::GetLastError());
   }
-#endif
   // Mailbox waits also have to notice a cancel that comes only through the context. A paused actor
   // may have no queued command to trigger another native check, and would then spin on the pause
   // gate until its owner is destroyed.
@@ -4565,14 +4555,12 @@ DurableDiscoveryProducer::ServiceResult DurableDiscoveryProducer::runServiceCore
 }
 
 void DurableDiscoveryProducer::serviceActorLoop(const std::stop_token stopToken) noexcept{
-#ifdef Q_OS_WIN
   if (::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) == FALSE)
   {
     qCWarning(dedup::diagnostics::scheduler).noquote()
       << QStringLiteral("durable producer service actor below-normal priority failed native_error=%1")
            .arg(::GetLastError());
   }
-#endif
   while (true)
   {
     ServiceCommand command;

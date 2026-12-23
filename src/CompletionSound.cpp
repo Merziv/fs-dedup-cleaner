@@ -8,13 +8,11 @@
 #include <cmath>
 #include <vector>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
 #include <mmsystem.h>
-#endif
 
 namespace dedup {
 namespace {
@@ -130,14 +128,12 @@ void playRecycleCompletionChime()
   {
     return;
   }
-#ifdef Q_OS_WIN
   // SND_ASYNC + SND_MEMORY requires the image to outlive playback.
   static const QByteArray wave = recycleCompletionChimeWave();
   ::PlaySoundW(
     reinterpret_cast<LPCWSTR>(wave.constData()),
     nullptr,
     SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-#endif
 }
 
 } // namespace dedup

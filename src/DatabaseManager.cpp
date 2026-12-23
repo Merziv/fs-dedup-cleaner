@@ -28,12 +28,10 @@
 #include <algorithm>
 #include <limits>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <qt_windows.h>
-#endif
 
 namespace {
 
@@ -299,7 +297,6 @@ bool validateResetDatabaseFileAtExpectedIdentity(
   {
     return validateResetDatabaseFile(databasePath, requireCurrentSchema, errorMessage);
   }
-#ifdef Q_OS_WIN
   const auto before = dedup::inspectPhysicalFile(
     std::filesystem::path(databasePath.toStdWString()),
     {},
@@ -344,10 +341,6 @@ bool validateResetDatabaseFileAtExpectedIdentity(
     return false;
   }
   return true;
-#else
-  Q_UNUSED(expectedIdentity);
-  return validateResetDatabaseFile(databasePath, requireCurrentSchema, errorMessage);
-#endif
 }
 
 bool validateIncrementalAutoVacuumMode(const QString& databasePath, QString* errorMessage)
@@ -411,21 +404,6 @@ bool validateIncrementalAutoVacuumMode(const QString& databasePath, QString* err
   }
   QSqlDatabase::removeDatabase(connectionName);
   return valid;
-}
-
-bool removeResetSidecars(const QString& path)
-{
-  bool success = true;
-  for (const QString& suffix :
-       {QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")})
-  {
-    const QString sidecar = path + suffix;
-    if (QFileInfo::exists(sidecar))
-    {
-      success = QFile::remove(sidecar) && success;
-    }
-  }
-  return success;
 }
 
 // Reads the whole file, so call it only after a reset has failed.
@@ -507,28 +485,6 @@ bool replaceDamagedDatabase(const QString& path, QString* keptPath, QString* err
   return true;
 }
 
-bool removeResetDatabaseAndSidecars(const QString& path, QString* errorMessage)
-{
-  if (!removeResetSidecars(path))
-  {
-    if (errorMessage != nullptr)
-    {
-      *errorMessage = QStringLiteral("SQLite sidecars could not be removed: %1").arg(path);
-    }
-    return false;
-  }
-  if (QFileInfo::exists(path) && !QFile::remove(path))
-  {
-    if (errorMessage != nullptr)
-    {
-      *errorMessage = QStringLiteral("The temporary database could not be removed: %1").arg(path);
-    }
-    return false;
-  }
-  return true;
-}
-
-#ifdef Q_OS_WIN
 bool removeResetSidecarsIdentityBound(
   const QString& path, const dedup::InspectedFile& parentLease, QString* errorMessage)
 {
@@ -663,9 +619,7 @@ bool removeResetArtifactIdentityBound(
   }
   return true;
 }
-#endif
 
-#ifdef Q_OS_WIN
 [[nodiscard]] QString resetWindowsApiPath(const QString& path)
 {
   QString nativePath = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath());
@@ -719,7 +673,6 @@ bool flushResetDatabaseFile(const QString& path, QString* errorMessage)
   }
   return false;
 }
-#endif
 
 bool publishResetDatabaseAtomically(
   const QString& databasePath,
@@ -731,11 +684,6 @@ bool publishResetDatabaseAtomically(
   dedup::PhysicalFileIdentity* publishedDatabaseIdentity = nullptr,
   dedup::PhysicalFileIdentity* publishedBackupIdentity = nullptr)
 {
-#ifndef Q_OS_WIN
-  Q_UNUSED(publishedDatabaseIdentity);
-  Q_UNUSED(publishedBackupIdentity);
-#endif
-#ifdef Q_OS_WIN
   // Hold the parent while both files are opened, validated and moved. QSQLITE cannot adopt a native
   // handle, so each validation by path runs while that file's identity lease is alive.
   auto namespaceLease = dedup::inspectPhysicalDirectoryForNamespaceLease(
@@ -937,28 +885,6 @@ bool publishResetDatabaseAtomically(
   // The rollback copy stays here. The caller removes it by its refreshed identity after reopening
   // and validating the new main.
   return true;
-#else
-  // Windows uses the two identity-bound renames above. This is the same order with plain renames,
-  // for cross-platform tests.
-  if (!QFile::rename(databasePath, backupPath))
-  {
-    if (errorMessage != nullptr)
-    {
-      *errorMessage = QStringLiteral("Failed to create the scan-cache reset recovery backup.");
-    }
-    return false;
-  }
-  if (QFile::rename(replacementPath, databasePath))
-  {
-    return true;
-  }
-  static_cast<void>(QFile::rename(backupPath, databasePath));
-  if (errorMessage != nullptr)
-  {
-    *errorMessage = QStringLiteral("Failed to publish the scan-cache reset replacement database.");
-  }
-  return false;
-#endif
 }
 
 // Publishing has two phases. The old main stays at the recovery path while this function opens the
@@ -1032,7 +958,6 @@ bool installValidatedResetDatabase(
   const dedup::PhysicalFileIdentity* expectedCandidateIdentity = nullptr,
   const bool requireCurrentSchema = false)
 {
-#ifdef Q_OS_WIN
   auto namespaceLease = dedup::inspectPhysicalDirectoryForNamespaceLease(
     std::filesystem::path(QFileInfo(databasePath).absolutePath().toStdWString()), 64U);
   if (!namespaceLease)
@@ -1190,32 +1115,8 @@ bool installValidatedResetDatabase(
     return false;
   }
   return true;
-#else
-  if (!validateResetDatabaseFile(validatedPath, requireCurrentSchema, errorMessage))
-  {
-    return false;
-  }
-  if (QFileInfo::exists(databasePath) && !QFile::remove(databasePath))
-  {
-    if (errorMessage != nullptr)
-    {
-      *errorMessage = QStringLiteral("Failed to remove an invalid interrupted reset database.");
-    }
-    return false;
-  }
-  if (QFile::rename(validatedPath, databasePath))
-  {
-    return validateResetDatabaseFile(databasePath, requireCurrentSchema, errorMessage);
-  }
-  if (errorMessage != nullptr)
-  {
-    *errorMessage = QStringLiteral("Failed to install a validated reset database.");
-  }
-  return false;
-#endif
 }
 
-#ifdef Q_OS_WIN
 struct ScanCacheResetArtifact final
 {
   bool exists = false;
@@ -1501,7 +1402,6 @@ bool recoverInterruptedScanCacheResetWindows(
   }
   return true;
 }
-#endif
 
 bool recoverInterruptedScanCacheReset(
   const QString& databasePath,
@@ -1523,7 +1423,6 @@ bool recoverInterruptedScanCacheReset(
     return true;
   }
 
-#ifdef Q_OS_WIN
   return recoverInterruptedScanCacheResetWindows(
     databasePath,
     replacementPath,
@@ -1532,91 +1431,6 @@ bool recoverInterruptedScanCacheReset(
     completedMainIdentity,
     completedBackupIdentity,
     completedPublication);
-#else
-
-  Q_UNUSED(completedMainIdentity);
-  Q_UNUSED(completedBackupIdentity);
-
-  const bool mainExists = QFileInfo::exists(databasePath);
-  QString ignoredError;
-  int mainVersion = 0;
-  const bool mainValid =
-    mainExists && validateResetDatabaseFile(databasePath, false, &ignoredError, &mainVersion);
-  const bool replacementValid =
-    !mainValid && replacementExists
-    && validateResetDatabaseFile(replacementPath, true, &ignoredError);
-  const bool backupValid =
-    !mainValid && !replacementValid && backupExists
-    && validateResetDatabaseFile(backupPath, false, &ignoredError);
-
-  if (mainValid)
-  {
-    if (!QFile::remove(replacementPath) && replacementExists)
-    {
-      if (errorMessage != nullptr)
-      {
-        *errorMessage = QStringLiteral("Failed to remove an interrupted reset replacement.");
-      }
-      return false;
-    }
-    // A current main means the publish finished. Keep a valid rollback copy until the caller or the
-    // next full initialize has reopened the new database. With an older main the backup is
-    // redundant and can go now.
-    const bool keepCompletedBackup =
-      mainVersion == dedup::kCurrentDatabaseSchemaVersion && backupExists;
-    if (backupExists && !keepCompletedBackup && !QFile::remove(backupPath))
-    {
-      if (errorMessage != nullptr)
-      {
-        *errorMessage = QStringLiteral("Failed to remove an obsolete reset backup.");
-      }
-      return false;
-    }
-    return true;
-  }
-
-  // Never discard the only surviving database because an integrity check failed. Replace an invalid
-  // main only when a sibling or backup has passed validation.
-  if (!replacementValid && !backupValid)
-  {
-    if (errorMessage != nullptr)
-    {
-      *errorMessage =
-        QStringLiteral("Interrupted database reset recovery found no valid replacement or backup.");
-    }
-    return false;
-  }
-  if (replacementValid)
-  {
-    if (!installValidatedResetDatabase(
-          databasePath, replacementPath, errorMessage, nullptr, true))
-    {
-      return false;
-    }
-    if (backupExists && !QFile::remove(backupPath))
-    {
-      if (errorMessage != nullptr)
-      {
-        *errorMessage = QStringLiteral("Failed to remove the reset recovery backup.");
-      }
-      return false;
-    }
-    return true;
-  }
-  if (backupValid && installValidatedResetDatabase(databasePath, backupPath, errorMessage))
-  {
-    if (replacementExists)
-    {
-      static_cast<void>(QFile::remove(replacementPath));
-    }
-    return true;
-  }
-  if (errorMessage != nullptr)
-  {
-    *errorMessage = QStringLiteral("Interrupted database reset recovery found no valid database.");
-  }
-  return false;
-#endif
 }
 
 QString mediaWhereClause(dedup::MediaMode mode)
@@ -2555,7 +2369,6 @@ void DatabaseManager::initializeConnection()
 
 bool DatabaseManager::acquireDatabaseLeases(QString* errorMessage)
 {
-#ifdef Q_OS_WIN
   const QFileInfo databaseInfo(m_databasePath);
   if (!m_databaseNamespaceLease.has_value())
   {
@@ -2624,10 +2437,6 @@ bool DatabaseManager::acquireDatabaseLeases(QString* errorMessage)
   }
   m_databaseLeafLease->identity = *currentLeaf;
   return true;
-#else
-  static_cast<void>(errorMessage);
-  return true;
-#endif
 }
 
 void DatabaseManager::releaseDatabaseLeases() noexcept
@@ -2963,7 +2772,6 @@ bool DatabaseManager::resetScanCacheAtPath(
     return false;
   }
 
-#ifdef Q_OS_WIN
   auto resetParentLease = dedup::inspectPhysicalDirectoryForNamespaceLease(
     std::filesystem::path(QFileInfo(absolutePath).absolutePath().toStdWString()), 64U);
   if (!resetParentLease)
@@ -3033,7 +2841,6 @@ bool DatabaseManager::resetScanCacheAtPath(
     replacementLease.reset();
     return true;
   };
-#endif
 
   const qint64 removedBytes = databaseFootprintBytesAtPath(absolutePath);
   const QString sourceConnectionName =
@@ -3045,12 +2852,10 @@ bool DatabaseManager::resetScanCacheAtPath(
   resetResult.removedScanCacheBytes = removedBytes;
   bool prepared = false;
   bool trashRecoveryIncomplete = false;
-#ifdef Q_OS_WIN
   std::optional<dedup::PhysicalFileIdentity> sourcePublicationIdentity;
   std::optional<dedup::PhysicalFileIdentity> replacementPublicationIdentity;
   dedup::PhysicalFileIdentity publishedDatabaseIdentity;
   dedup::PhysicalFileIdentity publishedBackupIdentity;
-#endif
   {
     QSqlDatabase source =
       QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), sourceConnectionName);
@@ -3314,7 +3119,6 @@ bool DatabaseManager::resetScanCacheAtPath(
   QSqlDatabase::removeDatabase(destinationConnectionName);
   QSqlDatabase::removeDatabase(sourceConnectionName);
 
-#ifdef Q_OS_WIN
   if (prepared)
   {
     // Both handles were taken before SQLite opened the paths. Now that the SQL handles are closed,
@@ -3341,11 +3145,9 @@ bool DatabaseManager::resetScanCacheAtPath(
       replacementPublicationIdentity = *replacementCurrent;
     }
   }
-#endif
 
   if (!prepared)
   {
-#ifdef Q_OS_WIN
     if (
       !removeResetSidecarsIdentityBound(replacementPath, *resetParentLease, errorMessage)
       || !removeCreatedReplacement())
@@ -3360,10 +3162,6 @@ bool DatabaseManager::resetScanCacheAtPath(
     }
     releaseResetLease(*sourceLease);
     releaseResetLease(*resetParentLease);
-#else
-    static_cast<void>(QFile::remove(replacementPath));
-    static_cast<void>(removeResetSidecars(replacementPath));
-#endif
     if (
       trashRecoveryIncomplete || !databaseFileIsDamaged(absolutePath)
       || !replaceDamagedDatabase(absolutePath, &resetResult.damagedDatabasePath, errorMessage))
@@ -3382,21 +3180,6 @@ bool DatabaseManager::resetScanCacheAtPath(
     }
     return true;
   }
-#ifndef Q_OS_WIN
-  if (!validateResetDatabaseFile(replacementPath, true, errorMessage))
-  {
-    static_cast<void>(QFile::remove(replacementPath));
-    return false;
-  }
-  if (!removeResetSidecars(absolutePath))
-  {
-    if (errorMessage != nullptr)
-    {
-      *errorMessage = QStringLiteral("Failed to remove closed SQLite reset sidecars.");
-    }
-    return false;
-  }
-#else
   if (
     !removeResetSidecarsIdentityBound(absolutePath, *resetParentLease, errorMessage)
     || !removeResetSidecarsIdentityBound(replacementPath, *resetParentLease, errorMessage))
@@ -3407,21 +3190,15 @@ bool DatabaseManager::resetScanCacheAtPath(
   releaseResetLease(*replacementLease);
   replacementLease.reset();
   releaseResetLease(*resetParentLease);
-#endif
   if (!publishResetDatabaseAtomically(
         absolutePath,
         replacementPath,
         backupPath,
         errorMessage,
-#ifdef Q_OS_WIN
         &*sourcePublicationIdentity,
         &*replacementPublicationIdentity,
         &publishedDatabaseIdentity,
         &publishedBackupIdentity
-#else
-        nullptr,
-        nullptr
-#endif
         ))
   {
     return false;
@@ -3429,13 +3206,8 @@ bool DatabaseManager::resetScanCacheAtPath(
   if (!validateAndFinalizePublishedReset(
         absolutePath,
         errorMessage,
-#ifdef Q_OS_WIN
         &publishedDatabaseIdentity,
         &publishedBackupIdentity
-#else
-        nullptr,
-        nullptr
-#endif
         ))
   {
     return false;
@@ -3455,10 +3227,6 @@ bool DatabaseManager::finalizeResetDatabaseBackupAtPath(
   const dedup::PhysicalFileIdentity* expectedPublishedIdentity,
   const dedup::PhysicalFileIdentity* expectedBackupIdentity)
 {
-#ifndef Q_OS_WIN
-  Q_UNUSED(expectedPublishedIdentity);
-  Q_UNUSED(expectedBackupIdentity);
-#endif
   if (errorMessage != nullptr)
   {
     errorMessage->clear();
@@ -3479,7 +3247,6 @@ bool DatabaseManager::finalizeResetDatabaseBackupAtPath(
     }
     return true;
   }
-#ifdef Q_OS_WIN
   if (expectedPublishedIdentity == nullptr || expectedBackupIdentity == nullptr)
   {
     if (errorMessage != nullptr)
@@ -3490,7 +3257,6 @@ bool DatabaseManager::finalizeResetDatabaseBackupAtPath(
     }
     return false;
   }
-#endif
 
   QString mainValidationError;
   if (!validateResetDatabaseFileAtExpectedIdentity(
@@ -3509,7 +3275,6 @@ bool DatabaseManager::finalizeResetDatabaseBackupAtPath(
 
   // The new main is already validated. Deleting the rollback file needs its physical identity but
   // no integrity scan of discarded data.
-#ifdef Q_OS_WIN
   dedup::PhysicalFileIdentity backupIdentity;
   {
     const auto backupBefore = dedup::inspectPhysicalFile(
@@ -3558,12 +3323,6 @@ bool DatabaseManager::finalizeResetDatabaseBackupAtPath(
   {
     return false;
   }
-#else
-  if (!removeResetDatabaseAndSidecars(backupPath, errorMessage))
-  {
-    return false;
-  }
-#endif
 
   if (QFileInfo::exists(backupPath))
   {
@@ -3583,10 +3342,6 @@ bool DatabaseManager::restoreResetDatabaseBackupAtPath(
   const dedup::PhysicalFileIdentity* expectedPublishedIdentity,
   const dedup::PhysicalFileIdentity* expectedBackupIdentity)
 {
-#ifndef Q_OS_WIN
-  Q_UNUSED(expectedPublishedIdentity);
-  Q_UNUSED(expectedBackupIdentity);
-#endif
   if (errorMessage != nullptr)
   {
     errorMessage->clear();
@@ -3621,7 +3376,6 @@ bool DatabaseManager::restoreResetDatabaseBackupAtPath(
     return false;
   }
 
-#ifdef Q_OS_WIN
   dedup::PhysicalFileIdentity backupIdentity;
   {
     const auto backupBefore = dedup::inspectPhysicalFile(
@@ -3721,38 +3475,6 @@ bool DatabaseManager::restoreResetDatabaseBackupAtPath(
   {
     return false;
   }
-#else
-  if (QFileInfo::exists(absolutePath))
-  {
-    if (expectedPublishedIdentity == nullptr)
-    {
-      QString currentValidationError;
-      if (validateResetDatabaseFile(absolutePath, false, &currentValidationError))
-      {
-        if (errorMessage != nullptr)
-        {
-          *errorMessage = QStringLiteral(
-            "Refusing to roll back over a valid current scan cache without its publication "
-            "identity.");
-        }
-        return false;
-      }
-    }
-    if (!removeResetDatabaseAndSidecars(absolutePath, errorMessage))
-    {
-      return false;
-    }
-  }
-  if (!QFile::rename(backupPath, absolutePath))
-  {
-    if (errorMessage != nullptr)
-    {
-      *errorMessage = QStringLiteral(
-        "The validated reset rollback copy could not be restored as the main database.");
-    }
-    return false;
-  }
-#endif
 
   if (QFileInfo::exists(backupPath)
       || !validateResetDatabaseFile(absolutePath, false, errorMessage))
@@ -3821,7 +3543,6 @@ DatabaseManager::CompactResult DatabaseManager::compactScanCacheAtPath(
     QStringLiteral("db_compact_source_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
   bool vacuumProducedReplacement = false;
   bool replacementOwnedByThisOperation = false;
-#ifdef Q_OS_WIN
   std::optional<dedup::PhysicalFileIdentity> sourceContentSnapshot;
   std::optional<dedup::PhysicalFileIdentity> replacementContentSnapshot;
   dedup::PhysicalFileIdentity publishedDatabaseIdentity;
@@ -3850,7 +3571,6 @@ DatabaseManager::CompactResult DatabaseManager::compactScanCacheAtPath(
       sourceLease.reset();
     }
   };
-#endif
   {
     QSqlDatabase source = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
     source.setDatabaseName(absolutePath);
@@ -3997,7 +3717,6 @@ DatabaseManager::CompactResult DatabaseManager::compactScanCacheAtPath(
                                   : QStringLiteral("Incremental auto-vacuum could not be enabled.");
         }
       }
-#ifdef Q_OS_WIN
       if (ready)
       {
         // Snapshot the source through the handle bound before SQLite opened it. Publishing checks
@@ -4015,7 +3734,6 @@ DatabaseManager::CompactResult DatabaseManager::compactScanCacheAtPath(
           sourceContentSnapshot = *sourceBeforeVacuum;
         }
       }
-#endif
       if (ready)
       {
         QSqlQuery vacuum(source);
@@ -4093,7 +3811,6 @@ DatabaseManager::CompactResult DatabaseManager::compactScanCacheAtPath(
     }
   }
 
-#ifdef Q_OS_WIN
   if (vacuumProducedReplacement)
   {
     // Bind the new replacement before deciding on cleanup. The ownership flag only says VACUUM INTO
@@ -4131,7 +3848,6 @@ DatabaseManager::CompactResult DatabaseManager::compactScanCacheAtPath(
         "discarded and the source remains authoritative.");
     }
   }
-#endif
 
   const auto discardReplacement = [&]() {
     // When VACUUM INTO fails, the file at this path may belong to another process. Delete it only
@@ -4142,13 +3858,9 @@ DatabaseManager::CompactResult DatabaseManager::compactScanCacheAtPath(
     }
     QString cleanupError;
     const bool cleaned =
-#ifdef Q_OS_WIN
       replacementContentSnapshot.has_value()
       && removeResetArtifactIdentityBound(
         replacementPath, *replacementContentSnapshot, &cleanupError);
-#else
-      removeResetDatabaseAndSidecars(replacementPath, &cleanupError);
-#endif
     if (cleaned)
     {
       return true;
@@ -4191,25 +3903,18 @@ DatabaseManager::CompactResult DatabaseManager::compactScanCacheAtPath(
     static_cast<void>(discardReplacement());
     return result;
   }
-#ifdef Q_OS_WIN
   // The source lease covered the SQLite open and VACUUM INTO. Release it before the publisher takes
   // its own leases.
   releaseSourceLease();
-#endif
   if (!publishResetDatabaseAtomically(
         absolutePath,
         replacementPath,
         backupPath,
         &result.errorMessage,
-#ifdef Q_OS_WIN
         sourceContentSnapshot.has_value() ? &*sourceContentSnapshot : nullptr,
         replacementContentSnapshot.has_value() ? &*replacementContentSnapshot : nullptr,
         &publishedDatabaseIdentity,
         &publishedBackupIdentity
-#else
-        nullptr,
-        nullptr
-#endif
         ))
   {
     return result;
@@ -4217,13 +3922,8 @@ DatabaseManager::CompactResult DatabaseManager::compactScanCacheAtPath(
   if (!validateAndFinalizePublishedReset(
         absolutePath,
         &result.errorMessage,
-#ifdef Q_OS_WIN
         &publishedDatabaseIdentity,
         &publishedBackupIdentity
-#else
-        nullptr,
-        nullptr
-#endif
         ))
   {
     return result;

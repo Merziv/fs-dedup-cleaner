@@ -43,9 +43,7 @@
 #include <thread>
 #include <utility>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
-#endif
 
 namespace scan_internal {
 
@@ -3518,11 +3516,7 @@ bool PipelineSlotRunner::hydrateSpooledCandidate(DiscoveredCandidate* candidate)
   QString locator = authorizedScopes.at(candidate->sourceScopeIndex).locator();
   for (const std::filesystem::path& componentPath : candidate->relativePath)
   {
-#ifdef Q_OS_WIN
     const QString component = QString::fromStdWString(componentPath.native());
-#else
-    const QString component = QString::fromStdString(componentPath.string());
-#endif
     if (!dedup::validateWindowsPathComponent(QStringView(component)))
     {
       result.errorMessage =

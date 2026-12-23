@@ -35,12 +35,10 @@
 #include <thread>
 #include <vector>
 
-#ifdef Q_OS_WIN
 #include <QtCore/qt_windows.h>
 #include <fcntl.h>
 #include <io.h>
 #include <winioctl.h>
-#endif
 
 namespace {
 
@@ -504,7 +502,6 @@ QString pageMismatch(const dedup::DatabaseQueryHelperClient::Result& actual,
   return {};
 }
 
-#ifdef Q_OS_WIN
 // A directory junction needs no privilege, unlike a symbolic link.
 bool createJunction(const QString& junction, const QString& target)
 {
@@ -579,15 +576,12 @@ bool processCpuMilliseconds(const qint64 processId, qint64* milliseconds)
   *milliseconds = static_cast<qint64>((kernelTicks.QuadPart + userTicks.QuadPart) / 10000ULL);
   return true;
 }
-#endif
 
 int runHangOnCueHelperFixture(int argc, char* argv[])
 {
   QCoreApplication application(argc, argv);
-#ifdef Q_OS_WIN
   if (_setmode(_fileno(stdin), _O_BINARY) == -1 || _setmode(_fileno(stdout), _O_BINARY) == -1)
     return 6;
-#endif
   QByteArray requestBytes;
   int ch = 0;
   while ((ch = std::fgetc(stdin)) != EOF)
@@ -1487,9 +1481,7 @@ private slots:
             QStringLiteral("QProcess: Destroyed while process"), Qt::CaseInsensitive);
         }),
       qPrintable(messages.join(QStringLiteral("\n"))));
-#ifdef Q_OS_WIN
     QVERIFY(!processIsAlive(helperProcessId));
-#endif
     QVERIFY2(timer.elapsed() < 2000, qPrintable(QString::number(timer.elapsed())));
   }
 
@@ -1565,9 +1557,6 @@ private slots:
 
   void clientCancellationReapsRealLoadGroupsHelperDuringAggregate()
   {
-#ifndef Q_OS_WIN
-    QSKIP("The bounded child CPU observation is Windows-specific.");
-#else
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     const QString path = QDir(directory.path()).filePath(QStringLiteral("slow-groups.sqlite"));
@@ -1742,7 +1731,6 @@ private slots:
         }),
       qPrintable(messages.join(QStringLiteral("\n"))));
     QVERIFY2(timer.elapsed() < 20000, qPrintable(QString::number(timer.elapsed())));
-#endif
   }
 
   void directoryIssueHelperCancellationReapsUncooperativeProcess()
@@ -1776,9 +1764,7 @@ private slots:
     QVERIFY(result.cancelled);
     QCOMPARE(result.errorCode, dedup::DatabaseQueryHelperClient::ErrorCode::Cancelled);
     QVERIFY2(timer.elapsed() < 2000, qPrintable(QString::number(timer.elapsed())));
-#ifdef Q_OS_WIN
     QVERIFY(!processIsAlive(result.helperProcessId));
-#endif
   }
 
   void clientInspectsStorageInDisposableHelper()
@@ -1862,9 +1848,7 @@ private slots:
     QCOMPARE(result.errorCode, dedup::DatabaseQueryHelperClient::ErrorCode::Cancelled);
     QVERIFY(result.helperProcessId > 0);
     QVERIFY2(timer.elapsed() < 2000, qPrintable(QString::number(timer.elapsed())));
-#ifdef Q_OS_WIN
     QVERIFY(!processIsAlive(result.helperProcessId));
-#endif
   }
 
   void clientStorageDiagnosticsTimeoutIsBoundedAndReapsHelper()
@@ -1893,9 +1877,7 @@ private slots:
     QCOMPARE(result.errorCode, dedup::DatabaseQueryHelperClient::ErrorCode::TimedOut);
     QVERIFY(result.helperProcessId > 0);
     QVERIFY2(timer.elapsed() < 2000, qPrintable(QString::number(timer.elapsed())));
-#ifdef Q_OS_WIN
     QVERIFY(!processIsAlive(result.helperProcessId));
-#endif
   }
 
   void groupSummaryReusesSortedPages()
@@ -3065,12 +3047,10 @@ private slots:
       QDir(summaries).filePath(QStringLiteral("fedcba9876543210-fedcba9876543210-fedcba9876543210.sqlite"));
     QVERIFY(QDir().mkpath(folder));
     QVERIFY(!DuplicateQueryService::validGroupsSummaryPath(folder));
-#ifdef Q_OS_WIN
     const QString junction = QDir(root.path()).filePath(QStringLiteral("linked/group-summaries"));
     QVERIFY(createJunction(junction, QDir(root.path()).filePath(QStringLiteral("target"))));
     const auto removeJunction = qScopeGuard([&]() { QDir().rmdir(junction); });
     QVERIFY(!DuplicateQueryService::validGroupsSummaryPath(QDir(junction).filePath(name)));
-#endif
     // Empty tags become random digits; given tags are kept.
     const QString fresh = DuplicateQueryService::newGroupsSummaryPath();
     QVERIFY2(DuplicateQueryService::validGroupsSummaryPath(fresh), qPrintable(fresh));
@@ -3592,7 +3572,6 @@ private slots:
 
   void clientSeesEditsOnVolumesWithoutChangeTime()
   {
-#ifdef Q_OS_WIN
     std::unique_ptr<QTemporaryDir> root;
     QString cachedPath;
     const QByteArray contents("sixteen byte txt");
@@ -3714,9 +3693,6 @@ private slots:
     }
     database.close();
     database = {};
-#else
-    QSKIP("Native file identities are Windows-only.");
-#endif
   }
 
   void clientAllowsInitialManualScopeIdentityBindingAndRejectsReplacement()

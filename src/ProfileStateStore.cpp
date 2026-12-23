@@ -28,9 +28,7 @@
 #include <limits>
 #include <utility>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
-#endif
 
 namespace dedup {
 namespace {
@@ -65,11 +63,7 @@ void setError(QString* errorMessage, QString message)
 
 bool samePath(const QString& lhs, const QString& rhs)
 {
-#ifdef Q_OS_WIN
   constexpr Qt::CaseSensitivity sensitivity = Qt::CaseInsensitive;
-#else
-  constexpr Qt::CaseSensitivity sensitivity = Qt::CaseSensitive;
-#endif
   return QDir::cleanPath(QFileInfo(lhs).absoluteFilePath())
            .compare(QDir::cleanPath(QFileInfo(rhs).absoluteFilePath()), sensitivity)
     == 0;
@@ -105,7 +99,6 @@ std::expected<QString, QString> canonicalWindowsPath(
 
 QString canonicalIdentityKey(const QString& canonicalPath)
 {
-#ifdef Q_OS_WIN
   // NTFS can make a single directory case-sensitive, so two scopes whose paths differ only in case
   // may be different folders. Use the no-follow physical identity when the folder exists. An
   // unavailable path keeps its text key, so opening a profile while a scope is offline doesn't turn
@@ -144,7 +137,6 @@ QString canonicalIdentityKey(const QString& canonicalPath)
       }
     }
   }
-#endif
   return normalizePathForCompare(canonicalPath);
 }
 
@@ -178,7 +170,6 @@ std::expected<QByteArray, QString> capturePhysicalIdentity(
         .arg(directory ? QStringLiteral("directory") : QStringLiteral("database file")));
   }
 
-#ifdef Q_OS_WIN
   const QString nativePath = QDir::toNativeSeparators(info.absoluteFilePath());
   // The database path is fixed and belongs to the application. Open it with normal sharing so
   // SQLite can work, then bind to the physical file and don't trust the path on later accesses.
@@ -232,18 +223,6 @@ std::expected<QByteArray, QString> capturePhysicalIdentity(
         .arg(static_cast<quint32>(GetLastError())));
   }
   return result;
-#else
-  // Lets the store build on non-Windows hosts for static tests. Inode, size and change time are the
-  // best identity Qt alone offers. Windows uses the volume serial and full file ID above.
-  QByteArray result(kPhysicalIdentityBytes, '\0');
-  const quint64 inode = static_cast<quint64>(info.fileInode());
-  const quint64 size = static_cast<quint64>(qMax<qint64>(0, info.size()));
-  const quint64 changed = static_cast<quint64>(qMax<qint64>(0, info.metadataChangeTime().toMSecsSinceEpoch()));
-  std::memcpy(result.data(), &inode, sizeof(inode));
-  std::memcpy(result.data() + sizeof(inode), &size, sizeof(size));
-  std::memcpy(result.data() + sizeof(inode) + sizeof(size), &changed, sizeof(changed));
-  return result;
-#endif
 }
 
 std::expected<QByteArray, QString> captureProfileObjectIdentity(
@@ -542,7 +521,6 @@ bool canonicalizeSnapshotValues(
 
 void absorbIntrinsicProtectedConfiguration(ProfileConfigurationSnapshot* snapshot)
 {
-#ifdef Q_OS_WIN
   if (snapshot == nullptr)
   {
     return;
@@ -572,9 +550,6 @@ void absorbIntrinsicProtectedConfiguration(ProfileConfigurationSnapshot* snapsho
         return isProtected(exclusion.path) || isProtected(exclusion.anchorScope);
       }),
     snapshot->locatorExclusions.end());
-#else
-  static_cast<void>(snapshot);
-#endif
 }
 
 bool sameConfigurationIdentity(
@@ -1127,7 +1102,6 @@ bool ProfileStateStore::open(QString* errorMessage)
     close();
     return false;
   }
-#ifdef Q_OS_WIN
   // An older executable may have accepted a protected root into this profile. Remove those rows as
   // a revisioned configuration change before the caller can load the snapshot. Only the profile is
   // changed here. Cache maintenance handles the cache rows.
@@ -1148,7 +1122,6 @@ bool ProfileStateStore::open(QString* errorMessage)
     close();
     return false;
   }
-#endif
   return true;
 }
 

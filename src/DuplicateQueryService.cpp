@@ -26,9 +26,7 @@
 #include <limits>
 #include <utility>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
-#endif
 
 namespace {
 
@@ -212,7 +210,6 @@ bool processIsStillRunning(const qint64 processId)
   {
     return false;
   }
-#ifdef Q_OS_WIN
   const HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(processId));
   if (process == nullptr)
   {
@@ -221,9 +218,6 @@ bool processIsStillRunning(const qint64 processId)
   const DWORD waitResult = WaitForSingleObject(process, 0);
   CloseHandle(process);
   return waitResult == WAIT_TIMEOUT;
-#else
-  return processId == QCoreApplication::applicationPid();
-#endif
 }
 
 dedup::OperationError queryError(

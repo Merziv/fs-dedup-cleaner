@@ -528,8 +528,8 @@ public:
   [[nodiscard]] SubmitOutcome
     submitResumable(TaskRequest request, ResumableTask task, CancelTask onCancelled = {});
   void cancelPending() noexcept;
-  // Cancels the group's queued work and, on Windows, interrupts synchronous native I/O running for
-  // it. Other groups stay queued and runnable.
+  // Cancels the group's queued work and interrupts synchronous native I/O running for it. Other
+  // groups stay queued and runnable.
   void cancelPending(TaskGroupId taskGroupId) noexcept;
   [[nodiscard]] bool waitForIdle(std::chrono::milliseconds timeout) const;
   [[nodiscard]] bool waitForIdle(

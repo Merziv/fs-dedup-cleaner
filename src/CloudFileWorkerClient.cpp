@@ -13,16 +13,13 @@
 #include <cstring>
 #include <mutex>
 #include <vector>
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
-#endif
 
 namespace dedup {
 namespace {
-#ifdef Q_OS_WIN
 HANDLE native(const NativeFileHandle& value) { return reinterpret_cast<HANDLE>(value.get()); }
 NativeFileHandle own(HANDLE value) { return NativeFileHandle(reinterpret_cast<std::uintptr_t>(value)); }
 struct QuarantinedWorker { NativeFileHandle process; NativeFileHandle job; };
@@ -52,7 +49,6 @@ bool tryAdmit()
   ++state.active; return true;
 }
 QString number(HANDLE value) { return QString::number(reinterpret_cast<quintptr>(value)); }
-#endif
 }
 
 CloudFileWorkerResult CloudFileWorkerClient::run(
@@ -69,9 +65,6 @@ CloudFileWorkerResult CloudFileWorkerClient::run(
       || (cancellationObserver && cancellationObserver());
   };
   if (cancelled()) { result.status = CloudFileStatus::Cancelled; return result; }
-#ifndef Q_OS_WIN
-  result.error = QStringLiteral("Cloud files require Windows."); return result;
-#else
   if (!tryAdmit())
   { result.error = QStringLiteral("Cloud worker capacity is occupied; work remains pending."); return result; }
   const auto releaseAdmission = qScopeGuard([] {
@@ -255,6 +248,5 @@ CloudFileWorkerResult CloudFileWorkerClient::run(
   if (invalid) { result.status = CloudFileStatus::DeferredProvider; result.error = QStringLiteral("Cloud worker failed; work remains pending."); }
   retire();
   return result;
-#endif
 }
 } // namespace dedup

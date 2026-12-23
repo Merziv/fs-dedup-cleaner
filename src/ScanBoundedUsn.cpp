@@ -13,9 +13,7 @@
 #include <thread>
 #include <utility>
 
-#ifdef Q_OS_WIN
 #include <qt_windows.h>
-#endif
 
 namespace scan_internal {
 namespace {
@@ -155,12 +153,10 @@ public:
   {
     m_cancellation->store(true, std::memory_order_release);
     m_worker.request_stop();
-#ifdef Q_OS_WIN
     if (m_worker.joinable())
     {
       static_cast<void>(CancelSynchronousIo(m_worker.native_handle()));
     }
-#endif
     m_state->condition.notify_all();
   }
 

@@ -32,12 +32,10 @@
 #include <memory>
 #include <utility>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
-#endif
 
 namespace {
 
@@ -89,7 +87,6 @@ StartupOptions parseStartupOptions(const int argc, char* argv[])
   return options;
 }
 
-#ifdef Q_OS_WIN
 bool hardenDynamicLibrarySearch()
 {
   const BOOL removedCurrentDirectory = SetDllDirectoryW(L"");
@@ -167,16 +164,11 @@ QString trustedQtPluginRoot()
   }
   return {};
 }
-
-#endif
-
 }  // namespace
 
 int main(int argc, char* argv[])
 {
-#ifdef Q_OS_WIN
   const bool librarySearchHardened = hardenDynamicLibrarySearch();
-#endif
   QQuickStyle::setStyle(QStringLiteral("FluentWinUI3"));
 
   const StartupOptions startupOptions = parseStartupOptions(argc, argv);
@@ -218,7 +210,6 @@ int main(int argc, char* argv[])
     std::fputc('\n', stderr);
     return 3;
   }
-#ifdef Q_OS_WIN
   if (!singleInstanceGate.claimDataDirectory(
         dedup::appDataLocation(QStandardPaths::AppLocalDataLocation)))
   {
@@ -230,7 +221,6 @@ int main(int argc, char* argv[])
       MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
     return 0;
   }
-#endif
 
   QString diagnosticsError;
   if (!dedup::diagnostics::initialize({}, &diagnosticsError))
@@ -240,13 +230,11 @@ int main(int argc, char* argv[])
     std::fwrite(fallback.constData(), 1, static_cast<std::size_t>(fallback.size()), stderr);
     std::fputc('\n', stderr);
   }
-#ifdef Q_OS_WIN
   if (!setApplicationProcessPriorityNormal())
   {
     qCWarning(dedup::diagnostics::startup)
       << "Failed to set the application process to normal priority";
   }
-#endif
   const auto diagnosticsShutdown = qScopeGuard([]() { dedup::diagnostics::shutdown(); });
   dedup::diagnostics::setCurrentOperationId(
     dedup::diagnostics::createOperationId(QStringLiteral("startup")));
@@ -257,7 +245,6 @@ int main(int argc, char* argv[])
       << "Isolated test mode enabled for profile" << startupOptions.isolatedProfile;
   }
 
-#ifdef Q_OS_WIN
   const QString qtPluginRoot = trustedQtPluginRoot();
   if (qtPluginRoot.isEmpty())
   {
@@ -270,7 +257,6 @@ int main(int argc, char* argv[])
   {
     qCCritical(dedup::diagnostics::startup) << "Failed to fully harden the Windows DLL search path";
   }
-#endif
 
   app.setWindowIcon(dedup::applicationIcon());
 

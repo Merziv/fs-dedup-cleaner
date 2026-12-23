@@ -15,13 +15,11 @@
 #include <limits>
 #include <vector>
 
-#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <Windows.h>
 #include <winternl.h>
-#endif
 
 namespace dedup {
 namespace {
@@ -45,11 +43,7 @@ QString absolutePath(const QString& path)
 
 bool samePath(const QString& lhs, const QString& rhs)
 {
-#ifdef Q_OS_WIN
   constexpr Qt::CaseSensitivity sensitivity = Qt::CaseInsensitive;
-#else
-  constexpr Qt::CaseSensitivity sensitivity = Qt::CaseSensitive;
-#endif
   return QDir::cleanPath(lhs).compare(QDir::cleanPath(rhs), sensitivity) == 0;
 }
 
@@ -463,7 +457,6 @@ std::expected<PendingDatabaseRelocation, QString>
   return pending;
 }
 
-#ifdef Q_OS_WIN
 std::expected<void, QString> publishWindowsManifest(
   const QString& manifestPath, const QByteArray& encoded)
 {
@@ -542,7 +535,6 @@ std::expected<void, QString> publishWindowsManifest(
   // The handle is now the published manifest, so never run the temporary cleanup after this point.
   return {};
 }
-#endif
 
 std::expected<void, QString> writeManifest(const DatabaseStorageLocation& location)
 {
@@ -571,31 +563,7 @@ std::expected<void, QString> writeManifest(const DatabaseStorageLocation& locati
   }
 
   const QByteArray encoded = QJsonDocument(object).toJson(QJsonDocument::Compact);
-#ifdef Q_OS_WIN
   return publishWindowsManifest(location.manifestPath, encoded);
-#else
-  QSaveFile file(location.manifestPath);
-  file.setDirectWriteFallback(false);
-  if (!file.open(QIODevice::WriteOnly))
-  {
-    return std::unexpected(
-      QStringLiteral("Cannot open the database-storage manifest for atomic update: %1")
-        .arg(file.errorString()));
-  }
-  if (file.write(encoded) != encoded.size())
-  {
-    file.cancelWriting();
-    return std::unexpected(
-      QStringLiteral("Cannot write the database-storage manifest: %1").arg(file.errorString()));
-  }
-  if (!file.commit())
-  {
-    return std::unexpected(
-      QStringLiteral("Cannot atomically publish the database-storage manifest: %1")
-        .arg(file.errorString()));
-  }
-  return {};
-#endif
 }
 
 std::expected<DatabaseStorageLocation, QString> readManifest(
@@ -605,7 +573,6 @@ std::expected<DatabaseStorageLocation, QString> readManifest(
   const QString& roamingDatabasePath)
 {
   QByteArray encoded;
-#ifdef Q_OS_WIN
   {
     // QFile on Windows does not share deletion, so a concurrent reader would block QSaveFile from
     // replacing the manifest.
@@ -630,21 +597,6 @@ std::expected<DatabaseStorageLocation, QString> readManifest(
     }
     encoded.resize(used);
   }
-#else
-  QFile file(manifestPath);
-  if (!file.open(QIODevice::ReadOnly))
-  {
-    return std::unexpected(
-      QStringLiteral("Cannot read the database-storage manifest: %1").arg(file.errorString()));
-  }
-  encoded = file.read(kMaxDatabaseStorageManifestBytes + 1);
-  if (encoded.size() > kMaxDatabaseStorageManifestBytes || !file.atEnd())
-  {
-    return std::unexpected(
-      QStringLiteral("The database-storage manifest exceeds its bounded size limit."));
-  }
-  file.close();
-#endif
   if (encoded.size() > kMaxDatabaseStorageManifestBytes)
     return std::unexpected(QStringLiteral("The database-storage manifest exceeds its bounded size limit."));
   QJsonParseError parseError;

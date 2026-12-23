@@ -79,7 +79,6 @@ constexpr auto kIdentitySpoolPrefix = "fsdc-scan-identities";
 constexpr auto kCleanupSchedulePrefix = "fsdc-scan-schedule";
 constexpr auto kDeduplicateSchedulePrefix = "fsdc-scan-fifo";
 
-#ifdef Q_OS_WIN
 using NtCreateFileFunction = NTSTATUS(NTAPI*)(
   PHANDLE,
   ACCESS_MASK,
@@ -317,38 +316,6 @@ struct ScanSpoolCaseSensitiveDirectoryInfo final
               == 0U;
 }
 
-#endif
-
-QString ownedSpoolTemplate(const QLatin1StringView prefix, const QLatin1StringView suffix)
-{
-  return QDir(QDir::tempPath())
-    .filePath(QStringLiteral("%1-p%2-XXXXXX.%3")
-                .arg(prefix)
-                .arg(QCoreApplication::applicationPid())
-                .arg(suffix));
-}
-
-#ifndef Q_OS_WIN
-bool processOwnerIsAlive(const quint64 processId)
-{
-  if (processId == 0U)
-  {
-    return true;
-  }
-#if defined(Q_OS_UNIX)
-  if (processId > static_cast<quint64>(std::numeric_limits<pid_t>::max()))
-  {
-    return true;
-  }
-  const pid_t nativeProcessId = static_cast<pid_t>(processId);
-  return ::kill(nativeProcessId, 0) == 0 || errno == EPERM;
-#else
-  return true;
-#endif
-}
-#endif
-
-#ifdef Q_OS_WIN
 [[nodiscard]] RelativeScanSpoolOpenResult openExclusiveRegularSpool(
   const ValidatedScanSpoolDirectory& directory,
   const QString& fileName,
@@ -379,19 +346,13 @@ bool processOwnerIsAlive(const quint64 processId)
   }
   return opened;
 }
-#endif
 
 bool removeStaleSpoolWithExclusiveOwnership(
-#ifdef Q_OS_WIN
   const ValidatedScanSpoolDirectory& directory,
   const QString& fileName,
   const FILE_ID_128* expectedFileId = nullptr
-#else
-  const QString& path
-#endif
 )
 {
-#ifdef Q_OS_WIN
   const RelativeScanSpoolOpenResult opened =
     openExclusiveRegularSpool(directory, fileName, expectedFileId);
   if (opened.handle == INVALID_HANDLE_VALUE)
@@ -405,28 +366,14 @@ bool removeStaleSpoolWithExclusiveOwnership(
                        != FALSE;
   static_cast<void>(CloseHandle(opened.handle));
   return deleted;
-#else
-  QFile file(path);
-  if (!file.open(QIODevice::ReadWrite))
-  {
-    return false;
-  }
-  file.close();
-  return QFile::remove(path);
-#endif
 }
 
 bool removeStaleSpoolSetMemberWithExclusiveOwnership(
-#ifdef Q_OS_WIN
   const ValidatedScanSpoolDirectory& directory,
   const QString& fileName,
   const FILE_ID_128* expectedFileId = nullptr
-#else
-  const QString& path
-#endif
 )
 {
-#ifdef Q_OS_WIN
   QString mainDatabaseName;
   static const std::array<QString, 3> sidecarSuffixes{
     QStringLiteral("-journal"),
@@ -467,9 +414,6 @@ bool removeStaleSpoolSetMemberWithExclusiveOwnership(
     static_cast<void>(CloseHandle(mainDatabase));
   }
   return removed;
-#else
-  return removeStaleSpoolWithExclusiveOwnership(path);
-#endif
 }
 
 // Replaying the on-disk eligibility spool still has to collapse aliases of the same physical file,
@@ -478,8 +422,6 @@ bool removeStaleSpoolSetMemberWithExclusiveOwnership(
 constexpr int kPhysicalIdentityKeyBytes = 24;
 
 }  // namespace
-
-#ifdef Q_OS_WIN
 
 ValidatedScanSpoolDirectory::~ValidatedScanSpoolDirectory()
 {
@@ -993,7 +935,6 @@ void PrivateScanSpoolHandle::setError(QString* target, QString message)
     *target = std::move(message);
   }
 }
-#endif
 
 void scavengeStaleScanSpools(
   const std::function<bool()>& cancellationRequested,
@@ -1018,24 +959,16 @@ void scavengeStaleScanSpools(
           || fileName.endsWith(QStringLiteral(".sqlite-shm")));
     return temporarySpool || sqliteSpool;
   };
-#ifdef Q_OS_WIN
   ValidatedScanSpoolDirectory directory;
   if (!directory.open())
   {
     return;
   }
-#else
-  QDirIterator files(
-    QDir::tempPath(),
-    QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
-    QDirIterator::NoIteratorFlags);
-#endif
   // Stream the directory with O(1) state. Invalid names, locked files, reparse points and failed
   // deletions don't use up the deletion budget, so a block of them at the start can't hide a later
   // stale spool forever.
   constexpr int kMaximumDeletedEntries = 4096;
   int deletedEntries = 0;
-#ifdef Q_OS_WIN
   constexpr std::size_t kDirectoryBufferBytes = std::size_t{64U} * 1024U;
   static_assert(kDirectoryBufferBytes % sizeof(std::uint64_t) == 0U);
   static_assert(alignof(std::uint64_t) >= alignof(FILE_ID_EXTD_DIR_INFO));
@@ -1135,74 +1068,11 @@ void scavengeStaleScanSpools(
       offset += nextOffset;
     }
   }
-#else
-  while (deletedEntries < kMaximumDeletedEntries)
-  {
-    if (cancellationRequested && cancellationRequested())
-    {
-      return;
-    }
-    // Don't give QDirIterator name filters. In a large TEMP folder hasNext() would skip all
-    // unrelated entries internally with no chance to cancel. The prefix check below applies the
-    // same allowlist.
-    if (!files.hasNext())
-    {
-      break;
-    }
-    if (cancellationRequested && cancellationRequested())
-    {
-      return;
-    }
-    const QString path = files.next();
-    if (beforeEntryForTesting)
-    {
-      beforeEntryForTesting();
-    }
-    if (cancellationRequested && cancellationRequested())
-    {
-      return;
-    }
-    const QString fileName = QFileInfo(path).fileName();
-    if (!matchesOwnedSpoolNameFilter(fileName))
-    {
-      continue;
-    }
-    const QFileInfo info = files.fileInfo();
-    if (info.isSymLink() || !info.isFile())
-    {
-      continue;
-    }
-
-    const QRegularExpressionMatch ownedMatch = ownedName.match(fileName);
-    if (ownedMatch.hasMatch())
-    {
-      bool validProcessId = false;
-      const quint64 processId = ownedMatch.captured(2).toULongLong(&validProcessId);
-      if (!validProcessId)
-      {
-        continue;
-      }
-      if (!processOwnerIsAlive(processId))
-      {
-        if (removeStaleSpoolWithExclusiveOwnership(path))
-        {
-          ++deletedEntries;
-        }
-      }
-    }
-  }
-#endif
 }
 
 EligibilitySpool::~EligibilitySpool()
 {
   m_file.close();
-#ifndef Q_OS_WIN
-  if (!m_filePath.isEmpty())
-  {
-    static_cast<void>(QFile::remove(m_filePath));
-  }
-#endif
 }
 
 bool EligibilitySpool::open(
@@ -1212,7 +1082,6 @@ bool EligibilitySpool::open(
   const std::function<void()>& afterNamespaceLeaseForTesting,
   const std::function<void(qsizetype)>& observeNamespaceHandlesForTesting)
 {
-#ifdef Q_OS_WIN
   PrivateScanSpoolHandle privateFile;
   if (!privateFile.create(
         QLatin1StringView(kEligibilitySpoolPrefix),
@@ -1251,40 +1120,6 @@ bool EligibilitySpool::open(
     return false;
   }
   m_fileHandleReservation = std::move(released.reservation);
-#else
-  static_cast<void>(handleBudget);
-  static_cast<void>(cancellationToken);
-  static_cast<void>(afterNamespaceLeaseForTesting);
-  static_cast<void>(observeNamespaceHandlesForTesting);
-  QTemporaryFile placeholder(
-    ownedSpoolTemplate(QLatin1StringView(kEligibilitySpoolPrefix), QLatin1StringView("tmp")));
-  placeholder.setAutoRemove(false);
-  if (!placeholder.open())
-  {
-    setError(
-      errorMessage,
-      QStringLiteral("Cannot create scan eligibility spool: %1").arg(placeholder.errorString()));
-    return false;
-  }
-  m_filePath = placeholder.fileName();
-  placeholder.close();
-  m_file.setFileName(m_filePath);
-  if (!m_file.open(QIODevice::ReadWrite))
-  {
-    static_cast<void>(QFile::remove(m_filePath));
-    setError(
-      errorMessage,
-      QStringLiteral("Cannot open scan eligibility spool: %1").arg(m_file.errorString()));
-    return false;
-  }
-  if (!QFile::remove(m_filePath))
-  {
-    m_file.close();
-    static_cast<void>(QFile::remove(m_filePath));
-    setError(errorMessage, QStringLiteral("Cannot unlink the live scan eligibility spool."));
-    return false;
-  }
-#endif
   return true;
 }
 
@@ -1675,14 +1510,7 @@ CleanupScheduleIndex::CleanupScheduleIndex(
   std::function<void()> beforeDatabaseOpenForTesting)
   : m_afterNamespaceLeaseForTesting(std::move(afterNamespaceLeaseForTesting))
   , m_beforeDatabaseOpenForTesting(std::move(beforeDatabaseOpenForTesting))
-#ifndef Q_OS_WIN
-  , m_file(
-      ownedSpoolTemplate(QLatin1StringView(kCleanupSchedulePrefix), QLatin1StringView("sqlite")))
-#endif
 {
-#ifndef Q_OS_WIN
-  m_file.setAutoRemove(false);
-#endif
 }
 
 CleanupScheduleIndex::~CleanupScheduleIndex()
@@ -1706,17 +1534,7 @@ CleanupScheduleIndex::~CleanupScheduleIndex()
   {
     QSqlDatabase::removeDatabase(m_connectionName);
   }
-#ifdef Q_OS_WIN
   m_fileGuard.reset();
-#else
-  if (!m_databasePath.isEmpty())
-  {
-    static_cast<void>(QFile::remove(m_databasePath));
-    static_cast<void>(QFile::remove(m_databasePath + QStringLiteral("-journal")));
-    static_cast<void>(QFile::remove(m_databasePath + QStringLiteral("-wal")));
-    static_cast<void>(QFile::remove(m_databasePath + QStringLiteral("-shm")));
-  }
-#endif
 }
 
 bool CleanupScheduleIndex::open(
@@ -1727,7 +1545,6 @@ bool CleanupScheduleIndex::open(
 {
   m_capacityLimitExceeded = false;
   m_effectiveMaxPageCount = -1;
-#ifdef Q_OS_WIN
   if (!m_fileGuard.create(
         QLatin1StringView(kCleanupSchedulePrefix),
         QLatin1StringView("sqlite"),
@@ -1744,24 +1561,6 @@ bool CleanupScheduleIndex::open(
     return false;
   }
   m_databasePath = m_fileGuard.fileName();
-#else
-  static_cast<void>(handleBudget);
-  static_cast<void>(cancellationToken);
-  static_cast<void>(observeNamespaceHandlesForTesting);
-  if (!m_file.open())
-  {
-    setError(
-      errorMessage,
-      QStringLiteral("Cannot create Cleanup schedule index: %1").arg(m_file.errorString()));
-    return false;
-  }
-  m_databasePath = m_file.fileName();
-  if (!m_file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner))
-  {
-    setError(errorMessage, QStringLiteral("Cannot restrict Cleanup schedule index access."));
-    return false;
-  }
-#endif
 
   m_connectionName =
     QStringLiteral("scan_cleanup_schedule_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
@@ -1779,9 +1578,6 @@ bool CleanupScheduleIndex::open(
         .arg(m_database.lastError().text()));
     return false;
   }
-#ifndef Q_OS_WIN
-  m_file.close();
-#endif
 
   const QStringList setupStatements{
     QStringLiteral("PRAGMA page_size = 4096"),
@@ -3248,13 +3044,7 @@ DeduplicateScheduleIndex::DeduplicateScheduleIndex(
   const QVector<qint64>& countsByScope,
   QVector<int> deviceSlotsByScope,
   const bool includeSequence)
-#ifdef Q_OS_WIN
   : m_includeSequence(includeSequence)
-#else
-  : m_file(
-      ownedSpoolTemplate(QLatin1StringView(kDeduplicateSchedulePrefix), QLatin1StringView("tmp")))
-  , m_includeSequence(includeSequence)
-#endif
   , m_deviceSlotsByScope(std::move(deviceSlotsByScope))
 {
   m_sections.resize(countsByScope.size());
@@ -3295,7 +3085,6 @@ bool DeduplicateScheduleIndex::open(
     setError(errorMessage, QStringLiteral("Deduplicate schedule exceeds its numeric bound."));
     return false;
   }
-#ifdef Q_OS_WIN
   PrivateScanSpoolHandle privateFile;
   if (!privateFile.create(
         QLatin1StringView(kDeduplicateSchedulePrefix),
@@ -3331,22 +3120,6 @@ bool DeduplicateScheduleIndex::open(
     return false;
   }
   m_fileHandleReservation = std::move(released.reservation);
-#else
-  static_cast<void>(handleBudget);
-  static_cast<void>(cancellationToken);
-  static_cast<void>(afterNamespaceLeaseForTesting);
-  static_cast<void>(observeNamespaceHandlesForTesting);
-  if (!m_file.open())
-  {
-    setError(errorMessage, m_file.errorString());
-    return false;
-  }
-  if (!m_file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner))
-  {
-    setError(errorMessage, QStringLiteral("Cannot restrict Deduplicate schedule access."));
-    return false;
-  }
-#endif
   const qint64 bytes = m_totalRecords * recordBytes();
   if (!m_file.resize(bytes) || m_file.size() != bytes)
   {
@@ -3650,11 +3423,7 @@ void DeduplicateScheduleIndex::rewind() noexcept
 
 QString DeduplicateScheduleIndex::fileName() const
 {
-#ifdef Q_OS_WIN
   return m_filePath;
-#else
-  return m_file.fileName();
-#endif
 }
 
 qint64 DeduplicateScheduleIndex::recordBytes() const noexcept
@@ -3698,17 +3467,8 @@ PhysicalIdentitySpoolSet::PhysicalIdentitySpoolSet(
   std::function<void()> beforeDatabaseOpenForTesting)
   : m_afterNamespaceLeaseForTesting(std::move(afterNamespaceLeaseForTesting))
   , m_beforeDatabaseOpenForTesting(std::move(beforeDatabaseOpenForTesting))
-#ifdef Q_OS_WIN
   , m_maximumRows(qBound<qint64>(1, maximumRows, kMaximumRows))
-#else
-  , m_file(
-      ownedSpoolTemplate(QLatin1StringView(kIdentitySpoolPrefix), QLatin1StringView("sqlite")))
-  , m_maximumRows(qBound<qint64>(1, maximumRows, kMaximumRows))
-#endif
 {
-#ifndef Q_OS_WIN
-  m_file.setAutoRemove(false);
-#endif
 }
 
 PhysicalIdentitySpoolSet::~PhysicalIdentitySpoolSet()
@@ -3730,17 +3490,7 @@ PhysicalIdentitySpoolSet::~PhysicalIdentitySpoolSet()
   {
     QSqlDatabase::removeDatabase(m_connectionName);
   }
-#ifdef Q_OS_WIN
   m_fileGuard.reset();
-#else
-  if (!m_databasePath.isEmpty())
-  {
-    static_cast<void>(QFile::remove(m_databasePath));
-    static_cast<void>(QFile::remove(m_databasePath + QStringLiteral("-journal")));
-    static_cast<void>(QFile::remove(m_databasePath + QStringLiteral("-wal")));
-    static_cast<void>(QFile::remove(m_databasePath + QStringLiteral("-shm")));
-  }
-#endif
 }
 
 bool PhysicalIdentitySpoolSet::open(
@@ -3749,7 +3499,6 @@ bool PhysicalIdentitySpoolSet::open(
   QString* errorMessage,
   const std::function<void(qsizetype)>& observeNamespaceHandlesForTesting)
 {
-#ifdef Q_OS_WIN
   if (!m_fileGuard.create(
         QLatin1StringView(kIdentitySpoolPrefix),
         QLatin1StringView("sqlite"),
@@ -3766,19 +3515,6 @@ bool PhysicalIdentitySpoolSet::open(
     return false;
   }
   m_databasePath = m_fileGuard.fileName();
-#else
-  static_cast<void>(handleBudget);
-  static_cast<void>(cancellationToken);
-  static_cast<void>(observeNamespaceHandlesForTesting);
-  if (!m_file.open())
-  {
-    setError(
-      errorMessage,
-      QStringLiteral("Cannot create physical-identity spool: %1").arg(m_file.errorString()));
-    return false;
-  }
-  m_databasePath = m_file.fileName();
-#endif
 
   m_connectionName =
     QStringLiteral("scan_identity_spool_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
@@ -3790,18 +3526,12 @@ bool PhysicalIdentitySpoolSet::open(
   }
   if (!m_database.open())
   {
-#ifndef Q_OS_WIN
-    m_file.close();
-#endif
     setError(
       errorMessage,
       QStringLiteral("Cannot open physical-identity spool: %1")
         .arg(m_database.lastError().text()));
     return false;
   }
-#ifndef Q_OS_WIN
-  m_file.close();
-#endif
 
   const QStringList setupStatements{
     QStringLiteral("PRAGMA page_size = 4096"),
