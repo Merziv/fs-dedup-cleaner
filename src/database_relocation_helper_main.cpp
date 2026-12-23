@@ -618,7 +618,12 @@ int runRequest(const dedup::DatabaseRelocationHelperRequest& request)
       {
         // The cheap header check runs before this estimate, so a hostile sparse source can't make
         // the helper open SQLite just to compute the reserve for a fresh database.
-        if (auto size = Service::inspectDatabaseSize(request.sourceDatabasePath); !size)
+        std::expected<Service::DatabaseSizeInfo, QString> size;
+        if (!request.sourceDatabasePath.isEmpty())
+        {
+          size = Service::inspectDatabaseSize(request.sourceDatabasePath);
+        }
+        if (!size)
         {
           inspection.errorMessage = size.error();
         }

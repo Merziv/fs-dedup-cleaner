@@ -9,6 +9,9 @@ Dialog {
 
     required property var controller
     property bool actionStarted: false
+    readonly property bool currentDataMissing: root.controller.candidateDatabaseValid
+                                               && !root.controller.candidateDatabaseExists
+                                               && root.controller.candidateDatabaseMigrationRequiredBytes === 0
 
     objectName: "databaseDecisionDialog"
     parent: Overlay.overlay
@@ -104,6 +107,7 @@ Dialog {
 
             FluentButton {
                 objectName: "migrateDatabaseButton"
+                visible: !root.currentDataMissing
                 text: qsTr("Move data here")
                 kind: "primary"
                 enabled: root.controller.candidateDatabasePath.length > 0
@@ -129,7 +133,9 @@ Dialog {
         spacing: FluentTheme.space12
         Accessible.role: Accessible.Dialog
         Accessible.name: root.title
-        Accessible.description: qsTr("Choose whether to move your saved scan data here or start fresh")
+        Accessible.description: root.currentDataMissing
+                                ? qsTr("Choose whether to start fresh here")
+                                : qsTr("Choose whether to move your saved scan data here or start fresh")
 
         Text {
             Layout.fillWidth: true
@@ -176,6 +182,10 @@ Dialog {
             visible: root.controller.candidateDatabaseRequiredBytes > 0
             text: root.controller.candidateDatabaseExists
                   ? ""
+                  : root.currentDataMissing
+                  ? qsTr("Start fresh needs %1 free.")
+                      .arg(root.controller.formatBytesForUi(
+                               root.controller.candidateDatabaseFreshRequiredBytes))
                   : qsTr("Start fresh needs %1 free. Moving your data needs %2 free.")
                       .arg(root.controller.formatBytesForUi(
                                root.controller.candidateDatabaseFreshRequiredBytes))
@@ -214,7 +224,9 @@ Dialog {
         Text {
             objectName: "freshDatabaseExplanation"
             Layout.fillWidth: true
-            text: qsTr("Start fresh clears saved scan results. Your folders, settings and Recycle Bin history are kept, and your files are not affected.")
+            text: root.currentDataMissing
+                  ? qsTr("The current file is missing, so there is nothing to move. Start fresh keeps your folders and settings. The saved results and Recycle Bin history from the missing file are not carried over.")
+                  : qsTr("Start fresh clears saved scan results. Your folders, settings and Recycle Bin history are kept, and your files are not affected.")
             color: FluentTheme.textSecondary
             font.pixelSize: 12
             wrapMode: Text.Wrap

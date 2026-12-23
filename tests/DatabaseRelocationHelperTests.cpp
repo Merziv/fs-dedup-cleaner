@@ -590,6 +590,26 @@ private slots:
     QCOMPARE(result.exceededLimit, QStringLiteral("process CPU time"));
   }
 
+  void clientInspectsAnEmptyFolderWithoutASourceDatabase()
+  {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    dedup::DatabaseRelocationHelperRequest request;
+    request.operation = dedup::DatabaseRelocationHelperOperation::InspectCandidate;
+    request.destinationDatabasePath = directory.filePath(QStringLiteral("fresh.sqlite"));
+    request.operatingReserveBytes = 4096;
+
+    const auto accepted = dedup::DatabaseRelocationHelperClient().run(request);
+    QVERIFY2(accepted.success, qPrintable(accepted.errorMessage));
+    QVERIFY(!accepted.finalEvent->candidateExists);
+    QCOMPARE(accepted.finalEvent->sourceBytes, qint64{0});
+    QCOMPARE(accepted.finalEvent->requiredBytes, qint64{16 * 1024 * 1024 + 4096});
+
+    // A named source that is gone stays an error: only the caller can decide to go on without it.
+    request.sourceDatabasePath = directory.filePath(QStringLiteral("missing.sqlite"));
+    QVERIFY(!dedup::DatabaseRelocationHelperClient().run(request).success);
+  }
+
   void clientValidatesExistingDatabaseOutsideAuthoritativeSource()
   {
     QTemporaryDir directory;

@@ -2110,6 +2110,8 @@ private slots:
   void startupClearsRelocationAfterSourceReactivation();
   void startupFinishesRelocationWhoseSourceIsAlreadyTheGuard();
   void startupMissingManifestSelectedDatabaseFailsClosedWithoutCreatingIt();
+  void missingDatabaseStartsFreshInAnEmptyFolder_data();
+  void missingDatabaseStartsFreshInAnEmptyFolder();
   void startupCopyReadyPublishesTemporaryAndRetainsMigrateIntent();
   void startupCopyReadyAcceptsRenameCompletedPhysicalDestination();
   void startupCopyReadyUseExistingRetainsSourceBackup();
@@ -3797,6 +3799,9 @@ void AppControllerStartupTests::startupMissingManifestSelectedDatabaseFailsClose
   };
 
   QVERIFY2(pickReplacement(), qPrintable(controller.candidateDatabaseWarning()));
+  QVERIFY2(
+    !controller.candidateDatabaseWarning().contains(QStringLiteral("backup")),
+    qPrintable(controller.candidateDatabaseWarning()));
   controller.activateExistingDatabaseCandidate();
   QVERIFY(controller.databaseStorageOperationInProgress());
   QVERIFY(controller.databaseStorageCancellable());
@@ -3814,6 +3819,105 @@ void AppControllerStartupTests::startupMissingManifestSelectedDatabaseFailsClose
   QCOMPARE(QDir::cleanPath(controller.databasePath()), QDir::cleanPath(replacementPath));
   QVERIFY(controller.databaseStorageError().isEmpty());
   QVERIFY(!controller.databaseStorageOperationInProgress());
+}
+
+void AppControllerStartupTests::missingDatabaseStartsFreshInAnEmptyFolder_data()
+{
+  QTest::addColumn<QString>("target");
+  QTest::newRow("another folder") << QStringLiteral("another");
+  QTest::newRow("folder of the missing file") << QStringLiteral("missing");
+  // The move away from the default folder left a compatibility guard there.
+  QTest::newRow("default folder") << QStringLiteral("default");
+  QTest::newRow("return to default") << QStringLiteral("return");
+}
+
+void AppControllerStartupTests::missingDatabaseStartsFreshInAnEmptyFolder()
+{
+  QFETCH(QString, target);
+  resetAppDataDirectoryOrFail();
+  QTemporaryDir scopeDirectory;
+  QTemporaryDir missingDirectory;
+  QTemporaryDir anotherDirectory;
+  QVERIFY(scopeDirectory.isValid());
+  QVERIFY(missingDirectory.isValid());
+  QVERIFY(anotherDirectory.isValid());
+  const QString expectedScope = QDir::cleanPath(scopeDirectory.path());
+  const QString missingPath = missingDirectory.filePath(QStringLiteral("dedup_cache_safe.sqlite"));
+  const auto pickFolder = [](AppController& controller, const QString& folder) {
+    controller.validateDatabaseDirectoryUrl(QUrl::fromLocalFile(folder));
+    return QTest::qWaitFor(
+             [&]() {
+               return !controller.m_databaseCandidateWatcher.isRunning()
+                      && controller.candidateDatabaseWarning()
+                           != QStringLiteral("Validating the selected database location...");
+             },
+             15000)
+           && controller.candidateDatabaseValid()
+           && QTest::qWaitFor([&]() { return controller.canChangeDatabaseLocation(); }, 10000);
+  };
+
+  QString defaultPath;
+  {
+    AppController controller;
+    controller.startApplicationServices();
+    QTRY_VERIFY_WITH_TIMEOUT(
+      controller.statusMessage().startsWith(QStringLiteral("Ready.")), 10000);
+    controller.addScope(expectedScope);
+    defaultPath = controller.databasePath();
+    QVERIFY2(
+      pickFolder(controller, missingDirectory.path()),
+      qPrintable(controller.candidateDatabaseWarning()));
+    controller.migrateDatabaseToCandidate();
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.databaseStorageOperationInProgress(), 30000);
+    QTRY_VERIFY_WITH_TIMEOUT(controller.m_databaseReady, 30000);
+    QVERIFY2(
+      controller.databaseStorageError().isEmpty(), qPrintable(controller.databaseStorageError()));
+    QCOMPARE(QDir::cleanPath(controller.databasePath()), QDir::cleanPath(missingPath));
+  }
+  for (const char* suffix : {"", "-wal", "-shm", "-journal"})
+  {
+    const QString path = missingPath + QLatin1StringView(suffix);
+    QVERIFY(!QFileInfo::exists(path) || QFile::remove(path));
+  }
+
+  AppController controller;
+  controller.startApplicationServices();
+  QVERIFY(!controller.databaseLocationAvailable());
+  QString expectedPath = defaultPath;
+  if (target == QStringLiteral("return"))
+  {
+    controller.returnDatabaseToDefault();
+  }
+  else
+  {
+    if (target == QStringLiteral("another"))
+    {
+      expectedPath = anotherDirectory.filePath(QStringLiteral("dedup_cache_safe.sqlite"));
+    }
+    else if (target == QStringLiteral("missing"))
+    {
+      expectedPath = missingPath;
+    }
+    QVERIFY2(
+      pickFolder(controller, QFileInfo(expectedPath).absolutePath()),
+      qPrintable(controller.candidateDatabaseWarning()));
+    QVERIFY(!controller.candidateDatabaseExists());
+    QVERIFY(controller.candidateDatabaseFreshAllowed());
+    QVERIFY(!controller.candidateDatabaseMigrationAllowed());
+    QCOMPARE(controller.candidateDatabaseMigrationRequiredBytes(), qint64{0});
+    controller.createFreshDatabaseAtCandidate();
+  }
+  QTRY_VERIFY2_WITH_TIMEOUT(
+    controller.m_databaseReady,
+    qPrintable(controller.databaseStorageError() + controller.statusMessage()), 30000);
+  QVERIFY2(
+    controller.databaseStorageError().isEmpty(), qPrintable(controller.databaseStorageError()));
+  QVERIFY2(!controller.scanIndexResetRequired(), qPrintable(controller.statusMessage()));
+  QCOMPARE(QDir::cleanPath(controller.databasePath()), QDir::cleanPath(expectedPath));
+  QVERIFY(containsPathEquivalent(controller.scopes(), expectedScope));
+  const auto location = dedup::DatabaseStorageManifest::resolve();
+  QVERIFY(location.has_value());
+  QCOMPARE(QDir::cleanPath(location->databasePath), QDir::cleanPath(expectedPath));
 }
 
 void AppControllerStartupTests::startupCopyReadyPublishesTemporaryAndRetainsMigrateIntent()

@@ -199,13 +199,15 @@ public:
     const PendingDatabaseRelocation& pending, QString* errorMessage = nullptr);
   [[nodiscard]] static bool discardActivatedCompatibilityGuard(
     const PendingDatabaseRelocation& pending, QString* errorMessage = nullptr);
+  // Leaves every other file alone and returns false.
+  static bool removeCompatibilityGuard(const QString& path);
   // Quick SQLite header and size check before the expensive schema, journal or integrity
   // validation. The helper process uses it too, to reject hostile sparse files before opening
   // SQLite.
   [[nodiscard]] static std::expected<DatabaseSizeInfo, QString>
     inspectDatabaseSize(const QString& databasePath);
-  // Upper estimate, in bytes, of the database Start fresh creates. Returns -1 when the source
-  // cannot be inspected.
+  // Upper estimate, in bytes, of the database Start fresh creates. An empty path means there is no
+  // source to keep anything from. Returns -1 when a named source cannot be inspected.
   [[nodiscard]] static qint64 estimateFreshDatabaseBytes(const QString& databasePath);
 
   // Publishes only inside the destination directory. Never removes, renames or changes the source

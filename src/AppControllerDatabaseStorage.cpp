@@ -2497,6 +2497,7 @@ void AppController::validateDatabaseDirectoryUrl(const QUrl& folderUrl)
   m_candidateDatabaseWarning = QStringLiteral("Validating the selected database location...");
 
   const QString sourcePath = m_database.databasePath();
+  const bool sourceMissing = !QFileInfo::exists(sourcePath);
   const auto location = dedup::DatabaseStorageManifest::resolve();
   const bool canonicalRestore = location && !location->pendingRelocation
     && storagePathsEqual(location->databasePath, sourcePath)
@@ -2513,7 +2514,13 @@ void AppController::validateDatabaseDirectoryUrl(const QUrl& folderUrl)
     promise->finish();
   };
   const auto candidateTask = QtConcurrent::run(
-    [generation, directory, sourcePath, canonicalRestore, cancellation, deliverResult]() {
+    [generation,
+     directory,
+     sourcePath,
+     sourceMissing,
+     canonicalRestore,
+     cancellation,
+     deliverResult]() {
       DatabaseCandidateResult result;
       result.generation = generation;
       result.databasePath =
@@ -2535,7 +2542,10 @@ void AppController::validateDatabaseDirectoryUrl(const QUrl& folderUrl)
       dedup::DatabaseRelocationHelperRequest request;
       request.operation = dedup::DatabaseRelocationHelperOperation::InspectCandidate;
       request.mode = dedup::DatabaseRelocationService::PrepareMode::ExistingDatabaseSnapshot;
-      request.sourceDatabasePath = sourcePath;
+      if (!sourceMissing)
+      {
+        request.sourceDatabasePath = sourcePath;
+      }
       request.destinationDatabasePath = result.databasePath;
       if (canonicalRestore && QFileInfo::exists(result.databasePath))
       {
@@ -2581,9 +2591,11 @@ void AppController::validateDatabaseDirectoryUrl(const QUrl& folderUrl)
         result.validation.errorMessage = event.errorMessage;
         result.warning =
           result.valid && result.exists
-            ? QStringLiteral(
-                "A valid existing database was found. It will be activated without merging; "
-                "the current database will be retained as an inactive backup. %1")
+            ? (sourceMissing
+                 ? QStringLiteral("A valid existing database was found. %1")
+                 : QStringLiteral(
+                     "A valid existing database was found. It will be activated without merging; "
+                     "the current database will be retained as an inactive backup. %1"))
                 .arg(event.warningMessage)
                 .trimmed()
             : (result.valid ? event.warningMessage : event.errorMessage);
@@ -2591,6 +2603,12 @@ void AppController::validateDatabaseDirectoryUrl(const QUrl& folderUrl)
       else
       {
         result.warning = helperResult.errorMessage;
+      }
+      if (sourceMissing)
+      {
+        // Nothing can be moved, so the migration keeps its defaults: not allowed, 0 bytes.
+        deliverResult(std::move(result));
+        return;
       }
       const auto sourceFootprint =
         dedup::DatabaseRelocationService::databaseFootprintBytesForAdmission(sourcePath);
@@ -2720,6 +2738,14 @@ void AppController::beginDatabaseStorageOperation(const DatabaseStorageAction ac
         ? QStringLiteral("The destination does not have enough free space to migrate the database.")
         : QStringLiteral("The destination does not have enough free space to start fresh.");
     emit databaseStorageChanged();
+    return;
+  }
+
+  if (
+    action == DatabaseStorageAction::Fresh && !m_databaseReady
+    && !QFileInfo::exists(m_database.databasePath()))
+  {
+    switchDatabaseWithoutMoving(m_candidateDatabasePath);
     return;
   }
 
@@ -3204,33 +3230,23 @@ void AppController::onDatabaseStorageOperationFinished()
     return;
   }
 
-  QString rebindError;
   if (result.recoverySelection)
   {
-    if (result.success)
-    {
-      const auto recovered =
-        dedup::DatabaseStorageManifest::selectActiveForRecovery(result.destinationDatabasePath);
-      result.success =
-        recovered && m_database.rebindDatabasePath(result.destinationDatabasePath, &rebindError);
-      result.errorMessage = recovered ? rebindError : recovered.error();
-    }
     m_databaseStoragePhase = DatabaseStoragePhase::Idle;
     m_databaseStorageStage.clear();
     m_databaseStorageCancellable = false;
     if (result.success)
     {
-      startDatabaseInitialization();
+      switchDatabaseWithoutMoving(result.destinationDatabasePath);
+      return;
     }
-    else
-    {
-      m_databaseStorageError = result.errorMessage.isEmpty()
-                                 ? QStringLiteral("Database relocation failed.")
-                                 : result.errorMessage;
-    }
+    m_databaseStorageError = result.errorMessage.isEmpty()
+                               ? QStringLiteral("Database relocation failed.")
+                               : result.errorMessage;
     emit databaseStorageChanged();
     return;
   }
+  QString rebindError;
   if (!result.success)
   {
     m_databaseStoragePhase = DatabaseStoragePhase::Idle;
@@ -3296,6 +3312,23 @@ void AppController::onDatabaseStorageOperationFinished()
   startDatabaseInitialization();
 }
 
+void AppController::switchDatabaseWithoutMoving(const QString& databasePath)
+{
+  const auto selected = dedup::DatabaseStorageManifest::selectActiveForRecovery(databasePath);
+  QString rebindError;
+  if (!selected || !m_database.rebindDatabasePath(databasePath, &rebindError))
+  {
+    m_databaseStorageError = selected ? rebindError : selected.error();
+    emit databaseStorageChanged();
+    return;
+  }
+  // An earlier move away left the guard, and startup would ask to clear it like an old database.
+  dedup::DatabaseRelocationService::removeCompatibilityGuard(databasePath);
+  m_databaseStorageError.clear();
+  emit databaseStorageChanged();
+  startDatabaseInitialization();
+}
+
 void AppController::retryDatabaseLocation()
 {
   if (m_scanCacheResetDrainActive || m_scanCacheResetReinitializationPending)
@@ -3324,45 +3357,13 @@ void AppController::returnDatabaseToDefault()
     return;
   }
   const auto location = dedup::DatabaseStorageManifest::resolve();
-  if (!location)
+  if (
+    !location
+    || (!m_databaseReady && !m_databaseInitializing && !m_databaseStorageError.isEmpty()))
   {
-    const auto roots = dedup::DatabaseStorageManifest::systemRoots();
-    const QString defaultPath =
-      QDir(roots.localAppDataDirectory).filePath(QStringLiteral("dedup_cache_safe.sqlite"));
-    const auto recovered =
-      dedup::DatabaseStorageManifest::selectActiveForRecovery(defaultPath, roots);
-    QString rebindError;
-    if (
-      !recovered
-      || !m_database.rebindDatabasePath(defaultPath, &rebindError))
-    {
-      m_databaseStorageError = recovered ? rebindError : recovered.error();
-      emit databaseStorageChanged();
-      return;
-    }
-    m_databaseStorageError.clear();
-    emit databaseStorageChanged();
-    startDatabaseInitialization();
-    return;
-  }
-  if (!m_databaseReady && !m_databaseInitializing && !m_databaseStorageError.isEmpty())
-  {
-    const auto recovered = dedup::DatabaseStorageManifest::selectActiveForRecovery(
-      location->defaultDatabasePath,
-      {location->roamingAppDataDirectory, location->localAppDataDirectory});
-    QString rebindError;
-    if (
-      !recovered
-      || !m_database.rebindDatabasePath(
-        location->defaultDatabasePath, &rebindError))
-    {
-      m_databaseStorageError = recovered ? rebindError : recovered.error();
-      emit databaseStorageChanged();
-      return;
-    }
-    m_databaseStorageError.clear();
-    emit databaseStorageChanged();
-    startDatabaseInitialization();
+    switchDatabaseWithoutMoving(
+      QDir(dedup::DatabaseStorageManifest::systemRoots().localAppDataDirectory)
+        .filePath(QStringLiteral("dedup_cache_safe.sqlite")));
     return;
   }
   validateDatabaseDirectoryUrl(QUrl::fromLocalFile(QFileInfo(location->defaultDatabasePath).absolutePath()));

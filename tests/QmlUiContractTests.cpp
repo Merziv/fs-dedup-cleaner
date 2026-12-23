@@ -2045,6 +2045,12 @@ public:
     m_candidateDatabaseFreshRequiredBytes = requiredBytes;
     emit databaseCandidateChanged();
   }
+  void setCurrentDatabaseMissing()
+  {
+    m_candidateDatabaseMigrationAllowed = false;
+    m_candidateDatabaseMigrationRequiredBytes = 0;
+    emit databaseCandidateChanged();
+  }
 
   void populateModels()
   {
@@ -5397,6 +5403,35 @@ private slots:
     QVERIFY(QMetaObject::invokeMethod(existingButton, "click"));
     QCOMPARE(fixture.controller.existingDatabaseRequests(), 1);
     QCOMPARE(fixture.controller.databaseCandidateDismissals(), 1);
+  }
+
+  void databaseDecisionOffersOnlyStartFreshWhenCurrentDataIsMissing()
+  {
+    UiFixture fixture;
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QTest::qWait(100);
+
+    QObject* decision = findRequired(window, "databaseDecisionDialog");
+    QObject* migrateButton = findRequired(window, "migrateDatabaseButton");
+    QObject* spaceText = findRequired(window, "databaseCandidateSpaceText");
+    QObject* explanation = findRequired(window, "freshDatabaseExplanation");
+    fixture.controller.setDatabaseCandidate(
+      QStringLiteral("D:/dedup-index/dedup_cache_safe.sqlite"), false, true);
+    QVERIFY(QMetaObject::invokeMethod(decision, "open"));
+    QTRY_VERIFY(decision->property("visible").toBool());
+    QVERIFY(migrateButton->property("visible").toBool());
+    QVERIFY(
+      explanation->property("text").toString().contains(
+        QStringLiteral("Recycle Bin history are kept")));
+
+    fixture.controller.setCurrentDatabaseMissing();
+    QTRY_VERIFY(!migrateButton->property("visible").toBool());
+    QVERIFY(findRequired(window, "createFreshDatabaseButton")->property("enabled").toBool());
+    QVERIFY(!spaceText->property("text").toString().contains(QStringLiteral("Moving")));
+    QVERIFY(
+      explanation->property("text").toString().contains(QStringLiteral("nothing to move")));
   }
 
   void workspaceSplittersSupportKeyboardBoundsAndPersistence()

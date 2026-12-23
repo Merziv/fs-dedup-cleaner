@@ -1678,26 +1678,29 @@ Service::CandidateInspection Service::inspectDestination(const InspectRequest& r
     result.errorMessage = QStringLiteral("Relocation byte limits are invalid.");
     return result;
   }
-  const QFileInfo source(request.sourceDatabasePath);
-  if (!source.exists() || !source.isFile() || source.isSymLink())
+  if (!request.sourceDatabasePath.isEmpty())
   {
-    result.errorMessage =
-      QStringLiteral("The source database must be an existing regular non-link file.");
-    return result;
-  }
-  result.sourceDatabasePath = source.absoluteFilePath();
-  const auto sourceFootprint =
-    Service::databaseFootprintBytesForAdmission(result.sourceDatabasePath);
-  if (!sourceFootprint)
-  {
-    result.errorMessage =
-      QStringLiteral("The source database footprint could not be measured safely.");
-    return result;
-  }
-  result.sourceBytes = *sourceFootprint;
-  if (!enforceDatabaseByteBudget(result.sourceDatabasePath, &result.errorMessage))
-  {
-    return result;
+    const QFileInfo source(request.sourceDatabasePath);
+    if (!source.exists() || !source.isFile() || source.isSymLink())
+    {
+      result.errorMessage =
+        QStringLiteral("The source database must be an existing regular non-link file.");
+      return result;
+    }
+    result.sourceDatabasePath = source.absoluteFilePath();
+    const auto sourceFootprint =
+      Service::databaseFootprintBytesForAdmission(result.sourceDatabasePath);
+    if (!sourceFootprint)
+    {
+      result.errorMessage =
+        QStringLiteral("The source database footprint could not be measured safely.");
+      return result;
+    }
+    result.sourceBytes = *sourceFootprint;
+    if (!enforceDatabaseByteBudget(result.sourceDatabasePath, &result.errorMessage))
+    {
+      return result;
+    }
   }
   if (request.estimatedSnapshotBytes > Service::kMaximumDatabaseBytes)
   {
@@ -1915,6 +1918,11 @@ Service::PreparedRelocation Service::prepare(const PrepareRequest& request)
   result.mode = request.mode;
   result.destinationGuardIdentity = request.destination.destinationGuardIdentity;
   result.sourceAuthoritative = true;
+  if (request.destination.sourceDatabasePath.isEmpty())
+  {
+    result.errorMessage = QStringLiteral("The source path must not be empty.");
+    return result;
+  }
   const CandidateInspection inspection = inspectDestination(request.destination);
   result.sourceDatabasePath = inspection.sourceDatabasePath;
   result.destinationDatabasePath = inspection.destinationDatabasePath;
@@ -2635,12 +2643,16 @@ std::expected<DatabaseRelocationService::DatabaseSizeInfo, QString>
 
 qint64 Service::estimateFreshDatabaseBytes(const QString& databasePath)
 {
+  constexpr qint64 kSchemaAndIndexAllowance = 16LL * 1024LL * 1024LL;
+  if (databasePath.isEmpty())
+  {
+    return kSchemaAndIndexAllowance;
+  }
   const QFileInfo sourceInfo(databasePath);
   if (!sourceInfo.exists() || !sourceInfo.isFile())
   {
     return -1;
   }
-  constexpr qint64 kSchemaAndIndexAllowance = 16LL * 1024LL * 1024LL;
   const QString connection =
     QStringLiteral("relocation_fresh_estimate_%1")
       .arg(QUuid::createUuid().toString(QUuid::Id128));
@@ -2957,6 +2969,15 @@ bool Service::discardActivatedCompatibilityGuard(const PendingDatabaseRelocation
   if (!removePhysicalFileByHandle(std::move(*guard)))
   { setError(errorMessage, QStringLiteral("The retained compatibility guard could not be removed.")); return false; }
   return true;
+}
+
+bool Service::removeCompatibilityGuard(const QString& path)
+{
+  const auto identity = DatabaseStorageManifest::capturePhysicalIdentity(path, false);
+  auto guard =
+    inspectPhysicalFile(nativePath(path), {}, FileContentLeaseMode::NoWriteSharingForMutation);
+  return identity && guard && validateCompatibilityGuard(path, *identity, nullptr, &*guard)
+         && removePhysicalFileByHandle(std::move(*guard));
 }
 
 bool Service::rollbackPublishedDestination(

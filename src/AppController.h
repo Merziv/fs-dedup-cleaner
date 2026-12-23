@@ -2212,6 +2212,7 @@ private:
   void onDatabaseCandidateValidationFinished();
   void beginDatabaseStorageOperation(DatabaseStorageAction action);
   void onDatabaseStorageOperationFinished();
+  void switchDatabaseWithoutMoving(const QString& databasePath);
   bool databaseReadersIdle(const QString& allowedOperationId = {}) const;
 
   void onScanFinished();
