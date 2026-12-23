@@ -1499,6 +1499,8 @@ private slots:
   void activeDatabaseRetainsIdentityLeaseAgainstPathReplacement();
   void activeDatabaseRejectsMultiplyLinkedLeafBeforeOpen();
   void directoryIssuePagesFilterExclusionsAndClearHistory();
+  void directoryIssueFiltersIgnoreCaseOfNonAsciiNames_data();
+  void directoryIssueFiltersIgnoreCaseOfNonAsciiNames();
   void cancelledDirectoryIssueHistoryClearRollsBackAtomically();
   void legacySchemaIsDetectedWithoutMutation();
   void physicalV7SchemaIsDetectedWithoutMutation();
@@ -5997,6 +5999,81 @@ void DatabaseSchemaResetTests::cacheValidationMetadataSurvivesVacuum()
   QVERIFY2(resumedAfter.has_value(), qPrintable(error));
   QCOMPARE(resumedAfter->state, DatabaseManager::CacheValidationRunState::Running);
   QCOMPARE(resumedAfter->checkedCount, qint64{5});
+}
+
+void DatabaseSchemaResetTests::directoryIssueFiltersIgnoreCaseOfNonAsciiNames_data()
+{
+  QTest::addColumn<QString>("scope");
+  QTest::addColumn<QString>("folder");
+  QTest::addColumn<QString>("excluded");
+  QTest::addColumn<QString>("scopeFilter");
+  QTest::addColumn<bool>("isExcluded");
+  QTest::addColumn<bool>("scopeMatches");
+  const auto row = [](const char* name, const char* scope, const char* folder, const char* excluded,
+                      const char* scopeFilter, const bool isExcluded, const bool scopeMatches) {
+    QTest::newRow(name) << QString::fromUtf8(scope) << QString::fromUtf8(folder)
+                        << QString::fromUtf8(excluded) << QString::fromUtf8(scopeFilter)
+                        << isExcluded << scopeMatches;
+  };
+  row("capital", "D:/Zdjęcia/Łódź", "D:/Zdjęcia/Łódź/Święta/sub", "D:/Zdjęcia/Łódź/Święta",
+      "D:/Zdjęcia/Łódź", true, true);
+  row("folder itself", "D:/Zdjęcia/Łódź", "D:/Zdjęcia/Łódź/Święta", "D:/Zdjęcia/Łódź/Święta",
+      "d:/zdjęcia/łódź", true, true);
+  row("ascii", "D:/Photos", "D:/Photos/Easter/sub", "d:\\photos\\EASTER", "d:\\PHOTOS", true, true);
+  row("sibling", "D:/Zdjęcia", "D:/Zdjęcia/Święta 2", "D:/Zdjęcia/Święta", "D:/Zdję", false, false);
+  row("wildcards", "D:/P1", "D:/P1/abXcd", "D:/P1/ab_cd", "D:/P[1]", false, false);
+  row("whole drive", "D:/", "D:/x/y", "D:/", "D:/", true, true);
+}
+
+void DatabaseSchemaResetTests::directoryIssueFiltersIgnoreCaseOfNonAsciiNames()
+{
+  QFETCH(QString, scope);
+  QFETCH(QString, folder);
+  QFETCH(QString, excluded);
+  QFETCH(QString, scopeFilter);
+  QFETCH(bool, isExcluded);
+  QFETCH(bool, scopeMatches);
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  ScopedDatabase database(directory.filePath(QStringLiteral("issues.sqlite")));
+  QVERIFY(database.database.open());
+  QString error;
+  QVERIFY2(dedup::initializeEmptyDatabaseSchema(database.database, &error), qPrintable(error));
+  QSqlQuery seed(database.database);
+  QVERIFY2(
+    seed.exec(QStringLiteral(
+      "INSERT INTO scan_discovery_sessions("
+      "id,configuration_digest,generation,state,coverage_state,media_mode,"
+      "authorization_epoch,created_ms,updated_ms) VALUES(1,zeroblob(32),1,0,0,0,1,10,10)")),
+    qPrintable(seed.lastError().text()));
+  QVERIFY(seed.prepare(QStringLiteral(
+    "INSERT INTO scan_directory_issues("
+    "session_id,scope_ordinal,scope_path_key,directory_path_key,scope_locator,directory_locator,"
+    "reason_category,reason_text,first_seen_ms,last_seen_ms,occurrence_count) "
+    "VALUES(1,0,X'01',X'02',?,?,0,'access denied',5,5,1)")));
+  seed.addBindValue(scope);
+  seed.addBindValue(folder);
+  QVERIFY2(seed.exec(), qPrintable(seed.lastError().text()));
+
+  const DatabaseManager::DirectoryIssueCounts badge =
+    DatabaseManager::countDirectoryIssuesFromDatabase(database.database, 1, {excluded}, false);
+  QVERIFY2(badge.errorMessage.isEmpty(), qPrintable(badge.errorMessage));
+  QCOMPARE(badge.activeCount, qint64{isExcluded ? 0 : 1});
+
+  using Activity = DatabaseManager::DirectoryIssueActivityFilter;
+  const auto matching = [&](const Activity activity, const QString& scopeLocator) {
+    DatabaseManager::DirectoryIssuePageRequest request;
+    request.currentSessionId = 1;
+    request.activityFilter = activity;
+    request.scopeLocator = scopeLocator;
+    request.enabledExcludedScopes = {excluded};
+    const auto page =
+      DatabaseManager::loadDirectoryIssuePageFromDatabase(database.database, request);
+    return page.errorMessage.isEmpty() ? page.matchingCount : qint64{-1};
+  };
+  QCOMPARE(matching(Activity::Active, {}), qint64{isExcluded ? 0 : 1});
+  QCOMPARE(matching(Activity::Excluded, {}), qint64{isExcluded ? 1 : 0});
+  QCOMPARE(matching(Activity::All, scopeFilter), qint64{scopeMatches ? 1 : 0});
 }
 
 void DatabaseSchemaResetTests::directoryIssuePagesFilterExclusionsAndClearHistory()

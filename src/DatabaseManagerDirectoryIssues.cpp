@@ -34,6 +34,13 @@ QString escapeSqlLikeWithBang(const QString& value)
   return escaped;
 }
 
+// The added slash lets one prefix pattern match the folder itself and everything below it.
+dedup::ScopeLikeFilter issueFolderFilter(const QString& folder)
+{
+  return dedup::buildScopeLikeFilter(
+    {folder}, QStringLiteral("replace(issue.directory_locator,char(92),'/')||'/'"));
+}
+
 constexpr int kStorageDiagnosticsSampleRows = 128;
 constexpr int kStorageDiagnosticsMaxSchemaObjects = 256;
 constexpr qint64 kStorageDiagnosticsCellEstimateLimit = 1024 * 1024;
@@ -812,7 +819,7 @@ DatabaseManager::DirectoryIssuePage DatabaseManager::loadDirectoryIssuePageFromD
   const QStringList& excludedScopes = request.enabledExcludedScopes;
 
   const int pageSize = std::clamp(request.pageSize, 1, 100);
-  const QString normalizedScopeFilter = dedup::normalizePathForCompare(request.scopeLocator);
+  const auto scopeFilter = dedup::parseWindowsAbsoluteLocator(request.scopeLocator);
   const QString searchText = request.searchText.trimmed();
   const bool hasCursor = request.beforeLastSeenMs > 0 && request.beforeId > 0;
 
@@ -832,20 +839,21 @@ DatabaseManager::DirectoryIssuePage DatabaseManager::loadDirectoryIssuePageFromD
       spec.values.push_back(value);
       return QStringLiteral("?");
     };
-    const auto normalizedLocatorExpression = [](const QString& expression) {
-      return QStringLiteral("lower(replace(%1,char(92),'/'))").arg(expression);
-    };
     const auto exclusionPredicate = [&]() {
       QStringList terms;
       terms.reserve(excludedScopes.size());
       for (const QString& excluded : excludedScopes)
       {
-        terms.push_back(QStringLiteral(
-          "(%1 = ? COLLATE NOCASE OR %1 LIKE ? ESCAPE '!' COLLATE NOCASE)")
-          .arg(normalizedLocatorExpression(QStringLiteral("issue.directory_locator"))));
-        const QString normalized = dedup::normalizePathForCompare(excluded);
-        spec.values.push_back(normalized);
-        spec.values.push_back(escapeSqlLikeWithBang(normalized) + QStringLiteral("/%"));
+        const dedup::ScopeLikeFilter filter = issueFolderFilter(excluded);
+        if (filter.clause.isEmpty())
+        {
+          continue;
+        }
+        terms.push_back(filter.clause);
+        for (const QString& value : filter.values)
+        {
+          spec.values.push_back(value);
+        }
       }
       return terms;
     };
@@ -882,11 +890,12 @@ DatabaseManager::DirectoryIssuePage DatabaseManager::loadDirectoryIssuePageFromD
       spec.predicates.push_back(
         QStringLiteral("issue.reason_category = %1").arg(addValue(request.reasonCategory)));
     }
-    if (!normalizedScopeFilter.isEmpty())
+    if (scopeFilter)
     {
-      spec.predicates.push_back(QStringLiteral("%1 = lower(replace(?,char(92),'/'))")
-                                  .arg(normalizedLocatorExpression(QStringLiteral("issue.scope_locator"))));
-      spec.values.push_back(normalizedScopeFilter);
+      spec.predicates.push_back(
+        QStringLiteral("lower(replace(issue.scope_locator,char(92),'/')) GLOB ?"));
+      spec.values.push_back(dedup::buildCaseBlindSqlGlobPattern(
+        scopeFilter->lexical(), /*normalizeSeparators=*/false));
     }
     if (!searchText.isEmpty())
     {
@@ -1071,24 +1080,17 @@ DatabaseManager::DirectoryIssueCounts DatabaseManager::countDirectoryIssuesFromD
     return result;
   }
 
-  QStringList normalizedExclusions;
-  normalizedExclusions.reserve(enabledExcludedScopes.size());
+  QStringList exclusionClauses;
+  QStringList exclusionValues;
+  exclusionClauses.reserve(enabledExcludedScopes.size());
   for (const QString& exclusion : enabledExcludedScopes)
   {
-    const QString normalized = dedup::normalizePathForCompare(exclusion);
-    if (!normalized.isEmpty() && !normalizedExclusions.contains(normalized))
+    const dedup::ScopeLikeFilter filter = issueFolderFilter(exclusion);
+    if (!filter.clause.isEmpty())
     {
-      normalizedExclusions.push_back(normalized);
+      exclusionClauses.push_back(filter.clause);
+      exclusionValues.append(filter.values);
     }
-  }
-
-  QStringList exclusionClauses;
-  exclusionClauses.reserve(normalizedExclusions.size());
-  for ([[maybe_unused]] const QString& exclusion : std::as_const(normalizedExclusions))
-  {
-    exclusionClauses.push_back(QStringLiteral(
-      "(replace(issue.directory_locator, '\\', '/') = ? COLLATE NOCASE OR "
-      "replace(issue.directory_locator, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE)"));
   }
 
   QString activeSql = QStringLiteral(
@@ -1107,11 +1109,9 @@ DatabaseManager::DirectoryIssueCounts DatabaseManager::countDirectoryIssuesFromD
   }
   int bindIndex = 0;
   activeQuery.bindValue(bindIndex++, currentSessionId);
-  for (const QString& exclusion : std::as_const(normalizedExclusions))
+  for (const QString& value : std::as_const(exclusionValues))
   {
-    activeQuery.bindValue(bindIndex++, exclusion);
-    activeQuery.bindValue(
-      bindIndex++, escapeSqlLikeWithBang(exclusion) + QStringLiteral("/%"));
+    activeQuery.bindValue(bindIndex++, value);
   }
   if (!activeQuery.exec() || !activeQuery.next())
   {

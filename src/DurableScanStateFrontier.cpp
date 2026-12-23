@@ -6040,7 +6040,7 @@ DiscoveryProgress DurableScanState::progress(
       if (!normalized.isEmpty() && !enabledExclusionKeys.contains(normalized))
       {
         enabledExclusionKeys.insert(normalized);
-        enabledExclusions.push_back(normalized);
+        enabledExclusions.push_back(exclusions.value(0).toString());
       }
     }
     return !exclusions.lastError().isValid();
@@ -6061,17 +6061,23 @@ DiscoveryProgress DurableScanState::progress(
     if (!normalized.isEmpty() && !enabledExclusionKeys.contains(normalized))
     {
       enabledExclusionKeys.insert(normalized);
-      enabledExclusions.push_back(normalized);
+      enabledExclusions.push_back(locator);
     }
   }
 
   QStringList activeIssueClauses;
+  QStringList activeIssueValues;
   activeIssueClauses.reserve(enabledExclusions.size());
-  for ([[maybe_unused]] const QString& exclusion : std::as_const(enabledExclusions))
+  for (const QString& exclusion : std::as_const(enabledExclusions))
   {
-    activeIssueClauses.push_back(QStringLiteral(
-      "(replace(issue.directory_locator, '\\', '/') = ? COLLATE NOCASE OR "
-      "replace(issue.directory_locator, '\\', '/') LIKE ? ESCAPE '!' COLLATE NOCASE)"));
+    // The added slash lets one prefix pattern match the folder itself and everything below it.
+    const ScopeLikeFilter filter = buildScopeLikeFilter(
+      {exclusion}, QStringLiteral("replace(issue.directory_locator,char(92),'/')||'/'"));
+    if (!filter.clause.isEmpty())
+    {
+      activeIssueClauses.push_back(filter.clause);
+      activeIssueValues.append(filter.values);
+    }
   }
   QString activeIssueSql = QStringLiteral(
     "SELECT issue.scope_ordinal, scope.volume_key, COUNT(*) "
@@ -6094,11 +6100,9 @@ DiscoveryProgress DurableScanState::progress(
   }
   int activeIssueBindIndex = 0;
   activeIssues.bindValue(activeIssueBindIndex++, sessionId);
-  for (const QString& exclusion : std::as_const(enabledExclusions))
+  for (const QString& value : std::as_const(activeIssueValues))
   {
-    activeIssues.bindValue(activeIssueBindIndex++, exclusion);
-    activeIssues.bindValue(
-      activeIssueBindIndex++, escapeSqlLikeWithBang(exclusion) + QStringLiteral("/%"));
+    activeIssues.bindValue(activeIssueBindIndex++, value);
   }
   if (!activeIssues.exec())
   {
