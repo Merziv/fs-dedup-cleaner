@@ -13,6 +13,7 @@
 #include <QtTest/QSignalSpy>
 #include <QtTest/QTest>
 #include <memory>
+#include <vector>
 
 namespace {
 
@@ -128,6 +129,47 @@ private slots:
     QVERIFY(!newFinished.isEmpty() || newFinished.wait(4000));
     delete oldResponse;
     delete newResponse;
+  }
+
+  void requestAfterCancelledLoadDecodesAgain()
+  {
+    QTemporaryDir directory;
+    const QString path = createImageFixture(&directory);
+    QVERIFY(!path.isEmpty());
+    ThumbnailProvider provider;
+    const QString id = thumbnailId(path, 12);
+    std::unique_ptr<QQuickImageResponse> scrolledAway(
+      provider.requestImageResponse(id, QSize(96, 96)));
+    QSignalSpy cancelled(scrolledAway.get(), &QQuickImageResponse::finished);
+    scrolledAway->cancel();
+    std::unique_ptr<QQuickImageResponse> scrolledBack(
+      provider.requestImageResponse(id, QSize(96, 96)));
+    QSignalSpy finished(scrolledBack.get(), &QQuickImageResponse::finished);
+    QVERIFY(!finished.isEmpty() || finished.wait(4000));
+    QVERIFY(!cancelled.isEmpty() || cancelled.wait(4000));
+    QVERIFY2(scrolledBack->errorString().isEmpty(), qPrintable(scrolledBack->errorString()));
+  }
+
+  void videosWaitForTheirTurnInsteadOfFailing()
+  {
+    // The queue has to outlast the 4.5 s that a caller without a cancel token waits.
+    QTemporaryDir directory;
+    const QString path = dedup::test::createH264VideoFixture(&directory);
+    QVERIFY(!path.isEmpty());
+    ThumbnailProvider provider;
+    std::vector<std::unique_ptr<QQuickImageResponse>> responses;
+    int open = 0;
+    for (int index = 0; index < 30; ++index)
+    {
+      const int width = 96 + index;
+      responses.emplace_back(
+        provider.requestImageResponse(thumbnailId(path, 100, width), QSize(width, 96)));
+      ++open;
+      connect(responses.back().get(), &QQuickImageResponse::finished, this, [&open] { --open; });
+    }
+    QTRY_COMPARE_WITH_TIMEOUT(open, 0, 60'000);
+    for (const auto& response : responses)
+      QVERIFY2(response->errorString().isEmpty(), qPrintable(response->errorString()));
   }
 
   void asyncVideoRequestDecodesH264InsteadOfReturningPlaceholder()

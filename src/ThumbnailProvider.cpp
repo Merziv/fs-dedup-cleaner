@@ -60,9 +60,17 @@ QSemaphore& videoThumbnailDecodeSemaphore()
 class SemaphoreReleaseGuard
 {
 public:
-  explicit SemaphoreReleaseGuard(QSemaphore& semaphore, const int timeoutMs = 0)
-    : m_semaphore(semaphore), m_acquired(m_semaphore.tryAcquire(1, qMax(0, timeoutMs)))
-  {}
+  // timeoutMs applies only without a cancel token.
+  explicit SemaphoreReleaseGuard(
+    QSemaphore& semaphore, const int timeoutMs = 0, const std::atomic_bool* cancelToken = nullptr)
+    : m_semaphore(semaphore)
+    , m_acquired(m_semaphore.tryAcquire(1, cancelToken != nullptr ? 0 : qMax(0, timeoutMs)))
+  {
+    while (!m_acquired && cancelToken != nullptr && !cancelToken->load())
+    {
+      m_acquired = m_semaphore.tryAcquire(1, 100);
+    }
+  }
 
   ~SemaphoreReleaseGuard()
   {
@@ -275,7 +283,8 @@ public:
     {
       QMutexLocker locker(&state->cacheMutex);
       const auto existing = state->inFlightLoads.constFind(key);
-      if (existing != state->inFlightLoads.constEnd())
+      // A cancelled load stays in the map until its thread ends and only delivers an empty image.
+      if (existing != state->inFlightLoads.constEnd() && !existing.value()->cancelToken->load())
       {
         m_load = existing.value();
       }
@@ -1130,12 +1139,11 @@ QImage ThumbnailProvider::loadThumbnail(
   }
   else if (isVideo)
   {
-    // A running helper has a four-second deadline. Waiting slightly longer keeps the second request
-    // asynchronous, so it doesn't get a sticky placeholder just because the first video is still
-    // decoding. The pool has two threads: lend this one out while it waits for the single video
-    // slot, or a second video stalls every image decode behind it.
+    // Videos decode one at a time, so a request waits for its turn until its tile is gone. Every
+    // helper has a four-second deadline, so the queue moves. The pool has two threads: lend this
+    // one out while it waits, or a second video stalls every image decode.
     thumbnailThreadPool().releaseThread();
-    SemaphoreReleaseGuard decodeSlot(videoThumbnailDecodeSemaphore(), 4500);
+    SemaphoreReleaseGuard decodeSlot(videoThumbnailDecodeSemaphore(), 4500, effectiveCancelToken);
     thumbnailThreadPool().reserveThread();
     if (decodeSlot.acquired())
     {

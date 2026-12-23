@@ -5,11 +5,14 @@
 #include <QtCore/QDir>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
+#include <QtCore/QProcess>
 #include <QtCore/QTemporaryDir>
+#include <QtCore/QThread>
 #include <QtGui/QColor>
 #include <QtGui/QImage>
 #include <QtTest/QTest>
 #include <atomic>
+#include <thread>
 
 namespace {
 
@@ -169,6 +172,49 @@ private slots:
     QVERIFY(result.workerFailed);
     QVERIFY(!result.timedOut);
     QVERIFY(timer.elapsed() < 1000);
+  }
+
+  void decodeDoesNotWaitForUnrelatedProcess()
+  {
+    // A process started while the client creates its pipes can inherit the reply pipe and keep it
+    // open. The start delay sweeps over that short window.
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = QDir(directory.path()).filePath(QStringLiteral("source.png"));
+    QImage source(64, 64, QImage::Format_RGB32);
+    source.fill(Qt::red);
+    QVERIFY(source.save(path, "PNG"));
+    const QString hangingProgram = QDir(QCoreApplication::applicationDirPath())
+                                     .filePath(QStringLiteral("fs_dedup_media_worker_hang.exe"));
+    dedup::MediaWorkerClient::Options options;
+    options.imageTimeoutMs = 10'000;
+    const dedup::MediaWorkerClient client(options);
+    for (int round = 0; round < 24; ++round)
+    {
+      std::atomic_bool go = false;
+      std::atomic_bool decoded = false;
+      dedup::MediaWorkerClient::Result result;
+      std::jthread decode([&] {
+        while (!go.load()) {}
+        result = client.decodeThumbnail(path, QSize(64, 64), dedup::MediaWorkerKind::Image);
+        decoded.store(true);
+      });
+      go.store(true);
+      QElapsedTimer timer;
+      timer.start();
+      while (timer.nsecsElapsed() < round * 100'000LL) {}
+      QProcess unrelated;
+      unrelated.start(hangingProgram, QStringList{});
+      const bool started = unrelated.waitForStarted();
+      while (!decoded.load() && timer.elapsed() < 5'000) QThread::msleep(5);
+      const bool finishedInTime = decoded.load();
+      unrelated.kill();
+      unrelated.waitForFinished();
+      decode.join();
+      QVERIFY(started);
+      QVERIFY2(finishedInTime, qPrintable(QStringLiteral("round %1").arg(round)));
+      QVERIFY2(!result.image.isNull(), describeResult(result).constData());
+    }
   }
 
   void hungWorkerIsKilledAtDeadline()

@@ -142,32 +142,6 @@ bool drainPipe(const HANDLE pipe, QByteArray* output)
   return true;
 }
 
-bool drainPipeToEnd(const HANDLE pipe, QByteArray* output)
-{
-  if (output == nullptr)
-  {
-    return false;
-  }
-  QByteArray buffer(64 * 1024, Qt::Uninitialized);
-  for (;;)
-  {
-    DWORD read = 0;
-    if (!ReadFile(pipe, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr))
-    {
-      return GetLastError() == ERROR_BROKEN_PIPE;
-    }
-    if (read == 0)
-    {
-      return true;
-    }
-    if (output->size() + static_cast<qsizetype>(read) > MediaWorkerMaxFrameBytes + 12U)
-    {
-      return false;
-    }
-    output->append(buffer.data(), static_cast<qsizetype>(read));
-  }
-}
-
 #endif
 
 }  // namespace
@@ -458,7 +432,9 @@ MediaWorkerClient::Result MediaWorkerClient::decodeThumbnail(
       return result;
     }
   }
-  if (!drainPipeToEnd(parentOutput.get(), &responseBytes))
+  // The worker has exited, so its whole reply is already in the pipe. Do not wait for EOF: a helper
+  // that another thread starts can inherit the write end and keep it open for as long as it runs.
+  if (!drainPipe(parentOutput.get(), &responseBytes))
   {
     result.workerFailed = true;
     result.errorCode = ErrorCode::OutputRead;

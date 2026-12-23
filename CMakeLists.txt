@@ -887,7 +887,7 @@ if(BUILD_TESTING)
     add_test(
         NAME fs_dedup_cleaner_thumbnail_provider_tests
         COMMAND fs_dedup_cleaner_thumbnail_provider_tests)
-    set_tests_properties(fs_dedup_cleaner_thumbnail_provider_tests PROPERTIES TIMEOUT 30)
+    set_tests_properties(fs_dedup_cleaner_thumbnail_provider_tests PROPERTIES TIMEOUT 90)
 
     add_executable(fs_dedup_cleaner_native_directory_walker_tests
         tests/NativeDirectoryWalkerTests.cpp
