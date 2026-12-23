@@ -4752,17 +4752,10 @@ void AppController::handleScanProgress(ScanProgress progressPacket, quint64 scan
                                                       packetPlanned))
                                              : (startsNewPlanGeneration
                                                   ? qMax<qint64>(packetPlanned, candidateDiscovered)
-                                                  : (progressPacket.candidatePlanCountSessionWide
-                                                       ? qMax<qint64>(
-                                                           m_scanPlannedTotal,
-                                                           qMax<qint64>(
-                                                             packetPlanned,
-                                                             candidateDiscovered))
-                                                       : qMax<qint64>(
-                                                           m_scanPlannedTotal,
-                                                           qMax<qint64>(
-                                                             packetPlanned,
-                                                             candidateDiscovered)))));
+                                                  : qMax<qint64>(
+                                                      m_scanPlannedTotal,
+                                                      qMax<qint64>(
+                                                        packetPlanned, candidateDiscovered))));
   // The total is fixed once discovery has closed. A late slot packet can still carry a larger local
   // count, but it must not change the total or make the ETA fit a different one. Log the packet and
   // ignore its mutable telemetry below.

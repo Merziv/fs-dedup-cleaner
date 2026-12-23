@@ -2666,13 +2666,9 @@ bool DurableScanState::markCandidateMembershipsCheckedInTransaction(
     }
     return rollback(database, database.lastError().text(), errorMessage);
   }
-  if (newlyCheckedCount != nullptr && manageTransaction)
+  if (newlyCheckedCount != nullptr)
   {
-    *newlyCheckedCount = durableDelta;
-  }
-  else if (newlyCheckedCount != nullptr)
-  {
-    // The caller owns the transaction and may publish this delta only after it commits.
+    // A caller that owns the transaction may publish this delta only after it commits.
     *newlyCheckedCount = durableDelta;
   }
   return true;

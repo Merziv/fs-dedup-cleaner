@@ -3684,19 +3684,11 @@ if (!preparedRollingPass && !journalBaselines.isEmpty())
       markJournalFallback();
       continue;
     }
-    if (delta->checkpoint.nextUsn < baseline.fenceUsn)
-    {
-      // Apply this page and save its lossless resume cursor. The session stays Partial and the next
-      // take continues from there without falling back to a whole-root traversal.
-      journalReconciliationMorePending = true;
-    }
-    else
-    {
-      // After the last page commits, a continuation without a read checks journal
-      // identity/retention again and finishes the captured fence. It must not extend the fence to a
-      // newer head seen during publication.
-      journalReconciliationMorePending = true;
-    }
+    // Apply this page and save its lossless resume cursor. The session stays Partial and the next
+    // take continues from there without falling back to a whole-root traversal. After the last page
+    // commits, a continuation without a read checks journal identity/retention again and finishes
+    // the captured fence. It must not extend the fence to a newer head seen during publication.
+    journalReconciliationMorePending = true;
 
     journalPageFromCursorByVolume.insert(baselineVolumeKey, storedCheckpoint.nextUsn);
     const JournalPageResolutionInputs resolutionInputs{
