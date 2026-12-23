@@ -406,6 +406,49 @@ bool validateIncrementalAutoVacuumMode(const QString& databasePath, QString* err
   return valid;
 }
 
+// Empty when the journal is the only record of the name of a file that was renamed outside the bin.
+std::optional<int> unfinishedTrashOperationsAtPath(const QString& path)
+{
+  if (!QFileInfo::exists(path))
+  {
+    return 0;
+  }
+  const QString connectionName =
+    QStringLiteral("db_reset_trash_%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+  std::optional<int> unfinished = 0;
+  {
+    QSqlDatabase database = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
+    database.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
+    database.setDatabaseName(path);
+    if (database.open())
+    {
+      QSqlQuery count(database);
+      if (
+        count.exec(QStringLiteral(
+          "SELECT COUNT(*) FROM trash_operations WHERE finished_at_ms IS NULL"))
+        && count.next())
+      {
+        unfinished = count.value(0).toInt();
+      }
+      if (unfinished != 0)
+      {
+        QSqlQuery staged(database);
+        if (
+          !staged.exec(QStringLiteral(
+            "SELECT EXISTS(SELECT 1 FROM trash_items WHERE staged_path<>'' "
+            "AND state NOT IN ('reconciled','rolled_back') "
+            "AND staged_path NOT LIKE '%\\$Recycle.Bin\\%')"))
+          || !staged.next() || staged.value(0).toBool())
+        {
+          unfinished.reset();
+        }
+      }
+    }
+  }
+  QSqlDatabase::removeDatabase(connectionName);
+  return unfinished;
+}
+
 // Reads the whole file, so call it only after a reset has failed.
 bool databaseFileIsDamaged(const QString& path)
 {
@@ -432,57 +475,6 @@ bool databaseFileIsDamaged(const QString& path)
   }
   QSqlDatabase::removeDatabase(connectionName);
   return damaged;
-}
-
-bool replaceDamagedDatabase(const QString& path, QString* keptPath, QString* errorMessage)
-{
-  const QString kept =
-    path + QStringLiteral(".damaged-")
-    + QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
-  // QFile::rename copies the whole file when another program holds it.
-  const auto rename = [](const QString& from, const QString& to) {
-    std::error_code error;
-    std::filesystem::rename(
-      std::filesystem::path(from.toStdWString()), std::filesystem::path(to.toStdWString()), error);
-    return !error;
-  };
-  QStringList moved;
-  const auto undo = [&](const QString& message) {
-    for (const QString& suffix : std::as_const(moved))
-    {
-      static_cast<void>(rename(kept + suffix, path + suffix));
-    }
-    if (errorMessage != nullptr)
-    {
-      *errorMessage = message;
-    }
-    return false;
-  };
-  for (const QString& suffix :
-       {QString(), QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")})
-  {
-    if (!QFileInfo::exists(path + suffix))
-    {
-      continue;
-    }
-    if (!rename(path + suffix, kept + suffix))
-    {
-      return undo(QStringLiteral(
-                    "The damaged file could not be renamed. Close other programs that use it: %1")
-                    .arg(path + suffix));
-    }
-    moved.push_back(suffix);
-  }
-  // Startup reports a missing file in a custom folder as an unreachable folder. SQLite takes an
-  // empty file for a new database.
-  QFile fresh(path);
-  if (!fresh.open(QIODevice::WriteOnly | QIODevice::NewOnly))
-  {
-    return undo(
-      QStringLiteral("A new cache file could not be created: %1").arg(fresh.errorString()));
-  }
-  *keptPath = kept;
-  return true;
 }
 
 bool removeResetSidecarsIdentityBound(
@@ -1213,7 +1205,8 @@ bool recoverInterruptedScanCacheResetWindows(
   QString* errorMessage,
   dedup::PhysicalFileIdentity* completedMainIdentity,
   dedup::PhysicalFileIdentity* completedBackupIdentity,
-  bool* completedPublication)
+  bool* completedPublication,
+  bool* noUsableDatabase)
 {
   if (completedPublication != nullptr)
   {
@@ -1342,6 +1335,10 @@ bool recoverInterruptedScanCacheResetWindows(
 
   if (!replacement->valid && !backup->valid)
   {
+    if (noUsableDatabase != nullptr)
+    {
+      *noUsableDatabase = true;
+    }
     if (errorMessage != nullptr)
     {
       *errorMessage = QStringLiteral(
@@ -1408,7 +1405,8 @@ bool recoverInterruptedScanCacheReset(
   QString* errorMessage,
   dedup::PhysicalFileIdentity* completedMainIdentity = nullptr,
   dedup::PhysicalFileIdentity* completedBackupIdentity = nullptr,
-  bool* completedPublication = nullptr)
+  bool* completedPublication = nullptr,
+  bool* noUsableDatabase = nullptr)
 {
   if (completedPublication != nullptr)
   {
@@ -1430,7 +1428,8 @@ bool recoverInterruptedScanCacheReset(
     errorMessage,
     completedMainIdentity,
     completedBackupIdentity,
-    completedPublication);
+    completedPublication,
+    noUsableDatabase);
 }
 
 QString mediaWhereClause(dedup::MediaMode mode)
@@ -2686,6 +2685,62 @@ bool DatabaseManager::resetScanCache(
   return false;
 }
 
+bool DatabaseManager::resetStateExistsAtPath(const QString& databasePath)
+{
+  return QFileInfo::exists(databasePath)
+         || QFileInfo::exists(databasePath + kScanCacheResetNewSuffix)
+         || QFileInfo::exists(databasePath + kScanCacheResetBackupSuffix);
+}
+
+bool DatabaseManager::renameDamagedDatabase(
+  const QString& path, QString* keptPath, QString* errorMessage)
+{
+  const QString kept =
+    path + QStringLiteral(".damaged-")
+    + QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+  // QFile::rename copies the whole file when another program holds it.
+  const auto rename = [](const QString& from, const QString& to) {
+    std::error_code error;
+    std::filesystem::rename(
+      std::filesystem::path(from.toStdWString()), std::filesystem::path(to.toStdWString()), error);
+    return !error;
+  };
+  QStringList moved;
+  for (const QString& file :
+       {QString(), QString(kScanCacheResetNewSuffix), QString(kScanCacheResetBackupSuffix)})
+  {
+    for (const QString& sidecar :
+         {QString(), QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")})
+    {
+      const QString suffix = file + sidecar;
+      if (!QFileInfo::exists(path + suffix))
+      {
+        continue;
+      }
+      if (!rename(path + suffix, kept + suffix))
+      {
+        for (const QString& movedSuffix : std::as_const(moved))
+        {
+          static_cast<void>(rename(kept + movedSuffix, path + movedSuffix));
+        }
+        *errorMessage = QStringLiteral(
+                          "The damaged file could not be renamed. Close other programs that use "
+                          "it: %1")
+                          .arg(path + suffix);
+        return false;
+      }
+      moved.push_back(suffix);
+    }
+  }
+  if (moved.isEmpty())
+  {
+    *errorMessage = QStringLiteral("The file does not exist: %1").arg(path);
+    return false;
+  }
+  *keptPath = kept + moved.constFirst();
+  return true;
+}
+
 bool DatabaseManager::resetScanCacheAtPath(
   const QString& databasePath,
   const CleanResetConfirmation confirmation,
@@ -2718,10 +2773,7 @@ bool DatabaseManager::resetScanCacheAtPath(
     }
     return false;
   }
-  const bool resetStateExists = QFileInfo::exists(absolutePath)
-                                || QFileInfo::exists(absolutePath + kScanCacheResetNewSuffix)
-                                || QFileInfo::exists(absolutePath + kScanCacheResetBackupSuffix);
-  if (!resetStateExists)
+  if (!resetStateExistsAtPath(absolutePath))
   {
     if (errorMessage != nullptr)
     {
@@ -2729,17 +2781,73 @@ bool DatabaseManager::resetScanCacheAtPath(
     }
     return false;
   }
+  const QString trashRecoveryIncomplete = QStringLiteral(
+    "Trash recovery is incomplete; finish recovery before resetting the scan index.");
+  const auto startOverBesideDamagedFile = [&]() {
+    CleanResetResult damagedResult;
+    for (const QString& suffix :
+         {QString(), QString(kScanCacheResetNewSuffix), QString(kScanCacheResetBackupSuffix)})
+    {
+      const std::optional<int> unfinished = unfinishedTrashOperationsAtPath(absolutePath + suffix);
+      if (!unfinished)
+      {
+        if (errorMessage != nullptr)
+        {
+          *errorMessage = trashRecoveryIncomplete;
+        }
+        return false;
+      }
+      damagedResult.unfinishedTrashOperations += *unfinished;
+    }
+    QString renameError;
+    if (!renameDamagedDatabase(absolutePath, &damagedResult.damagedDatabasePath, &renameError))
+    {
+      if (errorMessage != nullptr)
+      {
+        *errorMessage = renameError;
+      }
+      return false;
+    }
+    // Startup reports a missing file in a custom folder as an unreachable folder. SQLite takes an
+    // empty file for a new database.
+    QFile fresh(absolutePath);
+    if (!fresh.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+    {
+      if (errorMessage != nullptr)
+      {
+        *errorMessage =
+          QStringLiteral("The damaged file is now %1, but a new one could not be created: %2")
+            .arg(damagedResult.damagedDatabasePath, fresh.errorString());
+      }
+      return false;
+    }
+    damagedResult.resetPerformed = true;
+    if (result != nullptr)
+    {
+      *result = damagedResult;
+    }
+    if (errorMessage != nullptr)
+    {
+      errorMessage->clear();
+    }
+    return true;
+  };
+
   dedup::PhysicalFileIdentity recoveredMainIdentity;
   dedup::PhysicalFileIdentity recoveredBackupIdentity;
   bool recoveredPublication = false;
+  bool noUsableDatabase = false;
   if (!recoverInterruptedScanCacheReset(
         absolutePath,
         errorMessage,
         &recoveredMainIdentity,
         &recoveredBackupIdentity,
-        &recoveredPublication))
+        &recoveredPublication,
+        &noUsableDatabase))
   {
-    return false;
+    return noUsableDatabase
+           && (!QFileInfo::exists(absolutePath) || databaseFileIsDamaged(absolutePath))
+           && startOverBesideDamagedFile();
   }
   // An earlier process may have published and stopped before the reopen. Finish that first, or its
   // rollback copy would look like a conflicting operation.
@@ -2851,7 +2959,6 @@ bool DatabaseManager::resetScanCacheAtPath(
   CleanResetResult resetResult;
   resetResult.removedScanCacheBytes = removedBytes;
   bool prepared = false;
-  bool trashRecoveryIncomplete = false;
   std::optional<dedup::PhysicalFileIdentity> sourcePublicationIdentity;
   std::optional<dedup::PhysicalFileIdentity> replacementPublicationIdentity;
   dedup::PhysicalFileIdentity publishedDatabaseIdentity;
@@ -2946,12 +3053,9 @@ bool DatabaseManager::resetScanCacheAtPath(
               activeTrash.finish();
               if (activeTrashCount != 0)
               {
-                trashRecoveryIncomplete = true;
                 if (errorMessage != nullptr)
                 {
-                  *errorMessage = QStringLiteral(
-                    "Trash recovery is incomplete; finish recovery before resetting the scan "
-                    "index.");
+                  *errorMessage = trashRecoveryIncomplete;
                 }
               }
               else
@@ -3162,23 +3266,7 @@ bool DatabaseManager::resetScanCacheAtPath(
     }
     releaseResetLease(*sourceLease);
     releaseResetLease(*resetParentLease);
-    if (
-      trashRecoveryIncomplete || !databaseFileIsDamaged(absolutePath)
-      || !replaceDamagedDatabase(absolutePath, &resetResult.damagedDatabasePath, errorMessage))
-    {
-      return false;
-    }
-    if (errorMessage != nullptr)
-    {
-      errorMessage->clear();
-    }
-    resetResult.removedScanCacheBytes = 0;
-    resetResult.resetPerformed = true;
-    if (result != nullptr)
-    {
-      *result = resetResult;
-    }
-    return true;
+    return databaseFileIsDamaged(absolutePath) && startOverBesideDamagedFile();
   }
   if (
     !removeResetSidecarsIdentityBound(absolutePath, *resetParentLease, errorMessage)

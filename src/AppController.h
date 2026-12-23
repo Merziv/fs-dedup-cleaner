@@ -1270,6 +1270,8 @@ public:
   Q_INVOKABLE void cancelDatabaseStorageOperation();
   Q_INVOKABLE void dismissDatabaseCandidate();
   Q_INVOKABLE void retryDatabaseLocation();
+  // Renames a profile file that can't be opened and starts with empty settings.
+  Q_INVOKABLE void resetSavedSettings();
   Q_INVOKABLE void returnDatabaseToDefault();
   // Hides the inactive-backup notice for this session. The backup file and manifest record don't
   // change.
@@ -2357,7 +2359,7 @@ private:
   bool m_scanCacheResetReviewWasRequired = false;
   qint64 m_scanIndexCacheBytes = 0;
   int m_scanIndexSourceSchemaVersion = 0;
-  QString m_pendingScanIndexResetStatus;
+  QString m_pendingResetStatus;
   double m_progress = 0.0;
   int m_scanProcessed = 0;
   qint64 m_scanProcessedBaseline = 0;

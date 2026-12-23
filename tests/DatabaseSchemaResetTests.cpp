@@ -1467,7 +1467,7 @@ private slots:
   void compactScanCacheRejectsIdenticallyCorruptedPublicationIndexes();
   void compactScanCacheRejectsIdenticallyCorruptedValidationTriggers();
   void compactScanCacheRejectsMalformedForeignKey();
-  void interruptedRecoveryRejectsNonIncrementalReplacement();
+  void interruptedRecoveryNeverInstallsNonIncrementalReplacement();
   void compactScanCacheRejectsInsufficientReserveAndUnfinishedTrash();
   void cacheValidationFileStateAndRunPersistence();
   void discoverySessionUniqueCheckedDefaultsUnknownForLegacyInsert();
@@ -1509,11 +1509,15 @@ private slots:
   void resetKeepsUnreadableCacheUnderAnotherName_data();
   void resetKeepsUnreadableCacheUnderAnotherName();
   void resetLeavesLockedCacheInPlace();
+  void resetSetsDamagedCacheAsideDespiteUnfinishedTrash_data();
+  void resetSetsDamagedCacheAsideDespiteUnfinishedTrash();
+  void unreadableLeftoverDoesNotBlockResetOfReadableCache();
   void currentCacheResetRequiresConfirmationAndResetsCache();
   void activeTrashRecoveryRejectsReset();
   void resetRollbackPreservesUnrelatedCurrentOnIdentityMismatch();
   void resetFinalizationPreservesReplacedBackupOnIdentityMismatch();
   void interruptedResetRecoveryCoversEveryReplacementBoundary();
+  void interruptedResetNeverDeletesOnlyInvalidDatabase_data();
   void interruptedResetNeverDeletesOnlyInvalidDatabase();
   void resultsRevisionObjectsCreatedForFreshDatabase();
   void resultsRevisionObjectsAddedToExistingCacheWithoutReset();
@@ -3735,7 +3739,7 @@ void DatabaseSchemaResetTests::compactScanCacheRejectsMalformedForeignKey()
   QVERIFY(!QFileInfo::exists(path + QStringLiteral(".scan-cache-reset-backup")));
 }
 
-void DatabaseSchemaResetTests::interruptedRecoveryRejectsNonIncrementalReplacement()
+void DatabaseSchemaResetTests::interruptedRecoveryNeverInstallsNonIncrementalReplacement()
 {
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
@@ -3759,15 +3763,19 @@ void DatabaseSchemaResetTests::interruptedRecoveryRejectsNonIncrementalReplaceme
     QVERIFY2(mode.exec(QStringLiteral("VACUUM")), qPrintable(mode.lastError().text()));
     QCOMPARE(scalarInt(replacement.database, QStringLiteral("PRAGMA auto_vacuum")), 0);
   }
+  const QByteArray replacementHash = fileHash(replacementPath);
 
   DatabaseManager::CleanResetResult result;
-  QVERIFY(!DatabaseManager::resetScanCacheAtPath(
-    path, DatabaseManager::CleanResetConfirmation::Confirmed, &result, &error));
-  QVERIFY(!result.resetPerformed);
-  QVERIFY(error.contains(QStringLiteral("no valid replacement"), Qt::CaseInsensitive));
-  QVERIFY(QFileInfo::exists(path));
-  QVERIFY(QFileInfo::exists(replacementPath));
-  QFile verify(path);
+  QVERIFY2(
+    DatabaseManager::resetScanCacheAtPath(
+      path, DatabaseManager::CleanResetConfirmation::Confirmed, &result, &error),
+    qPrintable(error));
+  QCOMPARE(QFileInfo(path).size(), 0);
+  QVERIFY(!QFileInfo::exists(replacementPath));
+  QCOMPARE(
+    fileHash(result.damagedDatabasePath + QStringLiteral(".scan-cache-reset-new")),
+    replacementHash);
+  QFile verify(result.damagedDatabasePath);
   QVERIFY(verify.open(QIODevice::ReadOnly));
   QCOMPARE(verify.readAll(), invalidMain);
 }
@@ -6584,6 +6592,103 @@ void DatabaseSchemaResetTests::resetLeavesLockedCacheInPlace()
   QVERIFY2(reopened.initialize(&error), qPrintable(error));
 }
 
+void DatabaseSchemaResetTests::resetSetsDamagedCacheAsideDespiteUnfinishedTrash_data()
+{
+  QTest::addColumn<QString>("stagedPath");
+  QTest::addColumn<QString>("journalSuffix");
+  QTest::addColumn<QString>("unreadableSuffix");
+  QTest::addColumn<bool>("setAside");
+  const QString inBin = QStringLiteral("C:\\$Recycle.Bin\\S-1-5-21-1\\$RABCDEF.jpg");
+  const QString outsideBin = QStringLiteral("C:\\photos\\.dedup-staged-1.jpg");
+  const QString replacement = QStringLiteral(".scan-cache-reset-new");
+  const QString backup = QStringLiteral(".scan-cache-reset-backup");
+  QTest::newRow("not moved yet") << QString() << QString() << QString() << true;
+  QTest::newRow("in the bin") << inBin << QString() << QString() << true;
+  QTest::newRow("renamed outside the bin") << outsideBin << QString() << QString() << false;
+  QTest::newRow("interrupted reset, in the bin") << inBin << QString() << replacement << true;
+  QTest::newRow("interrupted reset, renamed outside the bin")
+    << outsideBin << QString() << replacement << false;
+  QTest::newRow("only a backup, in the bin") << inBin << backup << QString() << true;
+  QTest::newRow("only a backup, renamed outside the bin")
+    << outsideBin << backup << QString() << false;
+}
+
+void DatabaseSchemaResetTests::resetSetsDamagedCacheAsideDespiteUnfinishedTrash()
+{
+  QFETCH(QString, stagedPath);
+  QFETCH(QString, journalSuffix);
+  QFETCH(QString, unreadableSuffix);
+  QFETCH(bool, setAside);
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const QString databasePath = directory.filePath(QStringLiteral("cache.sqlite"));
+  const QString path = databasePath + journalSuffix;
+  const QByteArray needle("needle-row-on-its-own-page");
+  QString error;
+  QVERIFY2(createLegacyFixture(path, true, &error), qPrintable(error));
+  {
+    ScopedDatabase database(path);
+    QVERIFY(database.database.open());
+    QSqlQuery query(database.database);
+    QVERIFY(query.prepare(QStringLiteral("UPDATE trash_items SET staged_path=?")));
+    query.bindValue(0, stagedPath.isNull() ? QStringLiteral("") : stagedPath);
+    QVERIFY2(query.exec(), qPrintable(query.lastError().text()));
+    QVERIFY(query.exec(QStringLiteral("CREATE TABLE damaged_fixture(value TEXT)")));
+    QVERIFY(query.prepare(QStringLiteral("INSERT INTO damaged_fixture VALUES(?)")));
+    query.bindValue(0, QString::fromLatin1(needle));
+    QVERIFY(query.exec());
+    QVERIFY(query.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")));
+  }
+  {
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadWrite));
+    const QByteArray bytes = file.readAll();
+    const qsizetype pageSize =
+      (static_cast<uchar>(bytes.at(16)) << 8) | static_cast<uchar>(bytes.at(17));
+    const qsizetype at = bytes.indexOf(needle);
+    QVERIFY(pageSize >= 512 && at > pageSize);
+    QVERIFY(file.seek(at / pageSize * pageSize));
+    QCOMPARE(file.write(QByteArray(pageSize, 'x')), qint64{pageSize});
+  }
+  const QByteArray damaged = fileHash(path);
+  if (!unreadableSuffix.isEmpty())
+  {
+    QFile unreadable(databasePath + unreadableSuffix);
+    QVERIFY(unreadable.open(QIODevice::WriteOnly));
+    QVERIFY(unreadable.write("not a sqlite database") > 0);
+  }
+
+  DatabaseManager::CleanResetResult result;
+  const bool reset = DatabaseManager::resetScanCacheAtPath(
+    databasePath, DatabaseManager::CleanResetConfirmation::Confirmed, &result, &error);
+  QVERIFY2(reset == setAside, qPrintable(error));
+  QCOMPARE(result.damagedDatabasePath.isEmpty(), !setAside);
+  QCOMPARE(result.unfinishedTrashOperations, setAside ? 1 : 0);
+  QCOMPARE(fileHash(setAside ? result.damagedDatabasePath : path), damaged);
+}
+
+void DatabaseSchemaResetTests::unreadableLeftoverDoesNotBlockResetOfReadableCache()
+{
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const QString path = directory.filePath(QStringLiteral("cache.sqlite"));
+  QString error;
+  QVERIFY2(createLegacyFixture(path, false, &error), qPrintable(error));
+  QFile leftover(path + QStringLiteral(".scan-cache-reset-new"));
+  QVERIFY(leftover.open(QIODevice::WriteOnly));
+  QVERIFY(leftover.write("not a sqlite database") > 0);
+  leftover.close();
+
+  DatabaseManager::CleanResetResult result;
+  QVERIFY2(
+    DatabaseManager::resetScanCacheAtPath(
+      path, DatabaseManager::CleanResetConfirmation::Confirmed, &result, &error),
+    qPrintable(error));
+  QVERIFY(result.resetPerformed);
+  QVERIFY(result.damagedDatabasePath.isEmpty());
+  QVERIFY(!leftover.exists());
+}
+
 void DatabaseSchemaResetTests::currentCacheResetRequiresConfirmationAndResetsCache()
 {
   QTemporaryDir directory;
@@ -6920,31 +7025,59 @@ void DatabaseSchemaResetTests::interruptedResetRecoveryCoversEveryReplacementBou
   }
 }
 
+void DatabaseSchemaResetTests::interruptedResetNeverDeletesOnlyInvalidDatabase_data()
+{
+  QTest::addColumn<QStringList>("suffixes");
+  QTest::newRow("main and replacement") << QStringList{{}, QStringLiteral(".scan-cache-reset-new")};
+  QTest::newRow("main and backup") << QStringList{{}, QStringLiteral(".scan-cache-reset-backup")};
+  QTest::newRow("no main") << QStringList{QStringLiteral(".scan-cache-reset-backup")};
+}
+
 void DatabaseSchemaResetTests::interruptedResetNeverDeletesOnlyInvalidDatabase()
 {
+  QFETCH(QStringList, suffixes);
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString path = directory.filePath(QStringLiteral("damaged.sqlite"));
-  const QByteArray damagedDatabase("not a sqlite database");
-  QFile mainFile(path);
-  QVERIFY(mainFile.open(QIODevice::WriteOnly));
-  QCOMPARE(mainFile.write(damagedDatabase), damagedDatabase.size());
-  mainFile.close();
-
-  QFile replacement(path + QStringLiteral(".scan-cache-reset-new"));
-  QVERIFY(replacement.open(QIODevice::WriteOnly));
-  QCOMPARE(replacement.write("also invalid"), qint64{12});
-  replacement.close();
+  for (const QString& suffix : std::as_const(suffixes))
+  {
+    QFile file(path + suffix);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QVERIFY(file.write("not a sqlite database" + suffix.toLatin1()) > 0);
+  }
 
   QString error;
+  {
+    DatabaseManager unreadable(path);
+    QVERIFY(!unreadable.initialize(&error));
+  }
+  for (const QString& suffix : std::as_const(suffixes))
+  {
+    QVERIFY(QFileInfo::exists(path + suffix));
+  }
+
   DatabaseManager::CleanResetResult result;
-  QVERIFY(!DatabaseManager::resetScanCacheAtPath(
-    path, DatabaseManager::CleanResetConfirmation::Confirmed, &result, &error));
-  QVERIFY(!result.resetPerformed);
-  QVERIFY(QFileInfo::exists(path));
-  QFile verify(path);
-  QVERIFY(verify.open(QIODevice::ReadOnly));
-  QCOMPARE(verify.readAll(), damagedDatabase);
+  QVERIFY2(
+    DatabaseManager::resetScanCacheAtPath(
+      path, DatabaseManager::CleanResetConfirmation::Confirmed, &result, &error),
+    qPrintable(error));
+  QVERIFY(result.resetPerformed);
+  QVERIFY(QFileInfo::exists(result.damagedDatabasePath));
+  const QStringList kept =
+    QDir(directory.path()).entryList({QStringLiteral("*.damaged-*")}, QDir::Files);
+  QCOMPARE(kept.size(), suffixes.size());
+  for (const QString& name : kept)
+  {
+    QFile file(directory.filePath(name));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QByteArray content = file.readAll();
+    QVERIFY(content.startsWith("not a sqlite database"));
+    QVERIFY(name.toLatin1().endsWith(content.mid(21)));
+  }
+
+  DatabaseManager fresh(path);
+  QVERIFY2(fresh.initialize(&error), qPrintable(error));
+  QVERIFY(!fresh.schemaUpgradeInfo().resetRequired);
 }
 
 void DatabaseSchemaResetTests::resultsRevisionObjectsCreatedForFreshDatabase()

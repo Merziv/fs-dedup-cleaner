@@ -17,6 +17,7 @@ Item {
     readonly property alias restartScanConfirmDialog: restartScanConfirmDialogItem
     readonly property alias scanIndexResetDialog: scanIndexResetDialogItem
     readonly property alias resetScanCacheDialog: resetScanCacheDialogItem
+    readonly property alias resetSavedSettingsDialog: resetSavedSettingsDialogItem
     readonly property alias trashConfirmDialog: trashConfirmDialogItem
     readonly property alias unresolvedTrashHistoryDialog: unresolvedTrashHistoryDialogItem
 
@@ -27,6 +28,7 @@ Item {
         || restartScanConfirmDialogItem.visible
         || scanIndexResetDialogItem.visible
         || resetScanCacheDialogItem.visible
+        || resetSavedSettingsDialogItem.visible
         || trashConfirmDialogItem.visible
         || unresolvedTrashHistoryDialogItem.visible
 
@@ -433,6 +435,43 @@ Item {
             Text {
                 Layout.fillWidth: true
                 text: qsTr("Your folders and settings are kept. Run a new scan to find duplicates again.")
+                color: FluentTheme.textSecondary
+                font.family: FluentTheme.fontFamily
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+        }
+    }
+
+    Dialog {
+        id: resetSavedSettingsDialogItem
+        objectName: "resetSavedSettingsDialog"
+        parent: Overlay.overlay
+        implicitWidth: 560
+        x: parent ? Math.round((parent.width - width) / 2) : 0
+        y: parent ? Math.round((parent.height - height) / 2) : 0
+        title: qsTr("Start with empty settings?")
+        modal: true
+        standardButtons: Dialog.Yes | Dialog.No
+        closePolicy: Popup.CloseOnEscape
+        onAccepted: root.controller.resetSavedSettings()
+
+        contentItem: ColumnLayout {
+            width: 512
+            spacing: FluentTheme.space12
+
+            Text {
+                Layout.fillWidth: true
+                text: qsTr("You will have to add your scan folders and exclusions again.")
+                color: FluentTheme.textPrimary
+                font.family: FluentTheme.strongFontFamily
+                font.pixelSize: 14
+                wrapMode: Text.Wrap
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: qsTr("The damaged file stays in the same folder under another name. Your files and saved scan results are not affected.")
                 color: FluentTheme.textSecondary
                 font.family: FluentTheme.fontFamily
                 font.pixelSize: 12

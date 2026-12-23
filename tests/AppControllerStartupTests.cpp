@@ -2102,6 +2102,7 @@ private slots:
   void initializedEmptyProfileDoesNotImportLegacyCacheConfiguration();
   void detachedV8CacheUsesSafeEmptyProfileRecovery();
   void corruptProfileStateBlocksStartupWithoutMutatingScanCache();
+  void unreadableScanCacheCanBeCleared_data();
   void unreadableScanCacheCanBeCleared();
   void databaseLocationChangeIsGatedUntilReadyAndDuringForegroundWork();
   void databaseCandidateValidationDistinguishesEmptyAndExistingDestinations();
@@ -2688,10 +2689,51 @@ void AppControllerStartupTests::corruptProfileStateBlocksStartupWithoutMutatingS
   QVERIFY(!controller.profileStateError().isEmpty());
   QVERIFY(!controller.canResetScanCache());
   QCOMPARE(QFileInfo(profilePath).size(), qint64{10});
+
+  {
+    QFile holder(profilePath);
+    QVERIFY(holder.open(QIODevice::ReadOnly));
+    controller.resetSavedSettings();
+    QVERIFY(!controller.m_databaseInitializing);
+    QVERIFY(!controller.databaseLocationAvailable());
+    QVERIFY2(
+      controller.databaseStorageError().contains(QStringLiteral("could not be renamed")),
+      qPrintable(controller.databaseStorageError()));
+  }
+
+  controller.resetSavedSettings();
+  QTRY_VERIFY2_WITH_TIMEOUT(
+    controller.m_databaseReady, qPrintable(controller.databaseStorageError()), 20000);
+  QVERIFY(controller.profileStateReady());
+  QVERIFY(controller.profileStateError().isEmpty());
+  QVERIFY(controller.databaseStorageError().isEmpty());
+  QVERIFY(controller.scopes().isEmpty());
+  const QStringList kept =
+    QDir(profileDirectory.path()).entryList({QStringLiteral("*.damaged-*")}, QDir::Files);
+  QCOMPARE(kept.size(), 1);
+  QVERIFY2(
+    controller.statusMessage().contains(kept.constFirst()), qPrintable(controller.statusMessage()));
+  QFile keptFile(profileDirectory.filePath(kept.constFirst()));
+  QVERIFY(keptFile.open(QIODevice::ReadOnly));
+  QCOMPARE(keptFile.readAll(), QByteArray("not sqlite"));
+
+  // Working settings stay where they are.
+  controller.resetSavedSettings();
+  QCOMPARE(
+    QDir(profileDirectory.path()).entryList({QStringLiteral("*.damaged-*")}, QDir::Files), kept);
+}
+
+void AppControllerStartupTests::unreadableScanCacheCanBeCleared_data()
+{
+  QTest::addColumn<QString>("suffix");
+  QTest::newRow("main file") << QString();
+  QTest::newRow("only the backup of an interrupted clear")
+    << QStringLiteral(".scan-cache-reset-backup");
 }
 
 void AppControllerStartupTests::unreadableScanCacheCanBeCleared()
 {
+  QFETCH(QString, suffix);
   resetAppDataDirectoryOrFail();
   QString cachePath;
   {
@@ -2699,6 +2741,11 @@ void AppControllerStartupTests::unreadableScanCacheCanBeCleared()
     QString error;
     QVERIFY2(healthy.initialize(&error), qPrintable(error));
     cachePath = healthy.databasePath();
+  }
+  if (!suffix.isEmpty())
+  {
+    QVERIFY(QFile::rename(cachePath, cachePath + suffix));
+    cachePath += suffix;
   }
   const QByteArray garbage(8192, 'x');
   {
@@ -2736,6 +2783,12 @@ void AppControllerStartupTests::unreadableScanCacheCanBeCleared()
   const QStringList kept =
     QFileInfo(cachePath).dir().entryList({QStringLiteral("*.damaged-*")}, QDir::Files);
   QCOMPARE(kept.size(), 1);
+  QVERIFY2(
+    controller.statusMessage().contains(kept.constFirst()), qPrintable(controller.statusMessage()));
+  // Settings covers the message until the folder is confirmed.
+  QVERIFY(controller.scanCacheResetReviewRequired());
+  controller.acknowledgeScanCacheResetReview();
+  QVERIFY(!controller.scanCacheResetReviewRequired());
   QVERIFY2(
     controller.statusMessage().contains(kept.constFirst()), qPrintable(controller.statusMessage()));
   QFile keptFile(QFileInfo(cachePath).dir().filePath(kept.constFirst()));
@@ -25123,7 +25176,7 @@ void AppControllerStartupTests::failedDatabaseInitializationSettlesPendingScanSt
   QVERIFY(!reason.contains(QStringLiteral("still in progress"), Qt::CaseInsensitive));
   QCOMPARE(
     controller.statusMessage(),
-    QStringLiteral("Couldn't open your saved settings. Restart the app."));
+    QStringLiteral("Couldn't open your saved settings."));
   QVERIFY(!controller.canRequestScanStart());
 }
 

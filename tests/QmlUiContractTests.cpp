@@ -1985,6 +1985,13 @@ public:
     m_databaseLocationIsDefault = value;
     emit databaseStorageStateChanged();
   }
+  void setProfileStateError(const QString& error)
+  {
+    m_profileStateError = error;
+    m_profileStateReady = error.isEmpty();
+    emit profileStateChanged();
+  }
+  int savedSettingsResetRequests() const { return m_savedSettingsResetRequests; }
   void setDatabaseStorageNotice(const QString& notice)
   {
     if (m_databaseStorageNotice == notice)
@@ -2939,6 +2946,10 @@ public:
   Q_INVOKABLE void retryDatabaseLocation()
   {
   }
+  Q_INVOKABLE void resetSavedSettings()
+  {
+    ++m_savedSettingsResetRequests;
+  }
   Q_INVOKABLE void retrySlowScope(const QString& volumeKeyHex)
   {
     m_lastRetriedSlowVolumeKey = volumeKeyHex;
@@ -3394,6 +3405,7 @@ private:
   int m_databaseStorageCancellationRequests = 0;
   int m_databaseCandidateDismissals = 0;
   int m_databaseReturnToDefaultRequests = 0;
+  int m_savedSettingsResetRequests = 0;
   int m_databaseStorageNoticeDismissals = 0;
 };
 
@@ -4338,6 +4350,53 @@ private slots:
     QCOMPARE(progressBar->property("value").toDouble(), 0.45);
     QVERIFY(!closeButton->property("enabled").toBool());
     QVERIFY(cancelOperationButton->property("enabled").toBool());
+  }
+
+  void databaseRecoveryOffersOnlyStepsThatCanHelp()
+  {
+    UiFixture fixture;
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->show();
+    QTest::qWait(100);
+    QObject* recovery = findRequired(window, "databaseLocationRecoveryDialog");
+    QObject* defaultButton = findRequired(window, "returnDatabaseRecoveryToDefaultButton");
+    QObject* chooseButton = findRequired(window, "chooseAnotherDatabaseRecoveryButton");
+    QObject* clearButton = findRequired(window, "clearSavedDataRecoveryButton");
+    QObject* settingsButton = findRequired(window, "resetSavedSettingsRecoveryButton");
+
+    fixture.controller.setDatabaseStorageState(
+      false, true, {}, 0.0, QStringLiteral("file is not a database"), {});
+    fixture.controller.setStorageMaintenanceAvailability(true, {}, false, {});
+    fixture.controller.setDatabaseLocationAvailable(false);
+    QTRY_VERIFY(recovery->property("visible").toBool());
+    QVERIFY(defaultButton->property("visible").toBool());
+    fixture.controller.setDatabaseLocationIsDefault(true);
+    QTRY_VERIFY(!defaultButton->property("visible").toBool());
+    QVERIFY(chooseButton->property("visible").toBool());
+    QVERIFY(clearButton->property("visible").toBool());
+    QVERIFY(!settingsButton->property("visible").toBool());
+
+    fixture.controller.setStorageMaintenanceAvailability(false, QStringLiteral("Wait"), false, {});
+    fixture.controller.setDatabaseLocationIsDefault(false);
+    fixture.controller.setProfileStateError(QStringLiteral("file is not a database"));
+    QTRY_VERIFY(settingsButton->property("visible").toBool());
+    QCOMPARE(recovery->property("title").toString(), QStringLiteral("Can't open saved settings"));
+    QCOMPARE(
+      findRequired(window, "databaseRecoveryPathText")->property("text").toString(),
+      fixture.controller.profileStatePath());
+    QVERIFY(!defaultButton->property("visible").toBool());
+    QVERIFY(!chooseButton->property("visible").toBool());
+    QVERIFY(!clearButton->property("visible").toBool());
+    QVERIFY(findRequired(window, "retryDatabaseRecoveryButton")->property("enabled").toBool());
+
+    QVERIFY(QMetaObject::invokeMethod(settingsButton, "clicked"));
+    QObject* confirm = findRequired(window, "resetSavedSettingsDialog");
+    QTRY_VERIFY(confirm->property("visible").toBool());
+    QVERIFY(popupIsCenteredAndClamped(confirm));
+    QCOMPARE(fixture.controller.savedSettingsResetRequests(), 0);
+    QVERIFY(QMetaObject::invokeMethod(confirm, "accept"));
+    QCOMPARE(fixture.controller.savedSettingsResetRequests(), 1);
   }
 
   void resetScanCacheRequiresLocationReviewBeforeScanning()
@@ -6068,6 +6127,41 @@ private slots:
     QTRY_VERIFY(liveWork->property("text").toString().contains(QStringLiteral("Validators: 2 last reported")));
     QTRY_VERIFY(!occupancy->isVisible());
     QTRY_VERIFY(!dispatch->isVisible());
+  }
+
+  void bannerShowsWhereDamagedDataWentAndWhatWasDeleted_data()
+  {
+    QTest::addColumn<QString>("status");
+    QTest::newRow("damaged cache") << QStringLiteral(
+      "Saved scan data was damaged and is now empty. The damaged file is kept here: "
+      "C:/Users/somebody/AppData/Local/DedupTools/FS Dedup Cleaner/"
+      "dedup_cache_safe.sqlite.damaged-20261222-224720");
+    QTest::newRow("damaged data in a deep folder with unfinished moves")
+      << QStringLiteral(
+        "Saved scan data was damaged and is now empty. The damaged file is kept here: "
+        "D:\\Backups and archives\\Family photos and videos\\Collected from old computers\\"
+        "Holiday trips 2004 to 2019\\Sorted by camera and year\\Scan results for this disk\\"
+        "dedup_cache_safe.sqlite.damaged-20261222-224720.scan-cache-reset-backup. It lists 1200 "
+        "unfinished move(s) to the Recycle Bin, so look for those files there");
+    QTest::newRow("permanent delete") << QStringLiteral("Permanently deleted 1 file(s).");
+  }
+
+  void bannerShowsWhereDamagedDataWentAndWhatWasDeleted()
+  {
+    QFETCH(QString, status);
+    UiFixture fixture;
+    QQuickWindow* window = fixture.load();
+    QVERIFY2(window != nullptr, qPrintable(warningReport(fixture.warnings)));
+    window->setWidth(window->minimumWidth());
+    window->show();
+    auto* strip = findRequired(window, "operationStrip");
+    QVERIFY(!strip->property("visible").toBool());
+    fixture.controller.setStatusMessage(status);
+    QTRY_VERIFY(strip->property("visible").toBool());
+    QObject* title = findRequired(window, "operationStripTitleText");
+    QCOMPARE(title->property("text").toString(), status);
+    QVERIFY(!window->grabWindow().isNull());  // finishes the layout
+    QVERIFY(title->property("width").toReal() > 0.0 && !title->property("truncated").toBool());
   }
 
   void retainedWriterDelayDoesNotShowAnActiveSave()

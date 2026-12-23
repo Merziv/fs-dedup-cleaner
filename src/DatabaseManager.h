@@ -53,6 +53,8 @@ public:
     int preservedTrashItems = 0;
     // Set when SQLite could not read the old cache. The file stays here, journal included.
     QString damagedDatabasePath;
+    // Recycle Bin moves that only the journal in damagedDatabasePath still knows about.
+    int unfinishedTrashOperations = 0;
   };
 
   struct StorageObjectFootprint
@@ -160,6 +162,11 @@ public:
     CleanResetConfirmation confirmation,
     CleanResetResult* result = nullptr,
     QString* errorMessage = nullptr);
+  // Also true when only the leftovers of an interrupted reset exist.
+  [[nodiscard]] static bool resetStateExistsAtPath(const QString& databasePath);
+  // Takes the sidecars and the leftovers of an interrupted reset along. All or nothing.
+  static bool renameDamagedDatabase(
+    const QString& path, QString* keptPath, QString* errorMessage);
   static bool resetScanCacheAtPath(
     const QString& databasePath,
     CleanResetConfirmation confirmation,

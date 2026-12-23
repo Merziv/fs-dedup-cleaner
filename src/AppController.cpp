@@ -3267,15 +3267,15 @@ void AppController::onDatabaseInitializationFinished()
   }
 
   const auto reportCacheOpenFailure = [this](const QString& error) {
-    m_cacheOpenFailed = QFileInfo::exists(m_database.databasePath());
+    m_cacheOpenFailed = DatabaseManager::resetStateExistsAtPath(m_database.databasePath());
     setStatus(
       m_cacheOpenFailed
         ? QStringLiteral("Couldn't open saved scan data. Try again, or clear saved data.")
         : QStringLiteral("Couldn't find saved scan data. Try again, or choose another folder."));
     // A failed reset ends here too, and its reason says more than the unchanged open error.
-    m_databaseStorageError = m_pendingScanIndexResetStatus.isEmpty()
+    m_databaseStorageError = m_pendingResetStatus.isEmpty()
                                ? error
-                               : std::exchange(m_pendingScanIndexResetStatus, {});
+                               : std::exchange(m_pendingResetStatus, {});
   };
   if (!initResult.success)
   {
@@ -3303,7 +3303,7 @@ void AppController::onDatabaseInitializationFinished()
       setStatus(
         initResult.profileStateHealth.errorMessage.isEmpty()
           ? QStringLiteral("Couldn't open saved scan data. Restart the app.")
-          : QStringLiteral("Couldn't open your saved settings. Restart the app."));
+          : QStringLiteral("Couldn't open your saved settings."));
       m_databaseStorageError = initResult.initErrorMessage;
     }
     emit databaseStorageChanged();
@@ -3670,9 +3670,9 @@ void AppController::onDatabaseInitializationFinished()
     setBackgroundCleanupInfo(maintenanceWarnings.join(QLatin1Char(' ')));
   }
 
-  if (!m_pendingScanIndexResetStatus.isEmpty())
+  if (!m_pendingResetStatus.isEmpty())
   {
-    setStatus(std::exchange(m_pendingScanIndexResetStatus, QString()));
+    setStatus(std::exchange(m_pendingResetStatus, QString()));
   }
 
   // Full compaction replaces the cache and then reopens it through normal initialization. End the

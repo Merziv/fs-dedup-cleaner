@@ -262,6 +262,8 @@ Rectangle {
                 font.family: FluentTheme.fontFamily
                 font.pixelSize: FluentTheme.fontBody
                 font.weight: Font.DemiBold
+                wrapMode: detailText.visible ? Text.NoWrap : Text.Wrap
+                maximumLineCount: 8
                 elide: Text.ElideRight
             }
 

@@ -3344,6 +3344,28 @@ void AppController::retryDatabaseLocation()
   }
 }
 
+void AppController::resetSavedSettings()
+{
+  if (
+    m_databaseReady || !canChangeDatabaseLocation()
+    || m_profileStateHealth.errorMessage.isEmpty())
+  {
+    return;
+  }
+  QString keptPath;
+  if (!DatabaseManager::renameDamagedDatabase(
+        m_profileStatePath, &keptPath, &m_databaseStorageError))
+  {
+    setStatus(m_databaseStorageError);
+    emit databaseStorageChanged();
+    return;
+  }
+  m_pendingResetStatus =
+    QStringLiteral("Saved settings were damaged and are now empty. The damaged file is kept here: %1")
+      .arg(QDir::toNativeSeparators(keptPath));
+  retryDatabaseLocation();
+}
+
 void AppController::returnDatabaseToDefault()
 {
   if (m_scanCacheResetDrainActive || m_scanCacheResetReinitializationPending)
@@ -3635,7 +3657,11 @@ void AppController::acknowledgeScanCacheResetReview()
   m_scanCacheResetReviewRequired = false;
   emit scanCacheResetReviewChanged();
   emit scanStartStateChanged();
-  setStatus(QStringLiteral("Done. Start a scan when you're ready."));
+  // Only this message says where a damaged file was kept.
+  if (!m_statusMessage.contains(QStringLiteral(".damaged-")))
+  {
+    setStatus(QStringLiteral("Done. Start a scan when you're ready."));
+  }
 }
 
 void AppController::onScanIndexResetFinished()
@@ -3653,12 +3679,19 @@ void AppController::onScanIndexResetFinished()
   {
     m_scanIndexCacheBytes = 0;
     m_scanIndexSourceSchemaVersion = dedup::kCurrentDatabaseSchemaVersion;
-    m_pendingScanIndexResetStatus = !result.resetResult.damagedDatabasePath.isEmpty()
+    const int unfinishedTrashOperations = result.resetResult.unfinishedTrashOperations;
+    m_pendingResetStatus = !result.resetResult.damagedDatabasePath.isEmpty()
                                       ? QStringLiteral(
                                         "Saved scan data was damaged and is now empty. The "
                                         "damaged file is kept here: %1")
                                           .arg(QDir::toNativeSeparators(
                                             result.resetResult.damagedDatabasePath))
+                                          + (unfinishedTrashOperations == 0
+                                               ? QString()
+                                               : QStringLiteral(
+                                                   ". It lists %1 unfinished move(s) to the "
+                                                   "Recycle Bin, so look for those files there")
+                                                   .arg(unfinishedTrashOperations))
                                       : m_scanCacheResetRequested
                                       ? QStringLiteral(
                                         "Scan cache reset completed. Review the storage location "
@@ -3682,13 +3715,13 @@ void AppController::onScanIndexResetFinished()
     QString reviewPersistenceError;
     if (!persistScanCacheResetReviewState(true, &reviewPersistenceError))
     {
-      m_pendingScanIndexResetStatus.append(
+      m_pendingResetStatus.append(
         QStringLiteral(" Location-review persistence warning: %1").arg(reviewPersistenceError));
     }
   }
   else
   {
-    m_pendingScanIndexResetStatus =
+    m_pendingResetStatus =
       QStringLiteral("Scan-index reset failed safely: %1").arg(result.errorMessage);
     QString reviewPersistenceError;
     if (m_scanCacheResetReviewWasRequired)
@@ -3697,7 +3730,7 @@ void AppController::onScanIndexResetFinished()
       // reset. Save the marker again so a retry and a crash recovery both stay blocked.
       if (!persistScanCacheResetReviewState(true, &reviewPersistenceError))
       {
-        m_pendingScanIndexResetStatus.append(
+        m_pendingResetStatus.append(
           QStringLiteral(" Location-review marker could not be preserved: %1")
             .arg(reviewPersistenceError));
       }
@@ -3718,7 +3751,7 @@ void AppController::onScanIndexResetFinished()
         // If the marker from before the reset can't be cleared, keep the review required. The user
         // can acknowledge again once storage works.
         m_scanCacheResetReviewRequired = true;
-        m_pendingScanIndexResetStatus.append(
+        m_pendingResetStatus.append(
           QStringLiteral(" Location-review marker could not be cleared: %1")
             .arg(reviewPersistenceError));
       }

@@ -10,10 +10,12 @@ Dialog {
     required property var controller
     // True here only when the file is in place and can't be opened.
     readonly property bool canClearSavedData: root.controller.canResetScanCache
+    readonly property bool settingsUnreadable: root.controller.profileStateError.length > 0
 
     signal requestDatabaseFolderPicker()
     signal requestReturnDatabaseToDefault()
     signal requestResetScanCache()
+    signal requestResetSavedSettings()
 
     objectName: "databaseLocationRecoveryDialog"
     parent: Overlay.overlay
@@ -31,7 +33,8 @@ Dialog {
                      parent ? Math.max(0, parent.height - 32) : implicitHeight)
     x: parent ? Math.max(0, Math.round((parent.width - width) / 2)) : 0
     y: parent ? Math.max(0, Math.round((parent.height - height) / 2)) : 0
-    title: root.canClearSavedData ? qsTr("Can't open saved scan data")
+    title: root.settingsUnreadable ? qsTr("Can't open saved settings")
+         : root.canClearSavedData ? qsTr("Can't open saved scan data")
                                   : qsTr("Can't find saved scan data")
 
     background: Rectangle {
@@ -46,12 +49,15 @@ Dialog {
         spacing: FluentTheme.space12
         Accessible.role: Accessible.Dialog
         Accessible.name: root.title
-        Accessible.description: qsTr("Choose what to do about the missing saved scan data folder")
+        Accessible.description: recoveryExplanationText.text
 
         Text {
+            id: recoveryExplanationText
             Layout.fillWidth: true
             objectName: "databaseRecoveryExplanationText"
-            text: root.canClearSavedData
+            text: root.settingsUnreadable
+                  ? qsTr("The file with your saved settings can't be read. Your files and saved scan results are not affected.")
+                  : root.canClearSavedData
                   ? qsTr("The saved scan data can't be read. Your files are not affected.")
                   : qsTr("The folder for saved scan data can't be reached. Your files are not affected.")
             color: FluentTheme.textPrimary
@@ -62,12 +68,14 @@ Dialog {
         Text {
             objectName: "databaseRecoveryPathText"
             Layout.fillWidth: true
-            text: root.controller.databasePath.length > 0
+            text: root.settingsUnreadable
+                  ? root.controller.profileStatePath
+                  : root.controller.databasePath.length > 0
                   ? root.controller.databasePath
                   : qsTr("The folder path couldn't be found.")
             color: FluentTheme.textSecondary
             wrapMode: Text.WrapAnywhere
-            Accessible.name: qsTr("Missing folder")
+            Accessible.name: root.settingsUnreadable ? qsTr("Settings file") : qsTr("Saved scan data file")
             Accessible.description: text
         }
 
@@ -123,7 +131,17 @@ Dialog {
             }
 
             FluentButton {
+                objectName: "resetSavedSettingsRecoveryButton"
+                visible: root.settingsUnreadable
+                text: qsTr("Start with empty settings…")
+                enabled: root.controller.canChangeDatabaseLocation
+                accessibleDescription: qsTr("Keep the damaged file under another name and add your scan folders again")
+                onClicked: root.requestResetSavedSettings()
+            }
+
+            FluentButton {
                 objectName: "chooseAnotherDatabaseRecoveryButton"
+                visible: !root.settingsUnreadable
                 text: qsTr("Choose another folder")
                 enabled: root.controller.canChangeDatabaseLocation
                 accessibleDescription: qsTr("Pick another folder for saved scan data")
@@ -132,6 +150,7 @@ Dialog {
 
             FluentButton {
                 objectName: "returnDatabaseRecoveryToDefaultButton"
+                visible: !root.settingsUnreadable && !root.controller.databaseLocationIsDefault
                 text: qsTr("Return to default")
                 enabled: root.controller.canChangeDatabaseLocation
                 accessibleDescription: qsTr("Use the standard folder for saved scan data")
@@ -142,7 +161,7 @@ Dialog {
                 objectName: "retryDatabaseRecoveryButton"
                 text: qsTr("Retry")
                 kind: "primary"
-                accessibleDescription: qsTr("Try the same folder again")
+                accessibleDescription: qsTr("Try to open the same file again")
                 onClicked: root.controller.retryDatabaseLocation()
             }
         }

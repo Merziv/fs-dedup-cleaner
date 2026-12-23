@@ -1500,7 +1500,7 @@ ApplicationWindow {
         // pill and Review subtitle show them.
         if (/^(Ready(\.|$)|Results ready\.|Saved results|Showing results from your last scan|Partial results ready|Scan completed\.|Cleanup mode:|Deduplicate mode:|Files will be checked while the scan is still finding them|The scan will find all files first, then check them|Done\.|Folder (added|removed|will )|Skipped folder removed|Files loaded\.|Marked |Unmarked |Saved scan data already uses)/i.test(msg))
             return false
-        return /(fail|error|couldn't|can't|cannot|unable|blocked|wait|not enough|cancel|stopped|paused|attention|unavailable|needs checking|confirm|must stay|too large|protected|no longer|stopping|clearing|retrying|loading|checking|preparing|starting|resuming|initializing)/i.test(msg)
+        return /(fail|error|couldn't|can't|cannot|unable|blocked|wait|not enough|cancel|stopped|paused|attention|unavailable|needs checking|confirm|must stay|too large|protected|no longer|stopping|clearing|retrying|loading|checking|preparing|starting|resuming|initializing|damaged|permanently)/i.test(msg)
     }
     readonly property bool operationVisible: controller.databaseInitializing
                                              || controller.scanning
@@ -1601,6 +1601,7 @@ ApplicationWindow {
         onRequestDatabaseFolderPicker: databaseFolderDialog.open()
         onRequestReturnDatabaseToDefault: root.requestReturnDatabaseToDefault()
         onRequestResetScanCache: appDialogs.resetScanCacheDialog.open()
+        onRequestResetSavedSettings: appDialogs.resetSavedSettingsDialog.open()
     }
 
     DatabaseDecisionDialog {
