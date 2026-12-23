@@ -455,7 +455,8 @@ void logDatabaseWarningNoexcept(const QString& message) noexcept
   const int batchSize,
   const std::stop_token& stopToken,
   const bool manageTransaction,
-  const bool journalPageTransaction)
+  const bool journalPageTransaction,
+  const qint64 firstRunIdInOperation)
 {
   PartialMergeBatchResult result;
   QElapsedTimer totalTimer;
@@ -859,12 +860,14 @@ void logDatabaseWarningNoexcept(const QString& message) noexcept
       "WHERE staged.rowid = temp.partial_merge_candidates.rowid "
       "AND staged.discovery_session_id <> 0 "
       "AND existing.discovery_session_id = staged.discovery_session_id "
+      "AND existing.last_seen_run >= ? "
       "AND (existing.dir_id <> staged.dir_id OR existing.leaf_name <> staged.leaf_name))")
       .arg(physicalIdentityIndexHint);
   if (!discardSameSessionPhysicalAliases.prepare(discardSameSessionPhysicalAliasesSql))
   {
     return rollback(discardSameSessionPhysicalAliases.lastError().text());
   }
+  discardSameSessionPhysicalAliases.bindValue(0, firstRunIdInOperation);
   if (!discardSameSessionPhysicalAliases.exec())
   {
     return rollback(discardSameSessionPhysicalAliases.lastError().text());

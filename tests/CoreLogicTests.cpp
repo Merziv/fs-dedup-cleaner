@@ -73,6 +73,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -1147,6 +1148,58 @@ bool overwriteCachedFileIdForTesting(
   QSqlDatabase::removeDatabase(connectionName);
   return ok;
 }
+
+QStringList sortedFilesOnDisk(const QString& directory)
+{
+  QStringList paths;
+  QDirIterator files(directory, QDir::Files, QDirIterator::Subdirectories);
+  while (files.hasNext()) paths.push_back(files.next());
+  paths.sort();
+  return paths;
+}
+
+QStringList sortedCachedPaths(const QString& databasePath)
+{
+  QString error;
+  QStringList paths = cachedPathsFromDatabase(databasePath, &error);
+  if (!error.isEmpty()) return {error};
+  paths.sort();
+  return paths;
+}
+
+#ifdef Q_OS_WIN
+// Only an elevated process can read the real journal, so tests choose the answer.
+void setJournalForTest(ScanRequest* request, const QString& scope, const bool available)
+{
+  const auto root = dedup::inspectPhysicalDirectoryForTraversal(dedup::nativePath(scope));
+  const dedup::UsnJournalState state{
+    .volumeSerial = root ? root->identity.volumeSerial : dedup::VolumeSerial{},
+    .journalId = 77,
+    .firstUsn = 1,
+    .nextUsn = 100,
+    .lowestValidUsn = 1,
+    .minSupportedMajorVersion = 2,
+    .maxSupportedMajorVersion = 4};
+  request->usnQueryOverrideForTesting =
+    [state, available](const std::filesystem::path&, const std::atomic_bool*)
+      -> dedup::UsnJournalResult<dedup::UsnJournalState> {
+      if (available) return state;
+      return std::unexpected(dedup::UsnJournalError{dedup::UsnJournalErrorCode::AccessDenied, 5});
+    };
+  request->usnReadOverrideForTesting =
+    [state](const std::filesystem::path&, const dedup::UsnCheckpoint&,
+            const dedup::UsnReadOptions& options)
+      -> dedup::UsnJournalResult<dedup::UsnReadPage> {
+      dedup::UsnReadPage page;
+      page.journal = state;
+      page.checkpoint = {state.journalId, options.targetNextUsn};
+      page.batchesRead = 1;
+      page.bytesRead = 128;
+      page.complete = true;
+      return page;
+    };
+}
+#endif
 
 bool createTrashCacheRows(
   const QString& databasePath,
@@ -2729,6 +2782,10 @@ private slots:
   void scanDeduplicateReplayCancellationReleasesAllDeviceQuotas();
   void scanUsnNativeCancellationIsBoundedAndAllowsImmediateRescan();
   void scanUsnNativeTimeoutFallsBackToFullTraversal();
+  void scanIndexesRenamedEntriesAtTheirNewPaths();
+  void scanContinuedWithoutJournalKeepsIndexedFiles();
+  void scanCancelledBeforeCompletionSeesLaterChanges_data();
+  void scanCancelledBeforeCompletionSeesLaterChanges();
   void scanReusedNonJournalSessionStaysNonJournalWhenJournalAppears();
   void scanFallbackReasonExplainsWhyInPlainWords_data();
   void scanFallbackReasonExplainsWhyInPlainWords();
@@ -15312,6 +15369,135 @@ void CoreLogicTests::scanUsnNativeTimeoutFallsBackToFullTraversal()
   }
 #else
   QSKIP("Bounded USN timeout fallback is Windows-only.");
+#endif
+}
+
+void CoreLogicTests::scanIndexesRenamedEntriesAtTheirNewPaths()
+{
+#ifdef Q_OS_WIN
+  QTemporaryDir tempDir;
+  QVERIFY(tempDir.isValid());
+  const QDir root(tempDir.path());
+  const QString scope = root.filePath(QStringLiteral("scope"));
+  const QDir scopeDir(scope);
+  for (const char* name :
+       {"kept.jpg", "file.jpg", "CASE.JPG", "folder/a.jpg", "folder/b.jpg", "folder/sub/c.jpg"})
+  {
+    const QString relative = QString::fromLatin1(name);
+    QVERIFY(writeTestFile(scopeDir.filePath(relative), relative.toUtf8()));
+  }
+  ScanRequest request;
+  request.databasePath = root.filePath(QStringLiteral("scan.sqlite"));
+  request.scopes = {scope};
+  setJournalForTest(&request, scope, false);
+  const ScanResult first = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+  QCOMPARE(first.terminationReason, dedup::ScanTerminationReason::Completed);
+  QCOMPARE(sortedCachedPaths(request.databasePath), sortedFilesOnDisk(scope));
+
+  QVERIFY(QFile::rename(
+    scopeDir.filePath(QStringLiteral("file.jpg")),
+    scopeDir.filePath(QStringLiteral("renamed.jpg"))));
+  QVERIFY(QFile::rename(
+    scopeDir.filePath(QStringLiteral("CASE.JPG")), scopeDir.filePath(QStringLiteral("case.jpg"))));
+  QVERIFY(QDir().rename(
+    scopeDir.filePath(QStringLiteral("folder")), scopeDir.filePath(QStringLiteral("moved"))));
+  const ScanResult second = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+  QCOMPARE(second.terminationReason, dedup::ScanTerminationReason::Completed);
+  QCOMPARE(sortedCachedPaths(request.databasePath), sortedFilesOnDisk(scope));
+#else
+  QSKIP("Physical file identity regressions are Windows-only.");
+#endif
+}
+
+void CoreLogicTests::scanContinuedWithoutJournalKeepsIndexedFiles()
+{
+#ifdef Q_OS_WIN
+  QTemporaryDir tempDir;
+  QVERIFY(tempDir.isValid());
+  const QDir root(tempDir.path());
+  const QString scope = root.filePath(QStringLiteral("scope"));
+  for (int index = 0; index < 120; ++index)
+  {
+    QVERIFY(writeTestFile(
+      QDir(scope).filePath(QStringLiteral("%1/%2.jpg").arg(index / 30).arg(index)),
+      QByteArray::number(index)));
+  }
+  ScanRequest request;
+  request.databasePath = root.filePath(QStringLiteral("scan.sqlite"));
+  request.scopes = {scope};
+  setJournalForTest(&request, scope, true);
+  for (int run = 0; run < 2; ++run)
+  {
+    const ScanResult indexed = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+    QCOMPARE(indexed.terminationReason, dedup::ScanTerminationReason::Completed);
+  }
+
+  setJournalForTest(&request, scope, false);
+  request.rollingPipelineSlotLimitOverrideForTesting = 12;
+  const auto control = std::make_shared<ScanControl>();
+  request.observeRollingSlotForTesting = [control](const qint64 sequence, const QString& state) {
+    if (sequence == 3 && state == QStringLiteral("committed"))
+      static_cast<void>(control->requestCancellation());
+  };
+  QVERIFY(ScanWorker::run(request, {}, control).cancelled);
+  request.observeRollingSlotForTesting = {};
+
+  const ScanResult continued = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+  QCOMPARE(continued.terminationReason, dedup::ScanTerminationReason::Completed);
+  QCOMPARE(sortedCachedPaths(request.databasePath), sortedFilesOnDisk(scope));
+#else
+  QSKIP("USN journal routing is Windows-only.");
+#endif
+}
+
+void CoreLogicTests::scanCancelledBeforeCompletionSeesLaterChanges_data()
+{
+  QTest::addColumn<bool>("sessionHasJournal");
+  QTest::newRow("no journal") << false;
+  QTest::newRow("journal session") << true;
+}
+
+void CoreLogicTests::scanCancelledBeforeCompletionSeesLaterChanges()
+{
+#ifdef Q_OS_WIN
+  QFETCH(bool, sessionHasJournal);
+  QTemporaryDir tempDir;
+  QVERIFY(tempDir.isValid());
+  const QDir root(tempDir.path());
+  const QString scope = root.filePath(QStringLiteral("scope"));
+  const QDir scopeDir(scope);
+  for (int index = 0; index < 20; ++index)
+  {
+    QVERIFY(writeTestFile(
+      scopeDir.filePath(QStringLiteral("%1/%2.jpg").arg(index / 5).arg(index)),
+      QByteArray::number(index)));
+  }
+  ScanRequest request;
+  request.databasePath = root.filePath(QStringLiteral("scan.sqlite"));
+  request.scopes = {scope};
+  setJournalForTest(&request, scope, sessionHasJournal);
+  for (int run = 0; run < 2; ++run)
+  {
+    const ScanResult indexed = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+    QCOMPARE(indexed.terminationReason, dedup::ScanTerminationReason::Completed);
+  }
+
+  // The volume is already marked as walked here, but the session is not complete yet.
+  setJournalForTest(&request, scope, false);
+  const auto control = std::make_shared<ScanControl>();
+  request.beforeFinalScopeRevalidationForTesting = [control] {
+    static_cast<void>(control->requestCancellation());
+  };
+  QVERIFY(ScanWorker::run(request, {}, control).cancelled);
+  request.beforeFinalScopeRevalidationForTesting = {};
+
+  QVERIFY(writeTestFile(scopeDir.filePath(QStringLiteral("0/new.jpg")), "new"));
+  QVERIFY(QFile::remove(scopeDir.filePath(QStringLiteral("1/7.jpg"))));
+  const ScanResult next = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+  QCOMPARE(next.terminationReason, dedup::ScanTerminationReason::Completed);
+  QCOMPARE(sortedCachedPaths(request.databasePath), sortedFilesOnDisk(scope));
+#else
+  QSKIP("USN journal routing is Windows-only.");
 #endif
 }
 

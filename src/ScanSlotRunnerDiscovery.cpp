@@ -5153,6 +5153,31 @@ if (!preparedRollingPass && journalFastPathAvailable)
   fallbackConsistencyStateEstablished = false;
   fallbackTraversalRequired =
     !preparedRollingPass && durableSession.coverage == dedup::DiscoveryCoverageState::Complete;
+// Stale rows are the ones older than this operation's first run, so one operation has to walk the
+// whole pass. Recovery restarts an interrupted pass only on volumes without a journal. A volume
+// that had one when the session was created is restarted here.
+const bool firstTakeOfOperation =
+  operationResources != nullptr && operationResources->firstRunIdInOperation <= 0;
+if (firstTakeOfOperation && !preparedRollingPass && !fallbackTraversalRequired)
+{
+  QSqlQuery interruptedPass(db);
+  interruptedPass.prepare(QStringLiteral(
+    "SELECT volume_key FROM scan_discovery_volumes "
+    "WHERE session_id = ? AND journal_supported = 1 AND state = 1"));
+  interruptedPass.bindValue(0, durableSession.sessionId);
+  const bool queried = interruptedPass.exec();
+  while (queried && interruptedPass.next())
+  {
+    fallbackTraversalRequired =
+      fallbackTraversalRequired
+      || journalFallbackVolumeKeys.contains(interruptedPass.value(0).toByteArray());
+  }
+  if (interruptedPass.lastError().isValid())
+  {
+    result.errorMessage = interruptedPass.lastError().text();
+    return result;
+  }
+}
 if (
   !preparedRollingPass && !fallbackTraversalRequired && !durableSession.created
   && !baselineStartedWithinThisOperation && !journalFallbackVolumeKeys.isEmpty())
@@ -5211,8 +5236,12 @@ if (
       return result;
     }
     const int volumeState = fallbackVolumeState.value(0).toInt();
+    // State 3 left by an earlier operation says nothing about files changed since then.
+    const bool finishedEarlier =
+      volumeState == 3 && firstTakeOfOperation && !durableJournalReconciliation;
     allFallbackVolumesHaveConsistencyState =
-      allFallbackVolumesHaveConsistencyState && (volumeState == 1 || volumeState == 3);
+      allFallbackVolumesHaveConsistencyState && !finishedEarlier
+      && (volumeState == 1 || volumeState == 3);
     fallbackVolumeState.finish();
   }
   // The previous foreground pass can mark a drained consistency volume complete while its Prepared

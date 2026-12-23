@@ -94,13 +94,17 @@ struct PartialMergeBatchResult final
 
 [[nodiscard]] QString partialSqlPlaceholders(qsizetype count);
 
+// `firstRunIdInOperation` is the first run of the scan operation that staged these rows. A row of
+// the same session from an older run may be the old name of a renamed file, so it does not block
+// the new one. With 0 every row of the session blocks.
 [[nodiscard]] PartialMergeBatchResult mergePartialStagedRunAtomically(
   QSqlDatabase& database,
   qint64 runId,
   int batchSize,
   const std::stop_token& stopToken = {},
   bool manageTransaction = true,
-  bool journalPageTransaction = false);
+  bool journalPageTransaction = false,
+  qint64 firstRunIdInOperation = 0);
 
 struct JournalPageValidationPayload final
 {

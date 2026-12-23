@@ -3532,7 +3532,9 @@ if (!tableSwapPublicationRequiredForTesting)
       const DirectMergeResult merged =
         writeCoordinator
           ->submitCancellable(
-            [runId = this->runId, databasePath = request.databasePath](QSqlDatabase& writeDatabase) {
+            [runId = this->runId,
+             firstRunIdInOperation = firstRunIdThisTake,
+             databasePath = request.databasePath](QSqlDatabase& writeDatabase) {
               DirectMergeResult value;
               const QString markerError = markStagedRunPartial(writeDatabase, runId);
               if (!markerError.isEmpty())
@@ -3553,7 +3555,8 @@ if (!tableSwapPublicationRequiredForTesting)
                   return value;
                 }
                 const PartialMergeBatchResult batch =
-                  mergePartialStagedRunAtomically(writeDatabase, runId, 256);
+                  mergePartialStagedRunAtomically(
+                    writeDatabase, runId, 256, {}, true, false, firstRunIdInOperation);
                 if (!batch.errorMessage.isEmpty())
                 {
                   value.errorMessage = batch.errorMessage;

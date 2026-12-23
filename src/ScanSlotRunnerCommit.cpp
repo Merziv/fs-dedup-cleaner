@@ -3524,6 +3524,7 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
       auto progressiveCommitFuture = writeCoordinator
         ->submitCancellable(
           [currentRunId = runId,
+           firstRunIdInOperation = firstRunIdThisTake,
            sessionId = durableSession.sessionId,
            preparedStageOwner = this->preparedStageOwner,
            acceptedIds,
@@ -3741,7 +3742,8 @@ bool PipelineSlotRunner::commitProgressiveBatch(const bool announceCommittedResu
             while (true)
             {
               const PartialMergeBatchResult merged =
-                mergePartialStagedRunAtomically(writeDatabase, currentRunId, 256, {}, false);
+                mergePartialStagedRunAtomically(
+                  writeDatabase, currentRunId, 256, {}, false, false, firstRunIdInOperation);
               if (!merged.errorMessage.isEmpty())
               {
                 return rollback(merged.errorMessage);
