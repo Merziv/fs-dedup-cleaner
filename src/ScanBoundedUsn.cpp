@@ -29,6 +29,17 @@ struct BoundedUsnState final
   std::condition_variable condition;
   bool completed = false;
   BoundedUsnResult result;
+  // Guarded by the mutex. The worker returns it after the native call, or the caller does when it
+  // quarantines the task. The second one finds it empty.
+  dedup::WorkScheduler::DescriptorLease nativeScratchLease;
+
+  void releaseNativeScratch()
+  {
+    // Declared before the lock, so the scheduler gets the lease back after this mutex is free.
+    dedup::WorkScheduler::DescriptorLease lease;
+    const std::lock_guard lock(mutex);
+    lease = std::move(nativeScratchLease);
+  }
 };
 
 class BoundedUsnTask final
@@ -42,12 +53,12 @@ public:
     : m_state(std::make_shared<BoundedUsnState>())
     , m_cancellation(std::make_shared<std::atomic_bool>(false))
   {
+    m_state->nativeScratchLease = std::move(nativeScratchLease);
     m_worker = std::jthread([state = m_state,
                              cancellation = m_cancellation,
                              options = std::move(options),
                              request = std::move(request),
-                             handleLease = std::move(handleLease),
-                             nativeScratchLease = std::move(nativeScratchLease)](
+                             handleLease = std::move(handleLease)](
                               const std::stop_token& workerStopToken) mutable {
       BoundedUsnResult result;
       try
@@ -107,9 +118,9 @@ public:
 
       // All UsnJournal calls have returned, so their volume, root and file-ID handles are closed.
       // Release the worst-case lease before publishing completion. If a native call hangs, this
-      // capture and its lease stay in the single quarantine slot.
+      // capture and its handle lease stay in the single quarantine slot.
       handleLease.release();
-      nativeScratchLease.release();
+      state->releaseNativeScratch();
       {
         const std::lock_guard lock(state->mutex);
         state->result = std::move(result);
@@ -151,6 +162,11 @@ public:
     }
 #endif
     m_state->condition.notify_all();
+  }
+
+  void releaseNativeScratch()
+  {
+    m_state->releaseNativeScratch();
   }
 
 private:
@@ -329,6 +345,9 @@ private:
       cancelled ? BoundedUsnCompletion::Cancelled : BoundedUsnCompletion::DeadlineExceeded, {}};
   }
 
+  // WorkScheduler::configure() refuses a new scan while any external descriptor is held, and a hung
+  // driver call may never return. The single quarantine slot limits the uncounted buffer to one.
+  task->releaseNativeScratch();
   quarantine.quarantine(std::move(task));
   admissionGuard.release();
   return BoundedUsnResult{

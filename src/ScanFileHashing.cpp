@@ -251,6 +251,12 @@ QSize readImageSizeFromHandle(const dedup::InspectedFile& openedFile)
     return {};
   }
   QImageReader reader(&file);
+  // Qt detects the format from the content. An SVG without a size makes Qt walk all of its nested
+  // elements, which can take hours and can't be cancelled.
+  if (reader.format().startsWith("svg"))
+  {
+    return {};
+  }
   return reader.size();
 #else
   static_cast<void>(openedFile);

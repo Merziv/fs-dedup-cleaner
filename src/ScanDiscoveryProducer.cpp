@@ -2190,6 +2190,7 @@ DurableDiscoveryProducer::NativeAdvanceResult DurableDiscoveryProducer::advanceN
   }
 
   qint64 skippedInvalidEntries = 0;
+  qint64 refusedNames = 0;
   qint64 discoveredFiles = 0;
   qint64 entriesProcessed = 0;
   try
@@ -2330,6 +2331,11 @@ DurableDiscoveryProducer::NativeAdvanceResult DurableDiscoveryProducer::advanceN
     continuation.enumerationTraversalIncomplete =
       nativeBatch->advance.status
       != dedup::NativeDirectoryWalker::AuthorizedAdvanceStatus::Completed;
+    // Names the walker refuses never reach a batch. Its counter covers the whole directory, so read
+    // it once, from the last batch. Only report the number: marking the enumeration as invalid would
+    // keep the session partial, and later scans would stop finding new files.
+    refusedNames =
+      static_cast<qint64>(nativeBatch->advance.statistics.invalidNameEntriesSkipped);
   }
   continuation.noteProgress(nativeBatch->advance.quantumEntries);
   if (!publish(Progress{
@@ -2339,7 +2345,7 @@ DurableDiscoveryProducer::NativeAdvanceResult DurableDiscoveryProducer::advanceN
         .directoryPath = nativePathToQString(continuation.lexicalDirectory),
         .nativeEntries = static_cast<qint64>(nativeBatch->advance.quantumEntries),
         .entriesProcessed = entriesProcessed,
-        .skippedInvalidEntries = skippedInvalidEntries,
+        .skippedInvalidEntries = skippedInvalidEntries + refusedNames,
         .filesDiscovered = discoveredFiles,
         .containsInvalidEntries = skippedInvalidEntries > 0,
       .traversalIncomplete = continuation.enumerationTraversalIncomplete}))

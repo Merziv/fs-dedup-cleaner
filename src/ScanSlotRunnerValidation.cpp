@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -85,6 +86,35 @@ namespace {
       ? kMaximumDescriptorBytes
       : relativePathBytes * kIndependentPathOwnerCount);
   return qMax<std::uint64_t>(1, bytes);
+}
+
+QString workerExceptionMessage()
+{
+  return QStringLiteral("An unexpected error stopped a file check.");
+}
+
+// WorkScheduler answers an exception with the cancel callback, which would end the scan as
+// cancelled. `body` is gone before `onException` runs, so its handle leases are free by then.
+template<typename Body, typename OnException>
+[[nodiscard]] dedup::WorkScheduler::Task reportWorkerException(Body body, OnException onException)
+{
+  return [body = std::move(body), onException = std::move(onException)](
+           dedup::ResourceGovernor::Permit permit) mutable {
+    try
+    {
+      Body running = std::move(body);
+      running(std::move(permit));
+    }
+    catch (const std::exception& exception)
+    {
+      onException();
+      qCWarning(dedup::diagnostics::scan) << "Scan worker exception:" << exception.what();
+    }
+    catch (...)
+    {
+      onException();
+    }
+  };
 }
 
 }  // namespace
@@ -880,7 +910,7 @@ bool PipelineSlotRunner::enqueueHashTask(const std::shared_ptr<ValidatedCandidat
         .stopToken = schedulerStopSource.get_token(),
       },
       validated->hashHeadroom,
-      [task,
+      reportWorkerException([task,
        validatedOwner = std::shared_ptr<ValidatedCandidate>(validated),
        cancelPtr,
        completion,
@@ -1007,6 +1037,12 @@ bool PipelineSlotRunner::enqueueHashTask(const std::shared_ptr<ValidatedCandidat
         hashResult.valid = true;
         complete();
       },
+      [task, completion]() mutable {
+        HashResult failed;
+        failed.task = std::move(task);
+        failed.errorMessage = workerExceptionMessage();
+        completion->complete(std::move(failed));
+      }),
       [task, completion]() mutable {
         HashResult cancelled;
         cancelled.task = task;
@@ -2952,6 +2988,15 @@ bool PipelineSlotRunner::enqueueCandidateValidation(CandidateValidationTask vali
       validation.validated = std::move(validated);
       complete();
     };
+  scheduledTask = reportWorkerException(
+    std::move(scheduledTask), [task, completion, nativeCancellation]() mutable {
+      nativeCancellation->detachCurrentWorker();
+      CandidateValidationResult failed;
+      failed.status = CandidateValidationStatus::Error;
+      failed.task = std::move(task);
+      failed.errorMessage = workerExceptionMessage();
+      completion->complete(std::move(failed));
+    });
   dedup::WorkScheduler::CancelTask cancelTask = [task, completion]() mutable {
     CandidateValidationResult cancelled;
     cancelled.task = task;

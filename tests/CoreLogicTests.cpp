@@ -48,6 +48,7 @@
 #include <QtCore/QtEndian>
 #include <QtCore/QVariant>
 #include <QtCore/QWaitCondition>
+#include <QtGui/QImage>
 #include <QtSql/QSqlDatabase>
 #include <QtSql/QSqlError>
 #include <QtSql/QSqlQuery>
@@ -2771,6 +2772,7 @@ private slots:
   void scanRetainedDeepRowImpossibleFinalHeadroomFailsClosedWithoutLivelock();
   void scanSchedulerCancellationCompletesQueuedFuturesAndAllowsImmediateRescan();
   void scanCancelledHashResultLeavesDurableCandidateResumable();
+  void scanWorkerExceptionFailsTheScan();
   void workSchedulerCancelsOnlyQueuedTaskGroup();
   void workSchedulerGroupIdleDoesNotWaitForOtherGroups();
   void scanEligibilitySpoolPrefixCompressionPreservesCandidates();
@@ -2786,6 +2788,8 @@ private slots:
   void scanContinuedWithoutJournalKeepsIndexedFiles();
   void scanCancelledBeforeCompletionSeesLaterChanges_data();
   void scanCancelledBeforeCompletionSeesLaterChanges();
+  void scanReadsNoDimensionsFromSvgContent();
+  void scanCountsNamesThatWindowsRefuses();
   void scanReusedNonJournalSessionStaysNonJournalWhenJournalAppears();
   void scanFallbackReasonExplainsWhyInPlainWords_data();
   void scanFallbackReasonExplainsWhyInPlainWords();
@@ -13770,6 +13774,47 @@ void CoreLogicTests::scanCancelledHashResultLeavesDurableCandidateResumable()
 #endif
 }
 
+void CoreLogicTests::scanWorkerExceptionFailsTheScan()
+{
+#ifdef Q_OS_WIN
+  for (const bool throwWhileHashing : {false, true})
+  {
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    const QString scope = QDir(tempDir.path()).filePath(QStringLiteral("scope"));
+    QVERIFY(QDir().mkpath(scope));
+    const QString candidate = QDir(scope).filePath(QStringLiteral("one.jpg"));
+    QVERIFY(writeTestFile(candidate, QByteArray(4096, 'e')));
+
+    ScanRequest request;
+    request.databasePath = QDir(tempDir.path()).filePath(QStringLiteral("scan.sqlite"));
+    request.scopes = {scope};
+    const auto throwException = [](const QString&) {
+      throw std::runtime_error("scan worker failpoint");
+    };
+    if (throwWhileHashing)
+      request.afterFirstHashChunk = throwException;
+    else
+      request.beforeCandidateContentOpen = throwException;
+
+    const ScanResult failed = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+    QVERIFY(!failed.cancelled);
+    QVERIFY(!failed.errorMessage.isEmpty());
+
+    request.afterFirstHashChunk = {};
+    request.beforeCandidateContentOpen = {};
+    const ScanResult resumed = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+    QVERIFY2(resumed.errorMessage.isEmpty(), qPrintable(resumed.errorMessage));
+    QVERIFY(!resumed.cancelled);
+    QString databaseError;
+    QCOMPARE(cachedPathsFromDatabase(request.databasePath, &databaseError), QStringList{candidate});
+    QVERIFY2(databaseError.isEmpty(), qPrintable(databaseError));
+  }
+#else
+  QSKIP("The scan pipeline is Windows-only.");
+#endif
+}
+
 void CoreLogicTests::workSchedulerCancelsOnlyQueuedTaskGroup()
 {
   QVector<dedup::ScanVolumePlan::ResolvedScope> scopes;
@@ -15315,30 +15360,17 @@ void CoreLogicTests::scanUsnNativeTimeoutFallsBackToFullTraversal()
   QVERIFY(quarantinedHandles.peakLiveHandles <= quarantinedHandles.limit);
   const dedup::WorkScheduler::TelemetrySnapshot quarantinedMemory =
     request.workScheduler->telemetrySnapshot();
-  QCOMPARE(quarantinedMemory.admittedMemoryBytes, std::uint64_t{4096});
+  QCOMPARE(quarantinedMemory.admittedMemoryBytes, std::uint64_t{0});
   QCOMPARE(quarantinedMemory.activeOutstandingReadBufferBytes, std::uint64_t{0});
-  QCOMPARE(quarantinedMemory.externalDescriptorBytes, std::uint64_t{4096});
-  QCOMPARE(quarantinedMemory.externalDescriptorCount, std::uint64_t{1});
-  bool sawQuarantinedNativeScratch = false;
-  for (const dedup::WorkScheduler::DeviceTelemetry& device : quarantinedMemory.devices)
-  {
-    QCOMPARE(device.activeOutstandingReadBufferBytes, std::uint64_t{0});
-    if (device.externalDescriptorCount != 0)
-    {
-      QCOMPARE(device.admittedMemoryBytes, std::uint64_t{4096});
-      QCOMPARE(device.externalDescriptorBytes, std::uint64_t{4096});
-      QCOMPARE(device.externalDescriptorCount, std::uint64_t{1});
-      sawQuarantinedNativeScratch = true;
-    }
-    else
-    {
-      QCOMPARE(device.admittedMemoryBytes, std::uint64_t{0});
-      QCOMPARE(device.externalDescriptorBytes, std::uint64_t{0});
-    }
-  }
-  QVERIFY(sawQuarantinedNativeScratch);
+  QCOMPARE(quarantinedMemory.externalDescriptorBytes, std::uint64_t{0});
+  QCOMPARE(quarantinedMemory.externalDescriptorCount, std::uint64_t{0});
 
-  // Release the quarantined provider and force the next query to reap it. The completed scan above
+  const ScanResult whileHung = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+  QVERIFY2(whileHung.errorMessage.isEmpty(), qPrintable(whileHung.errorMessage));
+  QCOMPARE(whileHung.terminationReason, dedup::ScanTerminationReason::Completed);
+  QCOMPARE(handleBudget->telemetry().liveHandles, qsizetype{2});
+
+  // Release the quarantined provider and force the next query to reap it. The completed scans above
   // must not depend on this.
   QVERIFY(SetEvent(gate->event));
   QElapsedTimer nativeRelease;
@@ -15498,6 +15530,90 @@ void CoreLogicTests::scanCancelledBeforeCompletionSeesLaterChanges()
   QCOMPARE(sortedCachedPaths(request.databasePath), sortedFilesOnDisk(scope));
 #else
   QSKIP("USN journal routing is Windows-only.");
+#endif
+}
+
+void CoreLogicTests::scanReadsNoDimensionsFromSvgContent()
+{
+#ifdef Q_OS_WIN
+  // Without a width and height Qt has to draw the SVG to measure it. Nested <use> elements make
+  // that take hours.
+  QTemporaryDir tempDir;
+  QVERIFY(tempDir.isValid());
+  const QDir root(tempDir.path());
+  const QString scope = root.filePath(QStringLiteral("scope"));
+  QVERIFY(writeTestFile(
+    QDir(scope).filePath(QStringLiteral("drawing.jpg")),
+    "<svg xmlns=\"http://www.w3.org/2000/svg\">"
+    "<rect x=\"0\" y=\"0\" width=\"30\" height=\"20\"/></svg>"));
+  QImage photo(40, 30, QImage::Format_RGB32);
+  photo.fill(Qt::red);
+  QVERIFY(photo.save(QDir(scope).filePath(QStringLiteral("photo.png"))));
+  ScanRequest request;
+  request.databasePath = root.filePath(QStringLiteral("scan.sqlite"));
+  request.scopes = {scope};
+  const ScanResult result = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+  QCOMPARE(result.terminationReason, dedup::ScanTerminationReason::Completed);
+  const auto widthOf = [&](const char* name) {
+    QString error;
+    return integerScalarFromDatabase(
+      request.databasePath,
+      QStringLiteral("SELECT width FROM files WHERE leaf_name='%1'").arg(QLatin1StringView(name)),
+      &error);
+  };
+  QCOMPARE(widthOf("photo.png"), qint64{40});
+  QVERIFY(widthOf("drawing.jpg") <= 0);
+#else
+  QSKIP("Header reads from an open handle are Windows-only.");
+#endif
+}
+
+void CoreLogicTests::scanCountsNamesThatWindowsRefuses()
+{
+#ifdef Q_OS_WIN
+  QTemporaryDir tempDir;
+  QVERIFY(tempDir.isValid());
+  const QDir root(tempDir.path());
+  const QString scope = root.filePath(QStringLiteral("scope"));
+  const QDir scopeDir(scope);
+  QVERIFY(writeTestFile(scopeDir.filePath(QStringLiteral("a.jpg")), "same"));
+  QVERIFY(writeTestFile(scopeDir.filePath(QStringLiteral("sub/b.jpg")), "same"));
+  // Only the \\?\ prefix lets such names be created or deleted, so QTemporaryDir would leave them.
+  const std::filesystem::path extended(
+    L"\\\\?\\" + QDir::toNativeSeparators(scope).toStdWString());
+  const std::array refused{
+    extended / L"sub" / L"aux.jpg", extended / L"Holiday " / L"c.jpg",
+    extended / L"zdj\u009Cecia" / L"d.jpg"};
+  const auto cleanup = qScopeGuard([&] {
+    std::error_code ignored;
+    std::filesystem::remove_all(extended, ignored);
+  });
+  for (const std::filesystem::path& path : refused)
+  {
+    CreateDirectoryW(path.parent_path().c_str(), nullptr);
+    const HANDLE file = CreateFileW(
+      path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY2(file != INVALID_HANDLE_VALUE, qPrintable(QString::number(GetLastError())));
+    CloseHandle(file);
+  }
+
+  ScanRequest request;
+  request.databasePath = root.filePath(QStringLiteral("scan.sqlite"));
+  request.scopes = {scope};
+  setJournalForTest(&request, scope, false);
+  const ScanResult first = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+  QCOMPARE(first.skippedInvalidEntries, 3);
+  QCOMPARE(first.terminationReason, dedup::ScanTerminationReason::Completed);
+  QCOMPARE(sortedCachedPaths(request.databasePath).size(), qsizetype{2});
+
+  // A refused name must not stop later scans from finding new files.
+  QVERIFY(writeTestFile(scopeDir.filePath(QStringLiteral("new.jpg")), "same"));
+  const ScanResult second = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
+  QCOMPARE(second.skippedInvalidEntries, 3);
+  QCOMPARE(second.terminationReason, dedup::ScanTerminationReason::Completed);
+  QCOMPARE(sortedCachedPaths(request.databasePath).size(), qsizetype{3});
+#else
+  QSKIP("Reserved Win32 names are Windows-only.");
 #endif
 }
 
