@@ -120,22 +120,20 @@ public:
     // this list so that rows of a disabled scope can still be verified. If it is empty,
     // protectedScopes is used.
     QStringList configuredScopes;
-    // All enabled skipped folders. The helper verifier and the in-process verifier both check
-    // cached rows against them by normalized path before opening the file. A match is reported as
-    // FindingReason::Excluded so the row leaves the cache.
+    // All enabled skipped folders. The helper checks cached rows against them by normalized path
+    // before opening the file. A match is reported as FindingReason::Excluded so the row leaves the
+    // cache.
     QStringList lexicalExcludedScopes;
     QString resumeAfterPathKey;
     int maxCheckedPaths = 4096;
     qint64 maxElapsedMs = 1500;
     int invalidRowBatchSize = 32;
     int deleteChunkSize = 64;
-    // In production each scope page is verified in the disposable database-query helper, so a
-    // filesystem open that hangs can't block the UI worker or the database forever. Unit tests can
-    // leave this off to run the in-process verifier.
-    bool useQueryHelper = false;
     bool storageMaintenanceOnly = false;
     bool attachedStorageMaintenanceAllowed = true;
     StorageMaintenanceContinuation storageContinuation;
+    // Each scope page is verified in a disposable helper process, so a filesystem open that hangs
+    // can't block the UI worker or the database forever.
     qint64 queryHelperWallTimeoutMs = 2500;
     CacheVerificationMode verificationMode = CacheVerificationMode::AutomaticSlice;
     CacheVerificationOrder verificationOrder = CacheVerificationOrder::Canonical;

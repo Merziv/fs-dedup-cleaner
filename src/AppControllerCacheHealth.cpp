@@ -2422,7 +2422,6 @@ bool AppController::startBackgroundStaleCleanup()
   cleanupRequest.resumeAfterPathKey = m_backgroundCleanupResumeAfterPathKey;
   cleanupRequest.maxCheckedPaths = manualSlice ? 4096 : kBackgroundCleanupMaxCheckedPathsPerSlice;
   cleanupRequest.maxElapsedMs = manualSlice ? 2000 : kBackgroundCleanupMaxSliceMs;
-  cleanupRequest.useQueryHelper = true;
   cleanupRequest.storageMaintenanceOnly = storageOnly;
   cleanupRequest.attachedStorageMaintenanceAllowed = maintenanceNow >= m_idleStorageRetryAfterMs;
   cleanupRequest.storageContinuation = m_idleStorageContinuation;

@@ -2158,7 +2158,6 @@ private slots:
   void storageOptimizationDrainsCompletedCurrentDespiteRetiredBlocker();
   void storageOptimizationReclaimsFreelistDespiteHeldSession_data();
   void storageOptimizationReclaimsFreelistDespiteHeldSession();
-  void automaticVerificationRespectsAttachedStorageCooldown_data();
   void automaticVerificationRespectsAttachedStorageCooldown();
   void automaticStorageOnlyCompletionKeepsPresentationQuiet();
   void groupScopeDiscoverySkipsOnlyProvenEmptyScopes_data();
@@ -5869,16 +5868,8 @@ void AppControllerStartupTests::storageOptimizationReclaimsFreelistDespiteHeldSe
   QVERIFY(writer->close(std::chrono::seconds(2)));
 }
 
-void AppControllerStartupTests::automaticVerificationRespectsAttachedStorageCooldown_data()
-{
-  QTest::addColumn<bool>("useQueryHelper");
-  QTest::newRow("in-process") << false;
-  QTest::newRow("query-helper") << true;
-}
-
 void AppControllerStartupTests::automaticVerificationRespectsAttachedStorageCooldown()
 {
-  QFETCH(bool, useQueryHelper);
   QTemporaryDir directory;
   QVERIFY(directory.isValid());
   const QString path = QDir(directory.path()).filePath(QStringLiteral("attached-storage.sqlite"));
@@ -5922,7 +5913,6 @@ void AppControllerStartupTests::automaticVerificationRespectsAttachedStorageCool
   request.databasePath = path;
   request.writeCoordinator = writer;
   request.configuredScopes = {directory.path()};
-  request.useQueryHelper = useQueryHelper;
   request.queryHelperWallTimeoutMs = 4000;
   request.context.operationId = QStringLiteral("attached-storage-cooldown");
   request.attachedStorageMaintenanceAllowed = false;
@@ -21441,7 +21431,6 @@ void AppControllerStartupTests::
   request.writeCoordinator = writer;
   request.configuredScopes = {scopeA, scopeB, nestedScope};
   request.protectedScopes = {scopeA, scopeB, nestedScope};
-  request.useQueryHelper = true;
   request.verificationMode = dedup::MaintenanceService::CacheVerificationMode::AutomaticSlice;
   request.maxCheckedPaths = 64;
   request.maxElapsedMs = 15'000;
@@ -21577,7 +21566,6 @@ void AppControllerStartupTests::
   request.configuredScopes = {rootDir.path()};
   request.protectedScopes = {rootDir.path()};
   request.lexicalExcludedScopes = {excludedDir};
-  request.useQueryHelper = true;
   request.verificationMode = dedup::MaintenanceService::CacheVerificationMode::AutomaticSlice;
   request.maxCheckedPaths = 64;
   request.maxElapsedMs = 15'000;
@@ -21751,7 +21739,6 @@ void AppControllerStartupTests::
   request.writeCoordinator = writer;
   request.configuredScopes = scopes;
   request.protectedScopes = scopes;
-  request.useQueryHelper = true;
   request.verificationMode = dedup::MaintenanceService::CacheVerificationMode::AutomaticSlice;
   request.maxCheckedPaths = 64;
   request.maxElapsedMs = 1;
@@ -21874,7 +21861,6 @@ void AppControllerStartupTests::
   request.writeCoordinator = writer;
   request.configuredScopes = {scopeDir};
   request.protectedScopes = {scopeDir};
-  request.useQueryHelper = true;
   request.verificationMode = dedup::MaintenanceService::CacheVerificationMode::AutomaticSlice;
   request.maxCheckedPaths = 64;
   request.deleteChunkSize = 64;
