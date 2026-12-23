@@ -637,7 +637,6 @@ bool PipelineSlotRunner::processHashedResult(const HashResult& hashResult)
   {
     result.cancelled = true;
     beginCancellationMode();
-    closeTraversalQueues();
     return true;
   }
 
@@ -1087,7 +1086,6 @@ bool PipelineSlotRunner::drainPendingHashCandidates(const bool waitForCapacity)
       {
         result.cancelled = true;
         beginCancellationMode();
-        closeTraversalQueues();
       }
       // The slot owns this FIFO and releases its leases when it unwinds. No candidate is marked
       // complete without a committed hash result.
@@ -1125,7 +1123,6 @@ ScanResult PipelineSlotRunner::handleSpoolOpenFailure(const QString& error)
   }
   result.cancelled = true;
   beginCancellationMode();
-  closeTraversalQueues();
   return commitCancelledRun();
 }
 
@@ -1474,7 +1471,6 @@ bool PipelineSlotRunner::processValidatedCandidate(CandidateValidationResult&& v
     {
       result.cancelled = true;
       beginCancellationMode();
-      closeTraversalQueues();
       return true;
     }
     if (task.durableJobId <= 0)
@@ -1635,7 +1631,6 @@ bool PipelineSlotRunner::processValidatedCandidate(CandidateValidationResult&& v
   {
     result.cancelled = true;
     beginCancellationMode();
-    closeTraversalQueues();
     return true;
   }
   if (!validation.errorMessage.isEmpty())
@@ -3209,7 +3204,6 @@ bool PipelineSlotRunner::serviceIdleControl()
   {
     result.cancelled = true;
     beginCancellationMode();
-    closeTraversalQueues();
     return false;
   }
   if (scanControl != nullptr && scanControl->pauseRequested.load())
@@ -3222,7 +3216,6 @@ bool PipelineSlotRunner::serviceIdleControl()
       }
       result.cancelled = true;
       beginCancellationMode();
-      closeTraversalQueues();
       return false;
     }
     return true;
@@ -3244,7 +3237,6 @@ bool PipelineSlotRunner::processCandidateBatch(QVector<DiscoveredCandidate>& bat
   {
     result.cancelled = true;
     beginCancellationMode();
-    closeTraversalQueues();
     batch.clear();
     return true;
   }
@@ -3256,7 +3248,6 @@ bool PipelineSlotRunner::processCandidateBatch(QVector<DiscoveredCandidate>& bat
     }
     result.cancelled = true;
     beginCancellationMode();
-    closeTraversalQueues();
     batch.clear();
     return true;
   }
@@ -3426,7 +3417,6 @@ bool PipelineSlotRunner::processCandidateBatch(QVector<DiscoveredCandidate>& bat
       {
         result.cancelled = true;
         beginCancellationMode();
-        closeTraversalQueues();
         break;
       }
       if (!waitIfPaused(result.processed, result.total))
@@ -3437,7 +3427,6 @@ bool PipelineSlotRunner::processCandidateBatch(QVector<DiscoveredCandidate>& bat
         }
         result.cancelled = true;
         beginCancellationMode();
-        closeTraversalQueues();
         break;
       }
       if (cleanupScheduling && !skipCandidate)
@@ -3748,7 +3737,6 @@ if (result.cancelled || cancellationRequested())
   // the same crash-safe path that hashing uses.
   result.cancelled = true;
   beginCancellationMode();
-  closeTraversalQueues();
   return commitCancelledRun();
 }
   QElapsedTimer preparedReplaySpoolTimer;
@@ -3896,48 +3884,6 @@ if (cleanupScheduling)
     request.afterPrivateSpoolNamespaceLeaseForTesting,
     request.beforePrivateSqliteOpenForTesting);
 }
-  enumerationCancelPtr = operationCancelPtr;
-static_assert(
-  kAuthorizedTraversalHandleReservation
-  == static_cast<qsizetype>(dedup::NativeDirectoryWalker::AuthorizedTraversalHandleLeaseCount));
-const std::size_t traversalDescriptorBudget = qMax<std::size_t>(2, schedulerDescriptorLimit / 2);
-const std::uint64_t traversalGlobalMemoryBudget =
-  qMax<std::uint64_t>(1, governorLimits.globalQueuedMemoryBytes / 4);
-const std::uint64_t traversalPerDeviceMemoryBudget =
-  qMax<std::uint64_t>(1, governorLimits.perVolumeOutstandingBytes / 4);
-boundedTraversalMemoryBytes = qMax<std::uint64_t>(
-  1,
-  std::min({traversalMemoryBytes, traversalGlobalMemoryBudget, traversalPerDeviceMemoryBudget}));
-globalTraversalSessionLimit = qMax(
-  1,
-  std::min(
-    {scopeCount,
-     static_cast<int>(qMax(1U, schedulerTelemetry.workerCount)),
-     static_cast<int>(qMax<std::size_t>(1, traversalDescriptorBudget / 3)),
-     static_cast<int>(qMin<std::uint64_t>(
-       static_cast<std::uint64_t>(std::numeric_limits<int>::max()),
-       qMax<std::uint64_t>(1, traversalGlobalMemoryBudget / boundedTraversalMemoryBytes)))}));
-perDeviceTraversalSessionLimit = qMax(
-  1,
-  qMin(
-    globalTraversalSessionLimit,
-    static_cast<int>(qMin<std::uint64_t>(
-      static_cast<std::uint64_t>(std::numeric_limits<int>::max()),
-      qMax<std::uint64_t>(1, traversalPerDeviceMemoryBudget / boundedTraversalMemoryBytes)))));
-const std::size_t traversalPendingDirectoryLimit = qMax<std::size_t>(
-  1,
-  qMin<std::size_t>(
-    static_cast<std::size_t>(kAuthorizedTraversalPendingDirectories),
-    traversalDescriptorBudget / static_cast<std::size_t>(globalTraversalSessionLimit) - 2));
-  traversalTaskDescriptorCount = traversalPendingDirectoryLimit + 1;
-traversalOptions.maxPendingDirectories = traversalPendingDirectoryLimit;
-traversalOptions.maxPendingDirectoryBytes = static_cast<std::size_t>(boundedTraversalMemoryBytes);
-// Resumable advances run inline on the application's scheduler. No nested walker threads are
-// allowed.
-traversalOptions.workerCount = 1U;
-traversalOptions.rejectCaseSensitiveDirectories = true;
-traversalQuantum = dedup::NativeDirectoryWalker::AuthorizedWalkQuantum{
-  .maxEntries = 512U, .maxDirectories = 8U};
   completedScopeIndices =
     operationResources != nullptr ? operationResources->completedEnumerationScopeIndices : QSet<int>{};
   completedScopeIndices.unite(durableTouchedScopeIndices);
@@ -3945,14 +3891,7 @@ traversalQuantum = dedup::NativeDirectoryWalker::AuthorizedWalkQuantum{
   completedCandidateCount = static_cast<int>(qMin<qint64>(
     eligibilitySpool.recordCount(), std::numeric_limits<int>::max()));
   everyAuthorizedScopeCompleted = durableFrontierDrained;
-  traversalAdmissions = std::make_shared<TraversalAdmissionCounters>(scanScopesByDeviceSlot.size());
-  nextTraversalScopeByDevice.assign(scanScopesByDeviceSlot.size(), 0);
-if (!rollingPreparedReplayOnly && !tryAdmitPendingTraversalScopes())
-{
-  cancelScheduledWork();
-  closeTraversalQueues();
-}
-  scopeEnumerationJoined = rollingPreparedReplayOnly;
+  scheduledTasksJoined = rollingPreparedReplayOnly;
   return std::nullopt;
 }
 

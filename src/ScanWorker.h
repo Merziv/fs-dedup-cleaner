@@ -409,7 +409,6 @@ struct ScanRequest
   std::function<void(const QString&)> afterFirstHashChunk;
   // Test hooks around queueing without a handle and native-handle admission.
   std::function<void(const QString&)> beforeHashHandleAdmission;
-  std::function<void(const QString&)> beforeEnumeratedCandidateOpen;
   std::function<void()> afterTraversalCompleteForTesting;
   // Runs only in the asynchronous candidate-plan fence, after it has captured its identity and
   // before it revalidates roots or writes anything. Return false to simulate a proof deferral that

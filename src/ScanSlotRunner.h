@@ -33,6 +33,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <future>
 #include <memory>
@@ -1654,146 +1655,7 @@ private:
 [[nodiscard]] std::uint64_t replayCandidateDescriptorBytes(
   const DiscoveredCandidate& candidate, std::size_t scheduleEntryBytes) noexcept;
 
-struct ScopeEnumerationResult
-{
-  int sourceScopeIndex = -1;
-  int discoveredCandidates = 0;
-  int skippedCloudFiles = 0;
-  int skippedUnreadableFiles = 0;
-  int skippedDirectories = 0;
-  int skippedInvalidEntries = 0;
-  QString errorMessage;
-  bool completed = false;
-};
-
-class ScopePromiseCompletion final
-{
-public:
-  ScopePromiseCompletion(
-    const int scopeIndex, std::function<void(ScopeEnumerationResult)> completed)
-    : m_scopeIndex(scopeIndex), m_completedCallback(std::move(completed))
-  {}
-
-  ~ScopePromiseCompletion()
-  {
-    ScopeEnumerationResult cancelled;
-    cancelled.sourceScopeIndex = m_scopeIndex;
-    complete(std::move(cancelled));
-  }
-
-  void complete(ScopeEnumerationResult result)
-  {
-    if (m_completed.exchange(true, std::memory_order_acq_rel))
-    {
-      return;
-    }
-    if (m_completedCallback)
-    {
-      m_completedCallback(std::move(result));
-    }
-  }
-
-private:
-  int m_scopeIndex = -1;
-  std::function<void(ScopeEnumerationResult)> m_completedCallback;
-  std::atomic_bool m_completed = false;
-};
-
-struct TraversalAdmissionCounters final
-{
-  explicit TraversalAdmissionCounters(const qsizetype deviceCount) : activeByDevice(deviceCount, 0)
-  {}
-
-  [[nodiscard]] bool
-    tryReserve(const qsizetype deviceSlot, const int globalLimit, const int perDeviceLimit)
-  {
-    QMutexLocker locker(&mutex);
-    if (
-      deviceSlot < 0 || deviceSlot >= activeByDevice.size() || activeGlobal >= globalLimit
-      || activeByDevice.at(deviceSlot) >= perDeviceLimit)
-    {
-      return false;
-    }
-    ++activeGlobal;
-    ++activeByDevice[deviceSlot];
-    return true;
-  }
-
-  void release(const qsizetype deviceSlot)
-  {
-    QMutexLocker locker(&mutex);
-    if (activeGlobal > 0)
-    {
-      --activeGlobal;
-    }
-    if (deviceSlot >= 0 && deviceSlot < activeByDevice.size() && activeByDevice.at(deviceSlot) > 0)
-    {
-      --activeByDevice[deviceSlot];
-    }
-  }
-
-  [[nodiscard]] int active() const
-  {
-    QMutexLocker locker(&mutex);
-    return activeGlobal;
-  }
-
-  mutable QMutex mutex;
-  QVector<int> activeByDevice;
-  int activeGlobal = 0;
-};
-
-struct ScopeTraversalJob final
-{
-  int scopeIndex = -1;
-  qsizetype deviceSlot = -1;
-  QString scopePath;
-  qsizetype startupHandleReservation = 0;
-  ScopeEnumerationResult result;
-  std::shared_ptr<ScopePromiseCompletion> completion;
-  std::shared_ptr<TraversalAdmissionCounters> admissionCounters;
-  dedup::WorkScheduler::DescriptorLease metadataLease;
-  dedup::OperationHandleBudget::Lease startupLease;
-  std::optional<dedup::NativeDirectoryWalker::AuthorizedSession> session;
-  bool callbackFailed = false;
-  std::atomic_bool admissionCounted = false;
-  std::atomic_bool finished = false;
-
-  void releaseAdmission() noexcept
-  {
-    if (
-      admissionCounted.exchange(false, std::memory_order_acq_rel) && admissionCounters
-      && deviceSlot >= 0)
-    {
-      admissionCounters->release(deviceSlot);
-    }
-  }
-
-  void finishOnce(dedup::ResourceGovernor::Permit* permit = nullptr) noexcept
-  {
-    if (finished.exchange(true, std::memory_order_acq_rel))
-    {
-      return;
-    }
-    // Content may be opened once the producer completes, so release every native cursor, frontier
-    // and root handle and its lease first.
-    session.reset();
-    startupLease.release();
-    metadataLease.release();
-    if (permit != nullptr)
-    {
-      permit->release();
-    }
-    releaseAdmission();
-    if (completion)
-    {
-      completion->complete(std::move(result));
-    }
-  }
-};
-
 inline constexpr std::uint64_t kTraversalAdmissionBytes = 8ULL * 1024ULL * 1024ULL;
-inline constexpr qsizetype kAuthorizedTraversalPendingDirectories = 4096;
 inline constexpr std::size_t kCleanupScheduleReplayDescriptorCount = 32;
 inline constexpr std::size_t kReplayScratchControlDescriptorCount = 1;
 inline constexpr std::size_t kReplayCandidateDescriptorCount = 1;
@@ -1804,10 +1666,6 @@ inline constexpr std::size_t kMinimumCleanupSchedulerDescriptorCount =
   kCleanupScheduleReplayDescriptorCount + kReplayScratchControlDescriptorCount
   + kReplayCandidateDescriptorCount + kReplayHashHeadroomDescriptorCount + 1;
 static_assert(kMinimumCleanupSchedulerDescriptorCount == 36);
-// Pending directories are identity-bound descriptors. The reservation covers the kept reopen root,
-// the current cursor, the just-opened child, the delete-on-close frontier spool and two short-lived
-// native metadata/reopen handles.
-inline constexpr qsizetype kAuthorizedTraversalHandleReservation = 6;
 inline constexpr std::uint32_t kNativeFileAttributeOffline = 0x00001000U;
 inline constexpr std::uint32_t kNativeFileAttributeRecallOnOpen = 0x00040000U;
 inline constexpr std::uint32_t kNativeFileAttributeRecallOnDataAccess = 0x00400000U;
@@ -1844,8 +1702,8 @@ void bindValues(QSqlQuery& query, int* bindIndex, const QVariantList& values);
 // 4. External service/budget handles (authorization, writer, scheduler, governor)
 // 5. SQLite read connection with its ScopedSqlConnection guard, spools, permits and queues
 // 6. Producers, in-flight futures/tasks and stop callbacks (destroyed first)
-// executePhases() also arms scope guards in phase order, so all worker threads, traversal jobs,
-// stop callbacks and leases are finished before run() returns.
+// executePhases() also arms scope guards in phase order, so all worker threads, stop
+// callbacks and leases are finished before run() returns.
 class PipelineSlotRunner final
 {
 public:
@@ -1920,7 +1778,6 @@ private:
   void onPreparedLeaseRecoveryExit();
   void onCacheValidationLeaseReturnExit();
   void onSchedulerRunExit();
-  void onScopeJoinExit();
 
   [[nodiscard]] DurableDiscoveryContinuation& currentDiscoveryContinuation() noexcept;
 
@@ -1935,7 +1792,7 @@ private:
   [[nodiscard]] std::optional<ScanResult> configureDiscoveryProducer();
   [[nodiscard]] std::optional<ScanResult> intakeDiscoveryAndLeaseBatch();
   [[nodiscard]] std::optional<ScanResult> openSpoolsAndIndexes();
-  [[nodiscard]] std::optional<ScanResult> drainDiscoveryQueueAndBarrier();
+  [[nodiscard]] std::optional<ScanResult> settleDiscoveryBarrier();
   [[nodiscard]] std::optional<ScanResult> runReplayAndValidationLoop();
   [[nodiscard]] std::optional<ScanResult> settlePostReplayCommitsAndDeferrals();
   [[nodiscard]] ScanResult finalizeAndPublishSlot();
@@ -1957,7 +1814,6 @@ private:
   void emitProgress(const QString& stage, int processed, int total);
   [[nodiscard]] bool waitIfPaused(int processed, int total);
   [[nodiscard]] bool waitIfPausedDuringDiscovery(int processed, int total);
-  [[nodiscard]] bool waitIfPausedQuietly();
   void stopScheduledWorkLocally();
   void cancelScheduledWork();
   [[nodiscard]] bool abortFinalizationIfCancelled();
@@ -1996,17 +1852,9 @@ private:
     int directoryBudget, bool settleCurrentDirectoryOnly = false, qint64 maximumServiceMs = 0);
   [[nodiscard]] bool advanceDiscoveryWhileWaitingImpl();
   [[nodiscard]] bool servicePreparedDiscoveryWhileWaitingImpl();
-  void applyTraversalTerminalResult(
-    const std::shared_ptr<ScopeTraversalJob>& job,
-    const dedup::NativeDirectoryWalker::AuthorizedAdvanceResult& walkResult);
   [[nodiscard]] bool countCompletedSpoolRecordsByScope(QVector<qint64>* countsByScope);
-  void collectScopeResult(const ScopeEnumerationResult& scopeResult);
-  void finishPendingTraversalJobs(const QString& errorMessage);
-  [[nodiscard]] bool fillPendingTraversalJobs();
-  [[nodiscard]] bool tryAdmitPendingTraversalScopes();
-  bool joinScopeEnumeration();
+  void joinScheduledTasks();
   void reportDiscoveryProgress(bool force);
-  void closeTraversalQueues();
 
   // --- Validation, hashing, spools & replay methods (ScanSlotRunnerValidation.cpp) ---
   [[nodiscard]] std::function<void(
@@ -2178,20 +2026,17 @@ private:
   std::optional<ScanResult> alternateReturnResult;
 
   // Group 2: mutexes, atomics and shared coordination primitives
-  QMutex scopeResultsMutex;
   std::atomic_bool handleAdmissionFailed{false};
   std::atomic_int activeValidationWorkerCount{0};
   std::atomic<qint64> knownCandidatesForProgress{0};
   std::atomic<qint64> durableCandidateCountForProgress{0};
   std::atomic<qint64> durableCandidateExactCountForProgress{-1};
   std::atomic_bool durableCandidateCountKnown{false};
-  std::atomic_int liveTraversalJobs{0};
   std::shared_ptr<ScanCompletionPulse> completionPulse;
   std::shared_ptr<CandidateValidationStageMetrics> validationStageMetrics;
   std::shared_ptr<ParentDirectoryProofCache> parentProofCache;
   std::shared_ptr<DurableDiscoveryHandleAdmissionGate> discoveryHandleGate;
   std::shared_ptr<RollingSlotCommitGate> preparedWorkGate;
-  std::shared_ptr<TraversalAdmissionCounters> traversalAdmissions;
 
   // Group 3: slot configuration, timers and plain state
   dedup::WorkScheduler::TaskGroupId schedulerTaskGroupId = 0;
@@ -2363,31 +2208,17 @@ private:
   bool durableDiscoveryNeedValidationLease = false;
   bool discoveryFallbackBarrierRevalidated = false;
 
-  int scopeCount = 0;
   QString eligibilitySpoolError;
   QString cleanupScheduleError;
   QVector<int> cleanupDeviceSlotsByScope;
   QHash<QString, int> cleanupDeviceSlotByKey;
   QVector<QVector<int>> scanScopesByDeviceSlot;
   QString physicalIdentitySetError;
-  const std::atomic_bool* enumerationCancelPtr = nullptr;
-  std::uint64_t boundedTraversalMemoryBytes = 1;
-  int globalTraversalSessionLimit = 1;
-  int perDeviceTraversalSessionLimit = 1;
-  std::size_t traversalTaskDescriptorCount = 2;
-  dedup::NativeDirectoryWalkOptions traversalOptions;
-  dedup::NativeDirectoryWalker::AuthorizedWalkQuantum traversalQuantum{};
   QSet<int> completedScopeIndices;
   QHash<int, int> completedCandidateCounts;
   int completedCandidateCount = 0;
   bool everyAuthorizedScopeCompleted = false;
-  int completedSkippedDirectories = 0;
-  int completedSkippedInvalidEntries = 0;
-  int completedSkippedScopes = 0;
-  QVector<qsizetype> nextTraversalScopeByDevice;
-  qsizetype nextTraversalDeviceCursor = 0;
-  int createdTraversalScopeCount = 0;
-  bool scopeEnumerationJoined = false;
+  bool scheduledTasksJoined = false;
   QHash<QByteArray, CachedFileEntry> preparedCacheSnapshot;
   bool preparedCacheSnapshotAvailable = false;
   QHash<QByteArray, QSet<qint64>> runtimeDeferredJobIds;
@@ -2422,7 +2253,6 @@ private:
   // Group 5: SQLite read connection, spools, permits and queues
   QSqlDatabase db;
   std::optional<ScopedSqlConnection> connectionGuard;
-  CandidateQueue candidateQueue;
   EligibilitySpool eligibilitySpool;
   dedup::ResourceGovernor::Permit preparedCacheSnapshotPermit;
   std::deque<PreparedDeferredStageBatch> preparedDeferredStageBatches;
@@ -2444,7 +2274,6 @@ private:
   QVector<QFuture<HashResult>> inFlightHashTasks;
   QVector<InFlightCandidateValidation> inFlightCandidateValidations;
   std::deque<std::shared_ptr<ValidatedCandidate>> pendingHashCandidates;
-  std::deque<std::shared_ptr<ScopeTraversalJob>> pendingTraversalJobs;
   std::stop_source schedulerStopSource;
   std::unique_ptr<SchedulerStopCallback> schedulerStopForwarder;
   std::unique_ptr<SchedulerStopCallback> preparedSchedulerStopForwarder;

@@ -426,10 +426,10 @@ void PipelineSlotRunner::executePhases()
     result = std::move(*early);
     return;
   }
-  [[maybe_unused]] const auto scopeJoinGuard = qScopeGuard([this]() {
-    onScopeJoinExit();
+  [[maybe_unused]] const auto scheduledTasksJoinGuard = qScopeGuard([this]() {
+    joinScheduledTasks();
   });
-  if (auto early = drainDiscoveryQueueAndBarrier())
+  if (auto early = settleDiscoveryBarrier())
   {
     result = std::move(*early);
     return;
@@ -653,14 +653,6 @@ void PipelineSlotRunner::onSchedulerRunExit()
   // Tasks below capture references to the scan stack. Wait without a timeout, because giving up on
   // a slow cancellation would be a use-after-free.
   workScheduler->waitForIdle(schedulerTaskGroupId);
-}
-
-void PipelineSlotRunner::onScopeJoinExit()
-{
-  if (!scopeEnumerationJoined)
-  {
-    static_cast<void>(joinScopeEnumeration());
-  }
 }
 
 RollingSlotCommitGate::FeederPhaseScope PipelineSlotRunner::preparedFeederPhaseScope(const RollingPreparedFeederPhase phase) noexcept
@@ -1341,31 +1333,6 @@ bool PipelineSlotRunner::waitIfPausedDuringDiscovery(const int processed, const 
     durableDiscoveryPauseObserved = true;
   }
   return resumed;
-}
-
-bool PipelineSlotRunner::waitIfPausedQuietly()
-{
-  if (scanControl == nullptr)
-  {
-    return true;
-  }
-
-  while (scanControl->pauseRequested.load())
-  {
-    if (scanControl->cancellationRequested())
-    {
-      return false;
-    }
-
-    QMutexLocker locker(&scanControl->pauseMutex);
-    if (!scanControl->pauseRequested.load())
-    {
-      break;
-    }
-    scanControl->pauseCondition.wait(&scanControl->pauseMutex, 250);
-  }
-
-  return !scanControl->cancellationRequested();
 }
 
 void PipelineSlotRunner::stopScheduledWorkLocally()

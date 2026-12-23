@@ -1,7 +1,7 @@
 #pragma once
 
-// USN journal handling for scans: fence capture, candidate queue, page resolution and materialized
-// replay, plus shared helpers for matching media and scope paths.
+// USN journal handling for scans: fence capture, page resolution and materialized replay, plus
+// shared helpers for matching media and scope paths.
 
 #include "DbWriteCoordinator.h"
 #include "DurableScanState.h"
@@ -14,17 +14,14 @@
 #include "WorkScheduler.h"
 
 #include <QtCore/QByteArray>
-#include <QtCore/QMutex>
 #include <QtCore/QString>
 #include <QtCore/QStringList>
 #include <QtCore/QStringView>
 #include <QtCore/QVector>
-#include <QtCore/QWaitCondition>
 #include <QtSql/QSqlDatabase>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -103,54 +100,6 @@ struct JournalPlanFenceCaptureResult
   const QVector<ScanJournalBaseline>& baselines);
 
 [[nodiscard]] QString usnVolumeKey(dedup::VolumeSerial volumeSerial);
-
-enum class CandidateQueuePopResult : std::uint8_t
-{
-  Candidate,
-  Timeout,
-  Drained,
-};
-
-class CandidateQueue
-{
-public:
-  CandidateQueue() = default;
-
-  explicit CandidateQueue(int capacity);
-
-  void setCapacity(int capacity);
-
-  void setProducerCount(int producerCount);
-
-  bool push(
-    DiscoveredCandidate candidate,
-    dedup::WorkScheduler::DescriptorLease descriptorLease,
-    const std::atomic_bool* cancelRequested);
-
-  CandidateQueuePopResult pop(
-    DiscoveredCandidate* outCandidate,
-    dedup::WorkScheduler::DescriptorLease* outDescriptorLease,
-    int timeoutMs);
-
-  void producerFinished();
-
-  void close();
-
-private:
-  struct QueuedCandidate final
-  {
-    DiscoveredCandidate candidate;
-    dedup::WorkScheduler::DescriptorLease descriptorLease;
-  };
-
-  QMutex m_mutex;
-  QWaitCondition m_notEmpty;
-  QWaitCondition m_notFull;
-  std::deque<QueuedCandidate> m_queue;
-  std::size_t m_capacity = 1;
-  int m_activeProducers = 0;
-  bool m_closed = false;
-};
 
 struct ResolvedJournalChange
 {

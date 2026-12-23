@@ -14143,7 +14143,6 @@ void CoreLogicTests::scanDeduplicateFeederKeepsFastDeviceRunnableBehindSlowFirst
     }));
 
   const auto runMode = [&](const dedup::ScanSchedulingMode mode, const QString& databaseName) {
-    std::atomic_int slowEnumerated = 0;
     std::atomic_int slowAdmissionsBeforeFast = 0;
     std::atomic_bool fastAdmitted = false;
     bool slowValidationEntered = false;
@@ -14160,22 +14159,6 @@ void CoreLogicTests::scanDeduplicateFeederKeepsFastDeviceRunnableBehindSlowFirst
     request.scanVolumePlanOverrideForTesting = plan;
     request.hashWorkerCountOverrideForTesting = 2;
     request.maxInFlightHashTasksOverrideForTesting = 4;
-    request.beforeEnumeratedCandidateOpen = [&](const QString& path) {
-      if (dedup::pathContains(slowScope, path))
-      {
-        slowEnumerated.fetch_add(1, std::memory_order_release);
-        gateCondition.wakeAll();
-        return;
-      }
-      QMutexLocker locker(&gateMutex);
-      while (slowEnumerated.load(std::memory_order_acquire) < kSlowCandidates)
-      {
-        if (!gateCondition.wait(&gateMutex, 2'000))
-        {
-          break;
-        }
-      }
-    };
     request.beforeCandidateContentOpen = [&](const QString& path) {
       QMutexLocker locker(&gateMutex);
       if (dedup::pathContains(slowScope, path))
@@ -23957,40 +23940,12 @@ void CoreLogicTests::scanCleanupPhysicalAliasCanonicalizationMatchesDeduplicate(
     }));
 
   const auto runMode = [&](const dedup::ScanSchedulingMode mode, const QString& databaseName) {
-    QMutex gateMutex;
-    QWaitCondition gateCondition;
-    bool aliasAppended = false;
-    std::atomic_bool gateTimedOut = false;
     std::atomic_bool aliasValidationStarted = false;
     ScanRequest request;
     request.databasePath = QDir(tempDir.path()).filePath(databaseName);
     request.scopes = {scopeA, scopeB};
     request.schedulingMode = mode;
     request.scanVolumePlanOverrideForTesting = plan;
-    request.beforeEnumeratedCandidateOpen = [&](const QString& path) {
-      if (!dedup::pathContains(scopeB, path))
-      {
-        return;
-      }
-      QMutexLocker locker(&gateMutex);
-      while (!aliasAppended)
-      {
-        if (!gateCondition.wait(&gateMutex, 5'000))
-        {
-          gateTimedOut.store(true, std::memory_order_release);
-          break;
-        }
-      }
-    };
-    request.observeEligibilityAppendForTesting = [&](const QString& path) {
-      if (dedup::normalizePathForCompare(path) != dedup::normalizePathForCompare(alias))
-      {
-        return;
-      }
-      QMutexLocker locker(&gateMutex);
-      aliasAppended = true;
-      gateCondition.wakeAll();
-    };
     request.beforeCandidateContentOpen = [&](const QString& path) {
       const QString normalized = dedup::normalizePathForCompare(path);
       if (normalized == dedup::normalizePathForCompare(alias))
@@ -24007,10 +23962,6 @@ void CoreLogicTests::scanCleanupPhysicalAliasCanonicalizationMatchesDeduplicate(
       QThread::msleep(100);
     };
     ScanResult result = ScanWorker::run(request, {}, std::make_shared<ScanControl>());
-    if (gateTimedOut.load() && result.errorMessage.isEmpty())
-    {
-      result.errorMessage = QStringLiteral("Sibling-scope discovery ordering gate timed out.");
-    }
     if (!aliasValidationStarted.load(std::memory_order_acquire) && result.errorMessage.isEmpty())
     {
       result.errorMessage = QStringLiteral("Hard-link alias validation was not admitted.");
