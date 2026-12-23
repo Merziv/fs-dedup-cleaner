@@ -56,6 +56,14 @@ public:
     std::optional<qint64> maxFileBytes;
   };
 
+  enum class RecycleOutcome : std::uint8_t
+  {
+    Kept,
+    Recycled,
+    // Windows couldn't use the Recycle Bin and the user allowed the deletion in its question.
+    DeletedPermanently,
+  };
+
   struct Request
   {
     QString databasePath;
@@ -69,6 +77,8 @@ public:
     dedup::OperationContext context;
     std::function<void(int, int, const QString&)> progressCallback;
     std::shared_ptr<dedup::ResourceGovernor> resourceGovernor;
+    // HWND that owns the Windows question about a permanent deletion. 0 leaves it without an owner.
+    quintptr ownerWindow = 0;
     std::function<void()> beforeFirstMutation;
     std::function<void(Boundary)> boundaryObserver;
     std::function<bool(Boundary)> failpoint;
@@ -76,7 +86,7 @@ public:
     // A blocking resolver may be copied into the capability quarantine and outlive this Request, so
     // its captures must own their state.
     std::function<dedup::TrashCapability(const QString&)> scopeCapabilityResolver;
-    std::function<bool(const QString&, QString*)> recycleOverrideForTesting;
+    std::function<RecycleOutcome(const QString&, QString*)> recycleOverrideForTesting;
     std::function<RecycleBinLimit(const QString&)> recycleBinLimitOverrideForTesting;
     // For tests that replace the file right after IFileOperation's PreDeleteItem accepts it.
     // Production leaves this empty. A replacement seen here must stop the operation before the
@@ -125,6 +135,8 @@ public:
     QString operationId;
     quint64 dataEpoch = 0;
     QStringList movedPaths;
+    // Subset of movedPaths.
+    QStringList permanentlyDeletedPaths;
     QStringList failedPaths;
     QStringList strictUnsafePaths;
     QStringList staleCachePaths;

@@ -1276,6 +1276,8 @@ public:
   Q_INVOKABLE void dismissDatabaseStorageNotice();
   Q_INVOKABLE void openDatabaseDirectory() const;
   Q_INVOKABLE void copyDatabasePath() const;
+  // HWND of the owner of the questions that Windows asks during a move to the Recycle Bin.
+  void setMainWindowHandle(quintptr window);
   // Asks QML whether to exit. The UI must call beginControlledShutdown() only after any required
   // acknowledgement.
   Q_INVOKABLE void requestApplicationExit();
@@ -2250,6 +2252,7 @@ private:
   TrashCapabilityResolver m_trashCapabilityResolver;
   ScopeAuthorizationResolver m_scopeAuthorizationResolver;
   TrashExecutor m_trashExecutor;
+  quintptr m_mainWindowHandle = 0;
   CompletionSoundPlayer m_recycleCompletionSoundPlayer;
   TrashRecoveryResolver m_trashRecoveryResolver;
   TrashAcknowledgementResolver m_trashAcknowledgementResolver;

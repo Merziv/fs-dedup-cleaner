@@ -52,6 +52,7 @@
 #endif
 #include <objbase.h>
 #include <shlobj_core.h>
+#include <sherrors.h>
 #include <shobjidl_core.h>
 
 namespace {
@@ -1309,6 +1310,11 @@ public:
     return m_sawPreDelete && m_preDeleteAccepted && m_sawDelete && !m_ambiguousDeleteCallback
            && SUCCEEDED(m_deleteResult) && m_newlyCreatedItem != nullptr;
   }
+  [[nodiscard]] bool itemDeletedPermanently() const
+  {
+    return m_preDeleteAccepted && m_sawDelete && !m_ambiguousDeleteCallback
+           && SUCCEEDED(m_deleteResult) && m_newlyCreatedItem == nullptr;
+  }
   [[nodiscard]] bool preDeleteAccepted() const
   {
     return m_sawPreDelete && m_preDeleteAccepted;
@@ -1543,7 +1549,8 @@ bool recycledFileMatchesExpected(
   return true;
 }
 
-bool recycleVerifiedFile(
+TrashService::RecycleOutcome recycleVerifiedFile(
+  const quintptr ownerWindow,
   const QString& path,
   const dedup::InspectedFile& openedFile,
   const QByteArrayView expectedSha256,
@@ -1564,7 +1571,7 @@ bool recycleVerifiedFile(
   {
     *errorMessage =
       QStringLiteral("The candidate file has no shell-compatible mutation lease for recycle.");
-    return false;
+    return TrashService::RecycleOutcome::Kept;
   }
   const std::optional<qsizetype> candidateLocatorReservation = absoluteOpenHandleReservation(path);
   dedup::OperationHandleBudget::AcquireResult candidateLocatorAdmission;
@@ -1576,14 +1583,14 @@ bool recycleVerifiedFile(
   {
     if (handleBudgetExceeded != nullptr) *handleBudgetExceeded = true;
     *errorMessage = QStringLiteral("The candidate locator exceeds its native-handle proof admission.");
-    return false;
+    return TrashService::RecycleOutcome::Kept;
   }
   dedup::OperationHandleBudget::Lease candidateLocatorLease =
     std::move(candidateLocatorAdmission.lease);
   if (!dedup::refreshPhysicalFileHandle(openedFile))
   {
     *errorMessage = QStringLiteral("The candidate physical identity is no longer at its locator.");
-    return false;
+    return TrashService::RecycleOutcome::Kept;
   }
   const QString parentPath = QFileInfo(path).absolutePath();
   const std::optional<qsizetype> parentReservation = absoluteOpenHandleReservation(parentPath);
@@ -1597,7 +1604,7 @@ bool recycleVerifiedFile(
     if (handleBudgetExceeded != nullptr) *handleBudgetExceeded = true;
     *errorMessage =
       QStringLiteral("The candidate file's parent exceeds the admitted native-handle proof.");
-    return false;
+    return TrashService::RecycleOutcome::Kept;
   }
   dedup::OperationHandleBudget::Lease parentLease = std::move(parentAdmission.lease);
   auto volumeHandleHint =
@@ -1612,13 +1619,13 @@ bool recycleVerifiedFile(
   {
     *errorMessage =
       QStringLiteral("The candidate file's no-reparse volume handle hint is unavailable.");
-    return false;
+    return TrashService::RecycleOutcome::Kept;
   }
   const ScopedComInitialization com;
   if (!com.available())
   {
     *errorMessage = QStringLiteral("Windows recycle operation could not initialize COM.");
-    return false;
+    return TrashService::RecycleOutcome::Kept;
   }
 
   const QString nativePath = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath());
@@ -1658,6 +1665,12 @@ bool recycleVerifiedFile(
       FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOFX_RECYCLEONDELETE
       | FOF_WANTNUKEWARNING;
     result = operation->SetOperationFlags(flags);
+    // Without an owner the question can open behind the app, which then looks stuck. A question
+    // owned by a window hidden to the tray would have no taskbar button.
+    if (const HWND owner = reinterpret_cast<HWND>(ownerWindow); IsWindowVisible(owner) != FALSE)
+    {
+      static_cast<void>(operation->SetOwnerWindow(owner));
+    }
   }
   if (SUCCEEDED(result))
   {
@@ -1678,6 +1691,7 @@ bool recycleVerifiedFile(
     item->Release();
   }
   const bool itemSucceeded = sink->itemSucceeded();
+  const bool itemDeletedPermanently = sink->itemDeletedPermanently();
   const bool preDeleteAccepted = sink->preDeleteAccepted();
   const bool shellWillRecycle = sink->shellWillRecycle();
   const std::optional<QString> newlyCreatedPath = sink->newlyCreatedPath();
@@ -1687,6 +1701,27 @@ bool recycleVerifiedFile(
   const bool pathGone = !QFileInfo::exists(path);
   const dedup::PhysicalIdentityResult movedHeldIdentity =
     dedup::queryPhysicalFileHandle(openedFile);
+  FILE_STANDARD_INFO heldInformation{};
+  if (
+    SUCCEEDED(result) && aborted == FALSE && itemDeletedPermanently && pathGone
+    && GetFileInformationByHandleEx(
+         reinterpret_cast<HANDLE>(openedFile.handle.get()),
+         FileStandardInfo,
+         &heldInformation,
+         sizeof(heldInformation))
+         != FALSE
+    && heldInformation.DeletePending != FALSE)
+  {
+    return TrashService::RecycleOutcome::DeletedPermanently;
+  }
+  if (
+    result == COPYENGINE_E_USER_CANCELLED
+    && (cancellationToken == nullptr || !cancellationToken->load(std::memory_order_acquire)))
+  {
+    *errorMessage = QStringLiteral(
+      "Windows could only delete this file permanently, and you chose to keep it");
+    return TrashService::RecycleOutcome::Kept;
+  }
   const bool heldIdentityContinuous =
     movedHeldIdentity
     && dedup::sameObjectAfterHandleRename(openedFile.identity, *movedHeldIdentity);
@@ -1750,7 +1785,7 @@ bool recycleVerifiedFile(
   {
     if (recycledPath != nullptr) *recycledPath = *newlyCreatedPath;
     if (recycledIdentity != nullptr) *recycledIdentity = *movedHeldIdentity;
-    return true;
+    return TrashService::RecycleOutcome::Recycled;
   }
   if (!shellWillRecycle)
   {
@@ -1794,7 +1829,7 @@ bool recycleVerifiedFile(
     *errorMessage =
       QStringLiteral("Windows recycle operation failed (%1).").arg(hresultText(result));
   }
-  return false;
+  return TrashService::RecycleOutcome::Kept;
 }
 
 qsizetype processHandleCountForTesting()
@@ -4219,29 +4254,30 @@ TrashService::Result TrashService::execute(const Request& request)
         }
       };
     if (!request.recycleOverrideForTesting && !movementApartment) movementApartment.emplace();
-    const bool recycled = request.recycleOverrideForTesting
-                            ? request.recycleOverrideForTesting(recyclePath, &recycleError)
-                            : recycleVerifiedFile(
-                                recyclePath,
-                                candidateFile->file,
-                                QByteArrayView(candidate.digest),
-                                recycleCancellationToken,
-                                *handleBudget,
-                                request.nativeHandlePeakObserverForTesting,
-                                request.afterShellPreDeleteAcceptanceForTesting,
-                                destinationHashObserver,
-                                reportMoveBytes,
-                                &recycleHandleBudgetExceeded,
-                                &recycledPath,
-                                &recycledIdentity,
-                                &recycleError);
+    const RecycleOutcome outcome = request.recycleOverrideForTesting
+                                     ? request.recycleOverrideForTesting(recyclePath, &recycleError)
+                                     : recycleVerifiedFile(
+                                         request.ownerWindow,
+                                         recyclePath,
+                                         candidateFile->file,
+                                         QByteArrayView(candidate.digest),
+                                         recycleCancellationToken,
+                                         *handleBudget,
+                                         request.nativeHandlePeakObserverForTesting,
+                                         request.afterShellPreDeleteAcceptanceForTesting,
+                                         destinationHashObserver,
+                                         reportMoveBytes,
+                                         &recycleHandleBudgetExceeded,
+                                         &recycledPath,
+                                         &recycledIdentity,
+                                         &recycleError);
     endMoveRead();
     if (recycleHandleBudgetExceeded)
     {
       handleBudgetExceeded.store(true, std::memory_order_release);
       result.handleBudgetExceeded = true;
     }
-    if (recycled)
+    if (outcome == RecycleOutcome::Recycled)
     {
       // The survivor has been held with write and delete sharing denied since its locked hash, so
       // its bytes cannot have changed. Check that it is still at its authorized locator before the
@@ -4343,6 +4379,16 @@ TrashService::Result TrashService::execute(const Request& request)
           recordFailure(candidate.persisted.path, error);
         }
       }
+    }
+    else if (outcome == RecycleOutcome::DeletedPermanently)
+    {
+      // Nothing is left to restore, so the item is finished before the cache cleanup.
+      itemJournalUpdated = updateJournal(
+        {journalItem.itemId, QString(), TrashJournal::ItemState::Reconciled, QString()},
+        &journalItem,
+        false);
+      result.movedPaths.push_back(candidate.persisted.path);
+      result.permanentlyDeletedPaths.push_back(candidate.persisted.path);
     }
     else
     {

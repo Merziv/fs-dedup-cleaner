@@ -795,6 +795,7 @@ void AppController::moveMarkedToTrash()
   request.context = dedup::OperationContext{m_activeTrashOperationId, m_dataEpoch, cancelToken};
   request.progressCallback = progressCallback;
   request.scopeCapabilityResolver = m_trashCapabilityResolver;
+  request.ownerWindow = m_mainWindowHandle;
 
   m_trashOperationInProgress = true;
   if (m_trashMoveCancellationRequested)
@@ -812,6 +813,11 @@ void AppController::moveMarkedToTrash()
   QFuture<TrashMoveResult> future = QtConcurrent::run(
     [request = std::move(request), trashExecutor]() { return trashExecutor(request); });
   m_trashMoveWatcher.setFuture(future);
+}
+
+void AppController::setMainWindowHandle(const quintptr window)
+{
+  m_mainWindowHandle = window;
 }
 
 void AppController::cancelMoveMarkedToTrash()
@@ -849,7 +855,7 @@ void AppController::onMoveMarkedToTrashFinished()
            "verification_result moved=%1 failed=%2 strict_unsafe=%3 stale=%4 "
            "changed_candidates=%5 unstable_candidates=%6 no_verified_survivor=%7 "
            "changed_survivors=%8 unstable_survivors=%9 authorization_invalid=%10 "
-           "handle_budget_exceeded=%11 cancelled=%12")
+           "handle_budget_exceeded=%11 cancelled=%12 permanently_deleted=%13")
            .arg(operationResult.movedPaths.size())
            .arg(operationResult.failedPaths.size())
            .arg(operationResult.strictUnsafePaths.size())
@@ -861,7 +867,8 @@ void AppController::onMoveMarkedToTrashFinished()
            .arg(operationResult.unstableSurvivorPaths.size())
            .arg(operationResult.authorizationInvalid)
            .arg(operationResult.handleBudgetExceeded)
-           .arg(operationResult.cancelled);
+           .arg(operationResult.cancelled)
+           .arg(operationResult.permanentlyDeletedPaths.size());
   }
 
   const auto publishTrashOperationTerminalState = [this]() {
@@ -888,6 +895,15 @@ void AppController::onMoveMarkedToTrashFinished()
   resetTrashMoveProgress();
 
   QString status;
+  const auto movedSummary = [&operationResult]() {
+    const qsizetype deleted = operationResult.permanentlyDeletedPaths.size();
+    const qsizetype recycled = operationResult.movedPaths.size() - deleted;
+    if (deleted == 0) return QStringLiteral("Moved %1 file(s) to trash").arg(recycled);
+    if (recycled == 0) return QStringLiteral("Permanently deleted %1 file(s)").arg(deleted);
+    return QStringLiteral("Moved %1 file(s) to trash, permanently deleted %2")
+      .arg(recycled)
+      .arg(deleted);
+  };
   const auto firstFailureSummary = [&operationResult]() {
     QString summary;
     if (!operationResult.firstFailurePath.isEmpty())
@@ -973,9 +989,8 @@ void AppController::onMoveMarkedToTrashFinished()
     {
       if (!operationResult.movedPaths.isEmpty())
       {
-        status = QStringLiteral("Moved %1 file(s) to trash, but cache cleanup failed: %2")
-                   .arg(operationResult.movedPaths.size())
-                   .arg(operationResult.cachePruneError);
+        status = QStringLiteral("%1, but cache cleanup failed: %2")
+                   .arg(movedSummary(), operationResult.cachePruneError);
       }
       else
       {
@@ -1091,9 +1106,8 @@ void AppController::onMoveMarkedToTrashFinished()
     else if (operationResult.cancelled)
     {
       status = operationResult.movedPaths.isEmpty()
-                 ? QStringLiteral("Recycle operation cancelled.")
-                 : QStringLiteral("Recycle operation cancelled after moving %1 file(s).")
-                     .arg(operationResult.movedPaths.size());
+                 ? QStringLiteral("Recycle operation cancelled")
+                 : QStringLiteral("Recycle operation cancelled. %1").arg(movedSummary());
     }
     else if (operationResult.verificationDbUnavailable)
     {
@@ -1173,7 +1187,7 @@ void AppController::onMoveMarkedToTrashFinished()
     }
     else
     {
-      status = QStringLiteral("Moved %1 file(s) to trash").arg(operationResult.movedPaths.size());
+      status = movedSummary();
       if (!operationResult.failedPaths.isEmpty())
       {
         status += QStringLiteral(", %1 failed to move").arg(operationResult.failedPaths.size());

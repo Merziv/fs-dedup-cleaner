@@ -2413,6 +2413,8 @@ private slots:
   void trashAuthorizationFailureIsReportedExplicitly();
   void trashStrictFailureNamesRoleFileAndReason();
   void trashNamesTheFileTheRecycleBinCannotHold();
+  void trashReportsPermanentDeletion_data();
+  void trashReportsPermanentDeletion();
   void moveMarkedToTrashVerifiesIndependentGroupsSeparately();
   void moveMarkedToTrashPrunesMissingMarkedCacheEntry();
   void moveMarkedToTrashPrunesMissingMarkedCacheEntryWithoutConfirmedPeer();
@@ -23569,6 +23571,72 @@ void AppControllerStartupTests::trashNamesTheFileTheRecycleBinCannotHold()
     status.contains(QStringLiteral("\"big.jpg\": it is larger than the Recycle Bin limit of %1")
                       .arg(candidate.left(2))),
     qPrintable(status));
+}
+
+void AppControllerStartupTests::trashReportsPermanentDeletion_data()
+{
+  QTest::addColumn<int>("moved");
+  QTest::addColumn<int>("deleted");
+  QTest::addColumn<bool>("cancelled");
+  QTest::addColumn<QString>("status");
+  QTest::newRow("moved") << 2 << 0 << false << QStringLiteral("Moved 2 file(s) to trash.");
+  QTest::newRow("deleted") << 1 << 1 << false << QStringLiteral("Permanently deleted 1 file(s).");
+  QTest::newRow("both") << 3 << 1 << false
+                        << QStringLiteral("Moved 2 file(s) to trash, permanently deleted 1.");
+  QTest::newRow("cancelled") << 3 << 1 << true
+                             << QStringLiteral("Recycle operation cancelled. Moved 2 file(s) to "
+                                               "trash, permanently deleted 1.");
+}
+
+void AppControllerStartupTests::trashReportsPermanentDeletion()
+{
+  QFETCH(int, moved);
+  QFETCH(int, deleted);
+  QFETCH(bool, cancelled);
+  QFETCH(QString, status);
+  resetAppDataDirectoryOrFail();
+
+  QTemporaryDir folder;
+  QVERIFY(folder.isValid());
+  QStringList files;
+  for (int index = 0; index < moved; ++index)
+  {
+    files.push_back(folder.filePath(QStringLiteral("%1.jpg").arg(index)));
+    QVERIFY(writeTestFile(files.constLast(), QByteArray("payload")));
+  }
+
+  auto ownerWindow = std::make_shared<std::atomic<quintptr>>(0);
+  AppController::ServiceOverrides services;
+  services.trashExecutor = [files, deleted, cancelled, ownerWindow](
+                             const TrashService::Request& request) {
+    ownerWindow->store(request.ownerWindow);
+    TrashService::Result result;
+    result.operationId = request.context.operationId;
+    result.dataEpoch = request.context.dataEpoch;
+    result.movedPaths = files;
+    result.permanentlyDeletedPaths = files.first(deleted);
+    result.cancelled = cancelled;
+    result.cachePruned = true;
+    return result;
+  };
+
+  AppController controller(nullptr, std::move(services));
+  controller.setMainWindowHandle(42);
+  controller.startApplicationServices();
+  QTRY_VERIFY_WITH_TIMEOUT(controller.statusMessage().startsWith(QStringLiteral("Ready.")), 10000);
+  controller.m_resultsReadyForTrash = true;
+  for (const QString& path : files) controller.setFileMarkedForTrash(path, true);
+  QVERIFY(controller.canMoveMarkedToTrash());
+
+  QStringList messages;
+  connect(&controller, &AppController::statusMessageChanged, &controller, [&] {
+    messages.push_back(controller.statusMessage());
+  });
+  controller.moveMarkedToTrash();
+  QTRY_VERIFY_WITH_TIMEOUT(!controller.trashOperationInProgress(), 30000);
+
+  QCOMPARE(ownerWindow->load(), quintptr{42});
+  QVERIFY2(messages.contains(status), qPrintable(messages.join(QLatin1Char('|'))));
 }
 
 void AppControllerStartupTests::moveMarkedToTrashVerifiesIndependentGroupsSeparately()

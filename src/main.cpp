@@ -330,6 +330,7 @@ int main(int argc, char* argv[])
     windowChrome.attach(rootQuickWindow);
   }
   trayController.setWindow(rootWindow);
+  controller.setMainWindowHandle(rootWindow->winId());
   singleInstanceGate.setActivationHandler([&trayController]() { trayController.restoreWindow(); });
   QObject::connect(
     &trayController,

@@ -2564,6 +2564,7 @@ private slots:
   void trashRecoveryReconcilesWhenOriginalParentDeletedOrRenamed();
   void trashServiceBatchesCandidateLookupsAcrossChunkBoundaryAndJournalUpdateItems();
   void trashServiceRejectsHardLinkedCandidateFailClosed();
+  void trashServiceFinishesAPermanentlyDeletedFile();
   void trashServiceKeepsFilesTheRecycleBinCannotHold_data();
   void trashServiceKeepsFilesTheRecycleBinCannotHold();
   void trashServiceReadsTheRecycleBinLimitOfTheVolume();
@@ -47123,7 +47124,7 @@ void CoreLogicTests::trashLiveMutationLeasesMatchProcessHandles()
     {
       *errorMessage = QStringLiteral("Deterministic recycle failure before movement.");
     }
-    return false;
+    return TrashService::RecycleOutcome::Kept;
   };
   request.nativeHandlePhaseObserverForTesting = [&](
                                                   const TrashService::NativeHandlePhase phase,
@@ -48665,7 +48666,7 @@ void CoreLogicTests::trashServiceKeepsEveryCandidateWhenSurvivorVanishesBeforeMo
     };
   request.recycleOverrideForTesting = [](const QString&, QString* errorMessage) {
     *errorMessage = QStringLiteral("No candidate may reach the Recycle Bin.");
-    return false;
+    return TrashService::RecycleOutcome::Kept;
   };
 
   const TrashService::Result result = TrashService::execute(request);
@@ -49299,7 +49300,7 @@ void CoreLogicTests::trashRecycleMismatchRollsHeldIdentityBack()
     {
       *errorMessage = QStringLiteral("Simulated shell identity mismatch.");
     }
-    return false;
+    return TrashService::RecycleOutcome::Kept;
   };
 
   const TrashService::Result result = TrashService::execute(request);
@@ -49503,13 +49504,13 @@ void CoreLogicTests::trashServiceFailpointRestartsRecoverEveryDurableBoundary()
     request.recycleOverrideForTesting = [](const QString& stagingPath, QString* errorMessage) {
       if (QFile::remove(stagingPath))
       {
-        return true;
+        return TrashService::RecycleOutcome::Recycled;
       }
       if (errorMessage != nullptr)
       {
         *errorMessage = QStringLiteral("The deterministic recycle fixture could not remove its staged file.");
       }
-      return false;
+      return TrashService::RecycleOutcome::Kept;
     };
     request.boundaryObserver = [&](const TrashService::Boundary current) {
       if (current == boundary)
@@ -50026,7 +50027,7 @@ void CoreLogicTests::trashServiceReportsSubStagesInOrderAndLogsEachStage()
   // The whole pipeline runs, but no candidate reaches the real Recycle Bin.
   request.recycleOverrideForTesting = [](const QString&, QString* errorMessage) {
     *errorMessage = QStringLiteral("The progress fixture keeps every candidate.");
-    return false;
+    return TrashService::RecycleOutcome::Kept;
   };
   // A locked survivor re-hash that outlasts the 250 ms gate shows its own MiB progress.
   request.movementContentHashObserverForTesting =
@@ -50213,7 +50214,7 @@ void CoreLogicTests::trashServiceMoveStageShortFileReadDoesNotFlashVerifyingStag
   };
   request.recycleOverrideForTesting = [](const QString&, QString* errorMessage) {
     *errorMessage = QStringLiteral("Keep candidate in short-read fixture.");
-    return false;
+    return TrashService::RecycleOutcome::Kept;
   };
 
   const TrashService::Result result = TrashService::execute(request);
@@ -51800,9 +51801,9 @@ void CoreLogicTests::trashServiceBatchesCandidateLookupsAcrossChunkBoundaryAndJo
   request.context.operationId = QStringLiteral("trash-batch-300");
   request.context.dataEpoch = 1;
   request.recycleOverrideForTesting = [](const QString& path, QString* errorMessage) {
-    if (QFile::remove(path)) return true;
+    if (QFile::remove(path)) return TrashService::RecycleOutcome::Recycled;
     if (errorMessage != nullptr) *errorMessage = QStringLiteral("Failed to remove test candidate.");
-    return false;
+    return TrashService::RecycleOutcome::Kept;
   };
   request.journalItemWriteObserverForTesting = [&](const TrashJournal::ItemState state) {
     ++journalWrites[state];
@@ -51834,6 +51835,63 @@ void CoreLogicTests::trashServiceBatchesCandidateLookupsAcrossChunkBoundaryAndJo
       QStringLiteral("SELECT COUNT(*) FROM trash_operations WHERE finished_at_ms IS NULL"),
       &queryError),
     qint64{0});
+  QVERIFY2(queryError.isEmpty(), qPrintable(queryError));
+}
+
+void CoreLogicTests::trashServiceFinishesAPermanentlyDeletedFile()
+{
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+  const QDir scope(QDir(root.path()).filePath(QStringLiteral("scope")));
+  QVERIFY(scope.mkpath(QStringLiteral(".")));
+  const QByteArray bytes("payload");
+  const QString survivor = scope.filePath(QStringLiteral("survivor.jpg"));
+  const QString deleted = scope.filePath(QStringLiteral("deleted.jpg"));
+  const QString recycled = scope.filePath(QStringLiteral("recycled.jpg"));
+  for (const QString& path : {survivor, deleted, recycled}) QVERIFY(writeTestFile(path, bytes));
+  const QString databasePath = QDir(root.path()).filePath(QStringLiteral("trash.sqlite"));
+  QString fixtureError;
+  QVERIFY2(
+    createTrashCacheRows(
+      databasePath, {{survivor, bytes}, {deleted, bytes}, {recycled, bytes}}, &fixtureError),
+    qPrintable(fixtureError));
+
+  TrashService::Request request;
+  request.databasePath = databasePath;
+  request.candidatePaths = {deleted, recycled};
+  request.includedScopes = {scope.path()};
+  request.context.operationId = QStringLiteral("permanent-deletion");
+  request.context.dataEpoch = 1;
+  request.recycleOverrideForTesting = [&](const QString& path, QString* errorMessage) {
+    if (!QFile::remove(path))
+    {
+      *errorMessage = QStringLiteral("The test file could not be removed.");
+      return TrashService::RecycleOutcome::Kept;
+    }
+    return QFileInfo(path).fileName() == QFileInfo(deleted).fileName()
+             ? TrashService::RecycleOutcome::DeletedPermanently
+             : TrashService::RecycleOutcome::Recycled;
+  };
+
+  const TrashService::Result result = TrashService::execute(request);
+
+  QVERIFY2(result.failedPaths.isEmpty(), qPrintable(result.firstFailureError));
+  QCOMPARE(result.movedPaths, (QStringList{deleted, recycled}));
+  QCOMPARE(result.permanentlyDeletedPaths, QStringList{deleted});
+  QVERIFY2(result.cachePruned, qPrintable(result.cachePruneError));
+  QVERIFY2(result.journalComplete, qPrintable(result.journalError));
+  QString queryError;
+  QCOMPARE(
+    integerScalarFromDatabase(databasePath, QStringLiteral("SELECT COUNT(*) FROM files"), &queryError),
+    qint64{1});
+  QCOMPARE(
+    integerScalarFromDatabase(
+      databasePath,
+      QStringLiteral(
+        "SELECT COUNT(*) FROM trash_items WHERE state = 'reconciled' AND staged_path = '' "
+        "AND original_path LIKE '%deleted.jpg'"),
+      &queryError),
+    qint64{1});
   QVERIFY2(queryError.isEmpty(), qPrintable(queryError));
 }
 
@@ -51886,7 +51944,7 @@ void CoreLogicTests::trashServiceKeepsFilesTheRecycleBinCannotHold()
   request.recycleOverrideForTesting = [&](const QString&, QString* errorMessage) {
     ++shellCalls;
     *errorMessage = QStringLiteral("Stopped by the test before the move.");
-    return false;
+    return TrashService::RecycleOutcome::Kept;
   };
 
   const TrashService::Result result = TrashService::execute(request);
@@ -51997,7 +52055,7 @@ void CoreLogicTests::trashServiceReadsTheRecycleBinLimitOfTheVolume()
                                int, int, const QString& stage) {
     if (stage.startsWith(QStringLiteral("Verifying"))) token->store(true);
   };
-  request.recycleOverrideForTesting = [](const QString&, QString*) { return false; };
+  request.recycleOverrideForTesting = [](const QString&, QString*) { return TrashService::RecycleOutcome::Kept; };
 
   const TrashService::Result result = TrashService::execute(request);
 
