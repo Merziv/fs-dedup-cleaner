@@ -184,35 +184,9 @@ std::expected<UniqueHandle, QString> confineProcessToJob(
   return job;
 }
 
-std::optional<QString> exceededJobLimit(HANDLE job)
-{
-  JOBOBJECT_LIMIT_VIOLATION_INFORMATION violation{};
-  if (
-    job == nullptr
-    || !QueryInformationJobObject(
-      job,
-      JobObjectLimitViolationInformation,
-      &violation,
-      static_cast<DWORD>(sizeof(violation)),
-      nullptr)
-    || violation.ViolationLimitFlags == 0)
-  {
-    return std::nullopt;
-  }
-  if ((violation.ViolationLimitFlags & JOB_OBJECT_LIMIT_PROCESS_MEMORY) != 0)
-  {
-    return QStringLiteral("helper memory");
-  }
-  if ((violation.ViolationLimitFlags & JOB_OBJECT_LIMIT_JOB_TIME) != 0)
-  {
-    return QStringLiteral("process CPU time");
-  }
-  if ((violation.ViolationLimitFlags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS) != 0)
-  {
-    return QStringLiteral("process count");
-  }
-  return QStringLiteral("job resource policy");
-}
+// Windows ends a process with this NTSTATUS when its job runs out of CPU time. A hard job limit
+// leaves no record that JobObjectLimitViolationInformation could return.
+constexpr DWORD kStatusQuotaExceeded = 0xC0000044UL;
 #endif
 
 }  // namespace
@@ -418,13 +392,13 @@ Client::Result Client::run(
   result.standardError.append(process.readAllStandardError());
   result.exitCode = process.exitCode();
 #ifdef Q_OS_WIN
-  if (const auto limit = exceededJobLimit(job->get()); limit.has_value())
+  if (static_cast<DWORD>(result.exitCode) == kStatusQuotaExceeded)
   {
     result.helperFailed = true;
     result.errorCode = ErrorCode::ResourceLimit;
-    result.exceededLimit = *limit;
-    result.errorMessage =
-      QStringLiteral("The database relocation helper exceeded its %1 limit.").arg(*limit);
+    result.exceededLimit = QStringLiteral("process CPU time");
+    result.errorMessage = QStringLiteral(
+      "The database relocation helper exceeded its process CPU time limit.");
     return result;
   }
 #endif

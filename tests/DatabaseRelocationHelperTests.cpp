@@ -10,6 +10,7 @@
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QProcess>
+#include <QtCore/QScopeGuard>
 #include <QtCore/QTemporaryDir>
 #include <QtCore/QUuid>
 #include <QtSql/QSqlDatabase>
@@ -570,6 +571,29 @@ private slots:
     // The client must not wait forever after the deadline while killing a helper that ignores it.
     // The 50 ms test grace keeps this limit tight.
     QVERIFY2(timer.elapsed() < 2000, qPrintable(QString::number(timer.elapsed())));
+  }
+
+  void clientReportsHelperStoppedByCpuTimeLimit()
+  {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    dedup::DatabaseRelocationHelperRequest request;
+    request.operation = dedup::DatabaseRelocationHelperOperation::ValidateExisting;
+    request.destinationDatabasePath =
+      QDir(directory.path()).filePath(QStringLiteral("existing.sqlite"));
+    request.resourceBudget.validationCpuTimeMs = 1000;
+
+    QVERIFY(qputenv("FSDC_FIXTURE_USE_CPU", "1"));
+    const auto restoreEnvironment =
+      qScopeGuard([]() { qunsetenv("FSDC_FIXTURE_USE_CPU"); });
+    dedup::DatabaseRelocationHelperClient::Options options;
+    options.helperPath = hangingHelperPath();
+    options.validationWallTimeoutMs = 60'000;
+    const auto result = dedup::DatabaseRelocationHelperClient(options).run(request);
+    QVERIFY(!result.success);
+    QVERIFY(result.helperFailed);
+    QCOMPARE(result.errorCode, dedup::DatabaseRelocationHelperClient::ErrorCode::ResourceLimit);
+    QCOMPARE(result.exceededLimit, QStringLiteral("process CPU time"));
   }
 
   void clientValidatesExistingDatabaseOutsideAuthoritativeSource()
